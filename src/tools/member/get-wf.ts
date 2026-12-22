@@ -1,7 +1,7 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { MEMBER_TASK_LEDGER_UNREADABLE_PREFIX, MEMBER_TASK_NOT_FOUND_PREFIX } from "../../rack/member-tasks.ts";
 import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../../workflow/member-profile.ts";
-import { memberGetWfParametersSchema } from "../wf-schema.ts";
+import { getWfToolDocs, memberGetWfParametersSchema } from "../wf-schema.ts";
 
 export function createMemberGetWfTool(
 	readWorkflows: (
@@ -10,11 +10,12 @@ export function createMemberGetWfTool(
 		filter?: { member?: string; module?: string },
 	) => string,
 ): ToolDefinition<typeof memberGetWfParametersSchema> {
+	const docs = getWfToolDocs("member");
 	return {
 		name: "get_wf",
 		label: "Get Workflow",
-		description: "Inspect your assignments, owned workflows, queues, or visible member profiles (codemode: tools.getWf(...)).",
-		promptSnippet: "Inspect assignments, owned workflows, queues, or member profiles.",
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
 		parameters: memberGetWfParametersSchema,
 		async execute(_id, params) {
 			const wfId = params.wfId?.trim() || undefined;

@@ -1,42 +1,7 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
-import { TALK_MAX_CHARS, validateTalkText } from "../../rack/rack-protocol.ts";
+import { validateTalkText } from "../../rack/rack-protocol.ts";
+import { memberTalkParametersSchema, talkToolDocs } from "../org-tool-schemas.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
-
-const parameters = Type.Object({
-	target: Type.String({ minLength: 1, description: 'Recipient name, codename, or "boss" when allowed' }),
-	text: Type.String({
-		minLength: 1,
-		description: `Short message (<= ${TALK_MAX_CHARS} chars; no code/log dumps or politeness receipts)`,
-	}),
-	wfId: Type.Optional(Type.String({ description: "Context annotation wfId/taskId (never starts rework)" })),
-});
-
-function talkDocsFor(role: string | undefined, department: string | undefined): {
-	description: string;
-	promptSnippet: string;
-} {
-	const dept = (department ?? "").trim();
-	if (role === "manager") {
-		return {
-			description:
-				`Pure communication tool: for in-flight correction, verifying facts before acceptance or blocking single-point clarification (within ${TALK_MAX_CHARS} characters; it changes no workflow/task state and reattaches no worktree). You may contact your direct superior (boss for a top-level department, or your parent department manager — or your acting superior up to boss while superior manager seats are vacant), direct subordinates in this department (including direct sub-department managers, plus members of vacant direct sub-departments while acting down), and peer members (same-parent direct colleagues and sibling managers). Launch or rework workflows with create_wf, inspect progress with get_wf, settle with finish_wf, and report upward with report.`,
-			promptSnippet: `Send a short pure-communication message to authorized superiors, subordinates and peers (within ${TALK_MAX_CHARS} characters, changes no ticket state).`,
-		};
-	}
-	if (!dept) {
-		return {
-			description:
-				`Only for minimal clarification of a cross-role blocking single-point question (within ${TALK_MAX_CHARS} characters; every talk wakes the recipient and burns a whole turn of their context). As one of the boss-direct members you may talk to: boss, the sitting manager of a top-level department as a peer, and other boss-direct colleagues; you must never talk to ordinary members inside a department. Use report for progress, blockers or submission.`,
-			promptSnippet: `When blocked, send a short message to boss, a top-level department manager or a boss-direct colleague (within ${TALK_MAX_CHARS} characters).`,
-		};
-	}
-	return {
-		description:
-			`Only for minimal clarification when a blocking single-point question appears in this department's collaboration (within ${TALK_MAX_CHARS} characters; every talk wakes the recipient and burns a whole turn of their context). You are a member of the "${dept}" department and may only talk to the manager of this department (or your acting superior, possibly boss, while the manager chain above you is vacant), colleagues in this department, or the sitting manager of a direct sub-department; you must never talk to boss directly otherwise (nor talk across branches to anyone outside this department). Use report for progress, problems or submission.`,
-		promptSnippet: `When blocked, send a short message to the "${dept}" department manager (or acting superior when vacant), colleagues, or a direct sub-department manager (never boss otherwise, within ${TALK_MAX_CHARS} characters).`,
-	};
-}
 
 export function createTalkTool(
 	generation: number,
@@ -48,14 +13,14 @@ export function createTalkTool(
 	const department = typeof departmentOrEmit === "function" ? undefined : departmentOrEmit;
 	const emit = typeof departmentOrEmit === "function" ? departmentOrEmit : (maybeEmit as EmitMemberEvent);
 	const callHost = typeof departmentOrEmit === "function" ? (maybeEmit as CallHostRpc | undefined) : maybeCallHost;
-	const docs = talkDocsFor(role, department);
-	return defineTool<typeof parameters, MemberRequestDetails>({
+	const docs = talkToolDocs(role, department);
+	return defineTool<typeof memberTalkParametersSchema, MemberRequestDetails>({
 		name: "talk",
 		label: "Talk",
 		exposure: "model-only",
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
-		parameters,
+		parameters: memberTalkParametersSchema,
 		async execute(_id, params) {
 			const target = String(params.target ?? "").trim();
 			if (!target) return refused("talk target cannot be empty");

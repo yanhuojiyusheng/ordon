@@ -1,22 +1,21 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
 import { assertSafeName, InvalidNameError } from "../../project/paths.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { setCardLang } from "../card-lang.js";
+import { bossFireParametersSchema, fireToolDocs } from "../org-tool-schemas.js";
 
-const parameters = Type.Object({
-	names: Type.Array(Type.String(), { minItems: 1, description: "Member names to suspend (fire)" }),
-});
-
-export function createFireTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
+export function createFireTool(
+	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+): ToolDefinition<typeof bossFireParametersSchema> {
+	const docs = fireToolDocs("boss");
 	return {
 		name: "fire",
 		label: "Fire",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description: "Suspend (fire) one or more members and archive their state (recallable via /steward recall for 30 min).",
-		parameters,
+		description: docs.description,
+		parameters: bossFireParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			setCardLang(runtime.config?.language);

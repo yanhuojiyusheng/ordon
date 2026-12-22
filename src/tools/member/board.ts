@@ -1,20 +1,7 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
-import {
-	BOARD_PREVIEW_CHARS,
-	BOARD_WRITE_MAX_CHARS,
-	hasBoardWriteArgs,
-	validateBoardMutationShape,
-} from "../../workflow/board-edit.ts";
+import { hasBoardWriteArgs, validateBoardMutationShape } from "../../workflow/board-edit.ts";
+import { boardToolDocs, memberBoardParametersSchema } from "../org-tool-schemas.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
-
-const parameters = Type.Object({
-	content: Type.Optional(Type.String({ description: `Full Markdown overwrite (<= ${BOARD_WRITE_MAX_CHARS} chars; "" clears)` })),
-	prepend: Type.Optional(Type.String({ description: `Insert short entry at top (total <= ${BOARD_WRITE_MAX_CHARS} chars)` })),
-	oldText: Type.Optional(Type.String({ description: "Exact unique text to replace/delete (pair with newText)" })),
-	newText: Type.Optional(Type.String({ description: 'Replacement for oldText ("" deletes)' })),
-	department: Type.Optional(Type.String({ description: "Read-only view of a direct sub-department board" })),
-});
 
 export function createMemberBoardTool(
 	generation: number,
@@ -23,15 +10,14 @@ export function createMemberBoardTool(
 	callHost?: CallHostRpc,
 ) {
 	const deptLabel = department ? `the "${department}" department` : "this department";
-	const deptLabelEn = department ? `the "${department}" department` : "this department";
-	return defineTool<typeof parameters, MemberRequestDetails>({
+	const docs = boardToolDocs("member", department);
+	return defineTool<typeof memberBoardParametersSchema, MemberRequestDetails>({
 		name: "board",
 		label: "Board",
 		exposure: "model-only",
-		description:
-			`Read/write ${deptLabelEn} board (cap ${BOARD_WRITE_MAX_CHARS} chars; first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]). Keep only concise active goals, contracts, and boundaries. Omit write args to read.`,
-		promptSnippet: `Read/write your department board (<= ${BOARD_WRITE_MAX_CHARS} chars) or read a direct sub-department board.`,
-		parameters,
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
+		parameters: memberBoardParametersSchema,
 		async execute(_id, params) {
 			const rawDepartment = params.department;
 			const targetDept = rawDepartment?.trim();

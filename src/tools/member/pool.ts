@@ -1,5 +1,5 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { poolParametersSchema } from "../pool-schema.ts";
+import { poolParametersSchema, poolToolDocs } from "../pool-schema.ts";
 import {
 	dispatchMemberRequest,
 	nextRequestId,
@@ -10,14 +10,14 @@ import {
 } from "./request.ts";
 
 export function createMemberPoolTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
+	const docs = poolToolDocs("member");
 	return defineTool<typeof poolParametersSchema, MemberRequestDetails>({
 		name: "pool",
 		label: "Pool",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description:
-			"Manage homogeneous worker/reviewer/explorer pools of seated members inside your department (create/add/remove/dissolve/list; to hire new members into a pool, use hire({ pools })). Workflows targeting a pool via create_wf auto-claim an idle member or queue FIFO.",
-		promptSnippet: "Manage seated department pools (create/add/remove/dissolve/list; use hire({ pools }) to hire).",
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
 		parameters: poolParametersSchema,
 		async execute(_id, params) {
 			if ((params as Record<string, unknown>).hire !== undefined) {

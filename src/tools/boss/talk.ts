@@ -1,35 +1,27 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
-import { TALK_MAX_CHARS, validateTalkText } from "../../rack/rack-protocol.js";
+import { pickLang } from "../../i18n/index.js";
+import { validateTalkText } from "../../rack/rack-protocol.js";
 import { checkBossDirectCommandGate } from "../../team/authz.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
-import { pickLang } from "../../i18n/index.js";
 import { cardLang, setCardLang } from "../card-lang.js";
-
-const parameters = Type.Object({
-	target: Type.String({ minLength: 1, description: "Member name or codename" }),
-	text: Type.String({
-		minLength: 1,
-		description: `Short message (<= ${TALK_MAX_CHARS} chars; no code/log dumps or politeness receipts)`,
-	}),
-	wfId: Type.Optional(Type.String({ description: "Context annotation wfId (never starts rework)" })),
-	overrideManager: Type.Optional(Type.Boolean({ description: "Emergency bypass of sitting manager's direct-chain gate" })),
-});
+import { bossTalkParametersSchema, talkToolDocs } from "../org-tool-schemas.js";
 
 type TalkDetails =
 	| { status: "sent"; target: string; codename: string }
 	| { status: "blocked" | "error"; ok: false };
 
-export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters, TalkDetails> {
+export function createTalkTool(
+	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+): ToolDefinition<typeof bossTalkParametersSchema, TalkDetails> {
+	const docs = talkToolDocs("boss");
 	return {
 		name: "talk",
 		label: "Talk",
 		exposure: "model-only",
-		description:
-			`Send a short pure-communication message (<= ${TALK_MAX_CHARS} chars) to direct reports or managers; never changes workflow state (use create_wf for rework).`,
-		promptSnippet: `Send a pure-communication message (<= ${TALK_MAX_CHARS} chars, no state changes).`,
-		parameters,
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
+		parameters: bossTalkParametersSchema,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) {
 				return {

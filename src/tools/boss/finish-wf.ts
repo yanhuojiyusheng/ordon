@@ -4,7 +4,7 @@ import type { PlanEntry } from "../../extension/plan-entry.js";
 import { pickLang } from "../../i18n/index.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { cardLang, setCardLang } from "../card-lang.js";
-import { bossFinishWfParametersSchema } from "../wf-schema.js";
+import { bossFinishWfParametersSchema, finishWfToolDocs } from "../wf-schema.js";
 
 type FinishWfDetails = {
 	ok: boolean;
@@ -19,13 +19,14 @@ export function createFinishWfTool(
 	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
 	writePlanEntry?: (entry: PlanEntry) => void,
 ): ToolDefinition<typeof bossFinishWfParametersSchema, FinishWfDetails> {
+	const docs = finishWfToolDocs("boss");
 	return {
 		name: "finish_wf",
 		label: "Finish Workflow",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description: "Settle/merge returned workflows, cancel running/blocked workflows, or close Boss root.",
-		promptSnippet: "Settle/merge, cancel workflows, or close Boss root.",
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
 		parameters: bossFinishWfParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

@@ -54,6 +54,7 @@ export const STRIP_TYPES_MODULES = [
 	"src/tools/member/talk.ts",
 	"src/tools/member/update-wf.ts",
 	"src/tools/member/worktree.ts",
+	"src/tools/org-tool-schemas.ts",
 	"src/tools/pool-schema.ts",
 	"src/tools/wait.ts",
 	"src/tools/wf-schema.ts",

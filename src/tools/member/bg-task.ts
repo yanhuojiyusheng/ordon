@@ -1,34 +1,20 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { bgTaskToolDocs, memberBgTaskParametersSchema } from "../org-tool-schemas.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
-
-const parameters = Type.Object({
-	action: Type.Optional(
-		Type.Enum(["start", "list", "status", "cancel"], {
-			description: "start=launch detached command (default with command), list=running/recent, status=tail log, cancel=kill",
-		}),
-	),
-	command: Type.Optional(Type.String({ minLength: 1, description: "start: shell command (no git push or pure sleep)" })),
-	id: Type.Optional(Type.String({ minLength: 1, description: "status/cancel: bg_task id" })),
-	label: Type.Optional(Type.String({ description: "start: short display label" })),
-	wfId: Type.Optional(Type.String({ description: "start: run in a subordinate workflow/sub-dept worktree (wfId or dept-*) instead of dept worktree" })),
-	timeoutSeconds: Type.Optional(Type.Integer({ minimum: 10, maximum: 1800, description: "start: timeout in seconds (default 600)" })),
-	tailLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "status: redacted tail lines (default 40)" })),
-});
 
 export function createMemberBgTaskTool(
 	generation: number,
 	emit: EmitMemberEvent,
 	callHost?: CallHostRpc,
 ) {
-	return defineTool<typeof parameters, MemberRequestDetails>({
+	const docs = bgTaskToolDocs("member");
+	return defineTool<typeof memberBgTaskParametersSchema, MemberRequestDetails>({
 		name: "bg_task",
 		label: "Background Task",
 		exposure: "model-only",
-		description:
-			"Run long build/test commands asynchronously in your department worktree (max 2 concurrent; never git push). Notifies automatically on completion with check summary and commit drift.",
-		promptSnippet: "Run long build/test commands in background (start/list/status/cancel).",
-		parameters,
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
+		parameters: memberBgTaskParametersSchema,
 		async execute(_id, params) {
 			const action = params.action ?? (params.command?.trim() ? "start" : "list");
 			if (action === "start" && !params.command?.trim()) {

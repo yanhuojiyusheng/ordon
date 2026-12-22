@@ -1,5 +1,5 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { memberFinishWfParametersSchema } from "../wf-schema.ts";
+import { finishWfToolDocs, memberFinishWfParametersSchema } from "../wf-schema.ts";
 import {
 	dispatchMemberRequest,
 	nextRequestId,
@@ -10,13 +10,14 @@ import {
 } from "./request.ts";
 
 export function createMemberFinishWfTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
+	const docs = finishWfToolDocs("member");
 	return defineTool<typeof memberFinishWfParametersSchema, MemberRequestDetails>({
 		name: "finish_wf",
 		label: "Finish Workflow",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description: "Settle/merge returned workflows into your department branch, or cancel workflows you own.",
-		promptSnippet: "Settle/merge or cancel workflows you own.",
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
 		parameters: memberFinishWfParametersSchema,
 		async execute(_id, params) {
 			if ((params as Record<string, unknown>).wfIds !== undefined) {

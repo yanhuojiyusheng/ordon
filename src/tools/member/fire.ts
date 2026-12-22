@@ -1,19 +1,16 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { fireToolDocs, memberFireParametersSchema } from "../org-tool-schemas.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
-const parameters = Type.Object({
-	names: Type.Array(Type.String(), { minItems: 1, description: "Department member names to suspend (fire)" }),
-});
-
 export function createFireTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
-	return defineTool<typeof parameters, MemberRequestDetails>({
+	const docs = fireToolDocs("member");
+	return defineTool<typeof memberFireParametersSchema, MemberRequestDetails>({
 		name: "fire",
 		label: "Fire",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description: "Suspend (fire) ordinary members of your department and archive their workspace (boss can recall within 30 min).",
-		parameters,
+		description: docs.description,
+		parameters: memberFireParametersSchema,
 		async execute(_id, params) {
 			const names = params.names.map((name) => name.trim()).filter(Boolean);
 			if (names.length === 0) return refused("fire requires at least one non-empty member name");

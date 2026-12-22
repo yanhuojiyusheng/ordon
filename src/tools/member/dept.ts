@@ -1,30 +1,17 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { deptToolDocs, memberDeptParametersSchema } from "../org-tool-schemas.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
-const parameters = Type.Object({
-	action: Type.Enum(["create", "move", "lead", "dissolve"], {
-		description:
-			"create=new direct sub-dept from seated members, move=reassign non-managers, lead=change sub-manager, dissolve=empty-shell sub-dept only (live leave is CLI-only /steward dept suspend)",
-	}),
-	name: Type.Optional(Type.String({ description: "create: functional sub-department name (<=24 chars)" })),
-	department: Type.Optional(Type.String({ description: "move/lead/dissolve: your department or direct sub-department" })),
-	manager: Type.Optional(Type.String({ description: "lead/create: seated member name or codename" })),
-	members: Type.Optional(Type.Array(Type.String(), { description: "move/create: existing non-manager member names or codenames" })),
-	temporary: Type.Optional(Type.Boolean({ description: "create: temporary task-force sub-department" })),
-});
-
 export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
-	return defineTool<typeof parameters, MemberRequestDetails>({
+	const docs = deptToolDocs("member");
+	return defineTool<typeof memberDeptParametersSchema, MemberRequestDetails>({
 		name: "dept",
 		label: "Dept",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description:
-			"Organize seated members into direct sub-departments (create/move/lead/dissolve; to hire a new sub-manager/staff, use hire({ departments })). Refreshes reporting chains automatically.",
-		promptSnippet:
-			"Organize seated members into direct sub-departments (create/move/lead/dissolve; use hire({ departments }) to hire).",
-		parameters,
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
+		parameters: memberDeptParametersSchema,
 		async execute(_id, params) {
 			if ((params as Record<string, unknown>).hireManager !== undefined) {
 				return refused(

@@ -1,27 +1,17 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { bossNoteParametersSchema, noteToolDocs } from "../org-tool-schemas.js";
 
-const parameters = Type.Object({
-	target: Type.String({ minLength: 1, description: "Member name or codename" }),
-	text: Type.String({ minLength: 1, description: "Concise handover tip (markdown)" }),
-	wfId: Type.Optional(
-		Type.String({
-			minLength: 1,
-			description: "Live workflow ID for a workflow-scoped tip (survives loops/rework, auto-cleaned on finish_wf; omit for persistent project note)",
-		}),
-	),
-	mode: Type.Optional(Type.Enum(["prepend", "replace"], { description: "prepend (default, newest-first, 4k cap) or replace" })),
-});
-
-export function createNoteTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
+export function createNoteTool(
+	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+): ToolDefinition<typeof bossNoteParametersSchema> {
+	const docs = noteToolDocs("boss");
 	return {
 		name: "note",
 		label: "Note",
 		exposure: "model-only",
-		description:
-			"Leave a silent handover tip in a member's [NOTES] block without waking them (workflow-scoped with wfId, persistent otherwise; 4,000-char cap).",
-		parameters,
+		description: docs.description,
+		parameters: bossNoteParametersSchema,
 		/**
 		 * Deliberately outside both `checkBossDirectCommandGate` and `authorize()`: `note` is boss-only (this tool is
 		 * registered for the boss session alone), and it is a silent, non-waking handover hint, so skipping the gate

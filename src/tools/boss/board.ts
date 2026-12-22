@@ -1,33 +1,21 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import { authorize } from "../../team/authz.js";
-import {
-	applyBoardMutation,
-	BOARD_PREVIEW_CHARS,
-	BOARD_WRITE_MAX_CHARS,
-	formatBoardWriteNote,
-	hasBoardWriteArgs,
-} from "../../workflow/board-edit.js";
+import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../../workflow/board-edit.js";
 import { withBoardLock } from "../../team/team.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { boardToolDocs, bossBoardParametersSchema } from "../org-tool-schemas.js";
 
-const parameters = Type.Object({
-	content: Type.Optional(Type.String({ description: `Full Markdown overwrite (<= ${BOARD_WRITE_MAX_CHARS} chars; "" clears)` })),
-	prepend: Type.Optional(Type.String({ description: `Insert short entry at top (total <= ${BOARD_WRITE_MAX_CHARS} chars)` })),
-	oldText: Type.Optional(Type.String({ description: "Exact unique text to replace/delete (pair with newText)" })),
-	newText: Type.Optional(Type.String({ description: 'Replacement for oldText ("" deletes)' })),
-	department: Type.Optional(Type.String({ description: "Read-only view of a direct department board" })),
-});
-
-export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
+export function createBoardTool(
+	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+): ToolDefinition<typeof bossBoardParametersSchema> {
+	const docs = boardToolDocs("boss");
 	return {
 		name: "board",
 		label: "Board",
 		exposure: "model-only",
-		description:
-			`Read/write the root shared board (cap ${BOARD_WRITE_MAX_CHARS} chars; first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]). Keep only concise active goals, contracts, and boundaries. Omit write args to read.`,
-		promptSnippet: `Read/write the root board (<= ${BOARD_WRITE_MAX_CHARS} chars) or read a direct department board.`,
-		parameters,
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
+		parameters: bossBoardParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			const rawDepartment = params.department;

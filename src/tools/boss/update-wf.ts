@@ -3,7 +3,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { cardLang, setCardLang } from "../card-lang.js";
-import { bossUpdateWfParametersSchema } from "../wf-schema.js";
+import { bossUpdateWfParametersSchema, updateWfToolDocs } from "../wf-schema.js";
 
 type UpdateWfDetails = {
 	ok: boolean;
@@ -18,13 +18,14 @@ type UpdateWfDetails = {
 export function createUpdateWfTool(
 	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
 ): ToolDefinition<typeof bossUpdateWfParametersSchema, UpdateWfDetails> {
+	const docs = updateWfToolDocs("boss");
 	return {
 		name: "update_wf",
 		label: "Update Workflow",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description: "Amend the contract of a running workflow node (or Boss root) in-flight; use create_wf({ wfId, ... }) for returned workflows.",
-		promptSnippet: "Amend a running workflow node contract or Boss root in-flight.",
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
 		parameters: bossUpdateWfParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

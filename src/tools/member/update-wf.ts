@@ -1,5 +1,5 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { memberUpdateWfParametersSchema, parseWriteScopeShorthand } from "../wf-schema.ts";
+import { memberUpdateWfParametersSchema, parseWriteScopeShorthand, updateWfToolDocs } from "../wf-schema.ts";
 import {
 	dispatchMemberRequest,
 	nextRequestId,
@@ -10,13 +10,14 @@ import {
 } from "./request.ts";
 
 export function createMemberUpdateWfTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
+	const docs = updateWfToolDocs("member");
 	return defineTool<typeof memberUpdateWfParametersSchema, MemberRequestDetails>({
 		name: "update_wf",
 		label: "Update Workflow",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description: "Amend the contract of a running workflow node you own in-flight; use create_wf({ wfId, ... }) for returned workflows.",
-		promptSnippet: "Amend a running workflow node contract you own.",
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
 		parameters: memberUpdateWfParametersSchema,
 		async execute(_id, params) {
 			const wfId = params.wfId?.trim();

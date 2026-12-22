@@ -938,9 +938,17 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	assert(!read("src/workflow/brief.ts").includes("</steward-map>") && !read("src/workflow/brief.ts").includes("extractFileOutlines"), "brief.ts must no longer auto-inject steward-map");
 	const bossTalk = read("src/tools/boss/talk.ts");
 	const memberTalk = read("src/tools/member/talk.ts");
-	assert(bossTalk.includes("wfId:") && memberTalk.includes("wfId:"), "the boss and member talk tools must accept an optional wfId");
+	const orgSchemas = read("src/tools/org-tool-schemas.ts");
+	assert(
+		orgSchemas.includes("bossTalkParametersSchema") &&
+			orgSchemas.includes("memberTalkParametersSchema") &&
+			orgSchemas.includes("wfId:") &&
+			bossTalk.includes("bossTalkParametersSchema") &&
+			memberTalk.includes("memberTalkParametersSchema"),
+		"the boss and member talk tools must share org-tool-schemas with an optional wfId",
+	);
 	assert(bossTalk.includes('exposure: "model-only"') && memberTalk.includes('exposure: "model-only"'), "the boss and member talk tools must be marked model-only");
-	assert(bossTalk.includes("blockedByDraft") && bossTalk.includes("TALK_MAX_CHARS") && memberTalk.includes("TALK_MAX_CHARS"), "the talk tools must carry the draft gate and the length guard");
+	assert(bossTalk.includes("blockedByDraft") && orgSchemas.includes("TALK_MAX_CHARS"), "the talk tools must carry the draft gate and the shared length guard");
 	assert(read("src/tools/boss/get-wf.ts").includes('params.section ?? "assigned"'), "boss get_wf must default to assigned");
 	// Formal task delivery moved to the dedicated `deliver` tool (`DELIVERABLE_MAX_CHARS = 8_000`, `DELIVERABLE_INLINE_MAX_CHARS = 1_000`);
 	// `report` stays strictly for mid-task progress/blocker updates and refuses `kind="done"`.
@@ -1191,21 +1199,28 @@ check("Tool contracts: unified create_wf/update_wf/finish_wf/get_wf, required re
 	assert(!/params\.kind\s*\?\?\s*"blocker"/.test(reportSrc), "report.ts must not default back to blocker");
 	const deliverSrc = read("src/tools/member/deliver.ts");
 	assert(deliverSrc.includes('name: "deliver"') && /summary:\s*Type\.String/.test(deliverSrc), "deliver.ts must register the deliver tool with a required summary field");
+	const orgSchemas = read("src/tools/org-tool-schemas.ts");
 	const bossNote = read("src/tools/boss/note.ts");
 	const memberNote = read("src/tools/member/note.ts");
 	assert(
-		bossNote.includes("target:") && bossNote.includes("text:") && bossNote.includes("wfId:") && bossNote.includes("mode:") && bossNote.includes('"prepend"'),
-		"boss/note.ts must use the { target, text, wfId?, mode?: \"prepend\" | \"replace\" } parameters uniformly",
+		orgSchemas.includes("bossNoteParametersSchema") &&
+			orgSchemas.includes("target:") &&
+			orgSchemas.includes("text:") &&
+			orgSchemas.includes("wfId:") &&
+			orgSchemas.includes("mode:") &&
+			orgSchemas.includes('"prepend"') &&
+			bossNote.includes("bossNoteParametersSchema") &&
+			memberNote.includes("memberNoteParametersSchema"),
+		"boss/note.ts and member/note.ts must share org-tool-schemas ({ target, text, wfId?, mode?: \"prepend\" | \"replace\" })",
 	);
 	assert(!/\bcontent:\s*Type\.String/.test(bossNote), "boss/note.ts must not keep the old content parameter");
-	assert(
-		memberNote.includes("target:") && memberNote.includes("text:") && memberNote.includes("wfId:"),
-		"member/note.ts must use the { target, text, wfId? } parameters uniformly",
-	);
 	const waitSrc = read("src/tools/wait.ts");
 	assert(waitSrc.includes('role === "boss"') && waitSrc.includes('mode="all"'), "wait.ts must explain the tasks / mode=\"all\" relationship correctly for boss and member");
 	const bossPlan = read("src/tools/boss/plan.ts");
-	assert(/\bwfId:\s*Type\.Optional/.test(bossPlan), "boss/plan.ts must accept an optional wfId parameter");
+	assert(
+		bossPlan.includes("bossPlanParametersSchema") && /\bwfId:\s*Type\.Optional/.test(orgSchemas),
+		"boss/plan.ts must use bossPlanParametersSchema with an optional wfId parameter",
+	);
 });
 
 // Rule word-budget and historical-drift wording regression gate: prompts must not bloat again or bring retired wording back.

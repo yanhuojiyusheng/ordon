@@ -1,65 +1,21 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { pickLang, type StewardLanguage } from "../../i18n/index.ts";
 import {
 	advancePlanSteps,
 	formatPlanReceipt,
-	PLAN_MAX_STEPS,
-	PLAN_MIN_STEPS,
-	PLAN_NOTE_MAX_CHARS,
-	PLAN_STEP_TITLE_MAX_CHARS,
 	planCounts,
 	validatePlanAction,
 	type PlanStep,
 	type TaskPlanSnapshot,
 } from "../../workflow/task-plan.ts";
-import { nextRequestId, refused, type CallHostRpc, type EmitMemberEvent } from "./request.ts";
-import { pickLang, type StewardLanguage } from "../../i18n/index.ts";
 import { cardLang, setCardLang } from "../card-lang.ts";
-
-const stepSchema = Type.Object({
-	title: Type.String({
-		minLength: 1,
-		maxLength: PLAN_STEP_TITLE_MAX_CHARS,
-		description: "Short verb-object phrase (no numbering or code)",
-	}),
-	status: Type.Enum(["pending", "in_progress", "done"], {
-		description: "At most 1 in_progress",
-	}),
-});
-
-const noteSchema = Type.Optional(
-	Type.String({
-		maxLength: PLAN_NOTE_MAX_CHARS,
-		description: "One-line reason when restructuring or noting a key fact (no newlines)",
-	}),
-);
-
-const stepsArraySchema = Type.Optional(
-	Type.Array(stepSchema, {
-		maxItems: PLAN_MAX_STEPS,
-		description: `Full ${PLAN_MIN_STEPS}-${PLAN_MAX_STEPS} step list ([] clears); omit when using advance`,
-	}),
-);
-
-const advanceSchema = Type.Optional(
-	Type.Union([Type.Boolean(), Type.Integer({ minimum: 1, maximum: PLAN_MAX_STEPS })], {
-		description: "Mark current in_progress step(s) done and advance (omit steps)",
-	}),
-);
-
-const singleTaskParameters = Type.Object({
-	note: noteSchema,
-	steps: stepsArraySchema,
-	advance: advanceSchema,
-});
-
-const multiTaskParameters = Type.Object({
-	note: noteSchema,
-	taskId: Type.Optional(Type.String({ description: "Target taskId when holding multiple active tasks" })),
-	steps: stepsArraySchema,
-	advance: advanceSchema,
-});
+import {
+	memberPlanMultiParametersSchema,
+	memberPlanSingleParametersSchema,
+	planToolDocs,
+} from "../org-tool-schemas.ts";
+import { nextRequestId, refused, type CallHostRpc, type EmitMemberEvent } from "./request.ts";
 
 const MULTI_TASK_ROLES = new Set(["manager", "worker", "reviewer", "explorer"]);
 
@@ -105,15 +61,15 @@ export function createMemberPlanTool(
 	callHost?: CallHostRpc,
 ) {
 	const allowMultiTask = role !== undefined && MULTI_TASK_ROLES.has(role);
-	const parameters = allowMultiTask ? multiTaskParameters : singleTaskParameters;
-	return defineTool<typeof multiTaskParameters, MemberPlanDetails>({
+	const parameters = allowMultiTask ? memberPlanMultiParametersSchema : memberPlanSingleParametersSchema;
+	const docs = planToolDocs("member");
+	return defineTool<typeof memberPlanMultiParametersSchema, MemberPlanDetails>({
 		name: "plan",
 		label: "Plan",
 		exposure: "model-only",
-		description:
-			"Track a 2–8 step checklist for ≥3-step tasks: create with steps, then advance at each phase transition in parallel with your next tool instead of batch-ticking at the end.",
-		promptSnippet: "Track 2–8 step checklist: advance at each phase transition in parallel with your next tool.",
-		parameters: parameters as typeof multiTaskParameters,
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
+		parameters: parameters as typeof memberPlanMultiParametersSchema,
 		async execute(_id, params) {
 			if (getLanguage) setCardLang(getLanguage());
 			const checked = validatePlanAction(params);

@@ -1,26 +1,15 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { memberNoteParametersSchema, noteToolDocs } from "../org-tool-schemas.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
-const parameters = Type.Object({
-	target: Type.String({ minLength: 1, description: "Direct subordinate, sub-manager, or peer name/codename" }),
-	text: Type.String({ minLength: 1, description: "Concise handover tip (markdown)" }),
-	wfId: Type.Optional(
-		Type.String({
-			minLength: 1,
-			description: "Live workflow ID for a workflow-scoped tip (survives loops/rework, auto-cleaned on finish_wf; omit for persistent project note)",
-		}),
-	),
-});
-
 export function createNoteTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
-	return defineTool<typeof parameters, MemberRequestDetails>({
+	const docs = noteToolDocs("member");
+	return defineTool<typeof memberNoteParametersSchema, MemberRequestDetails>({
 		name: "note",
 		label: "Note",
 		exposure: "model-only",
-		description:
-			"Prepend a silent handover tip (4,000-char cap) to a direct subordinate or peer's [NOTES] block without waking them (workflow-scoped with wfId, persistent otherwise).",
-		parameters,
+		description: docs.description,
+		parameters: memberNoteParametersSchema,
 		async execute(_id, params) {
 			const target = params.target.trim();
 			if (!target) return refused("note target cannot be empty");

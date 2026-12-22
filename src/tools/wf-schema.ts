@@ -298,6 +298,63 @@ export type BossGetWfParams = Static<typeof bossGetWfParametersSchema>;
 export type MemberGetWfParams = Static<typeof memberGetWfParametersSchema>;
 
 // ---------------------------------------------------------------------------
+// Single-source tool descriptions for wf-* tools (Boss & Manager isomorphic)
+// ---------------------------------------------------------------------------
+
+export type WfToolScope = "boss" | "member";
+
+export function createWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {
+	const noun = scope === "boss" ? "one-shot workflow(s)" : "department workflow(s)";
+	const shortcutNote =
+		scope === "boss"
+			? 'for root (target="boss") or trivial 1-hop dispatch'
+			: "for trivial 1-hop dispatch (direct report/sub-manager/peer/pool)";
+	const goalOwner = scope === "boss" ? "root" : "parent";
+	const snippetPrefix = scope === "boss" ? "Launch/rework workflows" : "Launch/rework department workflows";
+	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
+	return {
+		description: `Launch ${noun} or rework an existing wfId (round N+1). Two exclusive forms: (1) default graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes) — every disconnected node/subgraph runs as an independent parallel workflow (own wfId & lazy wt/<wfId>), while connected hops (agents, host 0-token { run } gates, fail->fix loops with max=1..5) run with 0 superior wake-ups; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}. Building blocks: parallel fan-out \`{ nodes: { a: { target: "pool", goal: "..." }, b: { target: "pool", goal: "..." } } }\`; write+gate+eval loop \`{ nodes: { w: { target: "w1", goal: "...", writeScope: ["path/a"] }, g: { run: ["..."] }, e: { target: "r1", goal: "..." } }, edges: ["w -> g -> e", "g -> w (fail, max=2)", "e -> w (fail, max=1, pipe=full)"] }\`; cross-wf/slice chaining \`edges: ["<wfId>#ref -> next"]\`; clean-room explorer acceptance (strips [BOARD]/[FACTS], resets context, inherits ${goalOwner} goal): \`{ target: "<explorer|explorer-pool>", independent: true }\`.`,
+		promptSnippet: `${snippetPrefix}: default { nodes, edges } graph (parallel subgraphs + 0-token run gates & fail loops with 0 wake-ups) or { target, goal } shortcut${snippetTail}.`,
+	};
+}
+
+export function updateWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {
+	return scope === "boss"
+		? {
+				description: "Amend the contract of a running workflow node (or Boss root) in-flight; use create_wf({ wfId, ... }) for returned workflows.",
+				promptSnippet: "Amend a running workflow node contract or Boss root in-flight.",
+			}
+		: {
+				description: "Amend the contract of a running workflow node you own in-flight; use create_wf({ wfId, ... }) for returned workflows.",
+				promptSnippet: "Amend a running workflow node contract you own.",
+			};
+}
+
+export function finishWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {
+	return scope === "boss"
+		? {
+				description: "Settle/merge returned workflows, cancel running/blocked workflows, or close Boss root.",
+				promptSnippet: "Settle/merge, cancel workflows, or close Boss root.",
+			}
+		: {
+				description: "Settle/merge returned workflows into your department branch, or cancel workflows you own.",
+				promptSnippet: "Settle/merge or cancel workflows you own.",
+			};
+}
+
+export function getWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {
+	return scope === "boss"
+		? {
+				description: "Inspect live workflows, queues, team plans, or member profiles (codemode: tools.getWf(...)).",
+				promptSnippet: "Inspect workflows, queues, plans, or member profiles.",
+			}
+		: {
+				description: "Inspect your assignments, owned workflows, queues, or visible member profiles (codemode: tools.getWf(...)).",
+				promptSnippet: "Inspect assignments, owned workflows, queues, or member profiles.",
+			};
+}
+
+// ---------------------------------------------------------------------------
 // Strict forbidden legacy/unknown parameter rejection
 // ---------------------------------------------------------------------------
 

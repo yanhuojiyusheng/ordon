@@ -3,7 +3,7 @@ import { Text } from "@earendil-works/pi-tui";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardLang, setCardLang } from "../card-lang.js";
-import { poolParametersSchema, type PoolToolParams } from "../pool-schema.js";
+import { poolParametersSchema, poolToolDocs, type PoolToolParams } from "../pool-schema.js";
 
 type PoolToolDetails = {
 	ok: boolean;
@@ -15,14 +15,14 @@ type PoolToolDetails = {
 export function createPoolTool(
 	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
 ): ToolDefinition<typeof poolParametersSchema, PoolToolDetails> {
+	const docs = poolToolDocs("boss");
 	return {
 		name: "pool",
 		label: "Pool",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description:
-			"Manage homogeneous worker/reviewer/explorer pools of seated members in the boss direct tier (create/add/remove/dissolve/list; to hire new members into a pool, use hire({ pools })). Workflows targeting a pool via create_wf auto-claim an idle member or queue FIFO.",
-		promptSnippet: "Manage seated homogeneous pools (create/add/remove/dissolve/list; use hire({ pools }) to hire).",
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
 		parameters: poolParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

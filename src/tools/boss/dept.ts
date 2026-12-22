@@ -1,33 +1,20 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import { parentOf } from "../../team/department.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { bossDeptParametersSchema, deptToolDocs } from "../org-tool-schemas.js";
 
-const parameters = Type.Object({
-	action: Type.Enum(["create", "move", "lead", "dissolve"], {
-		description:
-			"create=new dept/sub-dept from seated members, move=reassign members, lead=change manager, dissolve=empty-shell dept only (live leave is CLI-only /steward dept suspend)",
-	}),
-	name: Type.Optional(Type.String({ description: "create: functional department name" })),
-	department: Type.Optional(
-		Type.String({ description: 'move/lead/dissolve: target department ("" or "direct" moves back to boss)' }),
-	),
-	parent: Type.Optional(Type.String({ description: "create: parent department for a sub-department" })),
-	manager: Type.Optional(Type.String({ description: "lead/create: seated member name or codename" })),
-	members: Type.Optional(Type.Array(Type.String(), { description: "move/create: existing member names or codenames" })),
-	temporary: Type.Optional(Type.Boolean({ description: "create: temporary task-force department" })),
-});
-
-export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
+export function createDeptTool(
+	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+): ToolDefinition<typeof bossDeptParametersSchema> {
+	const docs = deptToolDocs("boss");
 	return {
 		name: "dept",
 		label: "Dept",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description:
-			"Organize seated members into departments by function (create/move/lead/dissolve; to hire a new manager/staff into a new department, use hire({ departments })). Rebinds roles without interrupting in-flight tasks.",
-		promptSnippet: "Organize seated members into departments (create/move/lead/dissolve; use hire({ departments }) to hire).",
-		parameters,
+		description: docs.description,
+		promptSnippet: docs.promptSnippet,
+		parameters: bossDeptParametersSchema,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			// A user abort is a normal outcome, not a crash: return the same clean cancelled result as talk / rework_task
 			// (plain `throwIfAborted` would surface as an uncaught AbortError error card instead).
