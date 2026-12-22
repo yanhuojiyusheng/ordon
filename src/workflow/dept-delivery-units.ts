@@ -26,6 +26,7 @@ import {
 } from "./worktree.js";
 import {
 	formatIntegrationPreview,
+	inspectIntegrationCheckoutPrecondition,
 	simulateCommitSequence,
 	simulateGitMergeTree,
 	type CombinedIntegrationStep,
@@ -735,8 +736,11 @@ export function previewDepartmentLinearUnits(options: {
 }): IntegrationPreviewResult {
 	const { targetDir, deptRecord, departmentName, wfHistory } = options;
 	const report = inspectDepartmentDeliveryUnits({ targetDir, deptRecord, departmentName, wfHistory });
-	const dirtyStatus = dirtyProjectFiles(targetDir);
-	const baseDirty = dirtyStatus.ok && dirtyStatus.files.length > 0;
+	const targetPrecondition = inspectIntegrationCheckoutPrecondition(targetDir);
+	const sourcePrecondition = existsSync(deptRecord.path)
+		? inspectIntegrationCheckoutPrecondition(deptRecord.path)
+		: undefined;
+	const baseDirty = (targetPrecondition.uncommittedFiles ?? 0) > 0;
 	const baseShort = report.baseHead ? `${report.baseBranch}@${report.baseHead.slice(0, 8)}` : report.baseBranch;
 
 	if (!report.ok || !report.baseHead) {
@@ -749,6 +753,8 @@ export function previewDepartmentLinearUnits(options: {
 			baseBranch: report.baseBranch,
 			...(report.baseHead ? { baseHead: report.baseHead } : {}),
 			baseDirty,
+			targetPrecondition,
+			...(sourcePrecondition ? { sourcePrecondition } : {}),
 			sequence: [...(options.units ?? [])],
 			individual: [],
 			combined: [],
@@ -770,6 +776,8 @@ export function previewDepartmentLinearUnits(options: {
 			baseBranch: report.baseBranch,
 			baseHead: report.baseHead,
 			baseDirty,
+			targetPrecondition,
+			...(sourcePrecondition ? { sourcePrecondition } : {}),
 			sequence: [],
 			individual: [],
 			combined: [],
@@ -791,6 +799,8 @@ export function previewDepartmentLinearUnits(options: {
 			baseBranch: report.baseBranch,
 			baseHead: report.baseHead,
 			baseDirty,
+			targetPrecondition,
+			...(sourcePrecondition ? { sourcePrecondition } : {}),
 			sequence: [...(options.units ?? [])],
 			individual: [],
 			combined: [],
@@ -848,6 +858,8 @@ export function previewDepartmentLinearUnits(options: {
 		baseBranch: report.baseBranch,
 		baseHead: report.baseHead,
 		baseDirty,
+		targetPrecondition,
+		...(sourcePrecondition ? { sourcePrecondition } : {}),
 		sequence: selected.map((u) => u.unitId),
 		individual: [],
 		combined,

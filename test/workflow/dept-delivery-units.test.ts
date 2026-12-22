@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -542,5 +542,63 @@ describe("department delivery units, dependency inference, and linear/selective 
 		const formatted = formatDepartmentDeliveryUnits(report, { compact: true });
 		expect(formatted).toContain("[requires wf-b0000000]");
 		expect(formatted).not.toContain("[conflicts on master: b.ts]");
+	});
+
+	it("reports both patch compatibility (Result: CLEAN) and target/source execution preconditions in linear preview", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		const bossTool = createWorktreeTool(() => rt);
+
+		// 1) Clean target & clean source
+		const cleanPreview = await bossTool.execute(
+			"tc-precond-clean",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: ["wf-b2222222"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(cleanPreview.isError).toBe(false);
+		const cleanText = cleanPreview.content[0]?.type === "text" ? cleanPreview.content[0].text : "";
+		expect(cleanText).toContain("Result: CLEAN");
+		expect(cleanText).toContain("Target: clean");
+		expect(cleanText).not.toContain("Source (");
+
+		// 2) Dirty target (2 uncommitted files) + dirty source dept worktree -> Result stays CLEAN, Target & Source clearly flagged
+		writeFileSync(join(dir, "dirty1.ts"), "export const d1 = 1;\n");
+		writeFileSync(join(dir, "dirty2.ts"), "export const d2 = 2;\n");
+		writeFileSync(join(deptWt.path, "dept-wip.ts"), "export const wip = 1;\n");
+		const dirtyPreview = await bossTool.execute(
+			"tc-precond-dirty",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: ["wf-b2222222"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(dirtyPreview.isError).toBe(false);
+		const dirtyText = dirtyPreview.content[0]?.type === "text" ? dirtyPreview.content[0].text : "";
+		expect(dirtyText).toContain("Result: CLEAN");
+		expect(dirtyText).toContain("Target: 2 uncommitted files");
+		expect(dirtyText).toContain(`Source (${deptWt.taskId}): 1 uncommitted file`);
+
+		// 3) Pending rebase marker on target directory -> explicitly reported as `pending rebase`
+		unlinkSync(join(dir, "dirty1.ts"));
+		unlinkSync(join(dir, "dirty2.ts"));
+		unlinkSync(join(deptWt.path, "dept-wip.ts"));
+		const rebaseDir = join(dir, ".git", "rebase-merge");
+		mkdirSync(rebaseDir, { recursive: true });
+		try {
+			const rebasePreview = await bossTool.execute(
+				"tc-precond-rebase",
+				{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: ["wf-b2222222"] },
+				undefined,
+				undefined,
+				{} as never,
+			);
+			expect(rebasePreview.isError).toBe(false);
+			const rebaseText = rebasePreview.content[0]?.type === "text" ? rebasePreview.content[0].text : "";
+			expect(rebaseText).toContain("Result: CLEAN");
+			expect(rebaseText).toContain("Target: pending rebase");
+		} finally {
+			rmSync(rebaseDir, { recursive: true, force: true });
+		}
 	});
 });

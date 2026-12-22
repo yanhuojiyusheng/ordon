@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.js";
 import { redactCommandSecrets } from "./report.js";
-import { PROJECT_PATHS, type WorktreeMergeStrategy, type WorktreeRecord } from "./worktree.js";
+import { dirtyProjectFiles, pendingGitState, PROJECT_PATHS, type WorktreeMergeStrategy, type WorktreeRecord } from "./worktree.js";
 
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 30_000;
@@ -434,6 +434,43 @@ export interface CombinedIntegrationStep {
 	dependencyHint?: string;
 }
 
+export interface IntegrationCheckoutPrecondition {
+	status: "clean" | "blocked" | "unknown";
+	pendingGitKind?: string;
+	uncommittedFiles?: number;
+	unreadable?: boolean;
+	summary: string;
+}
+
+/**
+ * Inspect whether a Git checkout meets the execution preconditions for landing a merge/linear replay
+ * (no unfinished Git operation, working tree status readable, and zero uncommitted project files).
+ * Strictly read-only, independent of patch-compatibility simulation (`Result: CLEAN | CONFLICT | UNKNOWN`).
+ */
+export function inspectIntegrationCheckoutPrecondition(dir: string): IntegrationCheckoutPrecondition {
+	const pending = pendingGitState(dir);
+	const dirty = dirtyProjectFiles(dir);
+	const uncommittedCount = dirty.ok ? dirty.files.length + dirty.more : undefined;
+	const parts: string[] = [];
+	if (pending) parts.push(`pending ${pending.kind}`);
+	if (!dirty.ok) parts.push("working tree status unreadable");
+	else if (uncommittedCount && uncommittedCount > 0) {
+		parts.push(`${uncommittedCount} uncommitted ${uncommittedCount === 1 ? "file" : "files"}`);
+	}
+	if (parts.length === 0) {
+		return { status: "clean", summary: "clean" };
+	}
+	const status: IntegrationCheckoutPrecondition["status"] =
+		!dirty.ok && !pending && !uncommittedCount ? "unknown" : "blocked";
+	return {
+		status,
+		...(pending ? { pendingGitKind: pending.kind } : {}),
+		...(uncommittedCount && uncommittedCount > 0 ? { uncommittedFiles: uncommittedCount } : {}),
+		...(!dirty.ok ? { unreadable: true } : {}),
+		summary: parts.join("; "),
+	};
+}
+
 export interface IntegrationPreviewResult {
 	/** `true` when verification completed (CLEAN or CONFLICT); `false` when any check ended in UNKNOWN. */
 	ok: boolean;
@@ -446,6 +483,10 @@ export interface IntegrationPreviewResult {
 	baseBranch: string;
 	baseHead?: string;
 	baseDirty: boolean;
+	/** Target checkout execution precondition (pending rebase/merge, uncommitted files, unreadable status, or clean). */
+	targetPrecondition?: IntegrationCheckoutPrecondition;
+	/** Optional source department worktree precondition for `linear` previews. */
+	sourcePrecondition?: IntegrationCheckoutPrecondition;
 	/** Exact sequence of target worktree IDs or linear unit IDs simulated. */
 	sequence: string[];
 	individual: IndividualIntegrationResult[];
@@ -494,8 +535,8 @@ export function previewWorktreeIntegration(options: {
 		};
 	}
 
-	const baseStatus = runGit(targetDir, ["status", "--porcelain=v1", "-z", "--", ...PROJECT_PATHS]);
-	const baseDirty = baseStatus.status === 0 && baseStatus.stdout.length > 0;
+	const targetPrecondition = inspectIntegrationCheckoutPrecondition(targetDir);
+	const baseDirty = (targetPrecondition.uncommittedFiles ?? 0) > 0;
 
 	const individual: IndividualIntegrationResult[] = [];
 	const seqInputs: SequentialSimulationStepInput[] = [];
@@ -610,6 +651,7 @@ export function previewWorktreeIntegration(options: {
 		baseBranch,
 		baseHead,
 		baseDirty,
+		targetPrecondition,
 		sequence,
 		individual,
 		combined,
@@ -636,8 +678,19 @@ export function formatIntegrationPreview(result: Omit<IntegrationPreviewResult, 
 		...(result.sequence.length > 0 ? [`${seqHeader}: ${result.sequence.join(" → ")}`] : []),
 		`Result: ${formatVerdictUpper(result.verdict)}`,
 	];
-	if (result.baseDirty) {
-		lines.push("(note: target checkout has uncommitted changes; preview compares against HEAD)");
+	if (result.targetPrecondition) {
+		lines.push(
+			result.targetPrecondition.status === "clean"
+				? "Target: clean"
+				: `Target: ${result.targetPrecondition.summary} (merge precondition not met; preview compares against HEAD)`,
+		);
+	} else if (result.baseDirty) {
+		lines.push("Target: uncommitted changes (merge precondition not met; preview compares against HEAD)");
+	}
+	if (result.sourcePrecondition && result.sourcePrecondition.status !== "clean") {
+		lines.push(
+			`Source (${result.subjectId ?? "dept"}): ${result.sourcePrecondition.summary} (linear merge requires a clean department working tree)`,
+		);
 	}
 	if (result.error && result.individual.length === 0 && result.combined.length === 0) {
 		lines.push("", `UNKNOWN: ${result.error}`);
