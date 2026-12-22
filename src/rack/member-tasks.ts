@@ -47,6 +47,8 @@ export interface DiskTaskRecord {
 	rootTaskId?: string;
 	/** Originating workflow id when this row is a workflow step task. */
 	workflowId?: string;
+	/** Originating workflow node id when this row is a workflow step task. */
+	workflowNodeId?: string;
 	reviewOf?: string;
 	reviewOfVersion?: number;
 	followUpOf?: string;
@@ -1069,25 +1071,41 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 	const VERDICT_PREFIX_RE =
 		/^(?:changes[\s_-]+required|needs[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|gaps[\s_-]+found|missing[\s_-]+gaps|accepted|approved|lgtm|pass(?:ed)?|fail(?:ed)?|需修改|需要修改|打回|不通过|存在缺口|发现缺口|审查通过|验收通过|通过)\s*[:：\-—–·]?\s*/i;
 
+	const workflows = readDiskWorkflows(stewardRoot);
 	for (const rec of delegated) {
 		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
 		const target = typeof rec.target === "string" ? rec.target.trim() : "";
 		if (!taskId || !target) continue;
 		const state = rec.state ?? "active";
 		const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
+		const wfId = typeof rec.workflowId === "string" ? rec.workflowId.trim() : "";
+		const wfNodeId = typeof rec.workflowNodeId === "string" ? rec.workflowNodeId.trim() : "";
+		if (wfId) {
+			const wf = workflows[wfId];
+			const node = wf && wfNodeId ? wf.nodes[wfNodeId] : undefined;
+			const workflowTerminal =
+				(wf !== undefined && (wf.status === "completed" || wf.status === "cancelled")) ||
+				(!wf && rec.reportedDone === true);
+			const stepSuperseded = Boolean(
+				wf &&
+					wfNodeId &&
+					(!node || (node.taskId !== undefined && node.taskId !== taskId) || node.historyTaskIds?.includes(taskId)),
+			);
+			if ((workflowTerminal || stepSuperseded) && (state === "pending_review" || rec.reportedDone === true)) {
+				continue;
+			}
+		}
 		const isFailedPending =
 			state === "pending_review" &&
 			(rec.metricStatus === "failed" ||
 				(rec.reportedDone !== true &&
 					typeof rec.lastReportText === "string" &&
 					/^Failed:/i.test(rec.lastReportText.trim())));
-		if (
-			typeof rec.reviewOf === "string" &&
-			rec.reviewOf.trim() &&
-			state === "pending_review" &&
-			rec.reportedDone === true &&
-			!isFailedPending
-		) {
+		const isAutoClosingTask =
+			(typeof rec.reviewOf === "string" && rec.reviewOf.trim() !== "") ||
+			Boolean(wfId) ||
+			members[target]?.role === "explorer";
+		if (isAutoClosingTask && state === "pending_review" && rec.reportedDone === true && !isFailedPending) {
 			continue;
 		}
 		const label =
@@ -1273,15 +1291,15 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 	return lines.join("\n");
 }
 
-function readDiskTeamMemberSessionFiles(stewardRoot: string): Record<string, { sessionFile?: string }> {
-	let members: Record<string, { sessionFile?: string }> = {};
+function readDiskTeamMemberSessionFiles(stewardRoot: string): Record<string, { role?: string; sessionFile?: string }> {
+	let members: Record<string, { role?: string; sessionFile?: string }> = {};
 	try {
 		const teamPath = join(stewardRoot, "team.json");
 		// Non-blocking read: a FIFO/special placeholder at team.json counts as no metadata.
 		const teamText = readRegularFileSync(teamPath);
 		if (teamText !== undefined) {
 			const parsed = JSON.parse(teamText) as {
-				members?: Record<string, { sessionFile?: string }>;
+				members?: Record<string, { role?: string; sessionFile?: string }>;
 			};
 			if (parsed?.members && typeof parsed.members === "object") members = parsed.members;
 		}
@@ -1327,11 +1345,29 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 		}
 	}
 
+	const workflows = readDiskWorkflows(stewardRoot);
 	for (const rec of delegated) {
 		const taskId = typeof rec.taskId === "string" ? rec.taskId : "";
 		if (!taskId) continue;
 		const target = typeof rec.target === "string" ? rec.target : "?";
 		const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
+		const wfId = typeof rec.workflowId === "string" ? rec.workflowId.trim() : "";
+		const wfNodeId = typeof rec.workflowNodeId === "string" ? rec.workflowNodeId.trim() : "";
+		if (wfId) {
+			const wf = workflows[wfId];
+			const node = wf && wfNodeId ? wf.nodes[wfNodeId] : undefined;
+			const workflowTerminal =
+				(wf !== undefined && (wf.status === "completed" || wf.status === "cancelled")) ||
+				(!wf && rec.reportedDone === true);
+			const stepSuperseded = Boolean(
+				wf &&
+					wfNodeId &&
+					(!node || (node.taskId !== undefined && node.taskId !== taskId) || node.historyTaskIds?.includes(taskId)),
+			);
+			if ((workflowTerminal || stepSuperseded) && (rec.state === "pending_review" || rec.reportedDone === true)) {
+				continue;
+			}
+		}
 		const label = cleanDiskReadyLine(deriveTaskTitle(rec.title, String(rec.text ?? "")), 28);
 		const isLinkedReview = typeof rec.reviewOf === "string" && rec.reviewOf.trim() !== "";
 		const isFailedPending =
@@ -1340,9 +1376,14 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 				(rec.reportedDone !== true &&
 					typeof rec.lastReportText === "string" &&
 					/^Failed:/i.test(rec.lastReportText.trim())));
-		// Mirrors foreground `isAutoClosingReviewDelivered`: a delivered linked review hides until auto-close settles,
-		// unless its turn failed (then it must surface as a decision).
-		if (isLinkedReview && rec.state === "pending_review" && rec.reportedDone === true && !isFailedPending) {
+		// Mirrors foreground `isAutoClosingDelivered`: a delivered linked review, workflow step, or explorer hides until
+		// auto-close settles, unless its turn failed (then it must surface as a decision).
+		if (
+			(isLinkedReview || Boolean(wfId) || members[target]?.role === "explorer") &&
+			rec.state === "pending_review" &&
+			rec.reportedDone === true &&
+			!isFailedPending
+		) {
 			continue;
 		}
 

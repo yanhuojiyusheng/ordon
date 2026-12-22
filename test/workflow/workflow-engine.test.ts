@@ -352,7 +352,7 @@ describe("unified v3 workflow engine E2E", () => {
 		await waitFor(() => !readWorkflowLedger(h.paths).workflows[wfId], 10_000, "auto-archived");
 		expect(h.rt.worktreeOf(wfId)).toBeUndefined();
 		expect(readWorkflowHistory(h.paths).some((r) => r.id === wfId && r.status === "completed")).toBe(true);
-		expect(h.bossMessages.some((m) => m.includes(`[WF COMPLETED] ${wfId}`))).toBe(true);
+		await waitFor(() => h.bossMessages.some((m) => m.includes(`[WF COMPLETED] ${wfId}`)), 5_000, "WF COMPLETED delivered");
 	});
 
 	it("splits disjoint components into independent pipelines with component-level single shortcuts, distinct names, and immediate return", async () => {
@@ -391,7 +391,11 @@ describe("unified v3 workflow engine E2E", () => {
 		// Fast workflow completes and notifies Boss immediately while slow is STILL running!
 		await waitFor(() => !readWorkflowLedger(h.paths).workflows[fastWfId!], 10_000, "fast archived");
 		expect(readWorkflowLedger(h.paths).workflows[slowWfId!]?.status).toBe("running");
-		expect(h.bossMessages.some((m) => m.includes(`[WF COMPLETED] ${fastWfId}`))).toBe(true);
+		await waitFor(
+			() => h.bossMessages.some((m) => m.includes(`[WF COMPLETED] ${fastWfId}`)),
+			5_000,
+			"fast WF COMPLETED delivered",
+		);
 
 		// Now finish slow too
 		const slowTaskId = readWorkflowLedger(h.paths).workflows[slowWfId!]!.nodes.slow!.taskId!;

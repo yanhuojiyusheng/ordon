@@ -576,6 +576,8 @@ export function getTaskTextForHost(
 				}
 			}
 			for (const [taskId, pendingJob] of host.pending) {
+				const existing = host.assignedTasks.get(taskId);
+				if (existing && (existing.reportedDone === true || existing.state === "pending_review")) continue;
 				if (pendingJob.target && pendingJob.target !== "boss" && !allocatedTaskByMember.has(pendingJob.target)) {
 					allocatedTaskByMember.set(pendingJob.target, taskId);
 				}

@@ -144,6 +144,8 @@ export interface CapacityTaskView {
 	dependencyBlock?: TaskDependencyBlock;
 	/** `true` when this `pending_review` task is currently undergoing downstream workflow gate/eval or waiting for wave convergence. */
 	workflowManagedInFlight?: boolean;
+	/** `true` when this delivered `pending_review` row will auto-close at turn-end (linked review, explorer, or workflow step) and must not be offered under `ACCEPT` / `MERGE READY`. */
+	autoClosing?: boolean;
 	reportedDone?: boolean;
 	reworkCount?: number;
 	deliverableVersion?: number;
@@ -665,7 +667,7 @@ function summarizeChildDepartment(
 		if (t.waitingPool === true) {
 			queuedPoolCount += 1;
 		} else if (t.state === "pending_review" || t.reportedDone === true) {
-			if (!isAutoClosingReviewDelivered(t)) pendingReviewCount += 1;
+			if (!isAutoClosingDelivered(t, team)) pendingReviewCount += 1;
 		} else if (!isManagerTarget && !t.waitingDependency && !isLegitimatelyQueuedBehindActive(t, activeTargets)) {
 			leafActiveTasks.push(t);
 		}
@@ -1025,13 +1027,15 @@ function isFailedPendingReview(task: CapacityTaskView): boolean {
 	);
 }
 
-/** True during the brief handoff between a linked review's `deliver` and its auto-close settlement: hide from `ACCEPT`. */
-function isAutoClosingReviewDelivered(task: CapacityTaskView): boolean {
+/** True during the brief handoff between an auto-closing task's `deliver` (linked review, explorer, or workflow step) and its turn-end auto-close: hide from `ACCEPT` / `MERGE READY`. */
+function isAutoClosingDelivered(task: CapacityTaskView, team?: Team): boolean {
+	if (task.state !== "pending_review" || task.reportedDone !== true || isFailedPendingReview(task)) {
+		return false;
+	}
 	return Boolean(
-		task.reviewOf &&
-			task.state === "pending_review" &&
-			task.reportedDone === true &&
-			!isFailedPendingReview(task),
+		task.reviewOf ||
+			task.autoClosing === true ||
+			team?.members[task.target]?.role === "explorer",
 	);
 }
 
@@ -1098,7 +1102,7 @@ function collectReadyQueueRows(
 
 	for (const task of taskList) {
 		if (!isTaskOwnedByDispatcher(task, owner, mgrDept, team)) continue;
-		if (isAutoClosingReviewDelivered(task)) continue;
+		if (isAutoClosingDelivered(task, team)) continue;
 		const label = shortReadyTaskLabel(task);
 
 		if (task.waitingDependency === true) {
@@ -1538,7 +1542,7 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		(t) =>
 			t.state === "pending_review" &&
 			isTaskOwnedByDispatcher(t, owner, mgrDept, team) &&
-			!isAutoClosingReviewDelivered(t),
+			!isAutoClosingDelivered(t, team),
 	);
 	const reviewingTasks: CapacityTaskView[] = [];
 	const awaitingAcceptance: CapacityTaskView[] = [];
@@ -1798,7 +1802,7 @@ function collectDecisionsView(
 
 	for (const task of taskList) {
 		if (!isTaskOwnedByDispatcher(task, owner, mgrDept, team)) continue;
-		if (isAutoClosingReviewDelivered(task)) continue;
+		if (isAutoClosingDelivered(task, team)) continue;
 		const label = shortReadyTaskLabel(task);
 
 		if (task.waitingDependency === true) {
@@ -2657,7 +2661,7 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 		// owner's action and the deliverable already exists), so only the straggler paths skip paused/stopping targets.
 		if (task.state !== "pending_review" && isUnavailable?.(task.target)) continue;
 		if (task.state !== "pending_review" && isLegitimatelyQueuedBehindActive(task, activeTargets)) continue;
-		if (isAutoClosingReviewDelivered(task)) continue;
+		if (isAutoClosingDelivered(task, team)) continue;
 		const owned = isTaskOwnedByDispatcher(task, owner, mgrDept, team);
 		const dept = taskScopeDeptOf(team, task);
 		const inChildDept = Boolean(directChildDeptRoot(team, isBoss, mgrDept, dept));

@@ -79,6 +79,14 @@ export function settleMemberPoolAfterTask(host: RuntimeHost, target: string): vo
 	void host.onPoolTaskSettled(poolName).catch(() => {});
 }
 
+async function settleMemberPoolAfterTaskAsync(host: RuntimeHost, target: string): Promise<void> {
+	if (host.stopped || host.closing) return;
+	const poolName = host.reload().members[target]?.pool;
+	if (!poolName) return;
+	host.drainPoolQueue(poolName);
+	await host.onPoolTaskSettled(poolName).catch(() => {});
+}
+
 const UPSTREAM_API_OR_POLICY_ERROR_RE =
 	/\b(?:cyber_policy|content_filter|policy_violation|safety\s+filter|flagged\s+for\s+possible|refused\s+this\s+request|content\s+management\s+policy|server_error|rate_limit(?:_exceeded)?|overloaded_error|service_unavailable|bad_gateway|gateway_timeout|internal_server_error)\b|\bapi\s+error\s*\((?:400|408|429|5\d\d)\)|\bhttp\s+(?:400|408|429|500|502|503|504|529)\b/i;
 
@@ -799,8 +807,9 @@ export function settleTaskOutcomeForHost(
 		outcome: TaskOutcome;
 		cleanupWarning: string | undefined;
 		retries: number;
+		deferReceipt?: boolean;
 	},
-): void {
+): { deferredReceipt?: () => void } {
 	const { taskId, pending, reportPath, startedAt, isolation, outcome } = input;
 	const cleanupWarning = input.cleanupWarning ? redactCommandSecrets(input.cleanupWarning) : undefined;
 	const { target, text, assigner } = pending;
@@ -1207,7 +1216,7 @@ export function settleTaskOutcomeForHost(
 			reason: `ledger not persisted (reason=${mutation.reason}); delivery unsettled`,
 		});
 		host.onChange();
-		return;
+		return {};
 	}
 	const { record: assigned, reported: alreadyReportedDone, autoClosed, keptActiveOnApiError, refused, workflowStepUndelivered } = mutation.value;
 	void host.syncMemberContext(target, true).catch(() => {});
@@ -1219,7 +1228,7 @@ export function settleTaskOutcomeForHost(
 			reason: refused,
 		});
 		host.onChange();
-		return;
+		return {};
 	}
 	if (!assigned) {
 		hooks.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
@@ -1227,7 +1236,7 @@ export function settleTaskOutcomeForHost(
 			reason: "the task was settled or removed",
 		});
 		host.onChange();
-		return;
+		return {};
 	}
 	host.onChange();
 	if (!alreadyReportedDone) {
@@ -1354,6 +1363,7 @@ export function settleTaskOutcomeForHost(
 			});
 		}
 	}
+	let deferredReceipt: (() => void) | undefined;
 	if (!host.closing && !alreadyReportedDone && !workflowHandledTurnEnd) {
 		const warning = cleanupWarning ? `\n\n[worktree] ${cleanupWarning}` : "";
 		host.emitViz({
@@ -1387,16 +1397,20 @@ export function settleTaskOutcomeForHost(
 						emittedAt: Date.now(),
 					};
 		const isUrgentSettle = Boolean(error || cleanupWarning || endedWithoutDeliver);
-		host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${foreignNote}${apiActiveNote}${finishReminder}`, {
-			from: host.codenameOf(target),
-			taskId,
-			department: pending.assignerDepartment,
-			generation: pending.assignerGeneration,
-			urgent: isUrgentSettle,
-			deferrable: !isUrgentSettle,
-			eventType: isUrgentSettle ? "blocker" : "delivery",
-			guard: settleGuard,
-		});
+		const emitReceipt = () => {
+			host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${foreignNote}${apiActiveNote}${finishReminder}`, {
+				from: host.codenameOf(target),
+				taskId,
+				department: pending.assignerDepartment,
+				generation: pending.assignerGeneration,
+				urgent: isUrgentSettle,
+				deferrable: !isUrgentSettle,
+				eventType: isUrgentSettle ? "blocker" : "delivery",
+				guard: settleGuard,
+			});
+		};
+		if (input.deferReceipt) deferredReceipt = emitReceipt;
+		else emitReceipt();
 	}
 	if (!host.closing && (error || autoClosed || assigned?.state === "pending_review")) {
 		hooks.reconcileDependentTasks(taskId);
@@ -1411,6 +1425,7 @@ export function settleTaskOutcomeForHost(
 		// `running` nodes are touched) and the downstream workflow still converges.
 		host.onWorkflowTaskSettled(taskId, "done");
 	}
+	return deferredReceipt ? { deferredReceipt } : {};
 }
 
 export function requeueSurvivingConcurrentTasksForHost(host: RuntimeHost, hooks: ExecutionHooks, target: string): void {
@@ -1751,7 +1766,7 @@ export async function executeTaskBodyForHost(
 		const preSettleRow = host.assignedTasks.get(taskId);
 		const wasLinkedReviewTask = Boolean(preSettleRow?.reviewOf);
 		const wasWorkflowStepTask = Boolean(preSettleRow?.workflowId);
-		settleTaskOutcomeForHost(host, hooks, {
+		const settleRes = settleTaskOutcomeForHost(host, hooks, {
 			taskId,
 			pending,
 			reportPath,
@@ -1765,6 +1780,7 @@ export async function executeTaskBodyForHost(
 			outcome,
 			cleanupWarning,
 			retries,
+			deferReceipt: true,
 		});
 		const wasAutoClosedMemberTask =
 			(memberRole === "explorer" || wasLinkedReviewTask || wasWorkflowStepTask) &&
@@ -1798,10 +1814,11 @@ export async function executeTaskBodyForHost(
 				}
 			}
 		}
-		// The task has really settled (row removed, pending job deleted inside settleTaskOutcomeForHost): tell the
-		// member's pool so a temporary explorer/reviewer pool can mark its hold and auto-dissolve now that the
-		// workflow archive and the task row are both settled.
-		settleMemberPoolAfterTask(host, target);
+		// State-Before-Notify: settle pool queue draining & temporary pool auto-dissolve BEFORE delivering the
+		// turn-end receipt so the attached `[Capacity]` / `[ORG]` / `[READY]` footer reflects temporary releases,
+		// dissolved temporary departments/pools, and newly claimed queued pool tasks.
+		await settleMemberPoolAfterTaskAsync(host, target);
+		settleRes.deferredReceipt?.();
 	} else if (
 		!pending.settledByFinish &&
 		cancellation.signal.aborted &&

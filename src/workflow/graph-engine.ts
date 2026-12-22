@@ -1448,11 +1448,29 @@ async function releaseTemporaryParticipantsForWorkflow(
 	return notes;
 }
 
+function evictStaleWorkflowNotifications(host: RuntimeHost, wf: GraphWorkflowRecord): void {
+	const ids = new Set<string>([wf.id]);
+	for (const n of Object.values(wf.nodes)) {
+		if (n.taskId) ids.add(n.taskId);
+		for (const hid of n.historyTaskIds ?? []) ids.add(hid);
+	}
+	for (const round of wf.roundsHistory ?? []) {
+		for (const ns of round.nodeSummary) {
+			if (ns.taskId) ids.add(ns.taskId);
+			for (const hid of ns.historyTaskIds ?? []) ids.add(hid);
+		}
+	}
+	for (const id of ids) {
+		host.evictStaleNotificationsForTask(id);
+	}
+}
+
 /**
- * Shared close-out for every successful terminal archive (`finish_wf` done/cancel, terminal-leftover retry and
- * startup/resume reconciliation): wake downstream workflows bound to the settled workflow, release its temporary
- * participants (the release guard keeps any member still referenced by another open workflow, and passes this
- * workflow id so its already-removed ledger row never counts as an open reference), then sweep deferred holds.
+ * Shared close-out for every successful terminal archive (`finish_wf` done/cancel, auto-completed/cancelled
+ * quiescence, terminal-leftover retry and startup/resume reconciliation): evict stale buffered notifications,
+ * wake downstream workflows bound to the settled workflow, release its temporary participants (the release guard
+ * keeps any member still referenced by another open workflow, and passes this workflow id so its already-removed
+ * ledger row never counts as an open reference), settle participant pools, then sweep deferred holds.
  */
 async function finishArchivedWorkflowCloseout(
 	host: RuntimeHost,
@@ -1460,6 +1478,7 @@ async function finishArchivedWorkflowCloseout(
 	wf: GraphWorkflowRecord,
 	actor: string,
 ): Promise<string[]> {
+	evictStaleWorkflowNotifications(host, wf);
 	await triggerDownstreamWorkflows(host, hooks, wf.id);
 	const tempNotes = await releaseTemporaryParticipantsForWorkflow(host, wf, actor);
 	const sweepNotes =
@@ -1968,7 +1987,7 @@ async function executeEffects(
 	if (parallelNotes.length > 0) {
 		inlineNotes.push(`[Same-file parallel (disjoint symbols)]\n${parallelNotes.map((n) => `- ${n}`).join("\n")}`);
 	}
-	const settled = settleQuiescence(host, hooks, wfId, blocked, options);
+	const settled = settleQuiescence(host, wfId, blocked, options);
 	if (settled.inlineNote) inlineNotes.push(settled.inlineNote);
 	if (settled.cancelledSnapshot) {
 		const cancelled = settled.cancelledSnapshot;
@@ -2011,22 +2030,51 @@ async function executeEffects(
 			host.onWarning(warning);
 			warnings.push(warning);
 		}
-		if (options.inline) inlineNotes.push(card);
-		else notifyWorkflowOwner(host, hooks, cancelled, card, { urgent: false, eventType: "delivery" });
-		await triggerDownstreamWorkflows(host, hooks, cancelled.id);
-		const tempNotes = await releaseTemporaryParticipantsForWorkflow(host, cancelled, cancelled.owner);
-		if (options.inline && tempNotes.length > 0) inlineNotes.push(...tempNotes);
+		// State-Before-Notify: finish downstream wakeups, temporary member/department release, pool re-allocation,
+		// and stale-notification eviction BEFORE emitting the owner notification so its attached `[Capacity]`/`[ORG]`/`[READY]`
+		// footer reflects the settled post-transition state.
+		const tempNotes = await finishArchivedWorkflowCloseout(host, hooks, cancelled, cancelled.owner);
+		if (options.inline) {
+			inlineNotes.push(card);
+			if (tempNotes.length > 0) inlineNotes.push(...tempNotes);
+		} else {
+			const finalCard = tempNotes.length > 0 ? `${card}\n${tempNotes.join("\n")}` : card;
+			notifyWorkflowOwner(host, hooks, cancelled, finalCard, { urgent: false, eventType: "delivery" });
+		}
+	} else if (settled.completedSnapshot) {
+		// State-Before-Notify for auto-completed read-only / no-worktree workflows.
+		const tempNotes = await finishArchivedWorkflowCloseout(
+			host,
+			hooks,
+			settled.completedSnapshot,
+			settled.completedSnapshot.owner,
+		);
+		if (options.inline) {
+			if (tempNotes.length > 0) inlineNotes.push(...tempNotes);
+		} else if (settled.pendingNotification) {
+			const finalCard =
+				tempNotes.length > 0
+					? `${settled.pendingNotification.card}\n${tempNotes.join("\n")}`
+					: settled.pendingNotification.card;
+			notifyWorkflowOwner(host, hooks, settled.pendingNotification.snapshot, finalCard, {
+				urgent: settled.pendingNotification.urgent,
+				eventType: settled.pendingNotification.eventType,
+			});
+		}
 	} else {
+		// State-Before-Notify for `awaiting_settlement` and `blocked`: wake downstream workflows and drain
+		// participant pools before rendering the notification footer.
 		if (settled.triggerWfId) {
 			await triggerDownstreamWorkflows(host, hooks, settled.triggerWfId);
 		}
-		if (settled.completedSnapshot) {
-			const tempNotes = await releaseTemporaryParticipantsForWorkflow(
-				host,
-				settled.completedSnapshot,
-				settled.completedSnapshot.owner,
-			);
-			if (options.inline && tempNotes.length > 0) inlineNotes.push(...tempNotes);
+		if (settled.pendingNotification) {
+			for (const poolName of workflowParticipantPools(host, settled.pendingNotification.snapshot)) {
+				await host.onPoolTaskSettled(poolName).catch(() => {});
+			}
+			notifyWorkflowOwner(host, hooks, settled.pendingNotification.snapshot, settled.pendingNotification.card, {
+				urgent: settled.pendingNotification.urgent,
+				eventType: settled.pendingNotification.eventType,
+			});
 		}
 	}
 	hooks.onChange();
@@ -2035,12 +2083,17 @@ async function executeEffects(
 
 function settleQuiescence(
 	host: RuntimeHost,
-	hooks: WorkflowEngineHooks,
 	wfId: string,
 	freshBlocked: Array<{ nodeId: string; reason: string }>,
 	options: { inline?: boolean },
 ): {
 	inlineNote?: string;
+	pendingNotification?: {
+		snapshot: GraphWorkflowRecord;
+		card: string;
+		urgent: boolean;
+		eventType: "delivery" | "blocker";
+	};
 	triggerWfId?: string;
 	completedSnapshot?: GraphWorkflowRecord;
 	cancelledSnapshot?: GraphWorkflowRecord;
@@ -2106,8 +2159,10 @@ function settleQuiescence(
 	if (out.kind === "blocked") {
 		const card = formatBlockedCard(host, out.snapshot, out.blockedNode, out.reason);
 		if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id };
-		notifyWorkflowOwner(host, hooks, out.snapshot, card, { urgent: true, eventType: "blocker" });
-		return { triggerWfId: out.snapshot.id };
+		return {
+			triggerWfId: out.snapshot.id,
+			pendingNotification: { snapshot: out.snapshot, card, urgent: true, eventType: "blocker" },
+		};
 	}
 
 	if (out.kind === "cancelled") {
@@ -2118,8 +2173,10 @@ function settleQuiescence(
 	if (out.kind === "awaiting_settlement") {
 		const card = formatCompletedOrSettlementCard(host, out.snapshot, true);
 		if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id };
-		notifyWorkflowOwner(host, hooks, out.snapshot, card, { urgent: false, eventType: "delivery" });
-		return { triggerWfId: out.snapshot.id };
+		return {
+			triggerWfId: out.snapshot.id,
+			pendingNotification: { snapshot: out.snapshot, card, urgent: false, eventType: "delivery" },
+		};
 	}
 
 	// kind === "completed" (auto-archived pure read-only / no-worktree workflow)
@@ -2132,8 +2189,11 @@ function settleQuiescence(
 		host.onWarning(`workflow ${out.snapshot.id} completed but its archive could not be written: ${archived.message}`);
 	}
 	if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id, completedSnapshot: out.snapshot };
-	notifyWorkflowOwner(host, hooks, out.snapshot, card, { urgent: false, eventType: "delivery" });
-	return { triggerWfId: out.snapshot.id, completedSnapshot: out.snapshot };
+	return {
+		triggerWfId: out.snapshot.id,
+		completedSnapshot: out.snapshot,
+		pendingNotification: { snapshot: out.snapshot, card, urgent: false, eventType: "delivery" },
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -2694,9 +2754,26 @@ export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: Work
 		}
 		if (runFailures.length > 0) {
 			try {
-				const settled = settleQuiescence(host, hooks, wf.id, runFailures, {});
-				if (settled.triggerWfId) {
-					void triggerDownstreamWorkflows(host, hooks, settled.triggerWfId).catch((error) => {
+				const settled = settleQuiescence(host, wf.id, runFailures, {});
+				const finalizeResumeNotification = async () => {
+					if (settled.triggerWfId) {
+						await triggerDownstreamWorkflows(host, hooks, settled.triggerWfId);
+					}
+					if (settled.pendingNotification) {
+						notifyWorkflowOwner(
+							host,
+							hooks,
+							settled.pendingNotification.snapshot,
+							settled.pendingNotification.card,
+							{
+								urgent: settled.pendingNotification.urgent,
+								eventType: settled.pendingNotification.eventType,
+							},
+						);
+					}
+				};
+				if (settled.triggerWfId || settled.pendingNotification) {
+					void finalizeResumeNotification().catch((error) => {
 						appendCrashLog({
 							source: "workflow-resume-run-block",
 							cwd: host.cwd,
@@ -3012,6 +3089,8 @@ export async function createWfForHost(
 			return { ok: true as const, round: wf.round };
 		});
 		if (!nextRoundResult.ok) return { ok: false, message: `Refused: ${nextRoundResult.message}` };
+		// Evict any still-buffered prior-round `[WF DONE]` / `[WF BLOCKED]` or old step notifications once Round N+1 is live.
+		evictStaleWorkflowNotifications(host, existing);
 		const nextRoundSnap = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
 		if (nextRoundSnap) clearAutoReleasePendingForWorkflow(host, nextRoundSnap);
 

@@ -85,6 +85,7 @@ import {
 	scheduleTemporaryDepartmentReleaseSweep,
 	sweepDeferredTemporaryReleasesForHost,
 	type TemporaryReleaseHooks,
+	type TemporaryReleaseResult,
 } from "./roster/temporary-release.js";
 import type { HireInput, HireResult, RuntimeHost } from "./runtime-types.js";
 import { isNotificationStillValid, type QueuedFollowUp } from "./followup-batch.js";
@@ -102,7 +103,7 @@ export class RosterController {
 	/** `preserveFollowUps` may persist only once, at shutdown. */
 	private followUpsPreserved = false;
 	/** Reentrancy guard for concurrent auto-release / auto-dissolve checks (`m:<name>` / `d:<dept>`). */
-	private readonly releasingTempTargets = new Set<string>();
+	private readonly releasingTempTargets = new Map<string, Promise<TemporaryReleaseResult>>();
 	private readonly host: RuntimeHost;
 
 	constructor(host: RuntimeHost) {

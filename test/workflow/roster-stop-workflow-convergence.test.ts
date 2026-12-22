@@ -97,10 +97,11 @@ describe("workflow convergence when a member is stopped or fired mid-step", () =
 		const hist = readWorkflowHistory(h.paths).find((record) => record.id === wfId);
 		expect(hist?.status, "the workflow must be archived as cancelled").toBe("cancelled");
 		expect(hist?.reason).toMatch(/Cancelled: task .* was cancelled/i);
-		expect(
-			h.bossReceipts.some((receipt) => receipt.includes(`[WF CANCELLED] ${wfId}`)),
+		await waitFor(
+			() => h.bossReceipts.some((receipt) => receipt.includes(`[WF CANCELLED] ${wfId}`)),
+			5_000,
 			"the owner must receive the cancelled workflow card",
-		).toBe(true);
+		);
 
 		const finish = await h.rt.finishWf("boss", { wfId, outcome: "done" });
 		expect(finish.message, "finish_wf must not reject the workflow as still running").not.toMatch(/still running/i);
@@ -128,10 +129,11 @@ describe("workflow convergence when a member is stopped or fired mid-step", () =
 		expect(h.rt.worktreeOf(wfId), "the workflow worktree record must be dropped").toBeUndefined();
 		expect(existsSync(wtPath), "the workflow worktree directory must be removed").toBe(false);
 		expect(git(h.dir, ["branch", "--list", branch]), "the workflow worktree branch must be removed").toBe("");
-		expect(
-			h.bossReceipts.some((receipt) => receipt.includes(`[WF CANCELLED] ${wfId}`)),
+		await waitFor(
+			() => h.bossReceipts.some((receipt) => receipt.includes(`[WF CANCELLED] ${wfId}`)),
+			5_000,
 			"the owner must receive the cancelled workflow card",
-		).toBe(true);
+		);
 		expect(
 			h.bossReceipts.some((receipt) => receipt.includes(`[WF COMPLETED] ${wfId}`) || receipt.includes(`[WF DONE] ${wfId}`)),
 			"a cancelled workflow must not emit completion cards",

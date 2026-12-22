@@ -298,7 +298,11 @@ describe("graph-engine cross-workflow wake-up", () => {
 		const archived = readWorkflowHistory(h.paths).find((r) => r.id === aId);
 		expect(archived?.status).toBe("completed");
 		expect(archived?.nodeSummary[0]?.verdict).toBe("fail");
-		expect(h.bossReceipts.some((r) => r.includes(`[WF COMPLETED] ${aId}`) && r.includes("verdict: fail"))).toBe(true);
+		await waitFor(
+			() => h.bossReceipts.some((r) => r.includes(`[WF COMPLETED] ${aId}`) && r.includes("verdict: fail")),
+			5_000,
+			"WF COMPLETED receipt emitted after close-out",
+		);
 
 		// Downstream fail-edge still fires when reading the archived failed verdict.
 		await h.waitForMemberRunning("w2");
@@ -1009,11 +1013,15 @@ describe("workflow node task cancellation settlement", () => {
 		const hist = readWorkflowHistory(h.paths).find((r) => r.id === aId);
 		expect(hist?.status).toBe("cancelled");
 		expect(hist?.reason).toMatch(/Cancelled: task .* was cancelled/i);
+		await waitFor(
+			() => h.bossReceipts.some((r) => r.includes(`[WF CANCELLED] ${aId}`)),
+			5_000,
+			"WF CANCELLED receipt emitted after close-out",
+		);
 		expect(
 			h.bossReceipts.some((r) => r.includes(`[WF COMPLETED] ${aId}`) || r.includes(`[WF DONE] ${aId}`)),
 			"a cancelled workflow must not emit completion cards",
 		).toBe(false);
-		expect(h.bossReceipts.some((r) => r.includes(`[WF CANCELLED] ${aId}`))).toBe(true);
 
 		// Upstream cancelled !== completed, so the external pass edge is skipped and w2 is never dispatched.
 		await waitFor(() => Boolean(readWorkflowHistory(h.paths).find((r) => r.id === bId)), 10_000, "downstream settled");

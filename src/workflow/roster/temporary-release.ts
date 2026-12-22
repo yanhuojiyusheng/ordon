@@ -27,8 +27,10 @@ import {
 import { readTaskLedger, type UnifiedTaskRecord } from "../task-store.js";
 import { inspectWorktreeValidity, isDepartmentWorktree, isScratchWorktree, type WorktreeRecord } from "../worktree.js";
 
+export type TemporaryReleaseResult = { released: boolean; deferred?: boolean; note?: string };
+
 export interface TemporaryReleaseHooks {
-	readonly releasingTempTargets: Set<string>;
+	readonly releasingTempTargets: Map<string, Promise<TemporaryReleaseResult>>;
 	commitRosterChange(apply: (disk: Team) => void, afterSave?: (disk: Team) => void): Error | undefined;
 	collectArchive(
 		member: Member,
@@ -223,7 +225,13 @@ function openTasksForTargets(
 	const poolNames = poolsForMemberSet(host.team, memberNames);
 	const found = new Map<string, { taskId: string; target: string }>();
 	for (const [taskId, rec] of host.assignedTasks) {
-		if (ignoreTaskId && taskId === ignoreTaskId) continue;
+		if (
+			ignoreTaskId &&
+			(taskId === ignoreTaskId ||
+				(rec.workflowId === ignoreTaskId && rec.reportedDone === true && !host.pending.has(taskId)))
+		) {
+			continue;
+		}
 		if (!recordTargetsMemberSet(rec, memberNames, poolNames)) continue;
 		if (memberNames.has(rec.target)) {
 			const expectedGen = memberGenerations.get(rec.target) ?? 1;
@@ -289,11 +297,13 @@ export async function autoReleaseTemporaryMemberForHost(
 	hooks: TemporaryReleaseHooks,
 	name: string,
 	options: { actor?: string; triggeredByTaskId?: string } = {},
-): Promise<{ released: boolean; deferred?: boolean; note?: string }> {
+): Promise<TemporaryReleaseResult> {
 	if (host.stopped || host.closing) return { released: false };
 	const lockKey = `m:${name}`;
-	if (hooks.releasingTempTargets.has(lockKey)) return { released: false };
-	hooks.releasingTempTargets.add(lockKey);
+	const inflight = hooks.releasingTempTargets.get(lockKey);
+	if (inflight) return await inflight;
+	let settled = false;
+	const run = (async (): Promise<TemporaryReleaseResult> => {
 	try {
 		host.reload();
 		host.reloadAssignedTasks();
@@ -440,8 +450,12 @@ export async function autoReleaseTemporaryMemberForHost(
 		}).catch(() => ({ released: false as const }));
 		return out;
 	} finally {
+		settled = true;
 		hooks.releasingTempTargets.delete(lockKey);
 	}
+	})();
+	if (!settled) hooks.releasingTempTargets.set(lockKey, run);
+	return await run;
 }
 
 /**
@@ -454,11 +468,13 @@ export async function autoDissolveTemporaryDepartmentForHost(
 	hooks: TemporaryReleaseHooks,
 	deptName: string,
 	options: { actor?: string; triggeredByTaskId?: string } = {},
-): Promise<{ released: boolean; deferred?: boolean; note?: string }> {
+): Promise<TemporaryReleaseResult> {
 	if (host.stopped || host.closing) return { released: false };
 	const lockKey = `d:${deptName}`;
-	if (hooks.releasingTempTargets.has(lockKey)) return { released: false };
-	hooks.releasingTempTargets.add(lockKey);
+	const inflight = hooks.releasingTempTargets.get(lockKey);
+	if (inflight) return await inflight;
+	let settled = false;
+	const run = (async (): Promise<TemporaryReleaseResult> => {
 	try {
 		host.reload();
 		host.reloadAssignedTasks();
@@ -751,8 +767,12 @@ export async function autoDissolveTemporaryDepartmentForHost(
 		}).catch(() => ({ released: false as const }));
 		return out;
 	} finally {
+		settled = true;
 		hooks.releasingTempTargets.delete(lockKey);
 	}
+	})();
+	if (!settled) hooks.releasingTempTargets.set(lockKey, run);
+	return await run;
 }
 
 /** Unified post-settlement hook (`finish_task(done)` & explorer auto-close) for temporary members and temporary departments. */

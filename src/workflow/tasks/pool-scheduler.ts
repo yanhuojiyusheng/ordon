@@ -229,12 +229,15 @@ export function isPoolMemberIdle(
 	for (const job of host.pending.values()) {
 		if (job.target === memberName) return false;
 	}
-	if (host.taskQueues.has(memberName)) return false;
 	for (const rec of host.assignedTasks.values()) {
 		if (rec.target !== memberName) continue;
 		if (rec.waitingDependency || rec.waitingPool) continue;
 		if ((rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true) return false;
 	}
+	// Note: do NOT reject solely on `host.taskQueues.has(memberName)` once `pending`, `assignedTasks`, and `tracker`
+	// are all clear — the just-settled task's post-settlement tail still holds `taskQueues` while emitting its
+	// completion notification, and `queueTaskForHost` safely chains the newly claimed task behind that tail so pool
+	// re-allocation is immediately reflected in the same notification's `[Capacity]` / `[ORG]` footer.
 	return true;
 }
 

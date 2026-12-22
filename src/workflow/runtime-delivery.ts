@@ -561,27 +561,46 @@ export class DeliveryController {
 			// Fail closed on capacity claims when `tasks.json` is corrupt/unreadable: never claim "0/N busy (idle)" or block receipt delivery.
 			return undefined;
 		}
-		const pending = new Map<string, PendingJobView>();
-		for (const [taskId, job] of this.host.pending) {
-			pending.set(taskId, {
-				target: job.target,
-				...(job.assigner ? { assigner: job.assigner } : {}),
-				acceptedAt: job.acceptedAt,
-				...(job.started?.at !== undefined ? { startedAt: job.started.at } : {}),
-			});
-		}
 		const tasks: CapacityTaskView[] = [];
+		const suppressedTaskIds = new Set<string>();
 		let cachedWorkflows: ReturnType<typeof readWorkflowLedger>["workflows"] | undefined;
 		for (const rec of this.host.assignedTasks.values()) {
 			let workflowManagedInFlight = false;
-			if (rec.state === "pending_review" && rec.workflowId && rec.workflowNodeId) {
+			let autoClosing = false;
+			if (rec.workflowId) {
 				cachedWorkflows ??= readWorkflowLedger(this.host.paths).workflows;
 				const wf = cachedWorkflows[rec.workflowId];
-				const node = wf?.nodes[rec.workflowNodeId];
-				if (wf && wf.status === "running" && node) {
-					// Still engine-managed while other graph nodes execute; once the graph is quiescent the owner holds the decision.
-					if (node.state !== "blocked" && !isWorkflowQuiescent(wf)) {
-						workflowManagedInFlight = true;
+				const node = rec.workflowNodeId ? wf?.nodes[rec.workflowNodeId] : undefined;
+				// Lifecycle consistency guard: once a workflow has already auto-completed, settled, or been cancelled
+				// (removed from the live ledger or marked terminal), or a rework round / loop re-entry has already
+				// superseded this step task, its transient mid-turn ledger row must never leak into `[READY]`,
+				// `[DECISIONS]`, `[Capacity]`, or `[ORG]`.
+				const workflowTerminal =
+					(wf !== undefined && (wf.status === "completed" || wf.status === "cancelled")) ||
+					(!wf && rec.reportedDone === true);
+				const stepSuperseded = Boolean(
+					wf &&
+						rec.workflowNodeId &&
+						(!node ||
+							(node.taskId !== undefined && node.taskId !== rec.taskId) ||
+							node.historyTaskIds?.includes(rec.taskId)),
+				);
+				if (
+					(workflowTerminal && (rec.state === "pending_review" || rec.reportedDone === true)) ||
+					(stepSuperseded && (rec.state === "pending_review" || rec.reportedDone === true))
+				) {
+					suppressedTaskIds.add(rec.taskId);
+					continue;
+				}
+				if (rec.state === "pending_review") {
+					// Every delivered workflow step auto-closes at turn-end (settlement is owned by `wf-*` via
+					// `finish_wf`, never by `t-*`): never flash it under `[READY] ACCEPT` / `[DECISIONS] MERGE READY`.
+					if (rec.reportedDone === true) autoClosing = true;
+					if (wf && wf.status === "running" && node) {
+						// Still engine-managed while other graph nodes execute; once the graph is quiescent the owner holds the decision.
+						if (node.state !== "blocked" && !isWorkflowQuiescent(wf)) {
+							workflowManagedInFlight = true;
+						}
 					}
 				}
 			}
@@ -629,6 +648,7 @@ export class DeliveryController {
 				...(rec.waitingPool ? { waitingPool: true } : {}),
 				...(rec.dependencyBlock ? { dependencyBlock: rec.dependencyBlock } : {}),
 				...(workflowManagedInFlight ? { workflowManagedInFlight: true } : {}),
+				...(autoClosing ? { autoClosing: true } : {}),
 				...(rec.reportedDone ? { reportedDone: true } : {}),
 				...(rec.reworkCount !== undefined ? { reworkCount: rec.reworkCount } : {}),
 				...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),
@@ -647,6 +667,16 @@ export class DeliveryController {
 				...(rec.deliveredAt !== undefined ? { deliveredAt: rec.deliveredAt } : {}),
 				...(rec.reviewStartedAt !== undefined ? { reviewStartedAt: rec.reviewStartedAt } : {}),
 				...(rec.reviewFinishedAt !== undefined ? { reviewFinishedAt: rec.reviewFinishedAt } : {}),
+			});
+		}
+		const pending = new Map<string, PendingJobView>();
+		for (const [taskId, job] of this.host.pending) {
+			if (suppressedTaskIds.has(taskId)) continue;
+			pending.set(taskId, {
+				target: job.target,
+				...(job.assigner ? { assigner: job.assigner } : {}),
+				acceptedAt: job.acceptedAt,
+				...(job.started?.at !== undefined ? { startedAt: job.started.at } : {}),
 			});
 		}
 		return {

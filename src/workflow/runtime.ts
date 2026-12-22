@@ -3485,6 +3485,7 @@ export class StewardRuntime {
 	}
 
 	async onPoolTaskSettled(poolName?: string): Promise<void> {
+		this.drainPoolQueue(poolName);
 		if (poolName) markTemporaryPoolAutoReleasePending(this.host, poolName);
 		await sweepTemporaryPoolsForHost(this.host, this.poolSchedulerHooks());
 	}
