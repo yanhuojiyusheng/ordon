@@ -22,7 +22,7 @@ import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { serializeLiveWorkflowForJson, type GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.ts";
 import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
-import { mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
+import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -614,4 +614,124 @@ it("aligns Rack disk and Host get_wf JSON on ready ownership scope, settlement d
 	// C) Host-side `get_wf` JSON list for pool member `pw1`: MUST include `wf-pool-vis` targeting `pool:workers`!
 	const poolMemberJson = JSON.parse(rt.getWfText("pw1", { section: "all", format: "json" })) as GetWfJsonSnapshot;
 	expect(poolMemberJson.workflows?.map((w) => w.id)).toContain("wf-pool-vis");
+});
+
+it("allows Managers to query their own archived workflow via Rack disk and Host get_wf({ wfId, format: 'json' }) while enforcing owner isolation", async () => {
+	const dir = freshGitRepo("get-wf-json-archived");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "rmgr", codename: "RMgr", role: "manager", department: "runtime" },
+		{ name: "rw1", codename: "RW1", role: "worker", department: "runtime" },
+		{ name: "qmgr", codename: "QMgr", role: "manager", department: "qa" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-get-wf-json-archived",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+
+	const now = Date.now();
+	appendWorkflowHistory(paths, {
+		version: 3,
+		id: "wf-mgr-arch1",
+		name: "Runtime check",
+		owner: "rmgr",
+		ownerDepartment: "runtime",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["rw1"],
+		status: "completed",
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: now - 10_000,
+		finishedAt: now - 2_000,
+		nodeSummary: [{ id: "step", kind: "agent", state: "done", activations: 1, outputSummary: "All green" }],
+	});
+	appendWorkflowHistory(paths, {
+		version: 3,
+		id: "wf-boss-arch1",
+		name: "Boss audit",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		status: "completed",
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: now - 10_000,
+		finishedAt: now - 1_000,
+		nodeSummary: [{ id: "step", kind: "agent", state: "done", activations: 1 }],
+	});
+
+	const rmgrTool = createMemberGetWfTool((wfId, section, filter, format) =>
+		readMemberTasksFromDisk(paths.root, "rmgr", "manager", wfId, 1, section, filter, undefined, format),
+	);
+	// Manager reads own archived workflow via Rack disk JSON -> succeeds with archived: true
+	const ownArchRes = await rmgrTool.execute(
+		"tc-mgr-json-arch-own",
+		{ wfId: "wf-mgr-arch1", format: "json" },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(ownArchRes.isError).toBeFalsy();
+	const ownArchSnap = JSON.parse(ownArchRes.content[0]?.type === "text" ? ownArchRes.content[0].text : "") as GetWfJsonSnapshot;
+	expect(ownArchSnap.section).toBe("single");
+	expect(ownArchSnap.workflow).toMatchObject({
+		id: "wf-mgr-arch1",
+		status: "completed",
+		archived: true,
+	});
+
+	// Host-side JSON for Manager matches Rack disk JSON
+	const hostArchSnap = JSON.parse(
+		rt.getWfText("rmgr", { wfId: "wf-mgr-arch1", format: "json" }),
+	) as GetWfJsonSnapshot;
+	expect(hostArchSnap.workflow).toMatchObject({
+		id: "wf-mgr-arch1",
+		status: "completed",
+		archived: true,
+	});
+
+	// Manager cannot read Boss's archived workflow via Rack disk JSON
+	const bossArchDenied = await rmgrTool.execute(
+		"tc-mgr-json-arch-boss",
+		{ wfId: "wf-boss-arch1", format: "json" },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(bossArchDenied.isError).toBe(true);
+
+	// Other department Manager and leaf worker cannot read rmgr's archived workflow via Rack disk JSON
+	const qmgrTool = createMemberGetWfTool((wfId, section, filter, format) =>
+		readMemberTasksFromDisk(paths.root, "qmgr", "manager", wfId, 1, section, filter, undefined, format),
+	);
+	const otherMgrDenied = await qmgrTool.execute(
+		"tc-qmgr-json-arch",
+		{ wfId: "wf-mgr-arch1", format: "json" },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(otherMgrDenied.isError).toBe(true);
+
+	const leafTool = createMemberGetWfTool((wfId, section, filter, format) =>
+		readMemberTasksFromDisk(paths.root, "rw1", "worker", wfId, 1, section, filter, undefined, format),
+	);
+	const leafDenied = await leafTool.execute(
+		"tc-leaf-json-arch",
+		{ wfId: "wf-mgr-arch1", format: "json" },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(leafDenied.isError).toBe(true);
 });

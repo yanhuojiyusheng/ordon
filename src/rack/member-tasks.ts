@@ -41,6 +41,7 @@ import {
 } from "../workflow/settlement-summary.ts";
 import {
 	serializeArchivedWorkflowDefinition,
+	serializeArchivedWorkflowForJson,
 	serializeLiveWorkflowDefinition,
 	serializeLiveWorkflowForJson,
 	WF_DEFINITION_REFUSED_PREFIX,
@@ -2149,6 +2150,21 @@ function serializeDiskTaskForJson(rec: DiskTaskRecord): GetWfJsonTask {
 	};
 }
 
+function isDiskWorkflowOwner(
+	isManager: boolean,
+	memberName: string,
+	myDept: string,
+	actingVacantDepts: ReadonlySet<string>,
+	owner: string,
+	ownerDepartment: string,
+): boolean {
+	return (
+		isManager &&
+		(owner === memberName ||
+			(Boolean(ownerDepartment) && (ownerDepartment === myDept || actingVacantDepts.has(ownerDepartment))))
+	);
+}
+
 function formatDiskWfJsonSnapshot(input: {
 	stewardRoot: string;
 	memberName: string;
@@ -2189,10 +2205,14 @@ function formatDiskWfJsonSnapshot(input: {
 	if (taskId) {
 		const matchedWf = visibleWorkflows.find((wf) => wf.id === taskId);
 		if (matchedWf) {
-			const isOwner =
-				isManager &&
-				(matchedWf.owner === memberName ||
-					Boolean(matchedWf.ownerDepartment && actingVacantDepts.has(matchedWf.ownerDepartment)));
+			const isOwner = isDiskWorkflowOwner(
+				isManager,
+				memberName,
+				myDept,
+				actingVacantDepts,
+				matchedWf.owner,
+				matchedWf.ownerDepartment,
+			);
 			const snapshot: GetWfJsonSnapshot = {
 				schemaVersion: 1,
 				scope,
@@ -2205,6 +2225,20 @@ function formatDiskWfJsonSnapshot(input: {
 						? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, matchedWf, diskTeam, allTasks) }
 						: {}),
 				}),
+			};
+			return JSON.stringify(snapshot);
+		}
+		const archived = readDiskArchivedWorkflow(stewardRoot, taskId);
+		if (
+			archived &&
+			isDiskWorkflowOwner(isManager, memberName, myDept, actingVacantDepts, archived.owner, archived.ownerDepartment)
+		) {
+			const snapshot: GetWfJsonSnapshot = {
+				schemaVersion: 1,
+				scope,
+				section: "single",
+				generatedAt: now,
+				workflow: serializeArchivedWorkflowForJson(archived, { now }),
 			};
 			return JSON.stringify(snapshot);
 		}
@@ -2448,9 +2482,7 @@ function formatDiskWfDefinitionSnapshot(input: {
 	const isManager = role === "manager";
 	const myDept = (readDiskTeamJson(stewardRoot).members?.[memberName]?.department ?? "").trim();
 	const isOwnerOf = (owner: string, ownerDepartment: string): boolean =>
-		isManager &&
-		(owner === memberName ||
-			(Boolean(ownerDepartment) && (ownerDepartment === myDept || actingVacantDepts.has(ownerDepartment))));
+		isDiskWorkflowOwner(isManager, memberName, myDept, actingVacantDepts, owner, ownerDepartment);
 
 	const live = allWorkflows.find((wf) => wf.id === wfId);
 	if (live) {

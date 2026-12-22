@@ -4497,7 +4497,12 @@ function getWfJsonForHost(
 			return JSON.stringify(snapshot);
 		}
 		const archived = readWorkflowHistory(host.paths).find((h) => h.id === wfId);
-		if (archived && (isBoss || archived.owner === actor)) {
+		if (
+			archived &&
+			(isBoss ||
+				archived.owner === actor ||
+				(actorMember?.role === "manager" && Boolean(ownerDept) && archived.ownerDepartment === ownerDept))
+		) {
 			const snapshot: GetWfJsonSnapshot = {
 				schemaVersion: 1,
 				scope,
