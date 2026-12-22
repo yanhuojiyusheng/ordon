@@ -979,7 +979,7 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 		!/限 1200 字内|within 1200 characters/.test(reworkDocs),
 		"docs must state the 2400-character rework_task body cap (the retired 1200 must be gone)",
 	);
-	const hireTool = read("src/tools/boss/hire.ts");
+	const hireTool = read("src/tools/hire-schema.ts");
 	assert(!/分组名，按任务内容起/.test(hireTool) && !/batch group name/i.test(hireTool), "the hire tool description must no longer call a department a grouping name");
 	assert(/standing (?:functional )?department name/.test(hireTool), "the hire department description must say standing functional department name");
 	assert(

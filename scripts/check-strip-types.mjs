@@ -35,6 +35,7 @@ export const STRIP_TYPES_MODULES = [
 	"src/rack/worktree-guard.ts",
 	"src/team/types.ts",
 	"src/tools/card-lang.ts",
+	"src/tools/hire-schema.ts",
 	"src/tools/member/bg-task.ts",
 	"src/tools/member/board.ts",
 	"src/tools/member/create-wf.ts",
