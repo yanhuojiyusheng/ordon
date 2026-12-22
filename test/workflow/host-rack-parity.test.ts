@@ -1,0 +1,439 @@
+/**
+ * Host <-> Rack same-directory reconciliation test.
+ *
+ * Builds ONE temporary project directory combining:
+ * - a sitting department (`eng`) whose new manager inherits a predecessor's `ownerDepartment` workflow,
+ * - a vacant child department (`frontend`) backstopped by `eng`'s manager (Option A),
+ * - a sitting child department (`backend`) with a git-backed ready delivery unit plus nested/legacy
+ *   Steward state files (`.steward/`, `pkg/.pi/steward/`) that must be excluded by canonical `PROJECT_PATHS`,
+ * - a member pool (`eng-pool`) with a queued task and a pool-targeted workflow,
+ * - archived workflows (inherited + vacant-child), and
+ * - terminal/superseded workflow step rows in `tasks.json`.
+ *
+ * Verifies exact structural parity between `StewardRuntime.getWfText` (Host) and
+ * `readMemberTasksFromDisk` (Rack), and verifies Option A write-path ownership on
+ * `updateWf` / `finishWf`.
+ */
+
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
+import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
+import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { TaskStore } from "../../src/workflow/task-store.js";
+import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.ts";
+import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.ts";
+import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+
+function gitIn(dir: string, ...args: string[]): string {
+	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function freshGitRepo(tag: string): string {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
+	gitIn(dir, "init", "-b", "master");
+	gitIn(dir, "config", "user.email", "test@example.com");
+	gitIn(dir, "config", "user.name", "Test");
+	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
+	gitIn(dir, "add", "a.ts");
+	gitIn(dir, "commit", "-m", "init");
+	return dir;
+}
+
+function makeWf(
+	overrides: Partial<GraphWorkflowRecord> & Pick<GraphWorkflowRecord, "id" | "owner" | "ownerDepartment" | "status">,
+): GraphWorkflowRecord {
+	const now = Date.now();
+	return {
+		version: 3,
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		entryNodes: ["step"],
+		outputNodes: ["step"],
+		nodeOrder: ["step"],
+		nodes: {
+			step: {
+				id: "step",
+				kind: "agent",
+				pipe: "summary",
+				target: "fe1",
+				assignedMember: "fe1",
+				goal: "Deliver step",
+				readOnly: true,
+				state: overrides.status === "awaiting_settlement" ? "done" : "running",
+				activations: 1,
+				updatedAt: now,
+			},
+		},
+		edges: [],
+		edgeStates: {},
+		edgeSeq: 0,
+		activitySeq: 0,
+		createdAt: now,
+		roundStartedAt: now,
+		updatedAt: now,
+		...overrides,
+	};
+}
+
+function makeArchivedWf(
+	overrides: Pick<GraphWorkflowHistoryRecord, "id" | "owner" | "ownerDepartment">,
+): GraphWorkflowHistoryRecord {
+	const now = Date.now();
+	return {
+		version: 3,
+		...overrides,
+		name: `Archived ${overrides.id}`,
+		status: "completed",
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: now - 5_000,
+		finishedAt: now,
+		nodeSummary: [
+			{
+				id: "step",
+				kind: "agent",
+				state: "done",
+				assignedMember: "fe1",
+				activations: 1,
+				outputSummary: "ok",
+			},
+		],
+	};
+}
+
+function normalizeJsonForParity(snap: GetWfJsonSnapshot) {
+	return {
+		scope: snap.scope,
+		section: snap.section,
+		workflows: (snap.workflows ?? [])
+			.map((w) => ({
+				id: w.id,
+				owner: w.owner,
+				ownerDepartment: w.ownerDepartment,
+				status: w.status,
+				round: w.round,
+			}))
+			.sort((a, b) => a.id.localeCompare(b.id)),
+		pools: (snap.pools ?? [])
+			.map((p) => ({
+				name: p.name,
+				role: p.role,
+				department: p.department,
+				total: p.total,
+				active: p.active,
+				available: p.available,
+				queued: p.queued,
+				members: [...p.members].sort(),
+			}))
+			.sort((a, b) => a.name.localeCompare(b.name)),
+		departments: (snap.departments ?? [])
+			.map((d) => ({
+				name: d.name,
+				parent: d.parent,
+				manager: d.manager,
+				totalStaff: d.totalStaff,
+				activeStaff: d.activeStaff,
+				availableStaff: d.availableStaff,
+				queuedPoolTasks: d.queuedPoolTasks,
+				readyOutputs: d.readyOutputs,
+				readyUnitIds: [...d.readyUnitIds].sort(),
+				unknownUnitIds: [...(d.unknownUnitIds ?? [])].sort(),
+				dependencies: d.dependencies ?? [],
+			}))
+			.sort((a, b) => a.name.localeCompare(b.name)),
+		members: (snap.members ?? [])
+			.map((m) => ({
+				name: m.name,
+				role: m.role,
+				department: m.department,
+				allocation: m.allocation,
+			}))
+			.sort((a, b) => a.name.localeCompare(b.name)),
+		tasks: (snap.tasks ?? [])
+			.map((t) => ({
+				taskId: t.taskId,
+				target: t.target,
+				state: t.state,
+				waitingPool: t.waitingPool === true,
+				waitingDependency: t.waitingDependency === true,
+			}))
+			.sort((a, b) => a.taskId.localeCompare(b.taskId)),
+	};
+}
+
+it("Host and Rack agree across inherited dept, vacant child dept, nested state exclusion, pool visibility, archived lookup, and step suppression", async () => {
+	const dir = freshGitRepo("host-rack-parity");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+
+	const team = loadTeam(paths);
+	team.departments.push(
+		{ name: "eng", parent: "", manager: "newmgr", members: ["newmgr", "w1"] },
+		{ name: "frontend", parent: "eng", manager: "", members: ["fe1"] },
+		{ name: "backend", parent: "eng", manager: "bmgr", members: ["be1"] },
+	);
+	hireMembers(team, paths, [
+		{ name: "newmgr", codename: "NewMgr", role: "manager", department: "eng" },
+		{ name: "w1", codename: "W1", role: "worker", department: "eng" },
+		{ name: "fe1", codename: "FE1", role: "worker", department: "frontend" },
+		{ name: "bmgr", codename: "BMgr", role: "manager", department: "backend" },
+		{ name: "be1", codename: "BE1", role: "worker", department: "backend" },
+	]);
+	team.pools = [
+		{
+			name: "eng-pool",
+			role: "worker",
+			department: "eng",
+			temporary: false,
+			members: ["w1"],
+			createdAt: new Date().toISOString(),
+		},
+	];
+	team.members.w1!.pool = "eng-pool";
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-host-rack-parity",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+
+	// Create `eng` + `backend` department worktrees; commit a real unit + a state-only noise commit on `backend`.
+	expect(rt.ensureDepartmentWorktree("eng").ok).toBe(true);
+	expect(rt.ensureDepartmentWorktree("backend").ok).toBe(true);
+	const engWt = rt.departmentWorktreeOf("eng")!;
+	const beWt = rt.departmentWorktreeOf("backend")!;
+
+	const realUnitWt = createWorktree({
+		root: dir,
+		taskId: "wf-be0001",
+		owner: "be1",
+		department: "backend",
+		baseDir: beWt.path,
+		parentTaskId: beWt.taskId,
+	});
+	writeFileSync(join(realUnitWt.path, "b.ts"), "export const b = 1;\n", "utf8");
+	gitIn(realUnitWt.path, "add", "b.ts");
+	gitIn(realUnitWt.path, "commit", "-m", "Backend feature");
+	expect(
+		mergeWorktree(realUnitWt, {
+			targetDir: beWt.path,
+			strategy: "no-ff",
+			message: "Backend feature\n\nSteward-Unit: wf-be0001",
+		}).ok,
+	).toBe(true);
+
+	// Commit legacy `.steward/` and nested `pkg/.pi/steward/` files directly on `backend` branch:
+	// canonical `PROJECT_PATHS` must exclude both on Host AND Rack so only `wf-be0001` appears as ready.
+	mkdirSync(join(beWt.path, ".steward"), { recursive: true });
+	mkdirSync(join(beWt.path, "pkg", ".pi", "steward"), { recursive: true });
+	writeFileSync(join(beWt.path, ".steward", "legacy.txt"), "noise\n", "utf8");
+	writeFileSync(join(beWt.path, "pkg", ".pi", "steward", "noise.json"), "{}\n", "utf8");
+	gitIn(beWt.path, "add", "-f", ".steward/legacy.txt", "pkg/.pi/steward/noise.json");
+	gitIn(beWt.path, "commit", "-m", "State noise only");
+	expect(engWt.path.length).toBeGreaterThan(0);
+
+	// Seed workflows:
+	// 1. Predecessor-owned workflow in `eng` (inherited by `newmgr`)
+	// 2. Vacant child department `frontend` workflow awaiting settlement (Option A backstop by `newmgr`)
+	// 3. Vacant child department `frontend` running workflow with a live task (for `updateWf`)
+	// 4. Pool-targeted workflow visible to worker `w1`
+	const now = Date.now();
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows["wf-inh0001"] = makeWf({
+			id: "wf-inh0001",
+			name: "Inherited eng workflow",
+			owner: "oldmgr",
+			ownerDepartment: "eng",
+			status: "awaiting_settlement",
+		});
+		ledger.workflows["wf-vac0001"] = makeWf({
+			id: "wf-vac0001",
+			name: "Vacant frontend settlement",
+			owner: "exlead",
+			ownerDepartment: "frontend",
+			status: "awaiting_settlement",
+		});
+		ledger.workflows["wf-vacrun1"] = makeWf({
+			id: "wf-vacrun1",
+			name: "Vacant frontend running",
+			owner: "exlead",
+			ownerDepartment: "frontend",
+			status: "running",
+			nodes: {
+				step: {
+					id: "step",
+					kind: "agent",
+					pipe: "summary",
+					target: "fe1",
+					assignedMember: "fe1",
+					taskId: "t-vacrun-1",
+					goal: "Original goal",
+					readOnly: true,
+					state: "running",
+					activations: 1,
+					updatedAt: now,
+				},
+			},
+		});
+		ledger.workflows["wf-pool001"] = makeWf({
+			id: "wf-pool001",
+			name: "Pool workflow",
+			owner: "newmgr",
+			ownerDepartment: "eng",
+			status: "running",
+			nodes: {
+				step: {
+					id: "step",
+					kind: "agent",
+					pipe: "summary",
+					target: "pool:eng-pool",
+					goal: "Pool goal",
+					readOnly: true,
+					state: "running",
+					activations: 1,
+					updatedAt: now,
+				},
+			},
+		});
+		markDirty();
+	});
+
+	appendWorkflowHistory(paths, makeArchivedWf({ id: "wf-archin1", owner: "oldmgr", ownerDepartment: "eng" }));
+	appendWorkflowHistory(paths, makeArchivedWf({ id: "wf-archvac1", owner: "exlead", ownerDepartment: "frontend" }));
+
+	// Seed tasks: 1 queued pool task, 1 live task for `wf-vacrun1`, 1 superseded step row (must be hidden on both Host & Rack).
+	const taskStore = new TaskStore(paths);
+	taskStore.mutate((tasks, markDirty) => {
+		tasks.set("t-pool-q1", {
+			taskId: "t-pool-q1",
+			workflowId: "wf-pool001",
+			workflowNodeId: "step",
+			target: "pool:eng-pool",
+			assigner: "newmgr",
+			assignerLabel: "NewMgr",
+			assignerDepartment: "eng",
+			reportPath: join(paths.root, "t-pool-q1.md"),
+			pool: "eng-pool",
+			waitingPool: true,
+			state: "queued",
+			text: "Queued pool work",
+			createdAt: now,
+		});
+		tasks.set("t-vacrun-1", {
+			taskId: "t-vacrun-1",
+			workflowId: "wf-vacrun1",
+			workflowNodeId: "step",
+			target: "fe1",
+			assigner: "exlead",
+			assignerLabel: "ExLead",
+			assignerDepartment: "frontend",
+			reportPath: join(paths.root, "t-vacrun-1.md"),
+			state: "active",
+			text: "Original goal",
+			createdAt: now,
+		});
+		tasks.set("t-superseded", {
+			taskId: "t-superseded",
+			workflowId: "wf-inh0001",
+			workflowNodeId: "step",
+			target: "fe1",
+			assigner: "oldmgr",
+			assignerLabel: "OldMgr",
+			assignerDepartment: "eng",
+			reportPath: join(paths.root, "t-superseded.md"),
+			state: "pending_review",
+			reportedDone: true,
+			text: "Superseded step",
+			createdAt: now - 1000,
+		});
+		markDirty();
+	});
+
+	// 1) Manager JSON parity across `all`, `ready`, and `decisions`.
+	for (const section of ["all", "ready", "decisions"] as const) {
+		const hostSnap = JSON.parse(rt.getWfText("newmgr", { format: "json", section })) as GetWfJsonSnapshot;
+		const rackSnap = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "newmgr", "manager", undefined, undefined, section, undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+		expect(normalizeJsonForParity(rackSnap), `manager JSON parity for section=${section}`).toEqual(
+			normalizeJsonForParity(hostSnap),
+		);
+	}
+
+	// Verify nested/legacy state exclusion: only `wf-be0001` is reported as a ready output for `backend`.
+	const mgrHostAll = JSON.parse(rt.getWfText("newmgr", { format: "json", section: "all" })) as GetWfJsonSnapshot;
+	const beDept = mgrHostAll.departments!.find((d) => d.name === "backend")!;
+	expect(beDept.readyOutputs).toBe(1);
+	expect(beDept.readyUnitIds).toEqual(["wf-be0001"]);
+
+	// 2) Manager single-ID JSON & definition parity (live inherited, live vacant, archived inherited, archived vacant).
+	for (const wfId of ["wf-inh0001", "wf-vac0001", "wf-archin1", "wf-archvac1"]) {
+		const hostSingle = JSON.parse(rt.getWfText("newmgr", { wfId, format: "json" })) as GetWfJsonSnapshot;
+		const rackSingle = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "newmgr", "manager", wfId, undefined, undefined, undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+		expect(rackSingle.workflow?.id).toBe(wfId);
+		expect(hostSingle.workflow?.id).toBe(wfId);
+		expect(rackSingle.workflow?.status).toBe(hostSingle.workflow?.status);
+		expect(rackSingle.workflow?.ownerDepartment).toBe(hostSingle.workflow?.ownerDepartment);
+
+		const hostDef = JSON.parse(rt.getWfText("newmgr", { wfId, format: "definition" })) as unknown;
+		const rackDef = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "newmgr", "manager", wfId, undefined, undefined, undefined, undefined, "definition"),
+		) as unknown;
+		expect(rackDef, `definition parity for ${wfId}`).toEqual(hostDef);
+	}
+
+	// 3) Manager text views include both inherited and vacant-child workflows on Host & Rack.
+	for (const section of [undefined, "ready", "decisions"] as const) {
+		const hostText = rt.getWfText("newmgr", section ? { section } : {});
+		const rackText = readMemberTasksFromDisk(paths.root, "newmgr", "manager", undefined, undefined, section);
+		for (const expectedId of ["wf-inh0001", "wf-vac0001"]) {
+			expect(hostText, `host text (${section ?? "default"}) should list ${expectedId}`).toContain(expectedId);
+			expect(rackText, `rack text (${section ?? "default"}) should list ${expectedId}`).toContain(expectedId);
+		}
+	}
+
+	// 4) Worker `w1` parity: sees pool-targeted workflow, denied `definition` on both sides.
+	const wHostAll = JSON.parse(rt.getWfText("w1", { format: "json", section: "all" })) as GetWfJsonSnapshot;
+	const wRackAll = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "w1", "worker", undefined, undefined, "all", undefined, undefined, "json"),
+	) as GetWfJsonSnapshot;
+	expect(normalizeJsonForParity(wRackAll)).toEqual(normalizeJsonForParity(wHostAll));
+	expect(wHostAll.workflows!.map((w) => w.id)).toContain("wf-pool001");
+
+	const wHostDef = rt.getWfText("w1", { wfId: "wf-pool001", format: "definition" });
+	const wRackDef = readMemberTasksFromDisk(paths.root, "w1", "worker", "wf-pool001", undefined, undefined, undefined, undefined, "definition");
+	expect(wHostDef.startsWith("Refused:")).toBe(true);
+	expect(wRackDef).toBe(wHostDef);
+
+	// 5) Option A write paths: `newmgr` can amend `wf-vacrun1` and cancel both `wf-vac0001` and `wf-inh0001`.
+	const updVac = await rt.updateWf("newmgr", { wfId: "wf-vacrun1", goal: "Updated by acting superior" });
+	expect(updVac.ok, updVac.message).toBe(true);
+
+	const finVac = await rt.finishWf("newmgr", { wfId: "wf-vac0001", outcome: "cancelled" });
+	expect(finVac.ok, finVac.message).toBe(true);
+
+	const finInh = await rt.finishWf("newmgr", { wfId: "wf-inh0001", outcome: "cancelled" });
+	expect(finInh.ok, finInh.message).toBe(true);
+});
