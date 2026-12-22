@@ -1,5 +1,6 @@
 import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import { ProjectBusyError, withPathLock } from "../project/lock.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
@@ -903,6 +904,9 @@ export function renderCostReport(input: {
 	const totalUsage: MemberUsage = { ...ZERO_USAGE };
 	let totalCost = 0;
 	const t = (en: string, zh: string): string => pickLang(input.lang, { en, zh });
+	// Pad the first column by display columns, not by UTF-16 code units: `padEnd` counts every CJK character as 1, while
+	// it occupies 2 display columns, so a Chinese label or codename would push the `tok`/`$` columns 2–3 columns right.
+	const padCols = (text: string, cols: number): string => text + " ".repeat(Math.max(0, cols - visibleWidth(text)));
 
 	const addToTotal = (usage: MemberUsage | undefined, tokens: number, cost: number) => {
 		if (usage) {
@@ -920,7 +924,7 @@ export function renderCostReport(input: {
 	if (input.boss) {
 		addToTotal(input.boss.usage, input.boss.usage.total, input.boss.cost);
 		lines.push(
-			`${t("boss(front desk)", "boss(前台)").padEnd(18)} ${input.boss.usage.total} tok  $${input.boss.cost.toFixed(4)}  ${formatCacheRate(input.boss.usage)}`,
+			`${padCols(t("boss(front desk)", "boss(前台)"), 18)} ${input.boss.usage.total} tok  $${input.boss.cost.toFixed(4)}  ${formatCacheRate(input.boss.usage)}`,
 		);
 	}
 
@@ -928,7 +932,7 @@ export function renderCostReport(input: {
 		addToTotal(row.usage, row.tokens, row.cost);
 		const cache = formatCacheRate(row.usage);
 		const model = row.model ? `  [${row.model}]` : "";
-		lines.push(`${row.who.padEnd(18)} ${row.tokens} tok  $${row.cost.toFixed(4)}  ${cache}${model}`);
+		lines.push(`${padCols(row.who, 18)} ${row.tokens} tok  $${row.cost.toFixed(4)}  ${cache}${model}`);
 	}
 
 	// Members who already left the team are not in the current roster lines, but byRole still lists their cost by historical task;
@@ -956,7 +960,7 @@ export function renderCostReport(input: {
 	// (a lone member row with no boss and no departed usage stays as-is without a redundant total).
 	if (lines.length > 1 || input.boss || foldedDeparted > 0) {
 		lines.push(
-			`${t("Total", "合计").padEnd(18)} ${totalUsage.total} tok  $${totalCost.toFixed(4)}  ${formatCacheRate(totalUsage)}`,
+			`${padCols(t("Total", "合计"), 18)} ${totalUsage.total} tok  $${totalCost.toFixed(4)}  ${formatCacheRate(totalUsage)}`,
 		);
 	}
 
