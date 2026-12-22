@@ -34,8 +34,10 @@ it("worktree: the manager worktree tool supports this department's init/merge/sy
 	for (const action of ["list", "show", "init", "merge", "sync", "drop", "prune"]) {
 		expect(schemaText.includes(`"${action}"`), `the manager worktree tool schema should include ${action}: ${schemaText}`).toBeTruthy();
 	}
-	const guideText = (tool.promptGuidelines ?? []).join("\n");
-	expect(guideText.includes("drop") && guideText.includes("merge") && guideText.includes("sync"), "the tool prompt should state merge, sync and the prohibition on deleting valid worktrees by mistake").toBeTruthy();
+	expect(
+		tool.description.includes("drop") && tool.description.includes("merge") && tool.description.includes("sync"),
+		"the tool description should state merge, sync and the prohibition on deleting valid worktrees by mistake",
+	).toBeTruthy();
 	const badShow = await tool.execute("wt-1", { action: "show" }, undefined, undefined, TOOL_CTX);
 	expect(badShow.isError, "show should be refused when taskId is missing").toBe(true);
 	const badMerge = await tool.execute("wt-1b", { action: "merge" }, undefined, undefined, TOOL_CTX);

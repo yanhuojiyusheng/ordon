@@ -728,8 +728,9 @@ it("prompts & tools: context-aware evaluation goes to reviewers and standing exp
 		["boss hire tool", bossHire],
 		["member hire tool", memberHire],
 	] as const) {
-		expect(text.includes("context-aware") && text.includes("reviewer"), `${label} must route context-aware evaluation/shards to reviewer`).toBeTruthy();
-		expect(text.includes("<=1 standing explorer per department/tier") && text.includes("temporary: true explorers may scale in pools"), `${label} must distinguish standing explorer cap from temporary explorer pools`).toBeTruthy();
+		expect(text, `${label} must keep the concise standing-explorer cap contract`).toContain("<=1 standing explorer per department/tier");
+		expect(text, `${label} must not duplicate org-axioms role essays (vertical SSOT)`).not.toContain("context-aware");
+		expect(text, `${label} must not duplicate org-axioms role essays (vertical SSOT)`).not.toContain("zero-bias");
 		expect(!text.includes("isolated deep root-cause"), `${label} must not keep the old explorer wording that invites one explorer per shard`).toBeTruthy();
 	}
 });

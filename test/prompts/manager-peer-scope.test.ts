@@ -70,14 +70,20 @@ it("prompts: ordinary department member talkScope matches authorize() for sub-de
 	docs.manager = "";
 	expect(authorize(team, { from: "sw", action: "talk", target: "boss" }).ok, "member talk to boss when boss is the acting superior").toBeTruthy();
 
+	const memberTalk = createTalkTool(1, "worker", "docs", () => true);
+	expect(memberTalk.description).toContain('the "docs" department manager');
+	expect(memberTalk.description).toContain("sitting manager of a direct sub-department");
+	expect(memberTalk.description).toContain("acting superior, possibly boss, while the manager chain above you is vacant");
+	expect(memberTalk.description).toContain("must never talk to boss directly otherwise");
+	expect(memberTalk.description).toContain("deliver for finished work");
+	expect(memberTalk.description).not.toMatch(/for progress,.*submission/i);
+
 	const memberPrompt = rolePrompt(peerTeam(), team.members["dw"]!);
-	expect(memberPrompt).toContain("your department manager in this department");
-	expect(memberPrompt).toContain("sitting manager of a direct sub-department");
-	expect(memberPrompt).toContain("when this department's manager post is vacant you may also talk to your acting superior (possibly boss)");
-	expect(memberPrompt).toContain("never talk boss directly otherwise");
+	expect(memberPrompt).toContain("Allowed recipients are listed in the `talk` tool description");
+	expect(memberPrompt).not.toContain("{{talkScope}}");
 });
 
-it("prompts: manager.md and roles.ts document peer talk/create_wf scope and direct-superior talk reach", () => {
+it("prompts: manager.md and talk tool document peer talk/create_wf scope and direct-superior talk reach", () => {
 	const managerPrompt = ROLE_PROMPTS.manager;
 	expect(managerPrompt).not.toMatch(/\{\{(?:orgAxioms|wfControls|goalScope|singleShortcutScope)\}\}/);
 	expect(managerPrompt).toContain("**direct members, direct sub-managers, and peers**");
@@ -86,15 +92,14 @@ it("prompts: manager.md and roles.ts document peer talk/create_wf scope and dire
 	expect(managerPrompt).toContain("`talk` also reaches your superior");
 	expect(managerPrompt).not.toContain("`create_task`, `update_task`, `rework_task`, and `talk` target only");
 
-	const team = peerTeam();
-	const subManagerPrompt = rolePrompt(team, team.members["sm"]!);
-	expect(subManagerPrompt).toContain("parent-department colleagues");
-	expect(subManagerPrompt).toContain('sibling managers of the same "docs"');
-	expect(subManagerPrompt).toContain("your direct supervisor Damo(dm)");
+	const subMgrTalk = createTalkTool(1, "manager", "unit", () => true, undefined, "docs");
+	expect(subMgrTalk.description).toContain('parent "docs" colleagues');
+	expect(subMgrTalk.description).toContain('sibling managers of "docs"');
+	expect(subMgrTalk.description).toContain('parent "docs" manager');
 
-	const topManagerPrompt = rolePrompt(team, team.members["dm"]!);
-	expect(topManagerPrompt).toContain("Boss direct reports");
-	expect(topManagerPrompt).toContain("sitting manager of another top-level department");
+	const topMgrTalk = createTalkTool(1, "manager", "docs", () => true);
+	expect(topMgrTalk.description).toContain("boss-direct colleagues");
+	expect(topMgrTalk.description).toContain("sibling managers of other top-level departments");
 });
 
 it("prompts & talk tool: manager vacant sub-department acting-down and sub-manager vacant-parent acting-up match authorize()", () => {

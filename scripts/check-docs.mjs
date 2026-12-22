@@ -191,14 +191,13 @@ check("H1: docs/DESIGN.md states the same read-only convention", () => {
 check("H1: prompts and DESIGN state the /tmp semantics: single-command lifetime, no cross-call persistence, and read-only even when cwd is under /tmp", () => {
 	const texts = [
 		["src/prompts/member.md", read("src/prompts/member.md")],
-		["src/prompts/manager.md", read("src/prompts/manager.md")],
 		["src/prompts/boss.md", read("src/prompts/boss.md")],
 		["docs/DESIGN.md", read("docs/DESIGN.md")],
 		["README.md", readme],
 	];
-	// All three prompt files are English now: only the English wording is accepted.
+	// All built-in prompt files are English now (manager.md inherits /tmp from member.md): only the English wording is accepted.
 	// Group by file name instead of cutting by position: later file insertions cannot shift EN/ZH assertions.
-	const promptFiles = ["src/prompts/member.md", "src/prompts/manager.md", "src/prompts/boss.md"];
+	const promptFiles = ["src/prompts/member.md", "src/prompts/boss.md"];
 	for (const [file, text] of texts.filter(([name]) => promptFiles.includes(name))) {
 		assert(
 			!/only\s+`?\/tmp`?\s+(?:is|remains)\s+writable/i.test(text),
@@ -1315,9 +1314,39 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 		["src/tools/member/plan.ts", "org-tool-schemas"],
 		["src/tools/boss/talk.ts", "org-tool-schemas"],
 		["src/tools/member/talk.ts", "org-tool-schemas"],
+		["src/tools/boss/worktree.ts", "org-tool-schemas"],
+		["src/tools/member/worktree.ts", "org-tool-schemas"],
 	]) {
 		assert(read(file).includes(specModule), `${file} must import its shared schema/docs from ${specModule} instead of duplicating them`);
 	}
+	// Vertical SSOT anti-drift gate: tool schemas stay pure parameter contracts & recipient whitelists, never duplicating
+	// system-prompt role essays, workflow JSON examples, or member.md rules.
+	const hireSchema = read("src/tools/hire-schema.ts");
+	assert(
+		!hireSchema.includes("context-aware") && !hireSchema.includes("zero-bias"),
+		"src/tools/hire-schema.ts must not duplicate org-axioms.md role-selection essays",
+	);
+	assert(
+		!read("src/tools/wf-schema.ts").includes("Building blocks:"),
+		"src/tools/wf-schema.ts must not duplicate wf-controls.md JSON building-block examples",
+	);
+	assert(
+		!read("src/prompts/member.md").includes("{{talkScope}}") && !read("src/prompts/roles.ts").includes("talkScope"),
+		"talk recipient whitelists must live solely in org-tool-schemas.ts (not duplicated in roles.ts / member.md)",
+	);
+	assert(
+		!/Use report for progress,.*submission/i.test(read("src/tools/org-tool-schemas.ts")),
+		"org-tool-schemas.ts talkToolDocs must not keep retired 'report for ... submission' wording",
+	);
+	assert(
+		!read("src/tools/member/report.ts").includes("non-interrupting"),
+		"src/tools/member/report.ts must not contradict member.md by calling progress 'non-interrupting'",
+	);
+	const rawManagerMd = read("src/prompts/manager.md");
+	assert(
+		!rawManagerMd.includes("/tmp") && !rawManagerMd.includes("Match the user/task language"),
+		"src/prompts/manager.md is embedded in member.md and must not duplicate member.md's /tmp or language rules",
+	);
 });
 
 // This round's refactor contract gate: unified wf-* tools, member sync RPC, the direct-command gate, empty-shell
