@@ -426,7 +426,7 @@ it("aligns Rack disk and Host get_wf JSON on ready ownership scope, settlement d
 			role: "worker",
 			department: "",
 			members: ["pw1"],
-			createdAt: Date.now(),
+			createdAt: new Date().toISOString(),
 		},
 	];
 	saveTeam(paths, team);
