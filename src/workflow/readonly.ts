@@ -138,16 +138,26 @@ function isSafePackageManagerOptionValue(flag: string, value: string, cwd?: stri
 	if (!isDirectoryFlag && !PKG_SELECTOR_VALUE_FLAGS.has(name)) return false;
 	const raw = value.trim();
 	if (!raw) return false;
+	let candidate = raw;
 	if (!isDirectoryFlag) {
-		// A bare package/workspace name (e.g. `--filter @scope/pkg`) selects an existing workspace package and cannot
-		// point at planted scratch; anything that spells a path goes through the same containment check.
-		const pathLike = /^[.~/]/.test(raw) || raw.includes("$") || (raw.includes("/") && !raw.startsWith("@"));
-		if (!pathLike) return true;
+		// Unwrap pnpm directory filter syntax (`{<dir>}`, `...{<dir>}`, `{<dir>}...`, `!{<dir>}`, `{<dir>}[ref]`).
+		const braceMatch = /^!?\.{0,3}\^?\{([^}]*)\}(?:\[[^\]]*\])?(?:\^?\.{0,3})?$/.exec(raw);
+		if (braceMatch) {
+			candidate = (braceMatch[1] ?? "").trim();
+			if (!candidate) return false;
+		} else if (raw.includes("{") || raw.includes("}")) {
+			return false;
+		} else {
+			// A bare package/workspace name (e.g. `--filter @scope/pkg`) selects an existing workspace package and cannot
+			// point at planted scratch; anything that spells a path goes through the same containment check.
+			const pathLike = /^[.~/]/.test(raw) || raw.includes("$") || (raw.includes("/") && !raw.startsWith("@"));
+			if (!pathLike) return true;
+		}
 	}
 	// Shell expansions (`~`, `$TMPDIR`, `${...}`) cannot be proven project-local.
-	if (raw.startsWith("~") || raw.includes("$")) return false;
+	if (candidate.startsWith("~") || candidate.includes("$")) return false;
 	// Fold `.` segments and duplicate slashes first so normalized spellings cannot dodge the scratch-path checks.
-	const normalized = posix.normalize(raw.replace(/\\/g, "/"));
+	const normalized = posix.normalize(candidate.replace(/\\/g, "/"));
 	if (PKG_STEWARD_TMP_PATH.test(normalized)) return false;
 	if (!cwd) {
 		// Without a cwd to resolve against: absolute values must not be system scratch, relative values must not climb.

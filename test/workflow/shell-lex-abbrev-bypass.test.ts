@@ -37,6 +37,16 @@ describe("GNU long-option abbreviations do not bypass the sed/awk script guard",
 			dynamic: false,
 			payloads: ["git push"],
 		});
+		// Value-taking `-W assign` / `-W field-separator` (and unique prefixes) consume the next argv word instead of
+		// misclassifying that value as the awk program and skipping the real program argument.
+		for (const rest of [
+			["-W", "assign", "x=1", 'BEGIN{system("git push")}'],
+			["-W", "ass", "x=1", 'BEGIN{system("git push")}'],
+			["-W", "field-separator", ":", 'BEGIN{system("git push")}'],
+			["-W", "fie", ":", 'BEGIN{system("git push")}'],
+		]) {
+			expect(analyzeAwkCommand(rest), rest.join(" ")).toEqual({ dynamic: false, payloads: ["git push"] });
+		}
 		for (const rest of [
 			["-W", "exec=script.awk"],
 			["-Wexec=script.awk"],
@@ -71,6 +81,8 @@ describe("GNU long-option abbreviations do not bypass the sed/awk script guard",
 			"gawk -W so='BEGIN{system(\"git push\")}'",
 			'gawk -W "source=BEGIN{system(\\"git push\\")}" /dev/null',
 			"gawk -W exec=script.awk /dev/null",
+			`gawk -W assign x=1 'BEGIN{system("git push")}'`,
+			`gawk -W field-separator : 'BEGIN{system("git push")}'`,
 		]) {
 			expect(containsGitPushCommand(command), `must block abbreviation bypass: ${command}`).toBe(true);
 		}

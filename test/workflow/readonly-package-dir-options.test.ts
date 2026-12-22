@@ -52,6 +52,10 @@ describe("readonly allowlist: package-manager directory options cannot leave the
 			"pnpm -C .steward/teams/t1/tmp/x run check",
 			"pnpm --filter ./.pi/steward/tmp/x test",
 			"pnpm --filter=.pi/steward/tmp/x test",
+			'pnpm --filter "{.pi/steward/tmp/pwn}" test',
+			'pnpm --filter "{/tmp/pwn}" test',
+			'pnpm -F "...{/tmp/pwn}" test',
+			'pnpm --filter "{../outside}" test',
 			"pnpm --workspace=.pi/steward/tmp/x test",
 			"pnpm -C .pi/steward/tmp/x install",
 		];
@@ -65,6 +69,10 @@ describe("readonly allowlist: package-manager directory options cannot leave the
 		expect(isReadOnlyCommand("pnpm -C packages/a run test", repo)).toBe(true);
 		expect(isReadOnlyCommand("pnpm --dir packages/a test", repo)).toBe(true);
 		expect(isReadOnlyCommand("pnpm --filter packages/a test", repo)).toBe(true);
+		expect(isReadOnlyCommand('pnpm --filter "{packages/a}..." test', repo)).toBe(true);
+		expect(isReadOnlyCommand('pnpm --filter "{.pi/steward/tmp/pwn}" test', repo)).toBe(false);
+		expect(isReadOnlyCommand('pnpm --filter "{/tmp/pwn}" test', repo)).toBe(false);
+		expect(isReadOnlyCommand('pnpm -F "...{/tmp/pwn}" test', repo)).toBe(false);
 		expect(isReadOnlyCommand("pnpm --filter @scope/pkg test", repo)).toBe(true);
 		expect(isReadOnlyCommand("pnpm -C .pi/steward/tmp/x run check", repo)).toBe(false);
 		expect(isReadOnlyCommand("pnpm -C .pi/steward/./tmp/x run check", repo)).toBe(false);

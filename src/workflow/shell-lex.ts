@@ -1828,6 +1828,8 @@ export function analyzeAwkCommand(rest: readonly string[]): ScriptExecutionAnaly
 						if (argValue === undefined) dynamic = true;
 						else programs.push(argValue);
 						sawProgram = true;
+					} else if (option === "assign" || option === "field-separator") {
+						if (argValue === undefined) i++;
 					} else if (option === "exec" || option === "file" || option === "include" || option === "load") {
 						dynamic = true;
 						sawProgram = true;
