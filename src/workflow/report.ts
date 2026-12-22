@@ -228,20 +228,34 @@ const INLINE_COOKIE_BARE_RE =
  */
 const FLAG_HEADER_CRED_RE = /((?:^|[ \t])(?:-H|--header)(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=])))("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s;|&]+)/gi;
 /**
+ * Real boolean (no-argument) curl short options that may precede `-u`/`-U`/`-b` in a getopt cluster.
+ * Value-taking short flags (`-X`, `-A`, `-o`, `-F`, `-d`, `-H`, `-r`, …) consume the rest of the token as their own
+ * argument and MUST NOT be mistaken for a clustered credential flag (e.g. `-XPUT`, `-Acurl/8.0`, `-obody.txt`).
+ */
+const CURL_BOOL_SHORT_FLAGS = "[012346aBfgGiIjJklLMNOpqRsSvVZ]";
+/** Standalone HTTP/file-transfer CLI client command in the current shell segment (excludes `http://` / `https://` URLs). */
+const CLI_USER_CLIENT_RE = /(?:^|[\s"'`(/])(?:curl|wget|scp|sftp|https?(?!:\/\/))(?=$|\s)/;
+const CURL_CLIENT_RE = /(?:^|[\s"'`(/])curl(?=$|\s)/;
+/**
  * Credential options of the real HTTP clients (`curl -u user:pass`, `curl --user user:pass`, `curl --user=user:pass`).
  *
- * Scoped to the client on the same line so docker's user:group (`docker run -u app:staff`) is never mistaken for a credential;
- * the value may be bare or quoted, because `curl -u 'user:pass'` is a normal shell spelling. getopt short options accept
- * clustered boolean flags before the value-taking option (`curl -su user:pass`, `curl -sSu user:pass`, `curl -sualice:secret`).
+ * Scoped to the client in the same command segment via callback check (never consuming the client anchor, so multiple
+ * flags or preceding non-secret flags never mask later `-u`/`-U` credentials). getopt short options accept clustered
+ * boolean flags before `-u`/`-U` (`curl -su user:pass`, `curl -sSu user:pass`, `curl -sualice:secret`).
  */
-const CLI_USER_SECRET_RE =
-	/(\b(?:curl|wget|scp|sftp|http|https)\b[^;&|\n]*?(?:[ \t]+(?:--proxy-user|--user)(?:[ \t]*=[ \t]*|[ \t]+)|[ \t]+(?:-u|-U|-[A-Za-z]+?[uU])(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+const CLI_USER_SECRET_RE = new RegExp(
+	String.raw`([ \t]+(?:(?:--proxy-user|--user)(?:[ \t]*=[ \t]*|[ \t]+)|(?:-u|-U|-${CURL_BOOL_SHORT_FLAGS}+[uU])(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)`,
+	"g",
+);
 /**
  * `curl -b/--cookie` cookie payloads: redact only name=value payloads so a bare cookie-jar path stays readable.
- * getopt short options accept an attached value (`-b'session=…'`, `-bsession=…`) and clustered boolean flags
- * before the cookie option (`-sb 'sid=…'`, `-vsb sid=…`), matching the `--cookie` forms.
+ * Scoped to `curl` in the same command segment via callback check so preceding flags or a prior `-b jar` never swallow
+ * the `curl` anchor before a later `-b 'session=…'`.
  */
-const CURL_COOKIE_RE = /(\bcurl\b[^;&|\n]*?(?:\s(?:-b|-[A-Za-z]+?b)(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))|\s--cookie(?:[ \t]*=[ \t]*|[ \t]+)))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
+const CURL_COOKIE_RE = new RegExp(
+	String.raw`(\s(?:(?:-b|-${CURL_BOOL_SHORT_FLAGS}+b)(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))|--cookie(?:[ \t]*=[ \t]*|[ \t]+)))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)`,
+	"g",
+);
 /** `sshpass -p<password>` / `sshpass -vp <password>`: scoped to sshpass on the same line, so a bare `-p` flag elsewhere is never touched. */
 const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-[A-Za-z]*p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `mysql -p<password>` / `mysql -p'<password>'`: scoped to the mysql clients on the same line, so docker's `-p8080` (port) is never touched. */
@@ -742,12 +756,40 @@ function redactColonSecrets(text: string): string {
 	return cursor === 0 ? text : out + text.slice(cursor);
 }
 
+/** Slice of the current shell command segment immediately preceding `offset`. */
+function commandSegmentBefore(source: string, offset: number): string {
+	const segmentStart =
+		Math.max(
+			source.lastIndexOf("\n", offset - 1),
+			source.lastIndexOf(";", offset - 1),
+			source.lastIndexOf("&", offset - 1),
+			source.lastIndexOf("|", offset - 1),
+		) + 1;
+	return source.slice(segmentStart, offset);
+}
+
 /** Mask cookie data (`name=value`) from a curl `-b`/`--cookie` value while leaving bare cookie-jar paths readable. */
-function redactCurlCookieValue(match: string, prefix: string, value: string): string {
+function redactCurlCookieValue(
+	match: string,
+	prefix: string,
+	value: string,
+	offset: number,
+	source: string,
+): string {
+	if (!CURL_CLIENT_RE.test(commandSegmentBefore(source, offset))) return match;
 	const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : "";
 	const inner = quote && value.endsWith(quote) ? value.slice(1, -1) : value;
 	if (!inner.includes("=")) return match;
 	return `${prefix}${quote}[REDACTED]${quote}`;
+}
+
+/** Mask `-u`/`-U`/`--user`/`--proxy-user` credentials when preceded by an HTTP/transfer CLI client in the same segment. */
+function redactCliUserSecret(match: string, prefix: string, offset: number, source: string): string {
+	const seg = commandSegmentBefore(source, offset);
+	const isClusteredShort = /^\s+-[^-][A-Za-z0-9]/.test(prefix);
+	const clientRe = isClusteredShort ? CURL_CLIENT_RE : CLI_USER_CLIENT_RE;
+	if (!clientRe.test(seg)) return match;
+	return `${prefix}[REDACTED]`;
 }
 
 function isCookieFlag(flag: string): boolean {
@@ -819,7 +861,7 @@ export function redactCommandSecrets(text: string): string {
 		.replace(CURL_COOKIE_RE, redactCurlCookieValue)
 		.replace(CONTAINER_LOGIN_PASSWORD_RE, "$1[REDACTED]")
 		.replace(HTPASSWD_BATCH_RE, "$1$2[REDACTED]")
-		.replace(CLI_USER_SECRET_RE, "$1[REDACTED]")
+		.replace(CLI_USER_SECRET_RE, redactCliUserSecret)
 		.replace(SSHPASS_PASSWORD_RE, "$1[REDACTED]")
 		.replace(MYSQL_PASSWORD_RE, "$1[REDACTED]")
 		.replace(ZIP_PASSWORD_RE, "$1[REDACTED]")

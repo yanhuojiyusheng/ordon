@@ -59,10 +59,44 @@ describe("redactCommandSecrets clustered curl boolean + credential short options
 			"curl -b /tmp/cookies.txt http://x",
 			"curl -sb /tmp/cookies.txt http://x",
 			"curl -sb'/tmp/cookies.txt' http://x",
+			"curl -XPUT https://example.com",
+			"curl -Acurl/8.0 https://example.com",
+			"curl -obody.txt https://example.com",
+			"See https://example.com -run tests",
 			"echo -sb nothing",
 			"echo -su alice:secret",
 		]) {
 			expect(redactCommandSecrets(safe), safe).toBe(safe);
+		}
+	});
+
+	it("never lets preceding value-taking flags or jar cookies swallow the curl anchor before real credentials", () => {
+		const cases: Array<[string, string]> = [
+			[
+				"curl -XPUT -u alice:SuperSecretPass https://example.com",
+				`curl -XPUT -u ${MASK} https://example.com`,
+			],
+			[
+				'curl -obody.txt -b "session=SuperSecretCookie" https://example.com',
+				`curl -obody.txt -b "${MASK}" https://example.com`,
+			],
+			[
+				"curl -Acurl/8.0 -u alice:TopSecret https://example.com",
+				`curl -Acurl/8.0 -u ${MASK} https://example.com`,
+			],
+			[
+				'curl -b /tmp/cookies.txt -b "session=SuperSecretCookie" https://example.com',
+				`curl -b /tmp/cookies.txt -b "${MASK}" https://example.com`,
+			],
+			[
+				"curl -u alice:Pass1 -U proxy:Pass2 https://example.com",
+				`curl -u ${MASK} -U ${MASK} https://example.com`,
+			],
+		];
+		for (const [input, expected] of cases) {
+			const redacted = redactCommandSecrets(input);
+			expect(redacted, input).toBe(expected);
+			expect(redactCommandSecrets(redacted), `idempotent: ${input}`).toBe(redacted);
 		}
 	});
 });
