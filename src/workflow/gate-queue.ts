@@ -159,7 +159,9 @@ export class SystemLoadSampler {
 				loadCpu = Math.min(1, load1m / cpuCount);
 			}
 		}
-		const cpuRatio = deltaCpu !== undefined ? Math.max(deltaCpu, loadCpu) : loadCpu;
+		// Prefer the exact real-time all-core CPU tick delta over the warmup/poll window whenever a baseline exists;
+		// POSIX 1m loadavg lags 30-60s after a build burst ends and is only needed as a cold-start fallback.
+		const cpuRatio = deltaCpu !== undefined ? deltaCpu : loadCpu;
 
 		const totalMemBytes = Math.max(1, totalmem());
 		let availableMemBytes = Math.max(0, freemem());
