@@ -137,7 +137,9 @@ it("member get_wf keeps workflow blocks and task rows when both an awaiting work
 
 	const decisions = readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "decisions");
 	expect(decisions).toContain("MERGE READY (1)\n  t-delegated  w1");
-	expect(decisions).toContain('finish_wf({ wfId: "wf-bbbb", merge: true })');
+	expect(decisions).toContain("AWAITING SETTLEMENT (1)");
+	expect(decisions).toContain("wf-bbbb");
+	expect(decisions).not.toContain('finish_wf({ wfId: "wf-bbbb", merge: true })');
 	expect(decisions).toContain("IN PROGRESS (1): wf-aaaa");
 	expect(decisions.match(/\[DECISIONS\]/g)?.length, "single [DECISIONS] header").toBe(1);
 });
