@@ -9,6 +9,7 @@
 
 import { appendFileSync, mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
+import { pickLang, type StewardLanguage } from "../i18n/index.js";
 import { withStateLock, type NotPromise } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
@@ -309,10 +310,13 @@ const ACTIVE_WORKFLOW_OWNERSHIP_STATUSES = new Set(["running", "awaiting_settlem
 /**
  * Fail-closed guard refusing direct `worktree(merge | drop)` operations on a worktree owned by an active/unsettled
  * workflow in `workflows.json` (matched by `wf.id` or `wf.worktreeId`), directing the caller to `finish_wf`.
+ * Defaults to English so model-facing callers (tools, member RPC) keep their language-neutral copy; the human `/steward`
+ * command path passes the UI language for its localized notice.
  */
 export function workflowWorktreeOwnershipBlockReason(
 	paths: Pick<StewardPaths, "workflows"> | undefined,
 	targetId: string,
+	lang: StewardLanguage = "en",
 ): string | undefined {
 	if (!paths?.workflows) return undefined;
 	const cleanId = targetId.trim();
@@ -322,7 +326,10 @@ export function workflowWorktreeOwnershipBlockReason(
 		ledger = readWorkflowLedger(paths, { strict: true });
 	} catch (error) {
 		const msg = error instanceof Error ? error.message : String(error);
-		return `Refused: workflow ledger could not be read to verify ownership of "${cleanId}" (${msg}); resolve the ledger fault or settle via finish_wf.`;
+		return pickLang(lang, {
+			en: `Refused: workflow ledger could not be read to verify ownership of "${cleanId}" (${msg}); resolve the ledger fault or settle via finish_wf.`,
+			zh: `拒绝：无法读取 workflow 台账，无法校验 "${cleanId}" 的归属（${msg}）；请先解决台账故障，或通过 finish_wf 结算。`,
+		});
 	}
 	const direct = ownWorkflow(ledger, cleanId);
 	const owner =
@@ -332,7 +339,10 @@ export function workflowWorktreeOwnershipBlockReason(
 					(wf) => wf.worktreeId === cleanId && ACTIVE_WORKFLOW_OWNERSHIP_STATUSES.has(wf.status),
 				);
 	if (!owner) return undefined;
-	return `Refused: "${owner.id}" is owned by an active/unsettled workflow; call finish_wf({ wfId: "${owner.id}", merge: true }) to merge & settle, or finish_wf({ wfId: "${owner.id}", outcome: "cancelled" }) to discard.`;
+	return pickLang(lang, {
+		en: `Refused: "${owner.id}" is owned by an active/unsettled workflow; call finish_wf({ wfId: "${owner.id}", merge: true }) to merge & settle, or finish_wf({ wfId: "${owner.id}", outcome: "cancelled" }) to discard.`,
+		zh: `拒绝："${owner.id}" 属于活跃/未结算的 workflow；请调用 finish_wf({ wfId: "${owner.id}", merge: true }) 合并并结算，或调用 finish_wf({ wfId: "${owner.id}", outcome: "cancelled" }) 丢弃。`,
+	});
 }
 
 /**

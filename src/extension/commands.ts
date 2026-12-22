@@ -1794,7 +1794,11 @@ export function parseWorktreePruneArgs(args: readonly string[], lang: StewardLan
 	return { allTeams, includeSquashed, dryRun };
 }
 
-function workflowOwnershipBlockReason(runtime: StewardCommandDeps["runtime"], taskId: string): string | undefined {
+function workflowOwnershipBlockReason(
+	runtime: StewardCommandDeps["runtime"],
+	taskId: string,
+	lang: StewardLanguage = "en",
+): string | undefined {
 	// StewardCommandDeps narrows runtime.paths (no workflows field); prefer the real full paths when present and fall back
 	// to joining `workflows.json` under the team state root `raw.root` (never pass `raw.root` as projectRoot to stewardPaths).
 	const raw = runtime.paths as (StewardCommandDeps["runtime"]["paths"] & { workflows?: string }) | undefined;
@@ -1804,7 +1808,7 @@ function workflowOwnershipBlockReason(runtime: StewardCommandDeps["runtime"], ta
 			: raw?.root
 				? { workflows: join(raw.root, "workflows.json") }
 				: undefined;
-	return workflowWorktreeOwnershipBlockReason(paths, taskId);
+	return workflowWorktreeOwnershipBlockReason(paths, taskId, lang);
 }
 
 export async function handleWorktreeCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
@@ -1878,7 +1882,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		const count = Math.max(records.length, artifacts.length);
 		// Fail-closed: never let bulk discard bypass the workflow settlement contract for active/unsettled workflow worktrees.
 		const wfOwnedRecords = records
-			.map((record) => ({ taskId: record.taskId, reason: workflowOwnershipBlockReason(runtime, record.taskId) }))
+			.map((record) => ({ taskId: record.taskId, reason: workflowOwnershipBlockReason(runtime, record.taskId, lang) }))
 			.filter((item): item is { taskId: string; reason: string } => Boolean(item.reason));
 		if (wfOwnedRecords.length > 0) {
 			notify(
@@ -1945,7 +1949,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 	}
 	if (action === "merge" || action === "drop") {
 		// Fail-closed: direct CLI merge/drop must not bypass the workflow settlement contract (same guard as the tool and member RPC layers).
-		const wfOwned = workflowOwnershipBlockReason(runtime, taskId);
+		const wfOwned = workflowOwnershipBlockReason(runtime, taskId, lang);
 		if (wfOwned) {
 			notify(ctx, wfOwned, "warning");
 			return;
