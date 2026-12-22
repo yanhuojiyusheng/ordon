@@ -648,7 +648,7 @@ it("non-boss bg_task blocks cross-worktree writes while manager worktree and bos
 	expect(readFileSync(join(dir, "boss-root.txt"), "utf8").trim()).toBe("boss");
 });
 
-it("independent BgTaskManager instances sharing a team logsDir never truncate each other's bg_task logs", async () => {
+it("independent BgTaskManager instances sharing a team directory reserve distinct ids, logs, and persisted records", async () => {
 	const dir = freshGitRepo("bg-log-collision");
 	const paths = stewardPaths(dir);
 	const completions: string[] = [];
@@ -660,11 +660,11 @@ it("independent BgTaskManager instances sharing a team logsDir never truncate ea
 		expect(r1.ok, r1.text).toBe(true);
 		expect(r2.ok, r2.text).toBe(true);
 		expect(r1.task?.id).toBe("bg-1");
-		expect(r2.task?.id).toBe("bg-1");
+		expect(r2.task?.id).toBe("bg-2");
 		const f1 = r1.task!.logFile;
 		const f2 = r2.task!.logFile;
 		expect(f1).toBe(join(paths.logs, "bg-tasks", "bg-1.log"));
-		expect(f2).not.toBe(f1);
+		expect(f2).toBe(join(paths.logs, "bg-tasks", "bg-2.log"));
 		expect(existsSync(f2)).toBe(true);
 		await waitFor(() => completions.length === 2);
 		const log1 = readFileSync(f1, "utf8");
@@ -674,8 +674,25 @@ it("independent BgTaskManager instances sharing a team logsDir never truncate ea
 		expect(log2).toContain("from-manager-two");
 		expect(log2).not.toContain("from-manager-one");
 		expect(m1.status("boss", "bg-1").task?.logFile).toBe(f1);
-		expect(m2.status("boss", "bg-1").task?.logFile).toBe(f2);
-		expect(m2.status("boss", "bg-1").text).toContain("from-manager-two");
+		expect(m2.status("boss", "bg-2").task?.logFile).toBe(f2);
+		expect(m2.status("boss", "bg-2").text).toContain("from-manager-two");
+
+		const ledger = JSON.parse(readFileSync(join(paths.root, "bg-tasks.json"), "utf8")) as {
+			nextSeq: number;
+			tasks: Array<{ id: string; status: string }>;
+		};
+		expect(ledger.nextSeq).toBe(2);
+		expect(ledger.tasks).toHaveLength(2);
+		expect(ledger.tasks.map((t) => t.id).sort()).toEqual(["bg-1", "bg-2"]);
+
+		// A fresh manager hydrated after both finish restores both records and advances to bg-3.
+		const m3 = new BgTaskManager(paths, (event) => completions.push(`${event.task.id}:${event.task.owner}`));
+		expect(m3.status("boss", "bg-1").task?.logFile).toBe(f1);
+		expect(m3.status("boss", "bg-2").task?.logFile).toBe(f2);
+		const r3 = m3.start({ owner: "boss", command: "echo third", dir, dirLabel: "." });
+		expect(r3.ok, r3.text).toBe(true);
+		expect(r3.task?.id).toBe("bg-3");
+		await waitFor(() => m3.status("boss", "bg-3").task?.status === "passed");
 	} finally {
 		m1.cancelAll("test cleanup");
 		m2.cancelAll("test cleanup");

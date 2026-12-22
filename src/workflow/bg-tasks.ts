@@ -978,6 +978,39 @@ export class BgTaskManager {
 		}
 	}
 
+	/**
+	 * Reserve the next team-wide `bg-<N>` id synchronously under `withStateLock` before allocating a log file
+	 * or spawning the child process, so concurrent `BgTaskManager` instances sharing one team directory never
+	 * allocate duplicate ids or overwrite each other's persisted records in `bg-tasks.json`.
+	 */
+	private allocateNextTaskId(): string {
+		const file = this.stateFile();
+		try {
+			return withStateLock(this.paths, () => {
+				const loaded = readPersistedBgLedger(file);
+				if (!loaded.ok) {
+					this.seq += 1;
+					return `bg-${this.seq}`;
+				}
+				let highest = Math.max(this.seq, loaded.ledger.nextSeq);
+				for (const rec of loaded.ledger.tasks) {
+					highest = Math.max(highest, parseBgSeq(rec.id));
+				}
+				const next = highest + 1;
+				this.seq = next;
+				writeJsonAtomic(file, {
+					version: 1,
+					nextSeq: next,
+					tasks: loaded.ledger.tasks,
+				} satisfies PersistedBgTaskLedger);
+				return `bg-${next}`;
+			});
+		} catch {
+			this.seq += 1;
+			return `bg-${this.seq}`;
+		}
+	}
+
 	private persistTaskRecord(
 		task: InternalBgTask,
 		options?: { bumpSeq?: number; preserveTerminalIfAlreadyCancelled?: boolean; finishedAtFallback?: number },
@@ -1142,8 +1175,7 @@ export class BgTaskManager {
 			? Math.min(BG_TASK_MAX_TIMEOUT_SEC, Math.max(BG_TASK_MIN_TIMEOUT_SEC, Math.floor(rawTimeout)))
 			: BG_TASK_DEFAULT_TIMEOUT_SEC;
 
-		this.seq += 1;
-		const id = `bg-${this.seq}`;
+		const id = this.allocateNextTaskId();
 		const startedAt = Date.now();
 		const safeCommand = redactCommandSecrets(validated.command);
 		const safeLabel = input.label?.trim() ? clipText(redactCommandSecrets(input.label.trim()).replace(/\s+/g, " "), 48, "…") : undefined;
