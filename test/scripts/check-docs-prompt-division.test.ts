@@ -49,6 +49,9 @@ describe("check-docs prompt scanner: postfix ! and keyword-named properties are 
 	it("detects Chinese literals after postfix non-null assertion and keyword-named property divisions", () => {
 		const sandbox = mkdtempSync(join(tmpdir(), "pi-prompt-division-"));
 		try {
+			// Each probe keeps its original snippet, but all eight now sit at distinct positions in one probe file so the
+			// full-repo `check:docs` scan runs once instead of eight times (eight scans pushed this test past its 60s
+			// timeout whenever `pnpm check` ran the suite in parallel).
 			const probes: Array<[string, string[]]> = [
 				[
 					"non-null-division.ts",
@@ -83,16 +86,26 @@ describe("check-docs prompt scanner: postfix ! and keyword-named properties are 
 					[`export const r = obj . if (x) / 2 + "${chinese}";`, "declare const obj: { if: (v: number) => number }; declare const x: number;"],
 				],
 			];
+			const mergedLines: string[] = [];
+			const expected: Array<{ name: string; line: number }> = [];
 			for (const [name, lines] of probes) {
-				const probe = join(sandbox, name);
-				writeFileSync(probe, `${lines.join("\n")}\n`);
-				const failed = runCheckDocs({ ...cleanEnv(), PI_CHECK_DOCS_EXTRA_PROMPT_FILE: probe });
-				expect(failed.ok, `the prompt gate must reject the hidden literal in ${name}`).toBe(false);
-				expect(failed.output, `the failure must name the Chinese literal gate in ${name}`).toContain(
-					"Chinese inside prompt literals",
+				mergedLines.push(`// probe: ${name}`);
+				const literalLine = mergedLines.length + lines.findIndex((line) => line.includes(chinese)) + 1;
+				mergedLines.push(...lines);
+				expected.push({ name, line: literalLine });
+			}
+			const probe = join(sandbox, "all-division-probes.ts");
+			writeFileSync(probe, `${mergedLines.join("\n")}\n`);
+			const failed = runCheckDocs({ ...cleanEnv(), PI_CHECK_DOCS_EXTRA_PROMPT_FILE: probe });
+			expect(failed.ok, "the prompt gate must reject the hidden literals in the merged probe file").toBe(false);
+			expect(failed.output, "the failure must name the Chinese literal gate").toContain(
+				"Chinese inside prompt literals",
+			);
+			expect(failed.output, "division must not desynchronise the scanner in any probe").not.toContain("never closes");
+			for (const { name, line } of expected) {
+				expect(failed.output, `the failure must point at ${name} (${probe}:${line})`).toContain(
+					`${probe}:${line} “${chinese[0]}”`,
 				);
-				expect(failed.output, `the failure must point at ${name}`).toContain(probe);
-				expect(failed.output, `division must not desynchronise the scanner in ${name}`).not.toContain("never closes");
 			}
 		} finally {
 			rmSync(sandbox, { recursive: true, force: true });
