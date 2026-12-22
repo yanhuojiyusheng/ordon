@@ -1053,18 +1053,36 @@ export class BgTaskManager {
 		}
 	}
 
-	/** Atomically consume all unnotified interrupted `bg_task` records grouped by owner (called once at runtime start). */
-	consumeInterruptedByOwner(): Map<string, BgTaskView[]> {
+	/** Read all unnotified interrupted `bg_task` records grouped by owner without clearing `interruptedPending`. */
+	peekInterruptedByOwner(): Map<string, BgTaskView[]> {
 		const grouped = new Map<string, BgTaskView[]>();
 		const file = this.stateFile();
 		if (!existsSync(file)) return grouped;
+		const loaded = readPersistedBgLedger(file);
+		if (!loaded.ok) return grouped;
+		for (const rec of loaded.ledger.tasks) {
+			if (rec.status !== "cancelled" || rec.interruptedPending !== true) continue;
+			const view = toView(hydrateInternalTask(rec));
+			const list = grouped.get(rec.owner) ?? [];
+			list.push(view);
+			grouped.set(rec.owner, list);
+		}
+		return grouped;
+	}
+
+	/** Atomically clear `interruptedPending` only for records whose notice was actually routed/handed off. */
+	acknowledgeInterrupted(entries: ReadonlyArray<{ id: string; logFile: string }>): void {
+		if (entries.length === 0) return;
+		const file = this.stateFile();
+		if (!existsSync(file)) return;
+		const keys = new Set(entries.map((e) => `${e.id}\0${e.logFile}`));
 		try {
 			withStateLock(this.paths, () => {
 				const loaded = readPersistedBgLedger(file);
 				if (!loaded.ok) return;
 				let changed = false;
 				const nextTasks = loaded.ledger.tasks.map((rec) => {
-					if (rec.status !== "cancelled" || rec.interruptedPending !== true) return rec;
+					if (rec.interruptedPending !== true || !keys.has(`${rec.id}\0${rec.logFile}`)) return rec;
 					changed = true;
 					const cleared: PersistedBgTaskRecord = { ...rec };
 					delete cleared.interruptedPending;
@@ -1072,10 +1090,6 @@ export class BgTaskManager {
 					if (inMem && inMem.logFile === rec.logFile) {
 						delete inMem.interruptedPending;
 					}
-					const view = toView(hydrateInternalTask(cleared));
-					const list = grouped.get(rec.owner) ?? [];
-					list.push(view);
-					grouped.set(rec.owner, list);
 					return cleared;
 				});
 				if (changed) {
@@ -1087,9 +1101,8 @@ export class BgTaskManager {
 				}
 			});
 		} catch {
-			// Best-effort consume.
+			// Best-effort ack: worst case a subsequent restart retries delivery once.
 		}
-		return grouped;
 	}
 
 	private logDir(): string {

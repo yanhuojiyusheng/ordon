@@ -1090,3 +1090,128 @@ it("persists interrupted bg_task terminal records across runtime restart, delive
 	expect(rt3.runBgTask("boss", { action: "status", id: "bg-2" }).ok).toBe(true);
 	rt3.stop();
 });
+
+it("keeps interruptedPending until delivery succeeds and routes removed manager notices to the acting superior", async () => {
+	// Part A: refused boss delivery retains `interruptedPending` until a later restart delivers it.
+	const dirA = freshGitRepo("bg-interrupt-retry");
+	const pathsA = stewardPaths(dirA);
+	const rtA1 = new StewardRuntime({
+		cwd: dirA,
+		sessionId: "sess-bg-retry-1",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rtA1);
+	hireMembers(rtA1.team, rtA1.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(rtA1.paths, rtA1.team);
+	rtA1.start();
+	const sA = rtA1.runBgTask("boss", { action: "start", command: "echo hi && sleep 20", label: "retry check" });
+	expect(sA.ok, sA.text).toBe(true);
+	await new Promise((r) => setTimeout(r, 80));
+	rtA1.stop();
+
+	const rtA2 = new StewardRuntime({
+		cwd: dirA,
+		sessionId: "sess-bg-retry-2",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => false,
+	});
+	trackRuntime(rtA2);
+	rtA2.start();
+	const stillPending = JSON.parse(readFileSync(join(pathsA.root, "bg-tasks.json"), "utf8")) as {
+		tasks: Array<{ id: string; interruptedPending?: boolean }>;
+	};
+	expect(stillPending.tasks.find((t) => t.id === "bg-1")?.interruptedPending).toBe(true);
+	rtA2.stop();
+
+	const deliveredA3: string[] = [];
+	const rtA3 = new StewardRuntime({
+		cwd: dirA,
+		sessionId: "sess-bg-retry-3",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			deliveredA3.push(text);
+			return true;
+		},
+	});
+	trackRuntime(rtA3);
+	rtA3.start();
+	expect(deliveredA3.some((m) => m.includes("[INTERRUPTED]") && m.includes("bg-1"))).toBe(true);
+	const clearedA3 = JSON.parse(readFileSync(join(pathsA.root, "bg-tasks.json"), "utf8")) as {
+		tasks: Array<{ id: string; interruptedPending?: boolean }>;
+	};
+	expect(clearedA3.tasks.find((t) => t.id === "bg-1")?.interruptedPending).toBeUndefined();
+	rtA3.stop();
+
+	// Part B: removed child-department manager's interrupted notice routes to the acting superior (never dropped or leaked).
+	const dirB = freshGitRepo("bg-interrupt-removed-mgr");
+	const pathsB = stewardPaths(dirB);
+	const bossB: string[] = [];
+	const rtB1 = new StewardRuntime({
+		cwd: dirB,
+		sessionId: "sess-bg-rem-1",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossB.push(text);
+			return true;
+		},
+	});
+	trackRuntime(rtB1);
+	rtB1.team.departments.push(
+		{ name: "eng", parent: "", manager: "pmgr", members: ["pmgr"] },
+		{ name: "dev", parent: "eng", manager: "lead", members: ["lead"] },
+		{ name: "other", parent: "", manager: "omgr", members: ["omgr"] },
+	);
+	hireMembers(rtB1.team, rtB1.paths, [
+		{ name: "pmgr", codename: "PM", role: "manager", department: "eng" },
+		{ name: "lead", codename: "Lead", role: "manager", department: "dev" },
+		{ name: "omgr", codename: "OM", role: "manager", department: "other" },
+	]);
+	saveTeam(rtB1.paths, rtB1.team);
+	expect(rtB1.ensureDepartmentWorktree("dev", { owner: "lead", assigner: "boss" }).ok).toBe(true);
+	rtB1.start();
+
+	const sB = rtB1.runBgTask("lead", { action: "start", command: "echo dev && sleep 20", label: "dev build" }, 1);
+	expect(sB.ok, sB.text).toBe(true);
+	await new Promise((r) => setTimeout(r, 80));
+	rtB1.stop();
+
+	// Remove `lead` before restart so `dev` becomes vacant under `pmgr`.
+	const teamRaw = JSON.parse(readFileSync(pathsB.team, "utf8")) as {
+		members: Record<string, unknown>;
+		departments: Array<{ name: string; manager?: string; members?: string[] }>;
+	};
+	delete teamRaw.members.lead;
+	const devDept = teamRaw.departments.find((d) => d.name === "dev")!;
+	devDept.manager = "";
+	devDept.members = [];
+	writeFileSync(pathsB.team, JSON.stringify(teamRaw, null, 2), "utf8");
+
+	const routed: Array<{ member: string; text: string }> = [];
+	const rtB2 = new StewardRuntime({
+		cwd: dirB,
+		sessionId: "sess-bg-rem-2",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rtB2);
+	rtB2.pool.insert = async (member, text) => {
+		routed.push({ member, text });
+		return "";
+	};
+	rtB2.start();
+	rtB2.flushFollowUps("pmgr");
+	rtB2.flushFollowUps("omgr");
+	await waitFor(() => routed.some((r) => r.member === "pmgr" && r.text.includes("[INTERRUPTED]")));
+
+	const pmgrMsg = routed.find((r) => r.member === "pmgr" && r.text.includes("[INTERRUPTED]"))!;
+	expect(pmgrMsg.text).toContain("bg-1");
+	expect(pmgrMsg.text).toContain("original owner: lead, department: dev");
+	expect(routed.some((r) => r.member === "omgr")).toBe(false);
+
+	const clearedB = JSON.parse(readFileSync(join(pathsB.root, "bg-tasks.json"), "utf8")) as {
+		tasks: Array<{ id: string; interruptedPending?: boolean }>;
+	};
+	expect(clearedB.tasks.find((t) => t.id === "bg-1")?.interruptedPending).toBeUndefined();
+	rtB2.stop();
+});

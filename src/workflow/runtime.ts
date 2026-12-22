@@ -27,7 +27,7 @@ import {
 import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RackEvent, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
-import { alignDepartments, departmentBy, departmentOf, departmentTreeOrder, directReportsOf, membersOf, migrateDirect, parentOf, permanentDirectSpan, vacancies } from "../team/department.js";
+import { actingSuperiorOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, directReportsOf, membersOf, migrateDirect, parentOf, permanentDirectSpan, vacancies } from "../team/department.js";
 import { locate } from "../team/authz.js";
 import type { PoolToolParams } from "../tools/pool-schema.js";
 import type {
@@ -1014,33 +1014,89 @@ export class StewardRuntime {
 	}
 
 	private emitInterruptedBgTaskNotices(): void {
-		const grouped = this.bgTasks.consumeInterruptedByOwner();
-		for (const [owner, tasks] of grouped) {
-			if (tasks.length === 0) continue;
+		const grouped = this.bgTasks.peekInterruptedByOwner();
+		if (grouped.size === 0) return;
+		const team = this.reload();
+		const acked: Array<{ id: string; logFile: string }> = [];
+		const formatNotice = (tasks: readonly { id: string; label?: string; command: string; logFile: string }[], note?: string): string => {
 			const noun = tasks.length === 1 ? "1 background task was" : `${tasks.length} background tasks were`;
-			const lines = [
+			return [
 				"[INTERRUPTED]",
-				`${noun} cancelled during runtime restart.`,
+				`${noun} cancelled during runtime restart.${note ? ` ${note}` : ""}`,
 				...tasks.map((t) => {
 					const title = t.label ?? clipText(t.command, 48, "…");
 					const relLog = relative(this.paths.projectRoot, t.logFile) || t.logFile;
 					const logNote = existsSync(t.logFile) ? `log available (${relLog})` : "no log";
 					return `${t.id} · ${title} · ${logNote}`;
 				}),
-			];
-			const text = lines.join("\n");
+			].join("\n");
+		};
+		const pushAck = (tasks: readonly { id: string; logFile: string }[]): void => {
+			for (const t of tasks) acked.push({ id: t.id, logFile: t.logFile });
+		};
+
+		for (const [owner, ownerTasks] of grouped) {
+			if (ownerTasks.length === 0) continue;
 			if (owner === "boss") {
-				this.announceToBoss(text, false, { deferrable: true });
-			} else {
-				const member = this.team.members[owner];
-				if (!member) continue;
-				this.deliverReceipt(owner, text, {
+				if (this.announceToBoss(formatNotice(ownerTasks), false, { deferrable: true })) {
+					pushAck(ownerTasks);
+				}
+				continue;
+			}
+			const member = team.members[owner];
+			const directTasks = member
+				? ownerTasks.filter((t) => t.ownerGeneration === undefined || (member.generation ?? 1) === t.ownerGeneration)
+				: [];
+			const reroutedTasks = ownerTasks.filter((t) => !directTasks.includes(t));
+
+			if (directTasks.length > 0 && member) {
+				const outcome = this.delivery.deliverReceipt(owner, formatNotice(directTasks), {
 					from: "steward",
 					department: member.department,
 					generation: member.generation,
 					deferrable: true,
 				});
+				if (outcome === "delivered" || outcome === "handover") {
+					pushAck(directTasks);
+				}
 			}
+
+			if (reroutedTasks.length > 0) {
+				const byDept = new Map<string, typeof reroutedTasks>();
+				for (const t of reroutedTasks) {
+					const dept = (t.ownerDepartment ?? "").trim();
+					const list = byDept.get(dept) ?? [];
+					list.push(t);
+					byDept.set(dept, list);
+				}
+				for (const [dept, deptTasks] of byDept) {
+					const note = dept ? `(original owner: ${owner}, department: ${dept})` : `(original owner: ${owner})`;
+					const text = formatNotice(deptTasks, note);
+					if (dept) {
+						const deptRec = departmentBy(team, dept);
+						const sittingMgr = deptRec?.manager && team.members[deptRec.manager] ? deptRec.manager : undefined;
+						const acting = sittingMgr ?? actingSuperiorOfDepartment(team, dept);
+						if (acting && acting !== "boss" && team.members[acting]) {
+							const outcome = this.delivery.deliverReceipt(acting, text, {
+								from: "steward",
+								department: dept,
+								deferrable: true,
+							});
+							if (outcome === "delivered" || outcome === "handover") {
+								pushAck(deptTasks);
+							}
+							continue;
+						}
+					}
+					if (this.announceToBoss(text, false, { deferrable: true })) {
+						pushAck(deptTasks);
+					}
+				}
+			}
+		}
+
+		if (acked.length > 0) {
+			this.bgTasks.acknowledgeInterrupted(acked);
 		}
 	}
 
