@@ -541,6 +541,10 @@ export interface RuntimeHost {
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;
 	inspectWorktree(taskId: string, options?: WorktreeShowOptions): { ok: boolean; message: string; messageZh?: string; diff?: string };
+	previewWorktreeIntegration(
+		ids: readonly string[],
+		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; errors?: ReadonlyMap<string, string> },
+	): ReturnType<WorktreeCoordinator["previewIntegration"]>;
 	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string; messageZh?: string };
 	pruneWorktrees(options?: Parameters<WorktreeCoordinator["pruneWorktrees"]>[0]): ReturnType<WorktreeCoordinator["pruneWorktrees"]>;
 	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined;

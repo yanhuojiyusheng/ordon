@@ -8,11 +8,17 @@ import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.js";
 const parameters = Type.Object({
 	action: Type.Enum(["list", "show", "merge", "drop", "prune"], {
 		description:
-			"list=active worktrees, show=diffs, merge=merge standing dept-* branch into base (use finish_wf for wf-*), drop=discard orphan/non-workflow worktree, prune=clean stale/merged",
+			"list=active worktrees, show=diffs or integration conflict preview, merge=merge standing dept-* branch into base (use finish_wf for wf-*), drop=discard orphan/non-workflow worktree, prune=clean stale/merged",
 	}),
 	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, or scratch-* (show/merge/drop)" })),
 	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop only)" })),
 	...worktreeShowFields,
+	integration: Type.Optional(
+		Type.Boolean({
+			description:
+				"show: zero-side-effect git merge-tree conflict preview against base + sequential combined simulation in ids order",
+		}),
+	),
 	strategy: Type.Optional(
 		Type.Enum(["squash", "no-ff"], {
 			description: "merge: root defaults to squash, nested dept is no-ff",
@@ -54,9 +60,9 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Inspect worktrees/diffs (list/show), prune stale/merged branches, merge standing dept-* branches, or drop non-workflow/orphan worktrees (local-only, never git push). For wf-* pipelines use finish_wf.",
+			"Inspect worktrees/diffs or preview batch merge conflicts (list/show, show + integration=true), prune stale/merged branches, merge standing dept-* branches, or drop non-workflow/orphan worktrees (local-only, never git push). For wf-* pipelines use finish_wf.",
 		promptSnippet:
-			"Inspect diffs (list/show), prune stale branches, merge standing dept-* branches, or drop non-workflow worktrees (use finish_wf for wf-*).",
+			"Inspect diffs / integration conflict preview (list/show), prune stale branches, merge standing dept-* branches, or drop non-workflow worktrees (use finish_wf for wf-*).",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
@@ -75,10 +81,14 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 			}
 			if (
 				params.action !== "show" &&
-				(params.files !== undefined || params.include !== undefined || params.offset !== undefined || params.limit !== undefined)
+				(params.files !== undefined ||
+					params.include !== undefined ||
+					params.offset !== undefined ||
+					params.limit !== undefined ||
+					params.integration !== undefined)
 			) {
 				return {
-					content: [{ type: "text", text: 'Refused: files, include, offset, and limit are only supported with action: "show".' }],
+					content: [{ type: "text", text: 'Refused: files, include, offset, limit, and integration are only supported with action: "show".' }],
 					details: { ok: false, action: params.action },
 					isError: true,
 				};
@@ -146,6 +156,56 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 			}
 
 			if (params.action === "show") {
+				if (params.integration === true) {
+					if (
+						params.detail !== undefined ||
+						params.files !== undefined ||
+						params.include !== undefined ||
+						params.offset !== undefined ||
+						params.limit !== undefined
+					) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Refused: worktree show integration preview cannot be combined with detail, files, include, offset, or limit.",
+								},
+							],
+							details: { ok: false, action: "show", integration: true },
+							isError: true,
+						};
+					}
+					const ids =
+						batchParam !== undefined
+							? dedupeWorktreeIds(batchParam)
+							: singleParam?.trim()
+								? [singleParam.trim()]
+								: [];
+					if (ids.length === 0) {
+						return {
+							content: [{ type: "text", text: 'worktree show with integration: true requires id or ids (use action: "list" to see them first).' }],
+							details: { ok: false, action: "show", integration: true },
+							isError: true,
+						};
+					}
+					const preview = runtime.previewWorktreeIntegration(ids);
+					return {
+						content: [{ type: "text", text: preview.text }],
+						details: {
+							ok: preview.ok,
+							action: "show",
+							integration: true,
+							ids,
+							taskIds: ids,
+							baseBranch: preview.baseBranch,
+							cleanOrder: preview.cleanOrder,
+							heldBack: preview.heldBack,
+							individual: preview.individual,
+							combined: preview.combined,
+						},
+						isError: !preview.ok,
+					};
+				}
 				const include = params.include as WorktreeFileCategory[] | undefined;
 				if (batchParam !== undefined) {
 					if (params.files !== undefined || params.offset !== undefined || params.limit !== undefined) {

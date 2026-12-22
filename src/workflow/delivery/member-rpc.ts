@@ -359,6 +359,9 @@ async function handleWorkerWorktreeRequest(
 		};
 	}
 	if (event.action === "show") {
+		if (event.integration !== undefined) {
+			return { ok: false, text: "Refused: integration preview is only available to Boss and department managers." };
+		}
 		if (event.taskId !== undefined && event.taskIds !== undefined) {
 			return { ok: false, text: "Refused: worktree show cannot combine taskId and taskIds in the same call." };
 		}
@@ -733,7 +736,77 @@ export async function executeMemberWorktree(
 		return { ok: inspected.ok, text };
 	};
 
+	if (event.action !== "show" && event.integration !== undefined) {
+		return { ok: false, text: 'Refused: integration preview is only supported with action: "show".' };
+	}
+
 	if (event.action === "show") {
+		if (event.integration === true) {
+			if (
+				event.detail !== undefined ||
+				event.files !== undefined ||
+				event.include !== undefined ||
+				event.offset !== undefined ||
+				event.limit !== undefined
+			) {
+				return {
+					ok: false,
+					text: "Refused: worktree show integration preview cannot be combined with detail, files, include, offset, or limit.",
+				};
+			}
+			if (event.taskId !== undefined && event.taskIds !== undefined) {
+				return { ok: false, text: "Refused: worktree show cannot combine taskId and taskIds in the same call." };
+			}
+			const ids =
+				event.taskIds !== undefined
+					? [...new Set(event.taskIds.map((id) => String(id ?? "").trim()).filter(Boolean))]
+					: event.taskId?.trim()
+						? [event.taskId.trim()]
+						: [];
+			if (ids.length === 0) {
+				return { ok: false, text: "worktree show with integration: true requires taskId or taskIds." };
+			}
+			const allWorktrees = host.worktreeList();
+			const errors = new Map<string, string>();
+			for (const id of ids) {
+				const record = allWorktrees.find((r) => r.taskId === id);
+				if (!record) {
+					errors.set(id, `Task ${id} has no isolated checkout`);
+					continue;
+				}
+				const wtDept = host.resolveWorktreeDepartment(record);
+				const targetVerdict = authorize(team, {
+					from: actor.name,
+					action: "worktree",
+					department: wtDept,
+				});
+				const transferredAssignedTask = Boolean(
+					!isDepartmentWorktree(record) && host.assignedTasks.get(record.taskId)?.assigner === actor.name,
+				);
+				if (!targetVerdict.ok && !transferredAssignedTask) {
+					errors.set(id, targetVerdict.reason ?? "worktree refused");
+				}
+			}
+			const deptWt = sender.department ? host.departmentWorktreeOf(sender.department) : undefined;
+			const hasDeptWt = Boolean(deptWt && existsSync(deptWt.path));
+			const preview = host.previewWorktreeIntegration(ids, {
+				targetDir: hasDeptWt && deptWt ? deptWt.path : host.cwd,
+				strategy: hasDeptWt ? "no-ff" : "squash",
+				...(errors.size > 0 ? { errors } : {}),
+			});
+			return {
+				ok: preview.ok,
+				text: preview.text,
+				details: {
+					action: "show",
+					integration: true,
+					taskIds: ids,
+					baseBranch: preview.baseBranch,
+					cleanOrder: preview.cleanOrder,
+					heldBack: preview.heldBack,
+				},
+			};
+		}
 		if (event.taskIds !== undefined) {
 			if (event.files !== undefined || event.offset !== undefined || event.limit !== undefined) {
 				return { ok: false, text: "Refused: files, offset, and limit are only supported with single taskId (not batch taskIds); batch show supports detail and include." };

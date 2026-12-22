@@ -41,7 +41,7 @@ const STATE_PATHSPECS = [...STATE_PATHS.map((path) => `:(top,literal)${path}`), 
 // `The following paths are ignored by one of your .gitignore files: .pi` and the whole merge fails.
 // Instead use exclude + glob with a directory-level and a content-level path: the glob prefix covers both the top level and same-named directories at any depth,
 // and never triggers the "explicitly named ignored path" error; non-state content such as `.pi/other` is still committable.
-const PROJECT_PATHS = [
+export const PROJECT_PATHS = [
 	".",
 	...STATE_PATHS.flatMap((path) => [`:(top,exclude,glob)**/${path}`, `:(top,exclude,glob)**/${path}/**`]),
 ];

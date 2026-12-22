@@ -781,6 +781,7 @@ export type RackEvent =
 			action: "list" | "show" | "init" | "create" | "merge" | "sync" | "drop" | "prune";
 			taskId?: string;
 			taskIds?: string[];
+			integration?: boolean;
 			detail?: "summary" | "full";
 			files?: string[];
 			include?: WorktreeFileCategory[];

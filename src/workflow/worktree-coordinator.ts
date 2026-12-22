@@ -11,6 +11,10 @@ import { readRegularFileSync } from "./safe-read-file.js";
 import { formatIntegrationDriftBlock } from "./acceptance.js";
 import { computeIntegrationDrift } from "./acceptance-runner.js";
 import {
+	previewWorktreeIntegration,
+	type IntegrationPreviewResult,
+} from "./worktree-integration-preview.js";
+import {
 	WorktreeError,
 	type BilingualMessage,
 	acquireWorktreeLock,
@@ -1598,6 +1602,25 @@ export class WorktreeCoordinator {
 			),
 			...(includeDiff ? { diff: review.diff } : {}),
 		};
+	}
+
+	previewIntegration(
+		ids: readonly string[],
+		options: { targetDir?: string; strategy?: WorktreeMergeStrategy; errors?: ReadonlyMap<string, string> } = {},
+	): IntegrationPreviewResult {
+		const targetDir = options.targetDir ?? this.cwd;
+		const items = ids.map((id) => {
+			const preError = options.errors?.get(id);
+			if (preError) return { id, error: preError };
+			const record = this.worktreeOf(id);
+			if (!record) return { id, error: `task ${id} has no isolated checkout` };
+			return { id, record };
+		});
+		return previewWorktreeIntegration({
+			targetDir,
+			items,
+			...(options.strategy ? { strategy: options.strategy } : {}),
+		});
 	}
 
 	/** Find the managed worktree corresponding to the merge target (undefined when merging into the root repository). */

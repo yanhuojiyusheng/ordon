@@ -638,6 +638,7 @@ export class StewardRuntime {
 			readDepartmentBoard: (department) => rt.readDepartmentBoard(department),
 			writeDepartmentBoard: (department, content) => rt.writeDepartmentBoard(department, content),
 			inspectWorktree: (taskId, options) => rt.inspectWorktree(taskId, options),
+			previewWorktreeIntegration: (ids, options) => rt.previewWorktreeIntegration(ids, options),
 			discardWorktree: (taskId, options) => rt.discardWorktree(taskId, options),
 			pruneWorktrees: (options) => rt.pruneWorktrees(options),
 			resolveWorktreeDepartment: (record) => rt.resolveWorktreeDepartment(record),
@@ -4538,6 +4539,13 @@ export class StewardRuntime {
 			message: `${result.message}\n\n${block}`,
 			...(result.messageZh ? { messageZh: `${result.messageZh}\n\n${block}` } : {}),
 		};
+	}
+
+	previewWorktreeIntegration(
+		ids: readonly string[],
+		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; errors?: ReadonlyMap<string, string> },
+	): ReturnType<WorktreeCoordinator["previewIntegration"]> {
+		return this.worktrees.previewIntegration(ids, options);
 	}
 
 	private workflowStepTaskIdsForVerification(wfId: string): string[] {

@@ -7,11 +7,17 @@ import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type E
 const managerParameters = Type.Object({
 	action: Type.Enum(["list", "show", "init", "merge", "sync", "drop", "prune"], {
 		description:
-			"list=dept worktrees, show=diffs, init=create dept worktree, merge=merge sub-dept branch into dept branch (use finish_wf for wf-*), sync=pull superior baseline, drop=remove scratch/orphan, prune=clean stale",
+			"list=dept worktrees, show=diffs or integration conflict preview, init=create dept worktree, merge=merge sub-dept branch into dept branch (use finish_wf for wf-*), sync=pull superior baseline, drop=remove scratch/orphan, prune=clean stale",
 	}),
 	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, or scratch-* (show/merge/drop)" })),
 	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop only)" })),
 	...worktreeShowFields,
+	integration: Type.Optional(
+		Type.Boolean({
+			description:
+				"show: zero-side-effect git merge-tree conflict preview against dept branch + sequential combined simulation in ids order",
+		}),
+	),
 	keepWorktree: Type.Optional(
 		Type.Boolean({
 			description: "merge (sub-dept): incremental merge keeping sub-department worktree open",
@@ -66,9 +72,13 @@ export function createMemberWorktreeTool(
 				}
 				if (
 					action !== "show" &&
-					(params.files !== undefined || params.include !== undefined || params.offset !== undefined || params.limit !== undefined)
+					(params.files !== undefined ||
+						params.include !== undefined ||
+						params.offset !== undefined ||
+						params.limit !== undefined ||
+						params.integration !== undefined)
 				) {
-					return refused('worktree files, include, offset, and limit are only supported with action: "show".');
+					return refused('worktree files, include, offset, limit, and integration are only supported with action: "show".');
 				}
 				const legacySingle = typeof rawParams.taskId === "string" ? rawParams.taskId : undefined;
 				const legacyBatch = Array.isArray(rawParams.taskIds) ? (rawParams.taskIds as string[]) : undefined;
@@ -93,6 +103,19 @@ export function createMemberWorktreeTool(
 				if ((action === "show" || action === "drop") && !taskId && !taskIds) {
 					return refused(`worktree ${action} requires id or ids (use action: "list" to see the list of this department first)`);
 				}
+				if (
+					action === "show" &&
+					params.integration === true &&
+					(params.detail !== undefined ||
+						params.files !== undefined ||
+						params.include !== undefined ||
+						params.offset !== undefined ||
+						params.limit !== undefined)
+				) {
+					return refused(
+						"worktree show integration preview cannot be combined with detail, files, include, offset, or limit.",
+					);
+				}
 				if (action === "show" && taskIds && (params.files !== undefined || params.offset !== undefined || params.limit !== undefined)) {
 					return refused("worktree show files, offset, and limit are only supported with single id (not batch ids); batch show supports detail and include.");
 				}
@@ -110,6 +133,7 @@ export function createMemberWorktreeTool(
 						action,
 						...(taskId ? { taskId } : {}),
 						...(taskIds ? { taskIds } : {}),
+						...(action === "show" && params.integration === true ? { integration: true } : {}),
 						...(action === "show" && params.detail ? { detail: params.detail } : {}),
 						...(action === "show" && params.files !== undefined ? { files: params.files } : {}),
 						...(action === "show" && showInclude !== undefined ? { include: showInclude } : {}),
