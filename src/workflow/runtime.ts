@@ -27,7 +27,7 @@ import {
 import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RackEvent, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
-import { alignDepartments, departmentBy, departmentOf, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
+import { alignDepartments, departmentBy, departmentOf, departmentTreeOrder, directReportsOf, membersOf, migrateDirect, parentOf, permanentDirectSpan, vacancies } from "../team/department.js";
 import { locate } from "../team/authz.js";
 import type { PoolToolParams } from "../tools/pool-schema.js";
 import type {
@@ -2172,10 +2172,16 @@ export class StewardRuntime {
 		return membersOf(this.team, "").map((m) => m.name);
 	}
 
-	/** Permanent boss-direct members only (excludes temporary staff from permanent span-of-control reminders). */
+	/** Ungrouped permanent boss-direct members (excludes temporary staff and pooled members from span-of-control reminders). */
 	permanentDirectMembers(): string[] {
 		this.reload();
-		return membersOf(this.team, "").filter((m) => !m.temporary).map((m) => m.name);
+		return membersOf(this.team, "").filter((m) => !m.temporary && !m.pool).map((m) => m.name);
+	}
+
+	/** Effective permanent direct span for boss (unpooled direct staff + standing L1 managers + standing direct pools). */
+	permanentDirectSpanCount(): number {
+		this.reload();
+		return permanentDirectSpan(this.team, "", directReportsOf(this.team, "boss")).spanCount;
 	}
 
 	vacancies(): string[] {
@@ -2194,7 +2200,7 @@ export class StewardRuntime {
 	hire(
 		inputs: HireInput[],
 		applicant?: HireApplicant,
-		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
+		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean; suppressDirectSpanCheck?: boolean },
 	): Promise<HireResult> {
 		return this.roster.hire(inputs, applicant, options);
 	}

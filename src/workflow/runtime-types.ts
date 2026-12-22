@@ -401,7 +401,7 @@ export interface RuntimeHost {
 	hire(
 		inputs: HireInput[],
 		applicant?: { name: string; generation: number; department: string },
-		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
+		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean; suppressDirectSpanCheck?: boolean },
 	): Promise<HireResult>;
 	hireWithExistingMoves(
 		inputs: HireInput[],

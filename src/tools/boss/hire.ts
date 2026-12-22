@@ -68,11 +68,12 @@ export function createHireTool(
 			);
 			if (result.ok && result.status === "admitted" && canCreateDept && hiredPermanentDirect && remindThreshold > 0) {
 				const directMembers = runtime.permanentDirectMembers?.() ?? runtime.directMembers?.() ?? [];
-				if (directMembers.length >= remindThreshold) {
+				const directSpan = runtime.permanentDirectSpanCount?.() ?? directMembers.length;
+				if (directMembers.length > 0 && directSpan >= remindThreshold) {
 					const list = directMembers.map((name) => `${runtime.codenameOf(name)}(${name})`).join(", ");
 					// The roster layer already appended `[org suggestion] …` to result.message, so this tool rewrites that same line instead of
 					// appending a second reminder: the model must see exactly one span reminder (same prefix on both sides).
-					const reminder = `[org span warning] You now have ${directMembers.length} direct members without a department (${list}). Before dispatch, use dept({ action: "create", name, manager, members }) to build a department by function (e.g. development / quality; never name it after a code module), appoint a manager, and move idle staff with related work under that manager; route new work through managers.`;
+					const reminder = `[org span warning] You now have ${directSpan} direct members (${directMembers.length} ungrouped: ${list}). Before dispatch, group idle staff by function via dept({ action: "create", name, manager, members }) (for coordinated streams; never name a department after a code module) or pool({ action: "create", ... }) (for homogeneous queues), and route new work through managers or pools.`;
 					text = text.includes("\n[org suggestion] ")
 						? text.replace(/\n\[org suggestion\] [^\n]*/, () => `\n${reminder}`)
 						: `${text}\n${reminder}`;

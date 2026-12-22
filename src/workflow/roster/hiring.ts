@@ -18,7 +18,7 @@ import {
 	departmentLabel,
 	departmentOf,
 	directReportsOf,
-	membersOf,
+	permanentDirectSpan,
 } from "../../team/department.js";
 import { evaluateHire } from "../../team/hire.js";
 import { cloneTeam, hireMembers, saveTeam, validateHireMembers } from "../../team/team.js";
@@ -50,7 +50,7 @@ export async function hireForHost(
 	hooks: HiringHooks,
 	inputs: HireInput[],
 	applicant?: HireApplicant,
-	options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
+	options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean; suppressDirectSpanCheck?: boolean },
 ): Promise<HireResult> {
 	let staged: HireResult | HireRequest;
 	try {
@@ -497,7 +497,7 @@ function publishHireResult(
 	hooks: HiringHooks,
 	result: HireResult,
 	applicant?: HireApplicant,
-	options?: { notifyDirectSpan?: boolean },
+	options?: { notifyDirectSpan?: boolean; suppressDirectSpanCheck?: boolean },
 ): HireResult {
 	for (const member of result.members) {
 		host.wire(member);
@@ -524,29 +524,12 @@ function publishHireResult(
 		});
 		if (actor !== "boss") host.markBossExternalStateChange();
 		host.broadcastMemberContexts(false);
-		if (result.ok && result.status === "admitted") {
-			const hiredPermanent = result.members.some((m) => !m.temporary);
-			const directCount = directReportsOf(host.team, actor).filter((m) => !m.temporary).length;
-			const maxDepth = host.config.maxDepartmentDepth;
-			const remindThreshold = host.config.directSpanRemindThreshold;
-			if (hiredPermanent && remindThreshold > 0 && directCount >= remindThreshold) {
-				if (actor === "boss" && maxDepth >= 1) {
-					result = {
-						...result,
-						message: `${result.message}\n[org suggestion] You now have ${directCount} direct members (≥${remindThreshold}); Before dispatch, group idle staff by function via dept({ action: "create", name, manager, members }) (or hiring by department directly via hire({ departments: [...] })), letting each manager coordinate its own department.`,
-					};
-				} else if (actor !== "boss") {
-					const actorMember = host.team.members[actor];
-					const actorDept = actorMember ? departmentOf(actorMember) : "";
-					if (actorDept && departmentDepth(host.team, actorDept) < maxDepth) {
-						result = {
-							...result,
-							message: `${result.message}\n[org suggestion] You now have ${directCount} direct reports (≥${remindThreshold}); Before dispatch, group idle staff within "${actorDept}" into sub-departments by function via dept({ action: "create", name, manager, members }) (or create sub-departments directly with hire({ departments: [...] })) to reduce your span of control.`,
-						};
-					}
-				}
-				if (options?.notifyDirectSpan !== false) {
-					notifyDirectSpanOverflow(host, actor, directCount, maxDepth, remindThreshold);
+		if (result.ok && result.status === "admitted" && !options?.suppressDirectSpanCheck) {
+			const hiredUnpooledPermanent = result.members.some((m) => !m.temporary && !m.pool);
+			if (hiredUnpooledPermanent) {
+				const message = applyDirectSpanCheck(host, actor, result.message, options);
+				if (message !== result.message) {
+					result = { ...result, message };
 				}
 			}
 		}
@@ -557,33 +540,65 @@ function publishHireResult(
 }
 
 /**
- * When some lead (boss or a manager not yet at the hierarchy limit) reaches the configured threshold of direct subordinates after hire and still has direct members not placed in any department,
- * deliver a department-splitting reminder to that model as the steward system (prefer placing all in departments and keeping some direct subordinates only when really necessary).
+ * Evaluate the caller's post-hire permanent direct span (excluding temporary members/pools and counting each standing
+ * pool as 1 span unit), appending at most one `[org suggestion]` line and optionally pushing `[span reminder]`.
+ */
+export function applyDirectSpanCheck(
+	host: RuntimeHost,
+	actor: string,
+	message: string,
+	options?: { notifyDirectSpan?: boolean },
+): string {
+	const maxDepth = host.config.maxDepartmentDepth;
+	const remindThreshold = host.config.directSpanRemindThreshold;
+	if (remindThreshold <= 0) return message;
+	const actorMember = actor === "boss" ? undefined : host.team.members[actor];
+	const scopeDept = actor === "boss" ? "" : actorMember ? departmentOf(actorMember) : "";
+	if (actor !== "boss" && (!scopeDept || departmentDepth(host.team, scopeDept) >= maxDepth)) return message;
+	if (actor === "boss" && maxDepth < 1) return message;
+	const { spanCount, ungrouped } = permanentDirectSpan(host.team, scopeDept, directReportsOf(host.team, actor));
+	if (spanCount < remindThreshold || ungrouped.length === 0) return message;
+
+	let updated = message;
+	if (actor === "boss") {
+		updated = `${message}\n[org suggestion] You now have ${spanCount} direct members (≥${remindThreshold}); Before dispatch, group idle staff via dept({ action: "create", name, manager, members }) (for coordinated streams) or pool({ action: "create", ... }) (for homogeneous queues), or hire directly via hire({ departments / pools }).`;
+	} else {
+		updated = `${message}\n[org suggestion] You now have ${spanCount} direct reports (≥${remindThreshold}); Before dispatch, group idle staff within "${scopeDept}" into sub-departments via dept({ action: "create", name, manager, members }) or homogeneous queues via pool({ action: "create", ... }) to reduce your span of control.`;
+	}
+	if (options?.notifyDirectSpan !== false) {
+		notifyDirectSpanOverflow(host, actor, spanCount, ungrouped, maxDepth, remindThreshold);
+	}
+	return updated;
+}
+
+/**
+ * When some lead (boss or a manager not yet at the hierarchy limit) reaches the configured threshold of direct subordinates after hire and still has ungrouped direct members not placed in any department or pool,
+ * deliver a span reminder to that model as the steward system.
  */
 function notifyDirectSpanOverflow(
 	host: RuntimeHost,
 	actor: string,
 	directCount: number,
+	unassignedDirect: readonly Member[],
 	maxDepth: number,
 	remindThreshold: number,
 ): void {
 	if (host.stopped || host.closing) return;
+	if (unassignedDirect.length === 0) return;
 	const thresholdLabel = remindThreshold >= 2 ? `more than ${remindThreshold - 1} member(s)` : "reached 1 member";
 	if (actor === "boss") {
 		if (maxDepth < 1) return;
-		const unassignedDirect = membersOf(host.team, "").filter((m) => !m.temporary);
-		if (unassignedDirect.length === 0) return;
 		const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ");
 		const prompt =
-			`[span reminder] After this hire you have ${thresholdLabel} reporting directly to you (${directCount} in total; ${unassignedDirect.length} not assigned to any department: ${directList}). ` +
-			`Before dispatch, group idle staff into departments by function (use dept({ action: "create", name, manager, members }) to create a department and appoint a manager, or dept({ action: "move", ... }) to consolidate into existing departments; do not use code module names as department names). ` +
-			`Route new work through managers. Let in-flight tasks finish before moving their owners.`;
+			`[span reminder] After this hire you have ${thresholdLabel} reporting directly to you (${directCount} in total; ${unassignedDirect.length} ungrouped: ${directList}). ` +
+			`Before dispatch, group idle staff by function into departments via dept({ action: "create" | "move", ... }) (for coordinated streams; never use code module names) or into homogeneous queues via pool({ action: "create" | "add", ... }). ` +
+			`Route new work through managers or pools. Let in-flight tasks finish before moving their owners.`;
 		host.emitViz({
 			kind: "message",
 			from: "system",
 			to: "boss",
 			messageKind: "system",
-			summary: `Direct reports ${thresholdLabel} (${directCount}); suggest department split`,
+			summary: `Direct reports ${thresholdLabel} (${directCount}); suggest department or pool grouping`,
 		});
 		host.deliverBossDirect(messageFrom("steward", prompt), true);
 		return;
@@ -592,20 +607,18 @@ function notifyDirectSpanOverflow(
 	const actorDept = actorMember ? departmentOf(actorMember) : "";
 	if (!actorDept || departmentDepth(host.team, actorDept) >= maxDepth) return;
 	if (host.stoppingMembers.has(actor) || host.pausedTarget(actor)) return;
-	const unassignedDirect = membersOf(host.team, actorDept).filter((m) => m.name !== actor && !m.temporary);
-	if (unassignedDirect.length === 0) return;
 	const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ");
 	const prompt =
-		`[span reminder] After this hire you have ${thresholdLabel} reporting directly to you in "${actorDept}" (${directCount} in total; ${unassignedDirect.length} not assigned to sub-departments: ${directList}). ` +
-		`Before dispatch, group idle staff into sub-departments by function (use dept({ action: "create", name, manager, members }) to create a sub-department and appoint a sub-manager, or dept({ action: "move", ... }) to consolidate into existing sub-departments). ` +
-		`Route new work through managers. Let in-flight tasks finish before moving their owners.`;
+		`[span reminder] After this hire you have ${thresholdLabel} reporting directly to you in "${actorDept}" (${directCount} in total; ${unassignedDirect.length} ungrouped: ${directList}). ` +
+		`Before dispatch, group idle staff by function into sub-departments via dept({ action: "create" | "move", ... }) (for coordinated streams) or into homogeneous queues via pool({ action: "create" | "add", ... }). ` +
+		`Route new work through managers or pools. Let in-flight tasks finish before moving their owners.`;
 	host.emitViz({
 		kind: "message",
 		from: "system",
 		to: actor,
 		messageKind: "system",
 		department: actorDept,
-		summary: `Direct reports of "${actorDept}" ${thresholdLabel} (${directCount}); suggest sub-department split`,
+		summary: `Direct reports of "${actorDept}" ${thresholdLabel} (${directCount}); suggest sub-department or pool grouping`,
 	});
 	void host.pool.insert(actor, messageFrom("steward", prompt), undefined, "steer").catch(() => {});
 }

@@ -26,6 +26,7 @@ import {
 	directReportsOf,
 	membersOf,
 	parentOf,
+	permanentDirectSpan,
 	siblingManagersOf,
 } from "../team/department.js";
 import { poolsInScope } from "../team/pool.js";
@@ -368,11 +369,11 @@ function directSpanHint(
 	config: InjectInput["spanConfig"] = DEFAULT_CONFIG,
 ): string {
 	const { directSpanRemindThreshold: threshold, maxDepartmentDepth } = config;
-	const permanentReports = reports.filter((m) => !m.temporary);
-	if (threshold <= 0 || permanentReports.length < threshold) return "";
+	if (threshold <= 0) return "";
 	if ((dept ? departmentDepth(team, dept) : 0) >= maxDepartmentDepth) return "";
-	if (!permanentReports.some((member) => departmentOf(member) === dept)) return "";
-	return `${permanentReports.length} direct reports. Before dispatch, use dept to group idle staff by function into ${dept ? "sub-departments" : "departments"} and delegate through managers.`;
+	const { spanCount, ungrouped } = permanentDirectSpan(team, dept, reports);
+	if (spanCount < threshold || ungrouped.length === 0) return "";
+	return `${spanCount} direct reports. Before dispatch, use dept (for coordinated streams) or pool (for homogeneous queues) to group idle staff by function into ${dept ? "sub-departments" : "departments"} or pools.`;
 }
 
 /**

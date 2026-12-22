@@ -51,6 +51,7 @@ import {
 	type HandoverItem,
 } from "./handover.js";
 import {
+	applyDirectSpanCheck,
 	approveHireForHost,
 	hireForHost,
 	pendingApprovalForHost,
@@ -936,13 +937,9 @@ export class RosterController {
 			}
 		}
 
-		const hasUnpooledPermanentDirect = effectiveInputs.some(
-			(i) => !i.department?.trim() && i.temporary !== true && !pooledHiredNames.has(i.name.trim()),
-		);
-		const hireOpts =
-			plannedPools.length > 0 && !hasUnpooledPermanentDirect && options?.notifyDirectSpan === undefined
-				? { ...options, notifyDirectSpan: false }
-				: options;
+		// When pools are attached in this batch, defer the direct-span check until after `alignPools` commits `m.pool`
+		// so newly pooled permanent members are never miscounted as ungrouped direct staff.
+		const hireOpts = plannedPools.length > 0 ? { ...options, suppressDirectSpanCheck: true } : options;
 
 		const hireRes = await this.host.hire(effectiveInputs, applicant, hireOpts);
 		if (!hireRes.ok || hireRes.status !== "admitted" || (cleanedMoves.length === 0 && plannedPools.length === 0)) {
@@ -1080,9 +1077,18 @@ export class RosterController {
 		}
 
 		const extra = extraMessages.join("\n");
+		let finalMessage = extra ? `${hireRes.message}\n${extra}` : hireRes.message;
+		if (plannedPools.length > 0) {
+			const hiredUnpooledPermanent = effectiveInputs.some(
+				(i) => i.temporary !== true && !pooledHiredNames.has(i.name.trim()),
+			);
+			if (hiredUnpooledPermanent) {
+				finalMessage = applyDirectSpanCheck(this.host, actor, finalMessage, options);
+			}
+		}
 		return {
 			...hireRes,
-			message: extra ? `${hireRes.message}\n${extra}` : hireRes.message,
+			message: finalMessage,
 		};
 	}
 
@@ -1978,7 +1984,7 @@ export class RosterController {
 	hire(
 		inputs: HireInput[],
 		applicant?: HireApplicant,
-		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
+		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean; suppressDirectSpanCheck?: boolean },
 	): Promise<HireResult> {
 		return hireForHost(this.host, this.hiringHooks(), inputs, applicant, options);
 	}

@@ -1,6 +1,7 @@
 import { reviveDepartment, TeamError } from "./team.js";
 import type { StewardPaths } from "../project/paths.js";
 import type { StewardLanguage } from "../i18n/index.js";
+import { poolsInScope } from "./pool.js";
 import { DEFAULT_CONFIG, type Department, type Member, type Role, type Team } from "./types.js";
 
 /**
@@ -306,6 +307,37 @@ export function actingSuperiorOfMember(team: Team, member: Member): string | und
 	if (!isHead) return actingSuperiorOfDepartment(team, deptName);
 	const parent = parentOf(team, deptName);
 	return parent ? actingSuperiorOfDepartment(team, parent) : undefined;
+}
+
+/**
+ * Effective permanent direct span for a tier (`""` = boss direct; non-empty = department):
+ * - each unpooled permanent direct staff member counts as 1;
+ * - each permanent child-department manager in `reports` counts as 1;
+ * - each standing (non-temporary) pool in this tier counts as 1 (never N per pooled member).
+ * Temporary members, temporary pools, and pooled members are never counted as ungrouped direct staff.
+ */
+export function permanentDirectSpan(
+	team: Team,
+	dept: string,
+	reports: readonly Member[],
+): { spanCount: number; ungrouped: Member[]; standingPoolsCount: number } {
+	const scope = dept.trim();
+	const ungrouped: Member[] = [];
+	let childManagers = 0;
+	for (const m of reports) {
+		if (m.temporary) continue;
+		if (departmentOf(m) === scope) {
+			if (!m.pool) ungrouped.push(m);
+		} else {
+			childManagers += 1;
+		}
+	}
+	const standingPoolsCount = poolsInScope(team, scope).filter((p) => !p.temporary).length;
+	return {
+		spanCount: ungrouped.length + childManagers + standingPoolsCount,
+		ungrouped,
+		standingPoolsCount,
+	};
 }
 
 /** Return the current managers of the **sibling departments under the same parent** of the current manager (tree-level isolation: not itself, not managers of cross-branch departments). */
