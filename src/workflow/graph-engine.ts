@@ -30,7 +30,7 @@ import { authorize, checkBossDirectCommandGate, checkBossDirectPoolGate, locate,
 import { departmentBy, resolveDepartmentManagerTarget } from "../team/department.js";
 import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../team/pool.js";
 import { findMember } from "../team/team.js";
-import type { Member, Team } from "../team/types.js";
+import type { Member, Role, Team } from "../team/types.js";
 import {
 	normalizeCreateWfRequest,
 	parseWriteScopeShorthand,
@@ -2677,6 +2677,42 @@ function canonicalizeNodes(
 	return { ok: true, nodes: out, readOnlyTargets };
 }
 
+/** True when every live workflow node is read-only (run gates or read-only agents); undefined when empty. */
+function liveWorkflowIsReadOnly(wf: Pick<GraphWorkflowRecord, "nodeOrder" | "nodes">): boolean | undefined {
+	if (wf.nodeOrder.length === 0) return undefined;
+	return !wf.nodeOrder.some((id) => isWriteNode(wf.nodes[id]));
+}
+
+/**
+ * Read-only verdict for an archived workflow: the archived topology records each node's readOnly/run kind.
+ * Legacy archives without topology only reveal run-only pipelines; anything else is unknown and keeps the old `always` default.
+ */
+function archivedWorkflowIsReadOnly(hist: GraphWorkflowHistoryRecord): boolean | undefined {
+	if (hist.topology) {
+		const nodes = Object.values(hist.topology.nodes);
+		if (nodes.length > 0) return !nodes.some((node) => !node.readOnly && !(node.run && node.run.length > 0));
+	}
+	if (hist.nodeSummary.length > 0 && hist.nodeSummary.every((node) => node.kind === "run")) return true;
+	return undefined;
+}
+
+/** Read-only verdict from the real task record/history markers (never from worktree presence). */
+function taskIsReadOnly(
+	rec: {
+		readOnly?: boolean;
+		run?: { readOnly?: boolean };
+		independent?: boolean;
+		reviewOf?: string;
+		targetRole?: Role;
+	},
+	liveRole?: Role,
+): boolean {
+	if (rec.readOnly === true || rec.run?.readOnly === true) return true;
+	if (rec.independent === true || rec.reviewOf !== undefined) return true;
+	const role = rec.targetRole ?? liveRole;
+	return role === "reviewer" || role === "explorer";
+}
+
 function externalWfResolver(
 	host: RuntimeHost,
 	wfHistoryMap: Map<string, GraphWorkflowHistoryRecord>,
@@ -2684,10 +2720,10 @@ function externalWfResolver(
 ) {
 	return (sourceId: string): { readOnly?: boolean } | undefined => {
 		const ext = lookupExternalSource(host, sourceId, wfHistoryMap, taskHistoryMap);
-		if (ext.liveWf) return { readOnly: !ext.liveWf.worktreeId };
-		if (ext.histWf) return { readOnly: !ext.histWf.worktreeId };
-		if (ext.liveTask) return { readOnly: ext.liveTask.readOnly === true || ext.liveTask.run?.readOnly === true };
-		if (ext.histTask) return { readOnly: !ext.histTask.worktreeBranch };
+		if (ext.liveWf) return { readOnly: liveWorkflowIsReadOnly(ext.liveWf) === true };
+		if (ext.histWf) return { readOnly: archivedWorkflowIsReadOnly(ext.histWf) === true };
+		if (ext.liveTask) return { readOnly: taskIsReadOnly(ext.liveTask, host.team.members[ext.liveTask.target]?.role) };
+		if (ext.histTask) return { readOnly: taskIsReadOnly(ext.histTask) };
 		return undefined;
 	};
 }

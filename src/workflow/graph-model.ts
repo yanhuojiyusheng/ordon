@@ -620,8 +620,9 @@ export function isWriteNode(node: Pick<GraphNodeRecord, "kind" | "readOnly"> | u
 	return Boolean(node && node.kind === "agent" && node.readOnly !== true);
 }
 
-function defaultWhen(fromNode: GraphNodeRecord | undefined): GraphEdgeOutcome {
-	return isVerdictNode(fromNode) ? "pass" : "always";
+function defaultWhen(fromNode: GraphNodeRecord | undefined, externalReadOnly = false): GraphEdgeOutcome {
+	if (fromNode) return isVerdictNode(fromNode) ? "pass" : "always";
+	return externalReadOnly ? "pass" : "always";
 }
 
 function hasUnhandledNormalExit(outs: readonly GraphEdge[]): boolean {
@@ -1093,10 +1094,11 @@ export function compileWorkflowComponents(
 			throw new Error(`Edge "${label}" references unknown target "${toId}".${suggest(toId, nodeOrder)}`);
 		}
 		const fromNode = nodes[fromId];
-		if (!fromNode && !ctx.resolveExternalWf?.(fromId)) {
+		const externalSource = fromNode ? undefined : ctx.resolveExternalWf?.(fromId);
+		if (!fromNode && !externalSource) {
 			throw new Error(`Edge "${label}" references unknown source "${fromId}".${suggest(fromId, nodeOrder)}`);
 		}
-		const whenRaw = p.when ?? defaultWhen(fromNode);
+		const whenRaw = p.when ?? defaultWhen(fromNode, externalSource?.readOnly === true);
 		if (!OUTCOME_SET.has(whenRaw)) {
 			throw new Error(`Edge "${label}": "${whenRaw}" is not valid; use always | pass | fail.`);
 		}

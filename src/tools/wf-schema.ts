@@ -144,7 +144,7 @@ const commonCreateWfProps = {
 	edges: Type.Optional(
 		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
 			description:
-				'[graph] Directed edge(s) (string or array; no "owner"). Multiple incoming edges form a join barrier piping upstream outputs; default guard is pass from { run }/readOnly (use (always) to join regardless of verdict) and always from writers; cycles require max=1..5.',
+				'[graph] Directed edge(s) (string or array; no "owner"). Multiple incoming edges form a join barrier piping upstream outputs; default guard is pass from { run }/readOnly (including read-only upstream wfId/task; use (always) to join regardless of verdict) and always from writers; cycles require max=1..5.',
 		}),
 	),
 	output: Type.Optional(outputSchema),

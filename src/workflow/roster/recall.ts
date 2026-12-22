@@ -353,6 +353,7 @@ export function flushStoppedTaskHistoryForHost(
 				...(rec.title ? { title: rec.title } : {}),
 				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
 				...(rec.rootTaskId ? { rootTaskId: rec.rootTaskId } : {}),
+				...(rec.readOnly === true || rec.run?.readOnly === true ? { readOnly: true } : {}),
 				text: rec.text,
 				outcome: "stopped",
 				createdAt: rec.createdAt,

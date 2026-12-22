@@ -401,6 +401,7 @@ export function deliverReportForHost(
 					followUpOf?: string;
 					findingRef?: string;
 					independent?: boolean;
+					readOnly?: boolean;
 					reviewVerdict?: ReviewVerdictStatus;
 					firstCheckPassed?: boolean;
 					text: string;
@@ -749,6 +750,7 @@ export function deliverReportForHost(
 						...(rec.followUpOf ? { followUpOf: rec.followUpOf } : {}),
 						...(rec.findingRef ? { findingRef: rec.findingRef } : {}),
 						...(rec.independent ? { independent: true } : {}),
+						...(rec.readOnly === true || rec.run?.readOnly === true ? { readOnly: true } : {}),
 						...(linkedReviewVerdict
 							? { reviewVerdict: linkedReviewVerdict }
 							: sender.role === "reviewer" || deliverable?.fields.verdict
@@ -855,6 +857,7 @@ export function deliverReportForHost(
 						...(closedAutoSnapshot.followUpOf ? { followUpOf: closedAutoSnapshot.followUpOf } : {}),
 						...(closedAutoSnapshot.findingRef ? { findingRef: closedAutoSnapshot.findingRef } : {}),
 						...(closedAutoSnapshot.independent ? { independent: true } : {}),
+						...(closedAutoSnapshot.readOnly === true ? { readOnly: true } : {}),
 						text: closedAutoSnapshot.text,
 						outcome: "done",
 						createdAt: closedAutoSnapshot.createdAt,

@@ -56,6 +56,8 @@ export interface TaskHistoryRecord {
 	followUpOf?: string;
 	findingRef?: string;
 	independent?: boolean;
+	/** Read-only analysis task marker preserved so archived external sources keep the `pass` default guard. */
+	readOnly?: boolean;
 	dismissedFindings?: DismissedFinding[];
 	dependsOn?: TaskDependency[];
 	mergedAt?: number;
@@ -284,6 +286,7 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 			...(typeof raw.followUpOf === "string" && raw.followUpOf.trim() ? { followUpOf: raw.followUpOf.trim() } : {}),
 			...(normalizeFindingRef(raw.findingRef) ? { findingRef: normalizeFindingRef(raw.findingRef) } : {}),
 			...(raw.independent === true ? { independent: true } : {}),
+			...(raw.readOnly === true ? { readOnly: true } : {}),
 			...(normalizeDismissedFindingsLenient(raw.dismissedFindings)
 				? { dismissedFindings: normalizeDismissedFindingsLenient(raw.dismissedFindings) }
 				: {}),
@@ -473,6 +476,7 @@ export function normalizeTaskHistoryRecord(record: TaskHistoryRecord): TaskHisto
 		...(followUpOf ? { followUpOf } : {}),
 		...(findingRef ? { findingRef } : {}),
 		...(record.independent === true ? { independent: true } : {}),
+		...(record.readOnly === true ? { readOnly: true } : {}),
 		...(dismissedFindings ? { dismissedFindings } : {}),
 		...(normalizeTaskDependenciesLenient(record.dependsOn) ? { dependsOn: normalizeTaskDependenciesLenient(record.dependsOn) } : {}),
 		...(typeof record.mergedAt === "number" && Number.isFinite(record.mergedAt) && record.mergedAt > 0

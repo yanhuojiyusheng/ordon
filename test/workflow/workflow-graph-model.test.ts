@@ -311,6 +311,31 @@ describe("v3 edge parser & connected component compiler", () => {
 		expect(comps[1]?.outputNodes).toEqual(["b2"]);
 	});
 
+	it("defaults external upstream edges to pass for read-only sources and always for write sources", () => {
+		const resolveExternalWf = (id: string) =>
+			id === "wf-review" ? { readOnly: true } : id === "wf-work" ? { readOnly: false } : undefined;
+		const comps = compileWorkflowComponents(
+			{
+				nodes: {
+					afterReview: { target: "w1", goal: "Act on review" },
+					afterWork: { target: "w2", goal: "Continue work" },
+				},
+				edges: ["wf-review -> afterReview", "wf-work -> afterWork"],
+			},
+			{ ...compileOpts(), resolveExternalWf },
+		);
+		expect(comps).toHaveLength(2);
+		expect(comps[0]?.edges[0]?.when).toBe("pass");
+		expect(comps[1]?.edges[0]?.when).toBe("always");
+
+		// Explicit annotations still win over the source-kind default.
+		const [override] = compileWorkflowComponents(
+			{ nodes: { afterReview: { target: "w1", goal: "Act on review" } }, edges: ["wf-review -> afterReview (always)"] },
+			{ ...compileOpts(), resolveExternalWf },
+		);
+		expect(override?.edges[0]?.when).toBe("always");
+	});
+
 	it("compiles the canonical audit -> fix -> check -> audit nested loop with exact cycle bounds and output inference", () => {
 		const comps = compileWorkflowComponents(
 			{

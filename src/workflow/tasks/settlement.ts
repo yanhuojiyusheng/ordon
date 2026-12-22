@@ -1436,6 +1436,7 @@ async function finishTaskLocked(
 				...(finalRec.followUpOf ? { followUpOf: finalRec.followUpOf } : {}),
 				...(finalRec.findingRef ? { findingRef: finalRec.findingRef } : {}),
 				...(finalRec.independent ? { independent: true } : {}),
+				...(finalRec.readOnly === true || finalRec.run?.readOnly === true ? { readOnly: true } : {}),
 				...(() => {
 					const mergedDismissed = mergeDismissedFindings(finalRec.dismissedFindings, normalizedDismissed);
 					return mergedDismissed?.length ? { dismissedFindings: mergedDismissed } : {};
