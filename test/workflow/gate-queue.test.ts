@@ -1,4 +1,10 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { mergeRawConfigs, patchConfigFile, pickConfig } from "../../src/project/config.ts";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { AcceptanceRunner } from "../../src/workflow/acceptance-runner.ts";
 import {
 	computeCpuDeltaRatio,
 	defaultGateMaxConcurrency,
@@ -238,5 +244,98 @@ describe("GateQueue (domain-agnostic load-aware staggered FIFO scheduler)", () =
 
 		permit3!.release();
 		expect(queue.snapshot().runningCount).toBe(0);
+	});
+
+	it("AcceptanceRunner enforces FIFO queuing under high load, preserves wait() visibility while queued, and cancels queued gates without spawning", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "steward-gate-queue-"));
+		try {
+			const paths = stewardPaths(dir);
+			const orderLog = join(dir, "order.log");
+			const cancelledMarker = join(dir, "should-not-exist.txt");
+
+			const runner = new AcceptanceRunner({
+				config: { maxConcurrency: 3, maxCpuRatio: 0.85, minFreeMemRatio: 0.15, warmupMs: 100, pollMs: 100 },
+				sampleLoad: () => makeLoad({ cpuRatio: 0.95, availableMemRatio: 0.08 }),
+			});
+
+			const run1 = runner.runChecks({
+				paths,
+				taskId: "wf-1:gate",
+				version: 1,
+				owner: "boss",
+				cwd: dir,
+				checks: [`sleep 0.25 && echo g1 >> "${orderLog}"`],
+				logTag: "gate",
+			});
+			const run2 = runner.runChecks({
+				paths,
+				taskId: "wf-2:gate",
+				version: 1,
+				owner: "boss",
+				cwd: dir,
+				checks: [`echo boom > "${cancelledMarker}"`],
+				logTag: "gate",
+			});
+			const run3 = runner.runChecks({
+				paths,
+				taskId: "wf-3:gate",
+				version: 1,
+				owner: "m1",
+				cwd: dir,
+				checks: [`echo g3 >> "${orderLog}"`],
+				logTag: "gate",
+			});
+
+			// All three are visible as active to wait() while #2 and #3 sit queued in FIFO order.
+			expect(runner.isRunning("wf-1:gate")).toBe(true);
+			expect(runner.isRunning("wf-2:gate")).toBe(true);
+			expect(runner.isRunning("wf-3:gate")).toBe(true);
+			expect(runner.hasRunningForOwner("m1")).toBe(true);
+			expect(runner.isQueued("wf-1:gate")).toBe(false);
+			expect(runner.queuePosition("wf-2:gate")).toBe(1);
+			expect(runner.queuePosition("wf-3:gate")).toBe(2);
+
+			// Cancel #2 while queued -> aborts immediately without spawning its command and promotes #3.
+			expect(runner.cancel("wf-2:gate")).toBe(true);
+			const res2 = await run2;
+			expect(res2.aborted).toBe(true);
+			expect(existsSync(cancelledMarker)).toBe(false);
+			expect(runner.queuePosition("wf-3:gate")).toBe(1);
+
+			const [res1, res3] = await Promise.all([run1, run3]);
+			expect(res1.ok).toBe(true);
+			expect(res3.ok).toBe(true);
+			expect(existsSync(cancelledMarker)).toBe(false);
+			expect(readFileSync(orderLog, "utf8").trim().split("\n")).toEqual(["g1", "g3"]);
+			expect(runner.gateQueueSnapshot()).toMatchObject({ runningCount: 0, queuedCount: 0 });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("StewardConfig parses, merges, and patches gateQueue settings with bounds validation", () => {
+		const merged = mergeRawConfigs(
+			{ gateQueue: { maxConcurrency: 2, maxCpuRatio: 0.7, warmupMs: 1500 } },
+			{ gateQueue: { maxCpuRatio: 0.88, minFreeMemRatio: 0.12, pollMs: 1000, warmupMs: null } },
+		);
+		const parsed = pickConfig(merged, "config.json");
+		expect(parsed.gateQueue).toEqual({
+			maxConcurrency: 2,
+			maxCpuRatio: 0.88,
+			minFreeMemRatio: 0.12,
+			pollMs: 1000,
+		});
+
+		const dir = mkdtempSync(join(tmpdir(), "steward-gate-cfg-"));
+		try {
+			const cfgPath = join(dir, "config.json");
+			patchConfigFile(cfgPath, {
+				gateQueue: { maxConcurrency: 1, maxCpuRatio: 0.9, warmupMs: 3000 },
+			});
+			const saved = JSON.parse(readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
+			expect(saved.gateQueue).toEqual({ maxConcurrency: 1, maxCpuRatio: 0.9, warmupMs: 3000 });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

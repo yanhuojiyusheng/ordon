@@ -321,7 +321,7 @@ export class StewardRuntime {
 	readonly pool: RackPool;
 	readonly tracker: StatusTracker;
 	readonly bgTasks: BgTaskManager;
-	private readonly acceptanceRunner = new AcceptanceRunner();
+	private readonly acceptanceRunner: AcceptanceRunner;
 	private readonly host: RuntimeHost;
 	team: Team;
 	/** /** Most recent approval record, used by the panel and logs. */
@@ -422,6 +422,7 @@ export class StewardRuntime {
 		this.paths = stewardPaths(options.cwd, options.teamName);
 		const loaded = options.recovery ? { config: DEFAULT_CONFIG } : loadConfigForHost(this.paths);
 		this.config = loaded.config;
+		this.acceptanceRunner = new AcceptanceRunner({ config: this.config.gateQueue });
 		this.configNotice = options.recovery ? undefined : (loaded as { globalError?: GlobalConfigNotice }).globalError;
 		this.defaultModel = options.defaultModel;
 		// // A degraded directory layout (status/reports taken over by a regular file, etc.) is not fatal: each problem is handed to the foreground as a
@@ -1885,6 +1886,9 @@ export class StewardRuntime {
 		else delete this.config.view;
 		if (next.rack?.env) this.config.rack = { env: { ...next.rack.env } };
 		else delete this.config.rack;
+		if (next.gateQueue) this.config.gateQueue = { ...next.gateQueue };
+		else delete this.config.gateQueue;
+		this.acceptanceRunner.updateGateQueueConfig(this.config.gateQueue);
 
 		this.pool.updateRuntimeSettings?.({
 			rackSize: this.config.rackSize,

@@ -3737,7 +3737,7 @@ export async function finishWfForHost(
 /** Unified `get_wf`: inspect one workflow/task or view live workflows + triage/plan/profile sections. */
 export function getWfTextForHost(
 	host: RuntimeHost,
-	hooks: Pick<WorkflowEngineHooks, "getTaskText">,
+	hooks: Pick<WorkflowEngineHooks, "getTaskText"> & Partial<Pick<WorkflowEngineHooks, "acceptanceRunner">>,
 	actor: string,
 	params: BossGetWfParams | MemberGetWfParams = {},
 ): string {
@@ -3770,6 +3770,17 @@ export function getWfTextForHost(
 			if (wtLine) lines.push(wtLine);
 			for (const id of wf.nodeOrder) {
 				const n = ownNode(wf, id)!;
+				if (n.kind === "run" && n.state === "running" && hooks.acceptanceRunner) {
+					const qPos = hooks.acceptanceRunner.queuePosition(runKey(wf.id, id));
+					if (qPos !== undefined) {
+						const snap = hooks.acceptanceRunner.gateQueueSnapshot();
+						const loadNote = snap.throttled ? ", waiting for host headroom" : "";
+						lines.push(
+							`  [${id}] queued in gate queue (#${qPos}/${snap.queuedCount} · ${snap.runningCount}/${snap.maxConcurrency} running${loadNote})`,
+						);
+						continue;
+					}
+				}
 				if (!n.outputSummary && !n.outputPath && !n.blockReason) continue;
 				const relPath = n.outputPath
 					? ` (${isAbsolute(n.outputPath) ? relative(host.paths.projectRoot, n.outputPath) : n.outputPath})`
@@ -3906,6 +3917,11 @@ export function getWfTextForHost(
 		visibleWfs.length > 0
 			? `[WORKFLOWS (${visibleWfs.length})]\n${visibleWfs.map((wf) => renderGraph(host, wf, wf.isSingleShortcut === true)).join("\n\n")}`
 			: "";
+	const gateSnap = hooks.acceptanceRunner?.gateQueueSnapshot();
+	const gateLine =
+		gateSnap && gateSnap.queuedCount > 0
+			? `[GATE QUEUE] ${gateSnap.runningCount}/${gateSnap.maxConcurrency} running · ${gateSnap.queuedCount} queued${gateSnap.throttled ? " (host load high)" : ""}`
+			: "";
 	const baseView = hooks.getTaskText(section ? { section } : {});
-	return [wfSection, baseView].filter(Boolean).join("\n\n");
+	return [wfSection, gateLine, baseView].filter(Boolean).join("\n\n");
 }

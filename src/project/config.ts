@@ -4,6 +4,7 @@ import {
 	DEFAULT_CONFIG,
 	isThinkingLevel,
 	type BossDelivery,
+	type GateQueueConfig,
 	type MemberRole,
 	type RackConfig,
 	type StewardConfig,
@@ -173,6 +174,29 @@ export function mergeRawConfigs(
 		}
 		merged.memberCompaction = combinedMc;
 	}
+	if (isRecord(globalRaw.gateQueue) || isRecord(projectRaw.gateQueue)) {
+		const baseGq = isRecord(globalRaw.gateQueue) ? globalRaw.gateQueue : {};
+		const overGq = isRecord(projectRaw.gateQueue) ? projectRaw.gateQueue : {};
+		const combinedGq: Record<string, unknown> = { ...baseGq };
+		const ranges: Record<string, [number, number, boolean]> = {
+			maxConcurrency: [1, 32, true],
+			maxCpuRatio: [0.1, 0.99, false],
+			minFreeMemRatio: [0.05, 0.8, false],
+			warmupMs: [0, 60_000, true],
+			pollMs: [50, 60_000, true],
+		};
+		for (const [field, value] of Object.entries(overGq)) {
+			const spec = ranges[field];
+			if (!spec) continue;
+			if (value === null) {
+				delete combinedGq[field];
+			} else if (typeof value === "number" && Number.isFinite(value) && value >= spec[0] && value <= spec[1]) {
+				combinedGq[field] = spec[2] ? Math.floor(value) : value;
+			}
+		}
+		if (Object.keys(combinedGq).length > 0) merged.gateQueue = combinedGq;
+		else delete merged.gateQueue;
+	}
 	if (isRecord(globalRaw.rack) || isRecord(projectRaw.rack)) {
 		const baseRack = isRecord(globalRaw.rack) ? globalRaw.rack : {};
 		const overRack = isRecord(projectRaw.rack) ? projectRaw.rack : {};
@@ -339,6 +363,32 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		return bounded ? { env: bounded } : undefined;
 	};
 
+	const pickGateQueue = (): GateQueueConfig | undefined => {
+		const rawGq = isRecord(raw.gateQueue) ? raw.gateQueue : undefined;
+		if (!rawGq) return base.gateQueue ? { ...base.gateQueue } : undefined;
+		const out: GateQueueConfig = { ...(base.gateQueue ?? {}) };
+		const setBound = <K extends keyof GateQueueConfig>(
+			key: K,
+			min: number,
+			max: number,
+			int: boolean,
+		): void => {
+			if (!(key in rawGq)) return;
+			const v = rawGq[key];
+			if (v === null) {
+				delete out[key];
+			} else if (typeof v === "number" && Number.isFinite(v) && v >= min && v <= max) {
+				out[key] = (int ? Math.floor(v) : v) as GateQueueConfig[K];
+			}
+		};
+		setBound("maxConcurrency", 1, 32, true);
+		setBound("maxCpuRatio", 0.1, 0.99, false);
+		setBound("minFreeMemRatio", 0.05, 0.8, false);
+		setBound("warmupMs", 0, 60_000, true);
+		setBound("pollMs", 50, 60_000, true);
+		return Object.keys(out).length > 0 ? out : undefined;
+	};
+
 	const roleModels = pickRoleModels();
 	const roleThinking = pickRoleThinking();
 	const managerModels = pickManagerModels();
@@ -348,6 +398,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 	const view = pickView();
 	const memberCompaction = pickMemberCompaction();
 	const rack = pickRack();
+	const gateQueue = pickGateQueue();
 
 	return {
 		language: raw.language === "zh" || raw.language === "en" ? raw.language : base.language,
@@ -383,6 +434,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		...(managerSkills ? { managerSkills } : {}),
 		...(view ? { view } : {}),
 		...(rack ? { rack } : {}),
+		...(gateQueue ? { gateQueue } : {}),
 	};
 }
 
@@ -506,6 +558,13 @@ export interface ConfigPatch {
 	};
 	rack?: {
 		env?: Record<string, string | null>;
+	};
+	gateQueue?: {
+		maxConcurrency?: number | null;
+		maxCpuRatio?: number | null;
+		minFreeMemRatio?: number | null;
+		warmupMs?: number | null;
+		pollMs?: number | null;
 	};
 	roleModels?: Partial<Record<MemberRole, string | null>>;
 	roleThinking?: Partial<Record<MemberRole, ThinkingLevel | null>>;
@@ -679,6 +738,29 @@ function applyConfigPatch(
 		else prevRack.env = prevEnv;
 		if (Object.keys(prevRack).length === 0) delete next.rack;
 		else next.rack = prevRack;
+	}
+
+	if (patch.gateQueue) {
+		const prevGq = isRecord(existing.gateQueue) ? { ...existing.gateQueue } : {};
+		const ranges: Record<string, [number, number, boolean]> = {
+			maxConcurrency: [1, 32, true],
+			maxCpuRatio: [0.1, 0.99, false],
+			minFreeMemRatio: [0.05, 0.8, false],
+			warmupMs: [0, 60_000, true],
+			pollMs: [50, 60_000, true],
+		};
+		for (const [key, value] of Object.entries(patch.gateQueue)) {
+			const spec = ranges[key];
+			if (!spec) continue;
+			if (value === null) {
+				if (clearWithNull) prevGq[key] = null;
+				else delete prevGq[key];
+			} else if (typeof value === "number" && Number.isFinite(value) && value >= spec[0] && value <= spec[1]) {
+				prevGq[key] = spec[2] ? Math.floor(value) : value;
+			}
+		}
+		if (Object.keys(prevGq).length === 0) delete next.gateQueue;
+		else next.gateQueue = prevGq;
 	}
 
 	for (const mapKey of ["roleModels", "roleThinking"] as const) {

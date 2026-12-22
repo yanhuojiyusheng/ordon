@@ -412,6 +412,22 @@ export interface StewardConfig {
 	};
 	/** Optional process-level rack child config (applied when spawning or respawning rack child processes). */
 	rack?: RackConfig;
+	/** Optional adaptive load-aware FIFO scheduler config for host workflow `{ run }` gates. */
+	gateQueue?: GateQueueConfig;
+}
+
+/** Adaptive load-aware FIFO scheduler config for host workflow `{ run }` gates (domain-agnostic). */
+export interface GateQueueConfig {
+	/** Hard cap on simultaneously executing gates (1–32; default: clamp(floor(cores * 0.75), 1, 6)). */
+	maxConcurrency?: number;
+	/** Maximum CPU utilization ratio (0.1–0.99) below which another gate may be admitted (default: 0.85). */
+	maxCpuRatio?: number;
+	/** Minimum available memory ratio (0.05–0.8) required to admit another gate (default: 0.15). */
+	minFreeMemRatio?: number;
+	/** Minimum staggered delay (ms) after admitting one gate before sampling load for the next (0–60000; default: 2000). */
+	warmupMs?: number;
+	/** Re-evaluation polling interval (ms) while queued gates wait for load to recede (50–60000; default: 2500). */
+	pollMs?: number;
 }
 
 /** Process-level rack child configuration (mechanism-only, never bound to a specific domain tool). */

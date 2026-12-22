@@ -16,19 +16,9 @@
 
 import { readFileSync } from "node:fs";
 import { cpus, freemem, loadavg, totalmem, type CpuInfo } from "node:os";
+import type { GateQueueConfig } from "../team/types.js";
 
-export interface GateQueueConfig {
-	/** Hard cap on simultaneously executing gates (default: clamp(floor(cores * 0.75), 1, 6)). */
-	maxConcurrency?: number;
-	/** Maximum CPU utilization ratio (0.1–0.99) below which another gate may be admitted (default: 0.85). */
-	maxCpuRatio?: number;
-	/** Minimum available memory ratio (0.05–0.8) required to admit another gate (default: 0.15). */
-	minFreeMemRatio?: number;
-	/** Minimum delay (ms) after admitting one gate before sampling load for the next (default: 2000). */
-	warmupMs?: number;
-	/** Polling interval (ms) while queued gates wait for host load to recede (default: 2500). */
-	pollMs?: number;
-}
+export type { GateQueueConfig };
 
 export interface ResolvedGateQueueConfig {
 	maxConcurrency: number;

@@ -25,6 +25,13 @@ import type { Member } from "../team/types.js";
 import type { AcceptanceCheckResult, IntegrationDriftReport } from "./acceptance.js";
 import { extractBgCheckSummary } from "./bg-tasks.js";
 import { matchesWriteScope, normalizeScopePath, type WriteScopeEntry, writeScopeEntryPath } from "./brief.js";
+import {
+	GateQueue,
+	type GatePermit,
+	type GateQueueConfig,
+	type GateQueueOptions,
+	type GateQueueSnapshot,
+} from "./gate-queue.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import type { RuntimeHost } from "./runtime-types.js";
 import {
@@ -826,6 +833,27 @@ interface ActiveAcceptanceRun {
  */
 export class AcceptanceRunner {
 	private readonly active = new Map<string, ActiveAcceptanceRun>();
+	private readonly gateQueue: GateQueue;
+
+	constructor(options?: GateQueueOptions) {
+		this.gateQueue = new GateQueue(options);
+	}
+
+	updateGateQueueConfig(config?: GateQueueConfig): void {
+		this.gateQueue.updateConfig(config);
+	}
+
+	isQueued(taskId: string): boolean {
+		return this.gateQueue.isQueued(taskId);
+	}
+
+	queuePosition(taskId: string): number | undefined {
+		return this.gateQueue.queuePosition(taskId);
+	}
+
+	gateQueueSnapshot(): GateQueueSnapshot {
+		return this.gateQueue.snapshot();
+	}
 
 	isRunning(taskId: string): boolean {
 		return this.active.has(taskId);
@@ -860,6 +888,7 @@ export class AcceptanceRunner {
 		for (const taskId of [...this.active.keys()]) {
 			this.cancel(taskId);
 		}
+		this.gateQueue.clear();
 	}
 
 	async runChecks(options: RunAcceptanceChecksOptions): Promise<RunAcceptanceChecksResult> {
@@ -871,13 +900,23 @@ export class AcceptanceRunner {
 		const results: AcceptanceCheckResult[] = [];
 		const timeoutMs = Math.max(1_000, options.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS);
 		const logDir = join(options.paths.logs, "acceptance");
-		try {
-			mkdirSync(logDir, { recursive: true });
-		} catch {
-			// Best effort; individual check still runs even if log dir cannot be created.
-		}
+		const needsExecution = options.checks.some(
+			(command) => !findReusableVerificationPass(options.reusableEntries, command, options.liveFingerprint, "."),
+		);
+		let permit: GatePermit | null = null;
 
 		try {
+			if (needsExecution) {
+				permit = await this.gateQueue.acquire(options.taskId, controller.signal);
+				if (!permit || controller.signal.aborted) {
+					return { aborted: true, ok: false, results };
+				}
+			}
+			try {
+				mkdirSync(logDir, { recursive: true });
+			} catch {
+				// Best effort; individual check still runs even if log dir cannot be created.
+			}
 			for (const [idx, command] of options.checks.entries()) {
 				if (controller.signal.aborted) {
 					return { aborted: true, ok: false, results };
@@ -920,6 +959,7 @@ export class AcceptanceRunner {
 			}
 			return { aborted: false, ok: true, results };
 		} finally {
+			permit?.release();
 			if (this.active.get(options.taskId) === entry) {
 				this.active.delete(options.taskId);
 			}
