@@ -45,7 +45,6 @@ import {
 	activeWorkflowIdsForOwnerForHost,
 	createWfForHost,
 	finishWfForHost,
-	getWfTextForHost,
 	hasActiveWorkflowForOwnerForHost,
 	onWorkflowTaskDeliveredForHost,
 	onWorkflowTaskFailedForHost,
@@ -59,6 +58,7 @@ import {
 	type WorkflowDeliveryOutcome,
 	type WorkflowEngineHooks,
 } from "./graph-engine.js";
+import { getWfTextForHost } from "./graph-query.js";
 import { drainPoolQueueForHost, handlePoolActionForHost, markTemporaryPoolAutoReleasePending, sweepTemporaryPoolsForHost, type PoolActionResult, type PoolSchedulerHooks } from "./tasks/pool-scheduler.js";
 import { createTaskForHost, type CreateTaskWorkflowMeta } from "./tasks/create-task.js";
 import type { ApprovalRecord } from "../team/hire.js";
