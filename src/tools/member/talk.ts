@@ -9,11 +9,12 @@ export function createTalkTool(
 	departmentOrEmit: string | undefined | EmitMemberEvent,
 	maybeEmit?: EmitMemberEvent | CallHostRpc,
 	maybeCallHost?: CallHostRpc,
+	parentDepartment?: string,
 ) {
 	const department = typeof departmentOrEmit === "function" ? undefined : departmentOrEmit;
 	const emit = typeof departmentOrEmit === "function" ? departmentOrEmit : (maybeEmit as EmitMemberEvent);
 	const callHost = typeof departmentOrEmit === "function" ? (maybeEmit as CallHostRpc | undefined) : maybeCallHost;
-	const docs = talkToolDocs(role, department);
+	const docs = talkToolDocs(role, department, parentDepartment);
 	return defineTool<typeof memberTalkParametersSchema, MemberRequestDetails>({
 		name: "talk",
 		label: "Talk",

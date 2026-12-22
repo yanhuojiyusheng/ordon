@@ -309,12 +309,11 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 		scope === "boss"
 			? 'for root (target="boss") or trivial 1-hop dispatch'
 			: "for trivial 1-hop dispatch (direct report/sub-manager/peer/pool)";
-	const goalOwner = scope === "boss" ? "root" : "parent";
 	const snippetPrefix = scope === "boss" ? "Launch/rework workflows" : "Launch/rework department workflows";
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {
-		description: `Launch ${noun} or rework an existing wfId (round N+1). Two exclusive forms: (1) default graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes) — every disconnected node/subgraph runs as an independent parallel workflow (own wfId & lazy wt/<wfId>), while connected hops (agents, host 0-token { run } gates, fail->fix loops with max=1..5) run with 0 superior wake-ups; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}. Building blocks: parallel fan-out \`{ nodes: { a: { target: "pool", goal: "..." }, b: { target: "pool", goal: "..." } } }\`; write+gate+eval loop \`{ nodes: { w: { target: "w1", goal: "...", writeScope: ["path/a"] }, g: { run: ["..."] }, e: { target: "r1", goal: "..." } }, edges: ["w -> g -> e", "g -> w (fail, max=2)", "e -> w (fail, max=1, pipe=full)"] }\`; cross-wf/slice chaining \`edges: ["<wfId>#ref -> next"]\`; clean-room explorer acceptance (strips [BOARD]/[FACTS], resets context, inherits ${goalOwner} goal): \`{ target: "<explorer|explorer-pool>", independent: true }\`.`,
-		promptSnippet: `${snippetPrefix}: default { nodes, edges } graph (parallel subgraphs + 0-token run gates & fail loops with 0 wake-ups) or { target, goal } shortcut${snippetTail}.`,
+		description: `Launch ${noun} or rework an existing wfId (round N+1). Two exclusive forms: (1) graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes) — disconnected subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>), connected hops (agents, host 0-token { run } gates, max=1..5 fail loops) run with 0 superior wake-ups; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}.`,
+		promptSnippet: `${snippetPrefix}: { nodes, edges } graph (parallel subgraphs + 0-token run gates & fail loops) or { target, goal } shortcut${snippetTail}.`,
 	};
 }
 

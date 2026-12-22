@@ -42,19 +42,10 @@ const parameters = Type.Object({
 	approach: Type.Optional(Type.String({ description: "Deeper trade-offs/notes (persisted to file, omitted from summary cards)" })),
 });
 
-function deliverDocsFor(role: string | undefined): { description: string; promptSnippet: string } {
-	const base =
-		`Call alone once verified to submit a versioned deliverable (<= ${DELIVERABLE_MAX_CHARS} chars; <= ${DELIVERABLE_INLINE_MAX_CHARS} chars inline, longer saved as summary+path; no raw logs/diffs). ` +
-		`Only summary is always required (reworkResponse required on v2+). On your sole open task, terminates this turn and freezes your worktree read-only until a new round or settlement.`;
-	const snippet = `Call alone to submit versioned deliverable (<= ${DELIVERABLE_MAX_CHARS} chars); ends turn on sole task.`;
-	if (role === "reviewer" || role === "explorer") {
-		return {
-			description: `${base} Put your verdict upfront in summary, inspected evidence in changes, and concrete findings in risks.`,
-			promptSnippet: snippet,
-		};
-	}
-	return { description: base, promptSnippet: snippet };
-}
+const DELIVER_DESCRIPTION =
+	`Call alone once verified to submit a versioned deliverable (<= ${DELIVERABLE_MAX_CHARS} chars; <= ${DELIVERABLE_INLINE_MAX_CHARS} chars inline, longer saved as summary+path; no raw logs/diffs). ` +
+	`Only summary is always required (reworkResponse required on v2+). On your sole open task, terminates this turn and freezes your worktree read-only until a new round or settlement.`;
+const DELIVER_SNIPPET = `Call alone to submit versioned deliverable (<= ${DELIVERABLE_MAX_CHARS} chars); ends turn on sole task.`;
 
 export function createDeliverTool(
 	generation: number,
@@ -64,14 +55,13 @@ export function createDeliverTool(
 	onDelivered?: (taskId: string) => boolean | void,
 	callHost?: CallHostRpc,
 ) {
-	const docs = deliverDocsFor(role);
 	return defineTool<typeof parameters, DeliverDetails>({
 		name: "deliver",
 		label: "Deliver",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description: docs.description,
-		promptSnippet: docs.promptSnippet,
+		description: DELIVER_DESCRIPTION,
+		promptSnippet: DELIVER_SNIPPET,
 		parameters,
 		async execute(_id, params) {
 			let taskId = params.taskId?.trim() || undefined;

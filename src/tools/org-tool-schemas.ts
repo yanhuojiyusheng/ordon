@@ -8,7 +8,7 @@
  */
 
 import { Type } from "typebox";
-import { TALK_MAX_CHARS } from "../rack/rack-protocol.ts";
+import { TALK_MAX_CHARS, WORKTREE_FILE_CATEGORIES } from "../rack/rack-protocol.ts";
 import { BOARD_PREVIEW_CHARS, BOARD_WRITE_MAX_CHARS } from "../workflow/board-edit.ts";
 import { PLAN_MAX_STEPS, PLAN_MIN_STEPS, PLAN_NOTE_MAX_CHARS, PLAN_STEP_TITLE_MAX_CHARS } from "../workflow/task-plan.ts";
 
@@ -296,6 +296,7 @@ export const memberTalkParametersSchema = Type.Object({
 export function talkToolDocs(
 	role: string | undefined,
 	department?: string,
+	parentDepartment?: string,
 ): { description: string; promptSnippet: string } {
 	if (role === "boss") {
 		return {
@@ -304,20 +305,76 @@ export function talkToolDocs(
 		};
 	}
 	const dept = (department ?? "").trim();
+	const parentDept = (parentDepartment ?? "").trim();
 	if (role === "manager") {
+		const superiorReach = parentDept
+			? `your direct superior (parent "${parentDept}" manager, or acting superior up to boss while superior manager seats are vacant)`
+			: "boss (or acting superior up to boss while superior manager seats are vacant)";
+		const peerReach = parentDept
+			? `peers (parent "${parentDept}" colleagues and sibling managers of "${parentDept}")`
+			: "peers (boss-direct colleagues and sibling managers of other top-level departments)";
 		return {
-			description: `Pure communication tool: for in-flight correction, verifying facts before acceptance or blocking single-point clarification (within ${TALK_MAX_CHARS} characters; it changes no workflow/task state and reattaches no worktree). You may contact your direct superior (boss for a top-level department, or your parent department manager — or your acting superior up to boss while superior manager seats are vacant), direct subordinates in this department (including direct sub-department managers, plus members of vacant direct sub-departments while acting down), and peer members (same-parent direct colleagues and sibling managers). Launch or rework workflows with create_wf, inspect progress with get_wf, settle with finish_wf, and report upward with report.`,
-			promptSnippet: `Send a short pure-communication message to authorized superiors, subordinates and peers (within ${TALK_MAX_CHARS} characters, changes no ticket state).`,
+			description: `Short pure communication (<= ${TALK_MAX_CHARS} chars; changes no workflow/task state or worktree). Allowed recipients: ${superiorReach}, direct subordinates in this department (including direct sub-department managers and members of vacant direct sub-departments while acting down), and ${peerReach}. Use create_wf to assign/rework, finish_wf to settle, and report/deliver upward.`,
+			promptSnippet: `Send a short pure-communication message to authorized superiors, subordinates, and peers (<= ${TALK_MAX_CHARS} chars, no state changes).`,
 		};
 	}
 	if (!dept) {
 		return {
-			description: `Only for minimal clarification of a cross-role blocking single-point question (within ${TALK_MAX_CHARS} characters; every talk wakes the recipient and burns a whole turn of their context). As one of the boss-direct members you may talk to: boss, the sitting manager of a top-level department as a peer, and other boss-direct colleagues; you must never talk to ordinary members inside a department. Use report for progress, blockers or submission.`,
-			promptSnippet: `When blocked, send a short message to boss, a top-level department manager or a boss-direct colleague (within ${TALK_MAX_CHARS} characters).`,
+			description: `Short pure communication for blocking single-point clarification (<= ${TALK_MAX_CHARS} chars; changes no task state). Allowed recipients as one of the boss-direct members: boss, the sitting manager of a top-level department as a peer, and other boss-direct colleagues; never ordinary members inside a department. Use report for mid-task progress/blockers and deliver for finished work.`,
+			promptSnippet: `Short blocking clarification to boss, a top-level department manager, or a boss-direct colleague (<= ${TALK_MAX_CHARS} chars).`,
 		};
 	}
 	return {
-		description: `Only for minimal clarification when a blocking single-point question appears in this department's collaboration (within ${TALK_MAX_CHARS} characters; every talk wakes the recipient and burns a whole turn of their context). You are a member of the "${dept}" department and may only talk to the manager of this department (or your acting superior, possibly boss, while the manager chain above you is vacant), colleagues in this department, or the sitting manager of a direct sub-department; you must never talk to boss directly otherwise (nor talk across branches to anyone outside this department). Use report for progress, problems or submission.`,
-		promptSnippet: `When blocked, send a short message to the "${dept}" department manager (or acting superior when vacant), colleagues, or a direct sub-department manager (never boss otherwise, within ${TALK_MAX_CHARS} characters).`,
+		description: `Short pure communication for blocking single-point clarification (<= ${TALK_MAX_CHARS} chars; changes no task state). Allowed recipients in "${dept}": the "${dept}" department manager (or your acting superior, possibly boss, while the manager chain above you is vacant), colleagues in "${dept}", or the sitting manager of a direct sub-department; you must never talk to boss directly otherwise or across branches. Use report for mid-task progress/blockers and deliver for finished work.`,
+		promptSnippet: `Short blocking clarification to the "${dept}" manager (or acting superior when vacant), colleagues, or a direct sub-department manager (<= ${TALK_MAX_CHARS} chars).`,
 	};
+}
+
+// ---------------------------------------------------------------------------
+// worktree shared `show` pagination fields and ID deduplication
+// ---------------------------------------------------------------------------
+
+export const worktreeShowFields = {
+	detail: Type.Optional(
+		Type.Enum(["summary", "full"], {
+			description: "show: summary=file counts (batch default), full=paginated diff (single default)",
+		}),
+	),
+	files: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			minItems: 1,
+			description: "show (single): repo-relative file/dir filters",
+		}),
+	),
+	include: Type.Optional(
+		Type.Array(Type.Enum([...WORKTREE_FILE_CATEGORIES]), {
+			minItems: 1,
+			description: "show: category filter (default: all, priority-ordered)",
+		}),
+	),
+	offset: Type.Optional(
+		Type.Integer({
+			minimum: 0,
+			description: "show (single, full): 0-indexed diff line offset (default 0)",
+		}),
+	),
+	limit: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			maximum: 500,
+			description: "show (single, full): diff lines per page (default 200)",
+		}),
+	),
+};
+
+export function dedupeWorktreeIds(raw: readonly string[]): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const id of raw) {
+		const clean = String(id ?? "").trim();
+		if (!clean || seen.has(clean)) continue;
+		seen.add(clean);
+		out.push(clean);
+	}
+	return out;
 }

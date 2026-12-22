@@ -13,13 +13,12 @@ import type { HireInput } from "../workflow/runtime-types.ts";
 export type HireToolScope = "boss" | "member";
 
 export const HIRE_ROLE_DESCRIPTION =
-	"Default worker (writable). Use reviewer for context-aware read-only evaluation/rework re-checks/rubric-guided shards; use explorer for auto-resetting zero-bias recon or clean-room blind acceptance (<=1 standing explorer per department/tier reused serially; temporary: true explorers may scale in pools).";
+	'Default "worker" (<=1 standing explorer per department/tier; see Roles in system prompt)';
 
-export const HIRE_POOLS_DESCRIPTION =
-	"Create or expand homogeneous worker/reviewer/explorer FIFO pools (standing for multi-wave queues, temporary: true for single-wave bursts that auto-release once drained) in one call";
+export const HIRE_POOLS_DESCRIPTION = "Create or expand homogeneous leaf pools in one call";
 
 export const HIRE_DEPARTMENTS_DESCRIPTION =
-	"Create or expand functional (sub-)departments with a manager, new staff, and optional seated existingMembers (standing for multi-round domains/dept-* branch integration, or temporary: true task forces) in one call";
+	"Create or expand functional (sub-)departments with a manager, new staff, and/or seated existingMembers in one call";
 
 function makeBaseIdentityFields(describe: boolean, scope: HireToolScope) {
 	const d = (description: string) => (describe ? { description } : {});

@@ -1,8 +1,9 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../../rack/rack-protocol.js";
+import type { WorktreeFileCategory } from "../../rack/rack-protocol.js";
 import { workflowWorktreeOwnershipBlockReason } from "../../workflow/graph-store.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.js";
 
 const parameters = Type.Object({
 	action: Type.Enum(["list", "show", "merge", "drop", "prune"], {
@@ -11,36 +12,7 @@ const parameters = Type.Object({
 	}),
 	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, or scratch-* (show/merge/drop)" })),
 	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop only)" })),
-	detail: Type.Optional(
-		Type.Enum(["summary", "full"], {
-			description: "show: summary=file counts (batch default), full=paginated diff (single default)",
-		}),
-	),
-	files: Type.Optional(
-		Type.Array(Type.String({ minLength: 1 }), {
-			minItems: 1,
-			description: "show (single): repo-relative file/dir filters",
-		}),
-	),
-	include: Type.Optional(
-		Type.Array(Type.Enum([...WORKTREE_FILE_CATEGORIES]), {
-			minItems: 1,
-			description: "show: category filter (default: all, priority-ordered)",
-		}),
-	),
-	offset: Type.Optional(
-		Type.Integer({
-			minimum: 0,
-			description: "show (single, full): 0-indexed diff line offset (default 0)",
-		}),
-	),
-	limit: Type.Optional(
-		Type.Integer({
-			minimum: 1,
-			maximum: 500,
-			description: "show (single, full): diff lines per page (default 200)",
-		}),
-	),
+	...worktreeShowFields,
 	strategy: Type.Optional(
 		Type.Enum(["squash", "no-ff"], {
 			description: "merge: root defaults to squash, nested dept is no-ff",
@@ -74,18 +46,6 @@ const parameters = Type.Object({
 	),
 	dryRun: Type.Optional(Type.Boolean({ description: "prune: preview without deleting" })),
 });
-
-function dedupeTaskIds(raw: readonly string[]): string[] {
-	const out: string[] = [];
-	const seen = new Set<string>();
-	for (const id of raw) {
-		const clean = String(id ?? "").trim();
-		if (!clean || seen.has(clean)) continue;
-		seen.add(clean);
-		out.push(clean);
-	}
-	return out;
-}
 
 export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
 	return {
@@ -195,7 +155,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 							isError: true,
 						};
 					}
-					const ids = dedupeTaskIds(batchParam);
+					const ids = dedupeWorktreeIds(batchParam);
 					if (ids.length === 0) {
 						return {
 							content: [{ type: "text", text: "worktree show ids must contain at least one non-empty id." }],
@@ -305,7 +265,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 
 			// action === "drop"
 			if (batchParam !== undefined) {
-				const ids = dedupeTaskIds(batchParam);
+				const ids = dedupeWorktreeIds(batchParam);
 				if (ids.length === 0) {
 					return {
 						content: [{ type: "text", text: "worktree drop ids must contain at least one non-empty id." }],

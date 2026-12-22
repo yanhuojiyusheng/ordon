@@ -14,7 +14,7 @@ const parameters = Type.Object({
 	}),
 	taskId: Type.Optional(Type.String({ description: "Related task ID from [TASKS] (routes to its assigner)" })),
 	kind: Type.Enum(["progress", "blocker"], {
-		description: "progress=non-interrupting update, blocker=issue needing superior involvement",
+		description: "progress=mid-task milestone/batch update, blocker=hard blocker needing superior involvement",
 	}),
 	to: Type.Optional(Type.Enum(["up", "boss"], { description: 'Default "up"; "boss" for escalation' })),
 	severity: Type.Optional(

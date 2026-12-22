@@ -67,7 +67,7 @@ export function createMemberTools(
 		...(tools.includes("hire") ? [createHireTool(generation, emit, callHost)] : []),
 		...(tools.includes("fire") ? [createFireTool(generation, emit, callHost)] : []),
 		...(tools.includes("note") ? [createNoteTool(generation, emit, callHost)] : []),
-		...(tools.includes("talk") ? [createTalkTool(generation, role, department, emit, callHost)] : []),
+		...(tools.includes("talk") ? [createTalkTool(generation, role, department, emit, callHost, parentDepartment)] : []),
 		...(tools.includes("wait") ? [createWaitTool("member", startWait, getWaitTimeoutMs)] : []),
 		...(tools.includes("deliver")
 			? [
