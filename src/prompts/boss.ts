@@ -3,10 +3,13 @@ import { agentFile, projectStewardRoot, type StewardPaths } from "../project/pat
 import { directReportsOf, membersOf } from "../team/department.js";
 import { DEFAULT_CONFIG, type Team } from "../team/types.js";
 import { readRegularFileSync } from "../workflow/safe-read-file.js";
-import { readPromptTemplate } from "./template.js";
+import { composeOrgPrompt, readPromptTemplate } from "./template.js";
 
 /** Built-in boss system prompt (focused on team control and delivery gating; always injected by code). */
-export const BOSS_PROMPT = readPromptTemplate("./boss.md");
+export const BOSS_PROMPT = composeOrgPrompt("./boss.md", {
+	goalScope: "root",
+	singleShortcutScope: '"boss" root or trivial 1-hop calls',
+});
 
 /** Recruitment and staffing guidance injected on demand when an empty team receives `/steward <task>`. */
 export const STAFFING_EMPTY_PROMPT = readPromptTemplate("./staffing-empty.md");

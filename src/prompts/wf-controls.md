@@ -1,0 +1,4 @@
+- **`create_wf`**: Prefer `{ nodes, edges }` (no `owner`/`boss` in `nodes`); use `{ target, goal }` for {{singleShortcutScope}} and `wfId` for rework (never `talk`). Each manual hop burns a full turn — wire known hops in one call for 0 wake-ups:
+  - Fan-out: `{ nodes: { a: { target, goal }, b: { target, goal } } }` (disconnected = parallel workflows; disjoint `writeScope` on writers, amend via `update_wf`).
+  - Gate loop: `{ nodes: { w: { target, goal, writeScope }, g: { run: ["..."] }, e: { target, goal } }, edges: ["w -> g -> e", "g -> w (fail, max=2)", "e -> w (fail, max=1)"] }` (0-token `{ run }`; slow suites via `bg_task`).
+  - Chain upstream: `edges: ["<wfId>#ref -> next"]` (or `"<wfId> -> next"`).

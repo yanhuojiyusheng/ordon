@@ -3,7 +3,7 @@ import { agentFile, type StewardPaths } from "../project/paths.js";
 import { writeTempFileKeepingMode } from "../team/team.js";
 import { ROLES, type Member, type Role, type Team } from "../team/types.js";
 import { ancestorManagersOf, departmentOf, parentOf } from "../team/department.js";
-import { readPromptTemplate } from "./template.js";
+import { composeOrgPrompt, readPromptTemplate } from "./template.js";
 import { redactCommandSecrets } from "../workflow/report.js";
 import { readRegularFileSync } from "../workflow/safe-read-file.js";
 
@@ -17,7 +17,10 @@ export const ROLE_PROMPTS: Record<Exclude<Role, "boss">, string> = {
 	worker: readPromptTemplate("./worker.md"),
 	reviewer: readPromptTemplate("./reviewer.md"),
 	explorer: readPromptTemplate("./explorer.md"),
-	manager: readPromptTemplate("./manager.md"),
+	manager: composeOrgPrompt("./manager.md", {
+		goalScope: "parent",
+		singleShortcutScope: "trivial 1-hop calls",
+	}),
 };
 
 /**

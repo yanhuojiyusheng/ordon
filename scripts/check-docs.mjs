@@ -190,7 +190,7 @@ check("H1: docs/DESIGN.md states the same read-only convention", () => {
 // next command dies with ENOENT.
 check("H1: prompts and DESIGN state the /tmp semantics: single-command lifetime, no cross-call persistence, and read-only even when cwd is under /tmp", () => {
 	const texts = [
-		["src/prompts/reviewer.md", read("src/prompts/reviewer.md")],
+		["src/prompts/member.md", read("src/prompts/member.md")],
 		["src/prompts/manager.md", read("src/prompts/manager.md")],
 		["src/prompts/boss.md", read("src/prompts/boss.md")],
 		["docs/DESIGN.md", read("docs/DESIGN.md")],
@@ -198,7 +198,7 @@ check("H1: prompts and DESIGN state the /tmp semantics: single-command lifetime,
 	];
 	// All three prompt files are English now: only the English wording is accepted.
 	// Group by file name instead of cutting by position: later file insertions cannot shift EN/ZH assertions.
-	const promptFiles = ["src/prompts/reviewer.md", "src/prompts/manager.md", "src/prompts/boss.md"];
+	const promptFiles = ["src/prompts/member.md", "src/prompts/manager.md", "src/prompts/boss.md"];
 	for (const [file, text] of texts.filter(([name]) => promptFiles.includes(name))) {
 		assert(
 			!/only\s+`?\/tmp`?\s+(?:is|remains)\s+writable/i.test(text),
@@ -924,9 +924,15 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 			`${label} must state that the panel shows the boss plan box and the full roster lives in /steward status`,
 		);
 	}
-	const bossRules = read("src/prompts/boss.md");
+	const orgAxioms = read("src/prompts/org-axioms.md");
+	const wfControls = read("src/prompts/wf-controls.md");
+	const expandOrg = (src, goalScope, singleShortcutScope) =>
+		src
+			.replaceAll("{{orgAxioms}}", () => orgAxioms.replaceAll("{{goalScope}}", () => goalScope))
+			.replaceAll("{{wfControls}}", () => wfControls.replaceAll("{{singleShortcutScope}}", () => singleShortcutScope));
+	const bossRules = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or trivial 1-hop calls');
 	const bossStaffing = `${read("src/prompts/staffing-empty.md")}\n${read("src/prompts/staffing-existing.md")}`;
-	const managerRules = read("src/prompts/manager.md");
+	const managerRules = expandOrg(read("src/prompts/manager.md"), "parent", "trivial 1-hop calls");
 	assert(!/这批活的分组名/.test(bossRules) && !/batch group name/i.test(bossRules), "the boss prompt must no longer call a department “a grouping name for this batch of work”");
 	assert(
 		`${bossRules}\n${bossStaffing}`.toLowerCase().includes("standing department"),
@@ -1178,8 +1184,14 @@ check("codemode: the exposure:model-only matrix is symmetric on both sides and t
 
 // Tool-contract symmetry and anti-misuse guards: unified wf-* tools / report.kind / note / wait / boss plan.
 check("Tool contracts: unified create_wf/update_wf/finish_wf/get_wf, required report.kind, note prepends by default with taskId, wait and boss plan aligned", () => {
-	const bossRules = read("src/prompts/boss.md");
-	const managerRules = read("src/prompts/manager.md");
+	const orgAxioms = read("src/prompts/org-axioms.md");
+	const wfControls = read("src/prompts/wf-controls.md");
+	const expandOrg = (src, goalScope, singleShortcutScope) =>
+		src
+			.replaceAll("{{orgAxioms}}", () => orgAxioms.replaceAll("{{goalScope}}", () => goalScope))
+			.replaceAll("{{wfControls}}", () => wfControls.replaceAll("{{singleShortcutScope}}", () => singleShortcutScope));
+	const bossRules = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or trivial 1-hop calls');
+	const managerRules = expandOrg(read("src/prompts/manager.md"), "parent", "trivial 1-hop calls");
 	assert(bossRules.includes("create_wf") && managerRules.includes("create_wf"), "the boss and manager rules must both use create_wf");
 	assert(read("src/tools/boss/create-wf.ts").includes('name: "create_wf"'), "the boss side is missing the create_wf tool");
 	assert(read("src/tools/member/create-wf.ts").includes('name: "create_wf"'), "the member side is missing the create_wf tool");
@@ -1236,19 +1248,28 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 	);
 	const workerRules = read("src/prompts/worker.md");
 	assert(!workerRules.includes("pnpm unit") && !workerRules.includes("pnpm check"), "src/prompts/worker.md must not hardcode this repo's pnpm commands");
+	const orgAxioms = read("src/prompts/org-axioms.md");
+	const wfControls = read("src/prompts/wf-controls.md");
+	const expandOrg = (src, goalScope, singleShortcutScope) =>
+		src
+			.replaceAll("{{orgAxioms}}", () => orgAxioms.replaceAll("{{goalScope}}", () => goalScope))
+			.replaceAll("{{wfControls}}", () => wfControls.replaceAll("{{singleShortcutScope}}", () => singleShortcutScope));
+	const expandedBoss = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or trivial 1-hop calls');
+	const expandedManager = expandOrg(read("src/prompts/manager.md"), "parent", "trivial 1-hop calls");
 	const budgets = [
-		["src/prompts/boss.md", 2500],
-		["src/prompts/staffing-empty.md", 2700],
-		["src/prompts/staffing-existing.md", 2500],
-		["src/prompts/manager.md", 2800],
-		["src/prompts/member.md", 4700],
-		["src/prompts/worker.md", 2500],
-		["src/prompts/reviewer.md", 2500],
-		["src/prompts/explorer.md", 2300],
+		["src/prompts/boss.md (expanded)", expandedBoss.length, 3300],
+		["src/prompts/manager.md (expanded)", expandedManager.length, 3600],
+		["src/prompts/org-axioms.md", orgAxioms.length, 1600],
+		["src/prompts/wf-controls.md", wfControls.length, 800],
+		["src/prompts/staffing-empty.md", read("src/prompts/staffing-empty.md").length, 1500],
+		["src/prompts/staffing-existing.md", read("src/prompts/staffing-existing.md").length, 1500],
+		["src/prompts/member.md", read("src/prompts/member.md").length, 4700],
+		["src/prompts/worker.md", read("src/prompts/worker.md").length, 2500],
+		["src/prompts/reviewer.md", read("src/prompts/reviewer.md").length, 2500],
+		["src/prompts/explorer.md", read("src/prompts/explorer.md").length, 2300],
 	];
-	for (const [file, maxChars] of budgets) {
-		const len = read(file).length;
-		assert(len <= maxChars, `${file} has ${len} characters, over the SSOT budget of ${maxChars}`);
+	for (const [label, len, maxChars] of budgets) {
+		assert(len <= maxChars, `${label} has ${len} characters, over the SSOT budget of ${maxChars}`);
 	}
 });
 

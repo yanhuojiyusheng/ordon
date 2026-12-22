@@ -154,7 +154,7 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 		const emptyTeam = loadTeam(paths);
 		const emptyStaffing = buildTaskStaffingPrompt(emptyTeam);
 		expect(emptyStaffing === STAFFING_EMPTY_PROMPT && !/\{\{[^}]+\}\}/.test(emptyStaffing), "empty-team staffing guidance should have no unexpanded placeholders").toBeTruthy();
-		for (const keyword of ["Simple task", "Medium task", "Hard task", "standing departments", 'dept({ action: "create"', "hire"]) {
+		for (const keyword of ["Role × Topology × Lifecycle", "Bootstrap sequence", "standing departments", 'dept({ action: "create"', "hire"]) {
 			expect(emptyStaffing.includes(keyword), `empty-team recruiting guidance should include: ${keyword}`).toBeTruthy();
 		}
 
@@ -490,8 +490,8 @@ it("prompts: /steward injects staffing guidance once per roster when dispatching
 		expect(turn1Res?.message?.customType === "steward-staffing" &&
 				turn1Res.message.display === false &&
 				turn1Res.message.content.includes("roster is currently empty") &&
-				turn1Res!.message.content.includes("Simple task") &&
-				turn1Res.message.content.includes("Hard task"), `first turn of an empty team should hide-inject the three-tier recruiting guidance: ${JSON.stringify(turn1Res)}`).toBeTruthy();
+				turn1Res!.message.content.includes("Role × Topology × Lifecycle") &&
+				turn1Res.message.content.includes("Bootstrap sequence"), `first turn of an empty team should hide-inject the empty-team recruiting guidance: ${JSON.stringify(turn1Res)}`).toBeTruthy();
 		expect(turn1Res!.systemPrompt, "should not force-override systemPrompt and thereby break the prefix cache").toBe(undefined);
 
 		// The next turn does not inject it again (one-shot)
@@ -699,7 +699,7 @@ it("staffing checks the projected span before hiring and groups independent revi
 	}
 });
 
-it("prompts & tools: audits go to reviewers and explorers stay capped at one per department or tier", () => {
+it("prompts & tools: context-aware evaluation goes to reviewers and standing explorers stay capped at one per tier/dept while temporary explorer pools scale", () => {
 	const bossHire = JSON.stringify(
 		createBossHireTool(() => {
 			throw new Error("unused");
@@ -707,18 +707,21 @@ it("prompts & tools: audits go to reviewers and explorers stay capped at one per
 	);
 	const memberHire = JSON.stringify(createMemberHireTool(1, () => true).parameters);
 	for (const [label, text] of [
-		["staffing-empty.md", STAFFING_EMPTY_PROMPT],
-		["staffing-existing.md", STAFFING_EXISTING_TEMPLATE],
+		["BOSS_PROMPT", BOSS_PROMPT],
+		["ROLE_PROMPTS.manager", ROLE_PROMPTS.manager],
 	] as const) {
-		expect(/≤1 `explorer`|at most 1 `explorer`|at most 1 per department/.test(text), `${label} must cap explorers at one per department or tier`).toBeTruthy();
-		expect(/audit[^\n]*`reviewer`/.test(text), `${label} must route audits to reviewers`).toBeTruthy();
+		expect(text, `${label} must expand shared org-axioms and wf-controls with zero leftover placeholders`).not.toMatch(/\{\{(?:orgAxioms|wfControls|goalScope|singleShortcutScope)\}\}/);
+		expect(text, `${label} must define reviewer as context-aware`).toContain("context-aware");
+		expect(text, `${label} must define explorer as zero-bias`).toContain("zero-bias");
+		expect(text, `${label} must cap standing explorers at <=1 per department/tier`).toContain("<=1 standing `explorer` per department/tier");
+		expect(text, `${label} must allow temporary explorer pools for parallel bursts`).toContain("temporary: true` explorer `pool`s");
 	}
 	for (const [label, text] of [
 		["boss hire tool", bossHire],
 		["member hire tool", memberHire],
 	] as const) {
-		expect(text.includes("audit") && text.includes("must use reviewer"), `${label} must route audits to reviewer`).toBeTruthy();
-		expect(text.includes("at most 1 per department") && text.includes("instead of hiring more"), `${label} must cap explorers and queue questions instead`).toBeTruthy();
+		expect(text.includes("context-aware") && text.includes("reviewer"), `${label} must route context-aware evaluation/shards to reviewer`).toBeTruthy();
+		expect(text.includes("<=1 standing explorer per department/tier") && text.includes("temporary: true explorers may scale in pools"), `${label} must distinguish standing explorer cap from temporary explorer pools`).toBeTruthy();
 		expect(!text.includes("isolated deep root-cause"), `${label} must not keep the old explorer wording that invites one explorer per shard`).toBeTruthy();
 	}
 });

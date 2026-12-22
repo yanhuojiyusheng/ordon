@@ -78,8 +78,8 @@ it("prompts: ordinary department member talkScope matches authorize() for sub-de
 });
 
 it("prompts: manager.md and roles.ts document peer talk/create_wf scope and direct-superior talk reach", () => {
-	const managerPrompt = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
-	expect(ROLE_PROMPTS.manager).toBe(managerPrompt.trimEnd());
+	const managerPrompt = ROLE_PROMPTS.manager;
+	expect(managerPrompt).not.toMatch(/\{\{(?:orgAxioms|wfControls|goalScope|singleShortcutScope)\}\}/);
 	expect(managerPrompt).toContain("**direct members, direct sub-managers, and peers**");
 	expect(managerPrompt).toContain("same-parent colleagues and sibling managers");
 	expect(managerPrompt).toContain("`create_wf`/`talk` reach");

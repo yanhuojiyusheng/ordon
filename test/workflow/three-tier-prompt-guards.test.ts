@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { BOSS_PROMPT, STAFFING_EMPTY_PROMPT, STAFFING_EXISTING_TEMPLATE } from "../../src/prompts/boss.ts";
+import { ROLE_PROMPTS } from "../../src/prompts/roles.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { departmentBy, moveInto, moveMemberToDirect } from "../../src/team/department.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -203,13 +205,15 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 	expect(withTailAlert).not.toContain("[Hint]");
 
 	// 4) Layer 3 slim microkernel prompt budgets stay tight and domain-agnostic (zero hardcoded workflow scripts)
-	const bossMd = readFileSync(join(process.cwd(), "src/prompts/boss.md"), "utf8");
-	const managerMd = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
-	const workerMd = readFileSync(join(process.cwd(), "src/prompts/worker.md"), "utf8");
-	const reviewerMd = readFileSync(join(process.cwd(), "src/prompts/reviewer.md"), "utf8");
-	const explorerMd = readFileSync(join(process.cwd(), "src/prompts/explorer.md"), "utf8");
-	expect(bossMd.length).toBeLessThanOrEqual(2500);
-	expect(managerMd.length).toBeLessThanOrEqual(2800);
+	const bossMd = BOSS_PROMPT;
+	const managerMd = ROLE_PROMPTS.manager;
+	const workerMd = ROLE_PROMPTS.worker;
+	const reviewerMd = ROLE_PROMPTS.reviewer;
+	const explorerMd = ROLE_PROMPTS.explorer;
+	expect(bossMd.length).toBeLessThanOrEqual(3300);
+	expect(managerMd.length).toBeLessThanOrEqual(3600);
+	expect(STAFFING_EMPTY_PROMPT.length).toBeLessThanOrEqual(1500);
+	expect(STAFFING_EXISTING_TEMPLATE.length).toBeLessThanOrEqual(1500);
 	expect(workerMd.length).toBeLessThanOrEqual(2500);
 	expect(reviewerMd.length).toBeLessThanOrEqual(2500);
 	expect(explorerMd.length).toBeLessThanOrEqual(2300);
@@ -228,6 +232,8 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		expect(md).toContain("Each manual hop burns a full turn");
 		expect(md).toContain("w -> g -> e");
 		expect(md).toContain("<wfId>#ref -> next");
+		expect(md).toContain("context-aware");
+		expect(md).toContain("zero-bias");
 		expect(md).not.toContain("rework_task");
 	}
 });

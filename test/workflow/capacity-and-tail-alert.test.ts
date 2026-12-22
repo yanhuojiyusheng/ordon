@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { BOSS_PROMPT } from "../../src/prompts/boss.ts";
+import { ROLE_PROMPTS } from "../../src/prompts/roles.ts";
 import { RackNotSentError } from "../../src/rack/host.ts";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import { createDepartment } from "../../src/team/department.ts";
@@ -502,8 +503,7 @@ it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flu
 	}
 
 	// Built-in SSOT prompts stay domain-agnostic microkernel guides (zero Land-and-Split workflow coaching)
-	const managerMd = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
-	for (const promptText of [BOSS_PROMPT, managerMd]) {
+	for (const promptText of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
 		expect(promptText).not.toContain("Land-and-Split");
 		expect(promptText).toContain("finish_wf");
 		expect(promptText).toContain("create_wf");
