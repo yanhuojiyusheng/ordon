@@ -2,7 +2,7 @@ import { replaceFileAtomic } from "../project/atomic-file.js";
 import { agentFile, type StewardPaths } from "../project/paths.js";
 import { writeTempFileKeepingMode } from "../team/team.js";
 import { ROLES, type Member, type Role, type Team } from "../team/types.js";
-import { ancestorManagersOf, departmentOf, parentOf } from "../team/department.js";
+import { ancestorManagersOf, departmentOf } from "../team/department.js";
 import { composeOrgPrompt, readPromptTemplate } from "./template.js";
 import { redactCommandSecrets } from "../workflow/report.js";
 import { readRegularFileSync } from "../workflow/safe-read-file.js";
@@ -79,15 +79,6 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 	const where = dept ? `the "${dept}" department` : "the boss's direct staff";
 	const identity = dept ? `You are a member of the "${dept}" department.` : "You are a member directly reporting to boss.";
 	const up = upOf(team, member);
-	const parentDept = dept ? parentOf(team, dept) : undefined;
-	const upLabel = up === "boss" ? "boss" : (team.members[up]?.codename ? `${team.members[up]!.codename}(${up})` : up);
-	const talkScope = member.role === "manager"
-		? parentDept
-			? `As the manager of the "${dept}" sub-department (under "${parentDept}"), use talk only for pure clarification and fact-checking with your direct supervisor ${upLabel}, your direct reports in this department (including managers of your direct sub-departments), parent-department colleagues, or sibling managers of the same "${parentDept}" (max 400 chars, no workflow/task-state changes; use create_wf to assign or rework workflows, finish_wf to settle/cancel, report to report).`
-			: `As the manager of the "${dept}" department, use talk only for pure clarification and fact-checking with boss, your direct reports in this department (including managers of your direct sub-departments), Boss direct reports, or the sitting manager of another top-level department (max 400 chars, no workflow/task-state changes; use create_wf to assign or rework workflows, finish_wf to settle/cancel, report to report).`
-		: !dept
-			? "You are a member on the boss's direct staff; talk is limited to blocking single-point clarification with boss, sitting managers of top-level departments, or other directly-attached peers (max 400 chars); progress, blockers and handoffs to boss must always use report."
-			: `You are a member of the "${dept}" department; talk is limited to blocking single-point clarification with colleagues and your department manager in this department, or the sitting manager of a direct sub-department; when this department's manager post is vacant you may also talk to your acting superior (possibly boss), and you must never talk boss directly otherwise (max 400 chars); progress, blockers and handoffs to your manager must always use report.`;
 	const roleSection = member.role !== "boss" && Object.hasOwn(ROLE_PROMPTS, member.role)
 		? `${ROLE_PROMPTS[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "none")}\n`
 		: "";
@@ -99,11 +90,10 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 		where,
 		identity,
 		up,
-		talkScope,
 		rolePrompt: roleSection,
 	};
 	const base = MEMBER_BASE.replace(
-		/\{\{(name|codename|role|department|where|identity|up|talkScope|rolePrompt)\}\}/g,
+		/\{\{(name|codename|role|department|where|identity|up|rolePrompt)\}\}/g,
 		(_match, key: keyof typeof values) => values[key],
 	);
 	const lines = [base];
