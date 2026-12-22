@@ -148,8 +148,9 @@ export interface OrchestrationDiagnostics {
 	/** Boss active read/inspection query calls (`get_wf`, `worktree show/list`, `pool list`, `board read`) and turns issuing them. */
 	bossActiveQueries: number;
 	bossQueryTurns: number;
-	/** Identical read queries repeated by Boss with no intervening state change or inbound event, plus wakes with repeated status blocks. */
+	/** Identical read queries repeated by Boss with no intervening state change or inbound event. */
 	repeatedQueries: number;
+	/** Status-injection wakes (`classifyBossTurnCategory(rec) === "status_injection"`: `tail_alert` receipts or passive re-anchored non-user wakes; excludes ordinary turns carrying a frozen cached status block). */
 	repeatedStatusWakes: number;
 	/** Zero-wakeup automatic internal workflow edge transitions vs explicit superior manual rework rounds. */
 	autoTransitions: number;
@@ -767,7 +768,7 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 		if (INBOUND_EVENT_TRIGGERS.has(rec.trigger.kind)) {
 			seenQueriesSinceChange.clear();
 		}
-		if ((rec.trigger.repeatedStatusChars ?? 0) > 0 || classifyBossTurnCategory(rec) === "status_injection") {
+		if (classifyBossTurnCategory(rec) === "status_injection") {
 			repeatedStatusWakes += 1;
 		}
 		let turnHadQuery = false;

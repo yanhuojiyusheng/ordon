@@ -218,7 +218,7 @@ export function renderDiagTab(
 					lang,
 					bi(
 						`  Boss wakes: ${orch.bossWakes} (${orch.bossEventWakes} event) · Active queries: ${orch.bossActiveQueries} (${orch.bossQueryTurns} turns) · Repeated: ${orch.repeatedQueries} queries, ${orch.repeatedStatusWakes} status wakes`,
-						`  Boss 唤醒：${orch.bossWakes}次（事件 ${orch.bossEventWakes}）· 主动查询：${orch.bossActiveQueries}次（${orch.bossQueryTurns}轮）· 重复：查询 ${orch.repeatedQueries}次 / 状态 ${orch.repeatedStatusWakes}轮`,
+						`  Boss 唤醒：${orch.bossWakes}次（事件 ${orch.bossEventWakes}）· 主动查询：${orch.bossActiveQueries}次（${orch.bossQueryTurns}轮）· 重复：查询 ${orch.repeatedQueries}次 / 状态唤醒 ${orch.repeatedStatusWakes}次`,
 					),
 				),
 				style: orch.repeatedQueries > 0 ? palette.style("warning") : palette.style("text"),

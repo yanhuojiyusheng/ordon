@@ -1069,11 +1069,12 @@ describe("cost view & plain-text scheduling integration", () => {
 				trigger: { kind: "user", from: "user" },
 				action: { toolCalls: [{ name: "create_wf", argsChars: 200 }] },
 			}),
-			// Boss event wake -> active query get_wf (first)
+			// Boss event wake (re-anchored status-injection wake) -> active query get_wf (first)
 			makeTurn({
 				ts: t0 + 20_000,
 				turnIndex: 1,
 				trigger: { kind: "wait_timeout", from: "wait", repeatedStatusChars: 400, statusInjectChars: 800 },
+				cache: { stewardReanchored: true },
 				action: { toolCalls: [{ name: "get_wf", argsChars: 20, subAction: "ready" }] },
 			}),
 			// Boss tool_result turn -> repeats identical get_wf(ready) with NO state change in between!
@@ -1536,5 +1537,83 @@ describe("cost view & plain-text scheduling integration", () => {
 				{ name: "worktree", subAction: "show", taskId: "wf-a", format: "summary", argsChars: 48 },
 			]).repeatedQueries,
 		).toBe(1);
+	});
+
+	it("counts repeatedStatusWakes strictly for status_injection wakes and ignores frozen cached status blocks on ordinary turns", () => {
+		const t0 = 1_700_000_000_000;
+		const frozenStatus = { statusInjectChars: 620, repeatedStatusChars: 620 };
+		const ordinaryFlow: TokenTraceRecord[] = [
+			// Turn 0: delivery notification wake
+			makeTurn({
+				ts: t0 + 1_000,
+				turnIndex: 0,
+				trigger: { kind: "report", from: "w1", inboundChars: 400, ...frozenStatus },
+				action: { toolCalls: [{ name: "get_wf", subAction: "task", taskId: "wf-a", argsChars: 16 }] },
+			}),
+			// Turn 1: read file
+			makeTurn({
+				ts: t0 + 2_000,
+				turnIndex: 1,
+				trigger: { kind: "tool_result", from: "get_wf", ...frozenStatus },
+				action: { toolCalls: [{ name: "read", argsChars: 30 }] },
+			}),
+			// Turn 2: inspect diff
+			makeTurn({
+				ts: t0 + 3_000,
+				turnIndex: 2,
+				trigger: { kind: "tool_result", from: "read", ...frozenStatus },
+				action: { toolCalls: [{ name: "worktree", subAction: "show", taskId: "wf-a", argsChars: 32 }] },
+			}),
+			// Turn 3: run verification command
+			makeTurn({
+				ts: t0 + 4_000,
+				turnIndex: 3,
+				trigger: { kind: "tool_result", from: "worktree", ...frozenStatus },
+				action: { toolCalls: [{ name: "bash", argsChars: 40 }] },
+			}),
+			// Turn 4: complete acceptance
+			makeTurn({
+				ts: t0 + 5_000,
+				turnIndex: 4,
+				trigger: { kind: "tool_result", from: "bash", ...frozenStatus },
+				action: { toolCalls: [{ name: "finish_wf", subAction: "merge", taskId: "wf-a", argsChars: 36 }] },
+			}),
+		];
+
+		const ordinarySnap = buildCostSnapshot({
+			members: [],
+			metrics: [],
+			traces: ordinaryFlow,
+			roster: [],
+			now: t0 + 60_000,
+		});
+		expect(ordinarySnap.scheduling.orchestration?.repeatedStatusWakes).toBe(0);
+
+		const withStatusWakes: TokenTraceRecord[] = [
+			...ordinaryFlow,
+			// Turn 5: explicit tail_alert status-injection wake
+			makeTurn({
+				ts: t0 + 10_000,
+				turnIndex: 5,
+				trigger: { kind: "receipt", from: "tail_alert", ...frozenStatus },
+				action: { toolCalls: [{ name: "wait", argsChars: 2 }] },
+			}),
+			// Turn 6: passive re-anchored non-user wake
+			makeTurn({
+				ts: t0 + 20_000,
+				turnIndex: 6,
+				trigger: { kind: "wait_timeout", from: "system", ...frozenStatus },
+				cache: { stewardReanchored: true },
+				action: { toolCalls: [{ name: "get_wf", subAction: "ready", argsChars: 20 }] },
+			}),
+		];
+		const wakesSnap = buildCostSnapshot({
+			members: [],
+			metrics: [],
+			traces: withStatusWakes,
+			roster: [],
+			now: t0 + 60_000,
+		});
+		expect(wakesSnap.scheduling.orchestration?.repeatedStatusWakes).toBe(2);
 	});
 });
