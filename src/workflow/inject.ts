@@ -342,7 +342,12 @@ function formatSecondTierDepartmentLine(
 			const dept = departmentOf(m);
 			return dept && dept !== tier.department ? `${base}/${deptDisplayTag(team, dept)}` : base;
 		};
-		return `${deptDisplay} reports (manager vacancy, managed directly): ${tier.members.map(formatSub).join(" · ")}`;
+		const parts = tier.members.filter((m) => !m.pool).map(formatSub);
+		for (const p of poolsInScope(team, tier.department)) {
+			const count = p.members.filter((name) => Boolean(team.members[name])).length;
+			parts.push(`pool:${p.name}(${p.role}×${count}${p.temporary ? ", temp" : ""})`);
+		}
+		return `${deptDisplay} reports (manager vacancy, managed directly): ${parts.join(" · ")}`;
 	}
 	const counts = new Map<string, number>();
 	for (const m of tier.members) {
@@ -922,11 +927,13 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	}
 	const parentScope = isHead ? parentOf(team, dept) : dept || undefined;
 	const parentLabel = parentScope || "Boss";
-	const peerDirectStaff = isHead
-		? siblingDirects
-		: dept
-			? peers.filter((p) => !(p.role === "manager" && departmentBy(team, dept)?.manager === p.name))
-			: peers;
+	const peerDirectStaff = (
+		isHead
+			? siblingDirects
+			: dept
+				? peers.filter((p) => !(p.role === "manager" && departmentBy(team, dept)?.manager === p.name))
+				: peers
+	).filter((p) => !p.pool);
 	if (peerDirectStaff.length > 0) {
 		teamLines.push(`Peers · direct reports of ${parentLabel}: ${peerDirectStaff.map((p) => formatPeerInline(p, member.name, dups)).join(" · ")}`);
 	}
