@@ -1,0 +1,327 @@
+/**
+ * Compact batch-settlement dossier renderer shared by Boss (`graph-engine.ts`) and Manager
+ * (`rack/member-tasks.ts`) `get_wf({ section: "ready" | "decisions" })` views.
+ *
+ * Strictly strip-types safe (zero heavy dependencies; relative value imports keep the `.ts` suffix)
+ * and domain-agnostic: aggregates diff stats, base-branch drift, cross-workflow file overlaps,
+ * runtime-executed verification (fresh vs STALE) separated from member self-reported verification,
+ * evaluator verdicts, and deliverable summaries in one scan.
+ */
+
+import { isAbsolute, relative } from "node:path";
+import type { AcceptanceCheckSummaryEntry } from "./acceptance.ts";
+import { nodeRequiresExplicitVerdict, type GraphNodeRecord, type GraphWorkflowRecord } from "./graph-model.ts";
+import { clipText, redactCommandSecrets } from "./report.ts";
+import {
+	isTrustworthyVerificationCommand,
+	normalizeVerificationCommand,
+	type WorktreeVerificationEntry,
+} from "./verification.ts";
+
+export interface SettlementDiffInfo {
+	files: number;
+	added: number;
+	deleted: number;
+	binary?: number;
+	touchedFiles?: readonly string[];
+}
+
+export interface SettlementDriftInfo {
+	aheadCommits: number;
+	diverged: boolean;
+	overlappingFiles: readonly string[];
+	summary?: string;
+}
+
+export interface SettlementWorkflowInput {
+	wf: GraphWorkflowRecord;
+	/** Display formatter for a member name (defaults to the raw member name). */
+	formatMember?: (name: string) => string;
+	/** Project root for relativizing `outputPath`. */
+	projectRoot?: string;
+	/** Live worktree diff stats + touched files (when a worktree exists). */
+	diff?: SettlementDiffInfo;
+	/** Live base-branch integration drift (when a worktree exists). */
+	drift?: SettlementDriftInfo;
+	/** Aggregated host/worker/bg/reviewer verification ledger entries for this workflow. */
+	verificationEntries?: readonly WorktreeVerificationEntry[];
+	/** Live worktree content fingerprint (distinguishes fresh vs STALE ledger entries). */
+	liveFingerprint?: string;
+}
+
+const ownNodeOf = (wf: GraphWorkflowRecord, id: string): GraphNodeRecord | undefined =>
+	Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
+
+function shortCheckCommand(command: string): string {
+	const norm = normalizeVerificationCommand(redactCommandSecrets(command));
+	return norm.length > 36 ? `${norm.slice(0, 35)}…` : norm;
+}
+
+function formatSummaryEntries(summary: readonly AcceptanceCheckSummaryEntry[]): string {
+	return summary
+		.slice(0, 2)
+		.map((s) => `${s.name}: ${s.status}`)
+		.join(", ");
+}
+
+function formatDiffLine(diff: SettlementDiffInfo): string {
+	const unit = diff.files === 1 ? "file" : "files";
+	const bin = diff.binary && diff.binary > 0 ? `, ${diff.binary} bin` : "";
+	const touched = (diff.touchedFiles ?? []).filter(Boolean);
+	const filePreview =
+		touched.length > 0
+			? ` (${touched.slice(0, 3).join(", ")}${touched.length > 3 ? `, +${touched.length - 3}` : ""})`
+			: "";
+	return `${diff.files} ${unit} +${diff.added}/-${diff.deleted}${bin}${filePreview}`;
+}
+
+function formatRuntimeChecks(
+	wf: GraphWorkflowRecord,
+	entries: readonly WorktreeVerificationEntry[] | undefined,
+	liveFingerprint: string | undefined,
+): string {
+	const freshItems: Array<{ ok: boolean; text: string }> = [];
+	const coveredRunCommands = new Set<string>();
+
+	for (const id of wf.nodeOrder) {
+		const node = ownNodeOf(wf, id);
+		if (!node || node.kind !== "run" || !node.gateResults?.length) continue;
+		for (const r of node.gateResults) {
+			const normCmd = normalizeVerificationCommand(r.command);
+			if (normCmd) coveredRunCommands.add(normCmd);
+			const icon = r.ok ? "✓" : "✗";
+			const label = r.summary?.length
+				? formatSummaryEntries(r.summary)
+				: `${shortCheckCommand(r.command)} (${(r.durationMs / 1000).toFixed(1)}s)`;
+			const src = r.cached && r.cachedFrom ? `run·cached:${r.cachedFrom}` : "run";
+			freshItems.push({ ok: r.ok, text: `${icon} ${label} [${src}]` });
+		}
+	}
+
+	const liveFp = liveFingerprint?.trim() || undefined;
+	const latestByKey = new Map<string, WorktreeVerificationEntry>();
+	for (const entry of entries ?? []) {
+		if (!isTrustworthyVerificationCommand(entry.command)) continue;
+		const key = `${entry.relCwd}\0${entry.normalizedCommand}`;
+		const prev = latestByKey.get(key);
+		if (!prev || entry.at >= prev.at) latestByKey.set(key, entry);
+	}
+
+	let staleCount = 0;
+	const ledgerFresh: WorktreeVerificationEntry[] = [];
+	for (const entry of latestByKey.values()) {
+		const isFresh = !liveFp || entry.fingerprint === liveFp;
+		if (!isFresh) {
+			staleCount += 1;
+			continue;
+		}
+		if (coveredRunCommands.has(entry.normalizedCommand)) continue;
+		ledgerFresh.push(entry);
+	}
+	ledgerFresh.sort((a, b) => {
+		if (a.ok !== b.ok) return a.ok ? 1 : -1;
+		return b.at - a.at;
+	});
+
+	for (const entry of ledgerFresh) {
+		const icon = entry.ok ? "✓" : "✗";
+		const label = entry.summary?.length ? formatSummaryEntries(entry.summary) : shortCheckCommand(entry.command);
+		freshItems.push({ ok: entry.ok, text: `${icon} ${label} [${entry.source}]` });
+	}
+
+	// Surface failures before passes so failed runtime verification is never buried by "+N".
+	freshItems.sort((a, b) => (a.ok === b.ok ? 0 : a.ok ? 1 : -1));
+
+	if (freshItems.length === 0) {
+		if (staleCount > 0) {
+			return `stale (${staleCount} prior ${staleCount === 1 ? "run" : "runs"})`;
+		}
+		return "none";
+	}
+
+	const shown = freshItems.slice(0, 3).map((item) => item.text);
+	const overflow = freshItems.length > 3 ? ` +${freshItems.length - 3}` : "";
+	const staleTail = staleCount > 0 ? ` (+${staleCount} stale)` : "";
+	return `${shown.join(" · ")}${overflow}${staleTail}`;
+}
+
+function formatSelfReportedChecks(wf: GraphWorkflowRecord): string {
+	const seen = new Set<string>();
+	const parts: string[] = [];
+	for (const id of wf.nodeOrder) {
+		const node = ownNodeOf(wf, id);
+		if (!node || node.kind !== "agent" || node.state === "skipped") continue;
+		const text = node.selfVerifySummary?.trim();
+		if (!text || seen.has(text)) continue;
+		seen.add(text);
+		parts.push(text);
+		if (parts.length >= 2) break;
+	}
+	if (parts.length === 0) return "none";
+	return clipText(redactCommandSecrets(parts.join(" ; ")), 140, "…");
+}
+
+function formatEvalStatus(wf: GraphWorkflowRecord, formatMember: (name: string) => string): string {
+	const parts: string[] = [];
+	for (const id of wf.nodeOrder) {
+		const node = ownNodeOf(wf, id);
+		if (!node || node.kind !== "agent" || node.state === "skipped") continue;
+		const isEval = node.verdict !== undefined || nodeRequiresExplicitVerdict(wf, node);
+		if (!isEval) continue;
+		const who = node.assignedMember ? formatMember(node.assignedMember) : (node.target ?? node.id);
+		if (node.verdict === "pass" || node.state === "passed") {
+			parts.push(`pass (${who})`);
+		} else if (node.verdict === "fail" || node.state === "failed") {
+			parts.push(`fail (${who})`);
+		} else if (node.state === "blocked") {
+			parts.push(`blocked (${node.id})`);
+		} else if (node.state !== "done") {
+			parts.push(`pending (${node.id})`);
+		}
+	}
+	return parts.length > 0 ? parts.slice(0, 3).join(", ") : "none";
+}
+
+function formatDriftStatus(drift: SettlementDriftInfo): string {
+	if (drift.overlappingFiles.length > 0) {
+		const shown = drift.overlappingFiles.slice(0, 4).join(", ");
+		const extra = drift.overlappingFiles.length > 4 ? `, +${drift.overlappingFiles.length - 4}` : "";
+		return `OVERLAP (${shown}${extra})`;
+	}
+	if (drift.aheadCommits > 0 || drift.diverged) {
+		return drift.summary?.trim() || `+${drift.aheadCommits} commits`;
+	}
+	return "clean";
+}
+
+function computeSiblingOverlaps(inputs: readonly SettlementWorkflowInput[]): Map<string, string> {
+	const out = new Map<string, string>();
+	if (inputs.length < 2) return out;
+	const fileSets = inputs.map((item) => new Set((item.diff?.touchedFiles ?? []).filter(Boolean)));
+	for (let i = 0; i < inputs.length; i += 1) {
+		const mine = fileSets[i]!;
+		if (mine.size === 0) continue;
+		const overlaps: string[] = [];
+		for (let j = 0; j < inputs.length; j += 1) {
+			if (i === j) continue;
+			const theirs = fileSets[j]!;
+			if (theirs.size === 0) continue;
+			const shared: string[] = [];
+			for (const file of mine) {
+				if (theirs.has(file)) shared.push(file);
+			}
+			if (shared.length === 0) continue;
+			const preview = shared.slice(0, 2).join(", ") + (shared.length > 2 ? `, +${shared.length - 2}` : "");
+			overlaps.push(`${inputs[j]!.wf.id} (${preview})`);
+		}
+		if (overlaps.length > 0) {
+			const preview = overlaps.slice(0, 2).join(", ") + (overlaps.length > 2 ? `, +${overlaps.length - 2}` : "");
+			out.set(inputs[i]!.wf.id, preview);
+		}
+	}
+	return out;
+}
+
+function formatPrimarySummaryLine(wf: GraphWorkflowRecord, projectRoot: string | undefined): string | undefined {
+	const outputNodes = wf.outputNodes
+		.map((id) => ownNodeOf(wf, id))
+		.filter((n): n is GraphNodeRecord => Boolean(n && n.state !== "skipped" && n.state !== "waiting"));
+	const candidates =
+		outputNodes.length > 0
+			? outputNodes
+			: wf.nodeOrder
+					.map((id) => ownNodeOf(wf, id))
+					.filter((n): n is GraphNodeRecord => Boolean(n && (n.outputSummary || n.outputPath)));
+	const primary =
+		[...candidates].reverse().find((n) => n.kind === "agent" && (n.outputSummary || n.outputPath)) ??
+		candidates[candidates.length - 1];
+
+	let totalRisks = 0;
+	for (const id of wf.nodeOrder) {
+		const n = ownNodeOf(wf, id);
+		if (n && n.state !== "skipped" && n.risksCount && n.risksCount > 0) {
+			totalRisks += n.risksCount;
+		}
+	}
+
+	const summaryText = primary?.outputSummary?.trim()
+		? clipText(redactCommandSecrets(primary.outputSummary.trim()), 160, "…")
+		: undefined;
+	const relPath = primary?.outputPath
+		? projectRoot && isAbsolute(primary.outputPath)
+			? relative(projectRoot, primary.outputPath)
+			: primary.outputPath
+		: undefined;
+	const riskTag = totalRisks > 0 ? ` (${totalRisks} ${totalRisks === 1 ? "risk" : "risks"})` : "";
+
+	if (!summaryText && !relPath && !riskTag) return undefined;
+	const body = summaryText ?? (relPath ? "(deliverable)" : "");
+	return `    Summary: ${body}${riskTag}${relPath ? ` · ${relPath}` : ""}`;
+}
+
+/**
+ * Render the `MERGE READY (N)` section for a batch of `awaiting_settlement` workflows, including
+ * diff + touched-file preview, runtime vs self-reported verification, evaluation verdict,
+ * base-branch drift, cross-workflow sibling overlaps, and deliverable summary/path.
+ */
+export function renderMergeReadyWorkflowsBlock(inputs: readonly SettlementWorkflowInput[]): string[] {
+	if (inputs.length === 0) return [];
+	const siblingOverlaps = computeSiblingOverlaps(inputs);
+	const lines: string[] = [`MERGE READY (${inputs.length})`];
+
+	for (let i = 0; i < inputs.length; i += 1) {
+		const item = inputs[i]!;
+		const { wf } = item;
+		const formatMember = item.formatMember ?? ((name: string) => name);
+		const titlePart = wf.name ? ` · ${redactCommandSecrets(wf.name)}` : "";
+		const roundPart = wf.round > 1 ? ` (r${wf.round})` : "";
+		lines.push(`  ${wf.id}${titlePart}${roundPart}`);
+
+		const writers =
+			wf.contributors.length > 0 ? wf.contributors.map(formatMember).join(", ") : formatMember(wf.owner);
+		const diffPart = item.diff ? ` · Diff: ${formatDiffLine(item.diff)}` : "";
+		lines.push(`    Writers: ${writers}${diffPart}`);
+
+		const runtimeChecks = formatRuntimeChecks(wf, item.verificationEntries, item.liveFingerprint);
+		const reportedChecks = formatSelfReportedChecks(wf);
+		lines.push(`    Checks (runtime): ${runtimeChecks} · Reported: ${reportedChecks}`);
+
+		const evalStatus = formatEvalStatus(wf, formatMember);
+		const driftPart = item.drift ? ` · Base drift: ${formatDriftStatus(item.drift)}` : "";
+		const sibling = siblingOverlaps.get(wf.id);
+		const siblingPart = sibling ? ` · Sibling overlap: ${sibling}` : "";
+		lines.push(`    Eval: ${evalStatus}${driftPart}${siblingPart}`);
+
+		const summaryLine = formatPrimarySummaryLine(wf, item.projectRoot);
+		if (summaryLine) lines.push(summaryLine);
+		if (i < inputs.length - 1) lines.push("");
+	}
+
+	if (inputs.length >= 2) {
+		const sample = inputs
+			.slice(0, 5)
+			.map((item) => `{ wfId: "${item.wf.id}", merge: true }`)
+			.join(", ");
+		lines.push(`  -> finish_wf({ items: [${sample}${inputs.length > 5 ? ", ..." : ""}] })`);
+	} else {
+		lines.push(`  -> finish_wf({ wfId: "${inputs[0]!.wf.id}", merge: true })`);
+	}
+	return lines;
+}
+
+/** Collect every verification ledger id associated with a workflow (wfId, worktreeId, live & historical steps). */
+export function collectWorkflowVerificationIds(wf: GraphWorkflowRecord): string[] {
+	const ids = new Set<string>([wf.id]);
+	if (wf.worktreeId) ids.add(wf.worktreeId);
+	for (const node of Object.values(wf.nodes)) {
+		if (node.taskId) ids.add(node.taskId);
+		for (const hid of node.historyTaskIds ?? []) ids.add(hid);
+	}
+	for (const round of wf.roundsHistory ?? []) {
+		for (const ns of round.nodeSummary) {
+			if (ns.taskId) ids.add(ns.taskId);
+			for (const hid of ns.historyTaskIds ?? []) ids.add(hid);
+		}
+	}
+	return [...ids];
+}

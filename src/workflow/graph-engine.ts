@@ -96,6 +96,11 @@ import { clearPendingWorktreeMergeMarker, readTaskHistory, readTaskHistoryAll, t
 import { resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { recordWorkflowPoolRoute } from "./tasks/pool-scheduler.js";
 import { computeWorktreeContentFingerprint } from "./acceptance-runner.js";
+import {
+	collectWorkflowVerificationIds,
+	renderMergeReadyWorkflowsBlock,
+	type SettlementWorkflowInput,
+} from "./settlement-summary.js";
 import { clearTaskVerification, readTaskVerification } from "./verification-store.js";
 import { formatVerificationBlock } from "./verification.js";
 import { checkpointSharedWorktreeForStep } from "./worktree-coordinator.js";
@@ -225,6 +230,8 @@ export interface WorkflowDeliveryInput {
 	body: string;
 	deliverablePath?: string;
 	explicitVerdict?: DeliverableVerdict;
+	selfVerifySummary?: string;
+	risksCount?: number;
 }
 
 export interface WorkflowDeliveryOutcome {
@@ -492,6 +499,8 @@ function hasPendingExternal(host: RuntimeHost, wf: GraphWorkflowRecord): boolean
 function clearRoundOutcome(node: GraphNodeRecord): void {
 	delete node.verdict;
 	delete node.blockReason;
+	delete node.selfVerifySummary;
+	delete node.risksCount;
 }
 
 function activateNode(
@@ -1143,6 +1152,56 @@ function formatWorktreeSummaryLine(host: RuntimeHost, wf: GraphWorkflowRecord): 
 		parts.push("Drift: none");
 	}
 	return parts.join(" · ");
+}
+
+function buildSettlementWorkflowInput(host: RuntimeHost, wf: GraphWorkflowRecord): SettlementWorkflowInput {
+	const wt = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : host.worktreeOf(wf.id);
+	const hasLiveWt = Boolean(wt && !isDepartmentWorktree(wt) && existsSync(wt.path));
+	const diffDetail = hasLiveWt && wt ? formatDeliverWorktreeDiffDetailed(wt) : undefined;
+	const targetInfo = hasLiveWt ? resolveWorkflowRunTarget(host, wf) : undefined;
+	const drift =
+		hasLiveWt && wt && targetInfo
+			? computeIntegrationDrift({
+					worktreePath: wt.path,
+					targetDir: targetInfo.targetDir,
+					...(targetInfo.baseBranch ? { baseBranch: targetInfo.baseBranch } : {}),
+					...(diffDetail?.touchedFiles ? { taskFiles: diffDetail.touchedFiles } : {}),
+				})
+			: undefined;
+	const verificationEntries = collectWorkflowVerificationIds(wf).flatMap(
+		(vid) => readTaskVerification(host.paths, vid).entries,
+	);
+	const liveFingerprint =
+		hasLiveWt && wt && verificationEntries.length > 0 ? computeWorktreeContentFingerprint(wt.path) : undefined;
+
+	return {
+		wf,
+		formatMember: (name: string) => (name === "boss" ? "boss" : `${host.codenameOf(name)}(${name})`),
+		projectRoot: host.paths.projectRoot,
+		...(diffDetail?.stat
+			? {
+					diff: {
+						files: diffDetail.stat.files,
+						added: diffDetail.stat.added,
+						deleted: diffDetail.stat.deleted,
+						...(diffDetail.stat.binary ? { binary: diffDetail.stat.binary } : {}),
+						...(diffDetail.touchedFiles?.length ? { touchedFiles: diffDetail.touchedFiles } : {}),
+					},
+				}
+			: {}),
+		...(drift
+			? {
+					drift: {
+						aheadCommits: drift.aheadCommits,
+						diverged: drift.diverged,
+						overlappingFiles: drift.overlappingFiles,
+						summary: drift.summary,
+					},
+				}
+			: {}),
+		...(verificationEntries.length > 0 ? { verificationEntries } : {}),
+		...(liveFingerprint ? { liveFingerprint } : {}),
+	};
 }
 
 function formatCompletedOrSettlementCard(
@@ -2128,6 +2187,16 @@ export function onWorkflowTaskDeliveredForHost(
 		}
 		node.outputSummary = summaryLine;
 		if (input.deliverablePath) node.outputPath = input.deliverablePath;
+		const cleanSelfVerify = input.selfVerifySummary?.trim()
+			? clipText(redactCommandSecrets(input.selfVerifySummary.trim()), 160, "…")
+			: undefined;
+		if (cleanSelfVerify) node.selfVerifySummary = cleanSelfVerify;
+		else delete node.selfVerifySummary;
+		if (typeof input.risksCount === "number" && Number.isFinite(input.risksCount) && input.risksCount > 0) {
+			node.risksCount = Math.floor(input.risksCount);
+		} else {
+			delete node.risksCount;
+		}
 		node.evaluatedVersion = input.deliverableVersion;
 		node.updatedAt = ctx.now;
 		if (!node.readOnly && !wf.contributors.includes(input.sender.name)) {
@@ -3889,19 +3958,9 @@ export function getWfTextForHost(
 					lines.push("", "[WORKFLOW NOTES]", ...noteBlocks);
 				}
 			}
-			const verificationIds = new Set<string>([wf.id]);
-			if (wf.worktreeId) verificationIds.add(wf.worktreeId);
-			for (const n of Object.values(wf.nodes)) {
-				if (n.taskId) verificationIds.add(n.taskId);
-				for (const hid of n.historyTaskIds ?? []) verificationIds.add(hid);
-			}
-			for (const round of wf.roundsHistory ?? []) {
-				for (const ns of round.nodeSummary) {
-					if (ns.taskId) verificationIds.add(ns.taskId);
-					for (const hid of ns.historyTaskIds ?? []) verificationIds.add(hid);
-				}
-			}
-			const verEntries = [...verificationIds].flatMap((vid) => readTaskVerification(host.paths, vid).entries);
+			const verEntries = collectWorkflowVerificationIds(wf).flatMap(
+				(vid) => readTaskVerification(host.paths, vid).entries,
+			);
 			if (verEntries.length > 0) {
 				const wt = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : host.worktreeOf(wf.id);
 				const liveFp = wt && existsSync(wt.path) ? computeWorktreeContentFingerprint(wt.path) : undefined;
@@ -3971,18 +4030,7 @@ export function getWfTextForHost(
 		const taskQueue = bodyLines.join("\n").trim();
 		const wfLines: string[] = [];
 		if (awaiting.length > 0) {
-			wfLines.push(`MERGE READY (${awaiting.length})`);
-			for (const wf of awaiting) {
-				const wtLine = formatWorktreeSummaryLine(host, wf);
-				const who = wf.contributors.length ? wf.contributors.join(",") : wf.owner;
-				wfLines.push(`  ${wf.id}  ${who}${wf.name ? `  ${wf.name}` : ""}${wf.round > 1 ? `  r${wf.round}` : ""}${wtLine ? `  ${wtLine}` : ""}`);
-			}
-			if (awaiting.length >= 2) {
-				const sample = awaiting.slice(0, 5).map((w) => `{ wfId: "${w.id}", merge: true }`).join(", ");
-				wfLines.push(`  -> finish_wf({ items: [${sample}${awaiting.length > 5 ? ", ..." : ""}] })`);
-			} else {
-				wfLines.push(`  -> finish_wf({ wfId: "${awaiting[0]!.id}", merge: true })`);
-			}
+			wfLines.push(...renderMergeReadyWorkflowsBlock(awaiting.map((wf) => buildSettlementWorkflowInput(host, wf))));
 		}
 		if (blocked.length > 0) {
 			wfLines.push(`BLOCKED (${blocked.length})`);

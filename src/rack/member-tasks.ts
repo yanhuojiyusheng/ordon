@@ -32,6 +32,7 @@ import {
 } from "../workflow/task-deps.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 import { formatVerificationBlock, normalizeVerificationLedgerLenient } from "../workflow/verification.ts";
+import { collectWorkflowVerificationIds, renderMergeReadyWorkflowsBlock } from "../workflow/settlement-summary.ts";
 import { computeWorktreeContentFingerprint } from "../workflow/worktree-fingerprint.ts";
 
 export interface DiskTaskRecord {
@@ -770,6 +771,29 @@ function resolveDiskWorktreePath(stewardRoot: string, wtId: string | undefined):
 	return existsSync(fallback) ? fallback : undefined;
 }
 
+function readDiskWorkflowVerifications(
+	stewardRoot: string,
+	wf: GraphWorkflowRecord,
+): Array<NonNullable<ReturnType<typeof normalizeVerificationLedgerLenient>>["entries"][number]> {
+	const verEntries: Array<
+		NonNullable<ReturnType<typeof normalizeVerificationLedgerLenient>>["entries"][number]
+	> = [];
+	for (const vid of collectWorkflowVerificationIds(wf)) {
+		const safeId = vid.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 96);
+		const vFile = safeId ? join(stewardRoot, "verification", `${safeId}.json`) : "";
+		// Non-blocking read: a FIFO/special placeholder at the verification file counts as absent.
+		const vText = vFile ? readRegularFileSync(vFile) : undefined;
+		if (vText === undefined) continue;
+		try {
+			const parsed = normalizeVerificationLedgerLenient(JSON.parse(vText) as unknown, vid);
+			if (parsed?.entries.length) verEntries.push(...parsed.entries);
+		} catch {
+			// Best-effort read.
+		}
+	}
+	return verEntries;
+}
+
 function formatDiskWorkflowDetail(
 	wf: GraphWorkflowRecord,
 	memberName: string,
@@ -803,37 +827,7 @@ function formatDiskWorkflowDetail(
 			lines.push("", "[WORKFLOW NOTES]", ...noteBlocks);
 		}
 	}
-	const verificationIds = new Set<string>([wf.id]);
-	if (wf.worktreeId) verificationIds.add(wf.worktreeId);
-	for (const n of Object.values(wf.nodes)) {
-		if (n.taskId) verificationIds.add(n.taskId);
-		for (const hid of n.historyTaskIds ?? []) verificationIds.add(hid);
-	}
-	for (const round of wf.roundsHistory ?? []) {
-		for (const ns of round.nodeSummary) {
-			if (ns.taskId) verificationIds.add(ns.taskId);
-			for (const hid of ns.historyTaskIds ?? []) verificationIds.add(hid);
-		}
-	}
-	const verEntries: Array<
-		NonNullable<ReturnType<typeof normalizeVerificationLedgerLenient>>["entries"][number]
-	> = [];
-	for (const vid of verificationIds) {
-		const safeId = vid.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 96);
-		const vFile = safeId ? join(stewardRoot, "verification", `${safeId}.json`) : "";
-		// Non-blocking read: a FIFO/special placeholder at the verification file counts as absent.
-		const vText = vFile ? readRegularFileSync(vFile) : undefined;
-		if (vText === undefined) continue;
-		try {
-			const parsed = normalizeVerificationLedgerLenient(
-				JSON.parse(vText) as unknown,
-				vid,
-			);
-			if (parsed?.entries.length) verEntries.push(...parsed.entries);
-		} catch {
-			// Best-effort read.
-		}
-	}
+	const verEntries = readDiskWorkflowVerifications(stewardRoot, wf);
 	if (verEntries.length > 0) {
 		const wtPath = resolveDiskWorktreePath(stewardRoot, wf.worktreeId ?? wf.id);
 		const liveFp = wtPath ? computeWorktreeContentFingerprint(wtPath) : undefined;
@@ -846,21 +840,30 @@ function formatDiskWorkflowDetail(
 	return lines.join("\n");
 }
 
-function formatDiskWorkflowReadyOrDecisions(wfs: readonly GraphWorkflowRecord[], heading: "[READY]" | "[DECISIONS]"): string {
+function formatDiskWorkflowReadyOrDecisions(
+	wfs: readonly GraphWorkflowRecord[],
+	heading: "[READY]" | "[DECISIONS]",
+	stewardRoot: string,
+): string {
 	const awaiting = wfs.filter((w) => w.status === "awaiting_settlement");
 	const blocked = wfs.filter((w) => w.status === "blocked");
 	const running = wfs.filter((w) => w.status === "running");
 	if (awaiting.length === 0 && blocked.length === 0 && running.length === 0) return "";
 	const lines: string[] = [heading];
 	if (awaiting.length > 0) {
-		lines.push(`MERGE READY (${awaiting.length})`);
-		for (const wf of awaiting) {
-			lines.push(`  ${wf.id}  ${wf.contributors.join(",") || wf.owner}${wf.name ? `  ${wf.name}` : ""}${wf.round > 1 ? `  r${wf.round}` : ""}`);
-		}
 		lines.push(
-			awaiting.length >= 2
-				? `  -> finish_wf({ items: [${awaiting.slice(0, 5).map((w) => `{ wfId: "${w.id}", merge: true }`).join(", ")}] })`
-				: `  -> finish_wf({ wfId: "${awaiting[0]!.id}", merge: true })`,
+			...renderMergeReadyWorkflowsBlock(
+				awaiting.map((wf) => {
+					const verEntries = readDiskWorkflowVerifications(stewardRoot, wf);
+					const wtPath = verEntries.length > 0 ? resolveDiskWorktreePath(stewardRoot, wf.worktreeId ?? wf.id) : undefined;
+					const liveFingerprint = wtPath ? computeWorktreeContentFingerprint(wtPath) : undefined;
+					return {
+						wf,
+						...(verEntries.length > 0 ? { verificationEntries: verEntries } : {}),
+						...(liveFingerprint ? { liveFingerprint } : {}),
+					};
+				}),
+			),
 		);
 	}
 	if (blocked.length > 0) {
@@ -1938,11 +1941,11 @@ export function readMemberTasksFromDisk(
 	}
 
 	if (section === "ready") {
-		const wfReady = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[READY]");
+		const wfReady = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[READY]", stewardRoot);
 		return withDiagnostics(mergeDiskWorkflowQueue("[READY]", wfReady, formatDiskReadyQueue(stewardRoot, delegated)));
 	}
 	if (section === "decisions") {
-		const wfDec = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[DECISIONS]");
+		const wfDec = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[DECISIONS]", stewardRoot);
 		return withDiagnostics(mergeDiskWorkflowQueue("[DECISIONS]", wfDec, formatDiskDecisionsQueue(stewardRoot, delegated)));
 	}
 

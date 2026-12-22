@@ -78,6 +78,7 @@ function redactNode(node: GraphNodeRecord): GraphNodeRecord {
 		...(node.context ? { context: redactCommandSecrets(node.context) } : {}),
 		...(node.run ? { run: node.run.map((c) => redactCommandSecrets(c)) } : {}),
 		...(node.outputSummary ? { outputSummary: redactCommandSecrets(node.outputSummary) } : {}),
+		...(node.selfVerifySummary ? { selfVerifySummary: redactCommandSecrets(node.selfVerifySummary) } : {}),
 		...(node.blockReason ? { blockReason: redactCommandSecrets(node.blockReason) } : {}),
 		...(node.gateResults
 			? {

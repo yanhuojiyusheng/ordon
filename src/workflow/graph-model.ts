@@ -139,6 +139,10 @@ export interface GraphNodeRecord {
 	gateResults?: AcceptanceCheckResult[];
 	outputSummary?: string;
 	outputPath?: string;
+	/** Compact M13-redacted summary of the member's self-reported `deliver({ verification })` (unverified by host). */
+	selfVerifySummary?: string;
+	/** Count of non-empty risks / remainingIssues reported by the member in `deliver`. */
+	risksCount?: number;
 	blockReason?: string;
 	/** Edge id that triggered the current loop activation (for piping feedback). */
 	enteredVia?: string;
@@ -1367,6 +1371,7 @@ function sanitizeStoredNode(
 		"assignedMember",
 		"outputSummary",
 		"outputPath",
+		"selfVerifySummary",
 		"blockReason",
 		"enteredVia",
 	] as const) {
@@ -1396,6 +1401,9 @@ function sanitizeStoredNode(
 	}
 	if (typeof n.evaluatedVersion === "number" && Number.isFinite(n.evaluatedVersion) && n.evaluatedVersion >= 0) {
 		node.evaluatedVersion = Math.floor(n.evaluatedVersion);
+	}
+	if (typeof n.risksCount === "number" && Number.isFinite(n.risksCount) && n.risksCount > 0) {
+		node.risksCount = Math.floor(n.risksCount);
 	}
 	if (n.verdict === "pass" || n.verdict === "fail") node.verdict = n.verdict;
 	const gateResults = sanitizeStoredGateResults(n.gateResults);

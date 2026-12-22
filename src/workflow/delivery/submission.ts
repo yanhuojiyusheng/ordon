@@ -76,6 +76,30 @@ export function compactOneLineSummary(raw: string | undefined, maxChars: number)
 	return clipText(cleaned, maxChars, "…");
 }
 
+function summarizeDeliverableSelfReport(
+	fields: DeliverableFields | undefined,
+): { selfVerifySummary?: string; risksCount?: number } {
+	if (!fields) return {};
+	const brief = extractDeliverableDecisionBrief(fields);
+	let selfVerifySummary: string | undefined;
+	if (brief?.verification?.length) {
+		const parts = brief.verification.slice(0, 3).map((item) => {
+			const icon = item.result === "passed" ? "✓" : item.result === "failed" ? "✗" : "·";
+			const detail = item.detail ? ` (${item.detail})` : "";
+			return `${icon} ${item.name}${detail}`;
+		});
+		const extra = brief.verification.length > 3 ? ` +${brief.verification.length - 3}` : "";
+		selfVerifySummary = clipText(redactCommandSecrets(`${parts.join(" · ")}${extra}`), 160, "…");
+	} else {
+		selfVerifySummary = compactOneLineSummary(brief?.verificationSummary ?? fields.verification, 160);
+	}
+	const risksCount = (brief?.risks?.length ?? 0) + (brief?.remainingIssues?.length ?? 0);
+	return {
+		...(selfVerifySummary ? { selfVerifySummary } : {}),
+		...(risksCount > 0 ? { risksCount } : {}),
+	};
+}
+
 /**
  * Apply a review task's verdict to its subject row. Shared by live review submission and crash recovery so both write
  * the same version-guarded verdict shape (a verdict for an older subject deliverable never overwrites a newer one).
@@ -1076,6 +1100,7 @@ export function deliverReportForHost(
 						readOnly: routeTask?.readOnly,
 					});
 				}
+				const replayedSelfReport = summarizeDeliverableSelfReport(deliverable?.fields);
 				const wfOutcome = host.onWorkflowTaskDelivered({
 					taskId: doneTaskId,
 					workflowId: replayedWorkflowId,
@@ -1087,6 +1112,7 @@ export function deliverReportForHost(
 					body: deliverable?.body ?? event.text,
 					...(replayedDeliverablePath ? { deliverablePath: replayedDeliverablePath } : {}),
 					...(deliverable?.fields.verdict ? { explicitVerdict: deliverable.fields.verdict } : {}),
+					...replayedSelfReport,
 				});
 				// A workflow step task id can also be an external upstream edge of another running workflow: wake those
 				// workflows on replay too (the own workflow's node is already routed above).
@@ -1480,6 +1506,7 @@ export function deliverReportForHost(
 		registeredRecord?.workflowId &&
 		registeredRecord?.workflowNodeId
 	) {
+		const selfReport = summarizeDeliverableSelfReport(deliverable?.fields);
 		const wfOutcome = host.onWorkflowTaskDelivered({
 			taskId: event.taskId,
 			workflowId: registeredRecord.workflowId,
@@ -1491,6 +1518,7 @@ export function deliverReportForHost(
 			body: deliverable?.body ?? event.text,
 			...(deliverablePath ? { deliverablePath } : {}),
 			...(deliverable?.fields?.verdict ? { explicitVerdict: deliverable.fields.verdict } : {}),
+			...selfReport,
 		});
 		// A workflow step task id can also be an external upstream edge of another running workflow (e.g. a
 		// downstream pipeline created while this step was in flight): wake those workflows on deliver too,

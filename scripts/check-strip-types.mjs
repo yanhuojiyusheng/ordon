@@ -68,6 +68,7 @@ export const STRIP_TYPES_MODULES = [
 	"src/workflow/member-profile.ts",
 	"src/workflow/readonly.ts",
 	"src/workflow/report.ts",
+	"src/workflow/settlement-summary.ts",
 	"src/workflow/shell-lex.ts",
 	"src/workflow/task-deps.ts",
 	"src/workflow/task-plan.ts",
