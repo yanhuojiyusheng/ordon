@@ -1470,4 +1470,71 @@ describe("cost view & plain-text scheduling integration", () => {
 		expect(orch.stalledForSuperiorNodes).toBe(2);
 		expect(orch.totalSuperiorWaitMs).toBe(22 * 60_000);
 	});
+
+	it("distinguishes get_wf/worktree queries by wfId, format, and detail, and skips unidentifiable legacy traces", () => {
+		const t0 = 1_700_000_000_000;
+		const makeQuerySnap = (toolCalls: TokenTraceRecord["action"]["toolCalls"]) =>
+			buildCostSnapshot({
+				members: [],
+				metrics: [],
+				traces: [
+					makeTurn({
+						ts: t0 + 1_000,
+						turnIndex: 0,
+						trigger: { kind: "wait_timeout", from: "wait" },
+						action: { toolCalls },
+					}),
+				],
+				roster: [],
+				now: t0 + 60_000,
+			}).scheduling.orchestration!;
+
+		// 1) Different wfIds with identical argsChars -> NOT repeated
+		expect(
+			makeQuerySnap([
+				{ name: "get_wf", subAction: "task", taskId: "wf-a", argsChars: 16 },
+				{ name: "get_wf", subAction: "task", taskId: "wf-b", argsChars: 16 },
+			]).repeatedQueries,
+		).toBe(0);
+
+		// 2) Same wfId with different formats (text vs json vs definition) -> NOT repeated; repeating json -> 1
+		expect(
+			makeQuerySnap([
+				{ name: "get_wf", subAction: "task", taskId: "wf-a", format: "text", argsChars: 32 },
+				{ name: "get_wf", subAction: "task", taskId: "wf-a", format: "json", argsChars: 32 },
+				{ name: "get_wf", subAction: "task", taskId: "wf-a", format: "definition", argsChars: 38 },
+			]).repeatedQueries,
+		).toBe(0);
+		expect(
+			makeQuerySnap([
+				{ name: "get_wf", subAction: "task", taskId: "wf-a", format: "json", argsChars: 32 },
+				{ name: "get_wf", subAction: "task", taskId: "wf-a", format: "json", argsChars: 32 },
+			]).repeatedQueries,
+		).toBe(1);
+
+		// 3) Legacy traces missing taskId on get_wf:task or worktree:show -> skipped (0 false positives)
+		expect(
+			makeQuerySnap([
+				{ name: "get_wf", subAction: "task", argsChars: 16 },
+				{ name: "get_wf", subAction: "task", argsChars: 16 },
+				{ name: "worktree", subAction: "show", argsChars: 32 },
+				{ name: "worktree", subAction: "show", argsChars: 32 },
+			]).repeatedQueries,
+		).toBe(0);
+
+		// 4) worktree show distinguishes id and detail
+		expect(
+			makeQuerySnap([
+				{ name: "worktree", subAction: "show", taskId: "wf-a", format: "summary", argsChars: 48 },
+				{ name: "worktree", subAction: "show", taskId: "wf-b", format: "summary", argsChars: 48 },
+				{ name: "worktree", subAction: "show", taskId: "wf-a", format: "full", argsChars: 48 },
+			]).repeatedQueries,
+		).toBe(0);
+		expect(
+			makeQuerySnap([
+				{ name: "worktree", subAction: "show", taskId: "wf-a", format: "summary", argsChars: 48 },
+				{ name: "worktree", subAction: "show", taskId: "wf-a", format: "summary", argsChars: 48 },
+			]).repeatedQueries,
+		).toBe(1);
+	});
 });

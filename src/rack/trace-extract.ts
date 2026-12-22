@@ -42,6 +42,8 @@ export interface TokenTraceToolCall {
 	taskId?: string;
 	/** Whitelisted short enum sub-action (e.g. `show`/`merge` for `worktree`, `ready`/`profiles` for `get_task`, `review`/`batch` for `create_task`). M13-safe: never raw args. */
 	subAction?: string;
+	/** Whitelisted short enum output format / view mode (e.g. `text`/`json`/`definition` for `get_wf`, `summary`/`stat`/`full`/`diff`/`integration` for `worktree show`). M13-safe: never raw args. */
+	format?: string;
 }
 
 export interface TokenTraceUsage {
@@ -138,7 +140,23 @@ export const BILI_FOLD_TOOLS = new Set(["compress", "absorb", "acp_retire", "acp
 export const ACP_MARKER_RE = /^(?:📦|🫧|🗄\uFE0F?|✂\uFE0F?)[ \t]?\[ACP\](?!.*FAILED)/mu;
 
 /** Whitelist of tools from which only safe collaboration metadata may be extracted (M13 redaction). */
-const SAFE_META_TOOLS = new Set(["talk", "create_wf", "update_wf", "finish_wf", "create_task", "rework_task", "note", "deliver", "report", "finish_task"]);
+const SAFE_META_TOOLS = new Set([
+	"talk",
+	"create_wf",
+	"update_wf",
+	"finish_wf",
+	"create_task",
+	"rework_task",
+	"note",
+	"deliver",
+	"report",
+	"finish_task",
+	"get_wf",
+	"get_task",
+	"worktree",
+	"board",
+	"pool",
+]);
 
 /** Whitelisted static enum values per tool for `TokenTraceToolCall.subAction` (M13 redaction: arbitrary arg strings are never persisted). */
 const SAFE_SUB_ACTION_ENUMS: Readonly<Record<string, ReadonlySet<string>>> = {
@@ -146,9 +164,36 @@ const SAFE_SUB_ACTION_ENUMS: Readonly<Record<string, ReadonlySet<string>>> = {
 	bg_task: new Set(["start", "status", "list", "cancel", "logs"]),
 	dept: new Set(["create", "move", "lead", "dissolve"]),
 	board: new Set(["read", "write"]),
+	pool: new Set(["list", "create", "add", "remove", "dissolve"]),
 	get_wf: new Set(["all", "plan", "assigned", "ready", "decisions", "profiles"]),
 	get_task: new Set(["all", "plan", "assigned", "ready", "profiles"]),
 };
+
+const SAFE_GET_WF_FORMATS = new Set(["text", "json", "definition"]);
+const SAFE_WORKTREE_SHOW_DETAILS = new Set(["summary", "stat", "full", "diff"]);
+
+function extractSafeFormat(toolName: string, rawArgs: unknown, subAction?: string): string | undefined {
+	const argsObj = asRecord(rawArgs);
+	if (!argsObj) return undefined;
+	if (toolName === "get_wf" || toolName === "get_task") {
+		if (typeof argsObj.format === "string") {
+			const norm = argsObj.format.trim().toLowerCase();
+			if (SAFE_GET_WF_FORMATS.has(norm)) return norm;
+		}
+		return undefined;
+	}
+	if (toolName === "worktree" && subAction === "show") {
+		if (argsObj.integration === true) {
+			return argsObj.strategy === "linear" ? "integration:linear" : "integration";
+		}
+		if (typeof argsObj.detail === "string") {
+			const norm = argsObj.detail.trim().toLowerCase();
+			if (SAFE_WORKTREE_SHOW_DETAILS.has(norm)) return norm;
+		}
+		return undefined;
+	}
+	return undefined;
+}
 
 function extractSafeSubAction(toolName: string, rawArgs: unknown): string | undefined {
 	const argsObj = asRecord(rawArgs);
@@ -157,12 +202,15 @@ function extractSafeSubAction(toolName: string, rawArgs: unknown): string | unde
 	if (allowed) {
 		const raw =
 			toolName === "get_wf" || toolName === "get_task"
-				? typeof argsObj.section === "string"
-					? argsObj.section.trim().toLowerCase()
-					: (typeof argsObj.wfId === "string" && argsObj.wfId.trim()) ||
-						  (typeof argsObj.taskId === "string" && argsObj.taskId.trim())
-						? "task"
-						: ""
+				? (typeof argsObj.wfId === "string" && argsObj.wfId.trim()) ||
+					  (typeof argsObj.taskId === "string" && argsObj.taskId.trim())
+					? "task"
+					: typeof argsObj.section === "string"
+						? argsObj.section.trim().toLowerCase()
+						: (typeof argsObj.member === "string" && argsObj.member.trim()) ||
+							  (typeof argsObj.module === "string" && argsObj.module.trim())
+							? "profiles"
+							: ""
 				: typeof argsObj.action === "string"
 					? argsObj.action.trim().toLowerCase()
 					: "";
@@ -306,16 +354,46 @@ export function extractAssistantAction(message: unknown): TokenTraceAction {
 				const entry: TokenTraceToolCall = { name, argsChars };
 				const subAction = extractSafeSubAction(name, rawArgs);
 				if (subAction) entry.subAction = subAction;
+				const format = extractSafeFormat(name, rawArgs, subAction);
+				if (format) entry.format = format;
 				if (SAFE_META_TOOLS.has(name)) {
 					const argsObj = asRecord(rawArgs);
 					if (argsObj) {
-						const target = shortMetaString(argsObj.target);
-						if (target && (name === "talk" || name === "create_wf" || name === "create_task" || name === "note")) {
-							entry.target = target;
+						if (name === "talk" || name === "create_wf" || name === "create_task" || name === "note") {
+							const target = shortMetaString(argsObj.target);
+							if (target) entry.target = target;
+						} else if (name === "get_wf" || name === "get_task") {
+							const member = shortMetaString(argsObj.member);
+							if (member) entry.target = member;
+						} else if (name === "board" || name === "pool") {
+							const dept = shortMetaString(argsObj.department);
+							if (dept) entry.target = dept;
 						}
 						const taskId = shortMetaString(argsObj.wfId ?? argsObj.taskId);
-						if (taskId && (name === "deliver" || name === "report" || name === "finish_wf" || name === "update_wf" || name === "create_wf" || name === "finish_task" || name === "rework_task" || name === "talk")) {
+						if (
+							taskId &&
+							(name === "deliver" ||
+								name === "report" ||
+								name === "finish_wf" ||
+								name === "update_wf" ||
+								name === "create_wf" ||
+								name === "finish_task" ||
+								name === "rework_task" ||
+								name === "talk" ||
+								name === "get_wf" ||
+								name === "get_task")
+						) {
 							entry.taskId = taskId;
+						} else if (name === "worktree") {
+							const wtId = shortMetaString(argsObj.id ?? argsObj.taskId ?? argsObj.wfId);
+							if (wtId) {
+								entry.taskId = wtId;
+							} else if (Array.isArray(argsObj.ids)) {
+								const ids = (argsObj.ids as unknown[])
+									.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+									.map((v) => v.trim());
+								if (ids.length > 0) entry.taskId = shortMetaString(ids.join(","));
+							}
 						} else if (name === "finish_wf" && Array.isArray(argsObj.items)) {
 							const ids = (argsObj.items as unknown[])
 								.map((item) => {

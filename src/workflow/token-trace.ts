@@ -469,6 +469,7 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 			...(typeof tc.reportKind === "string" && tc.reportKind ? { reportKind: tc.reportKind } : {}),
 			...(typeof tc.taskId === "string" && tc.taskId.trim() ? { taskId: tc.taskId.trim() } : {}),
 			...(typeof tc.subAction === "string" && tc.subAction && tc.subAction.length <= 32 ? { subAction: tc.subAction } : {}),
+			...(typeof tc.format === "string" && tc.format && tc.format.length <= 32 ? { format: tc.format } : {}),
 		});
 	}
 	const action: TokenTraceAction = {

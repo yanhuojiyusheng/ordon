@@ -62,3 +62,54 @@ it("token-trace: create_wf extracts safe dispatch metadata and records the boss-
 		summary.byEdge.find((edge) => edge.from === "boss" && edge.to === "team" && edge.kind === "note"),
 	).toMatchObject({ count: 1, totalChars: 20 });
 });
+
+it("token-trace: extracts M13-safe query metadata for get_wf, worktree, board, and pool without leaking raw args or secrets", () => {
+	const action = extractAssistantAction({
+		content: [
+			{
+				type: "toolCall",
+				name: "get_wf",
+				arguments: { wfId: "wf-alpha", format: "definition", goal: "secret-should-not-leak" },
+			},
+			{
+				type: "toolCall",
+				name: "get_wf",
+				arguments: { member: "lin", module: "secret-mod-path", format: "sk-ant-secret1234567890" },
+			},
+			{
+				type: "toolCall",
+				name: "worktree",
+				arguments: { action: "show", id: "dept-eng", integration: true, strategy: "linear" },
+			},
+			{
+				type: "toolCall",
+				name: "worktree",
+				arguments: { action: "show", ids: ["wf-1", "wf-2"], detail: "summary" },
+			},
+			{
+				type: "toolCall",
+				name: "board",
+				arguments: { action: "read", department: "eng", text: "secret-board-body" },
+			},
+			{
+				type: "toolCall",
+				name: "pool",
+				arguments: { action: "list", department: "eng" },
+			},
+		],
+	});
+
+	expect(action.toolCalls[0]).toMatchObject({ name: "get_wf", subAction: "task", taskId: "wf-alpha", format: "definition" });
+	expect(action.toolCalls[1]).toMatchObject({ name: "get_wf", subAction: "profiles", target: "lin" });
+	expect(action.toolCalls[1]?.format).toBeUndefined();
+	expect(action.toolCalls[2]).toMatchObject({ name: "worktree", subAction: "show", taskId: "dept-eng", format: "integration:linear" });
+	expect(action.toolCalls[3]).toMatchObject({ name: "worktree", subAction: "show", taskId: "wf-1,wf-2", format: "summary" });
+	expect(action.toolCalls[4]).toMatchObject({ name: "board", subAction: "read", target: "eng" });
+	expect(action.toolCalls[5]).toMatchObject({ name: "pool", subAction: "list", target: "eng" });
+
+	const serialized = JSON.stringify(action);
+	expect(serialized).not.toContain("secret-should-not-leak");
+	expect(serialized).not.toContain("secret-mod-path");
+	expect(serialized).not.toContain("sk-ant-secret1234567890");
+	expect(serialized).not.toContain("secret-board-body");
+});

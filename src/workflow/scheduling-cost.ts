@@ -716,6 +716,38 @@ function sumIntervalMs(spans: ReadonlyArray<readonly [number, number]>): number 
 	return total;
 }
 
+function reliableQuerySignature(tc: TokenTraceToolCall): string | undefined {
+	if (tc.name === "get_wf" || tc.name === "get_task") {
+		const sub = tc.subAction ?? "overview";
+		const fmt = tc.format ?? "text";
+		if (sub === "task") {
+			if (!tc.taskId) return undefined;
+			return `${tc.name}:${sub}:${tc.taskId}:${fmt}`;
+		}
+		if (sub === "profiles") {
+			if (!tc.target && tc.argsChars > 26) return undefined;
+			return `${tc.name}:${sub}:${tc.target ?? ""}:${fmt}:${tc.argsChars}`;
+		}
+		return `${tc.name}:${sub}:${fmt}:${tc.argsChars}`;
+	}
+	if (tc.name === "worktree") {
+		const sub = tc.subAction ?? "list";
+		if (sub === "show") {
+			if (!tc.taskId) return undefined;
+			return `${tc.name}:${sub}:${tc.taskId}:${tc.format ?? "default"}:${tc.argsChars}`;
+		}
+		return `${tc.name}:${sub}:${tc.argsChars}`;
+	}
+	if (tc.name === "board") {
+		if (!tc.target && tc.argsChars > 24) return undefined;
+		return `${tc.name}:${tc.subAction ?? "read"}:${tc.target ?? ""}:${tc.argsChars}`;
+	}
+	if (tc.name === "pool") {
+		return `${tc.name}:${tc.subAction ?? "list"}:${tc.target ?? ""}:${tc.argsChars}`;
+	}
+	return undefined;
+}
+
 function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: number): OrchestrationDiagnostics {
 	const now = input.now ?? Date.now();
 
@@ -743,9 +775,11 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			if (isBossActiveQueryCall(tc)) {
 				turnHadQuery = true;
 				bossActiveQueries += 1;
-				const sig = `${tc.name}:${tc.subAction ?? ""}:${tc.taskId ?? ""}:${tc.target ?? ""}:${tc.argsChars}`;
-				if (seenQueriesSinceChange.has(sig)) repeatedQueries += 1;
-				else seenQueriesSinceChange.add(sig);
+				const sig = reliableQuerySignature(tc);
+				if (sig !== undefined) {
+					if (seenQueriesSinceChange.has(sig)) repeatedQueries += 1;
+					else seenQueriesSinceChange.add(sig);
+				}
 			} else if (isBossStateMutatingCall(tc)) {
 				seenQueriesSinceChange.clear();
 			}
