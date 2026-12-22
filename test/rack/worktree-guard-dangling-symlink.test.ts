@@ -149,4 +149,43 @@ describe("worktree-guard: ln -s targets resolve from the link's parent directory
 			)?.reason,
 		).toBe(WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON);
 	});
+
+	it("blocks symlink/.. chains that resolve into the main repo before dotdot collapse, plus ln -sr and existing-dir destinations", () => {
+		const { repo, wt } = createWorktreeFixture();
+		const opts = { isolated: true, repoRoot: repo, role: "worker" };
+
+		// 1) Symlink + `..` traversal: `d1/.../d6/up -> ../../../../../..` (worktree root), then `esc -> up/../../../../../../../src/pwn.ts`.
+		// Lexical `path.resolve` would collapse `up/..` inside `d1..d6` before following `up`, hiding the escape into `<repo>/src/pwn.ts`.
+		const deepDir = join(wt, "d1", "d2", "d3", "d4", "d5", "d6");
+		mkdirSync(deepDir, { recursive: true });
+		symlinkSync("../../../../../..", join(deepDir, "up"));
+		const escLink = join(deepDir, "esc");
+		symlinkSync(`up/${"../".repeat(7)}src/pwn.ts`, escLink);
+		expect(isWorktreeOutOfBoundsWritePath(escLink, wt, true, repo)).toBe(true);
+		expect(
+			checkWorktreeToolCall({ toolName: "write", input: { path: "d1/d2/d3/d4/d5/d6/esc" } }, wt, opts)?.reason,
+		).toBe(WORKTREE_OUTSIDE_WRITE_BLOCK_REASON);
+
+		// 2) `ln -sr` (`--relative`) resolves TARGET relative to cwd, not the deep link directory.
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "bash", input: { command: `ln -sr ${"../".repeat(7)}src/pwn.ts d1/d2/d3/d4/d5/d6/link` } },
+				wt,
+				opts,
+			)?.reason,
+		).toBe(WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON);
+
+		// 3) `ln -s TARGET EXISTING_DIR` and 3+ operands create links INSIDE the directory, not its dirname.
+		const targetFromSrc = `${"../".repeat(8)}src/pwn.ts`;
+		expect(
+			checkWorktreeToolCall({ toolName: "bash", input: { command: `ln -s ${targetFromSrc} src` } }, wt, opts)?.reason,
+		).toBe(WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON);
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "bash", input: { command: `ln -s ${targetFromSrc} ${targetFromSrc}2 src` } },
+				wt,
+				opts,
+			)?.reason,
+		).toBe(WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON);
+	});
 });

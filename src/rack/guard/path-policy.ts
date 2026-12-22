@@ -79,6 +79,13 @@ const MAX_SYMLINK_HOPS = 40;
  * at the link target in the main repo. Walking the components one by one resolves every link (existing or dangling)
  * relative to its own parent directory, which is exactly where the kernel places the file.
  */
+/** Concatenate a base directory and relative path without lexically collapsing `symlink/..` segments. */
+function joinRawPath(base: string, rel: string): string {
+	const cleanBase = base.replace(/\\/g, "/").replace(/\/+$/, "");
+	const cleanRel = rel.replace(/\\/g, "/").replace(/^\/+/, "");
+	return cleanRel ? `${cleanBase || "/"}/${cleanRel}` : cleanBase || "/";
+}
+
 function resolveSymlinkAwarePath(abs: string): string {
 	const normalized = abs.replace(/\\/g, "/");
 	const drive = /^([A-Za-z]:)(\/|$)/.exec(normalized);
@@ -108,21 +115,27 @@ function resolveSymlinkAwarePath(abs: string): string {
 		}
 		hops += 1;
 		if (hops > MAX_SYMLINK_HOPS) return current === "/" ? "/" : next;
-		const target = isAbsolute(linkTarget) ? linkTarget : resolve(current, linkTarget);
-		const targetNormalized = target.replace(/\\/g, "/");
-		const targetDrive = /^([A-Za-z]:)(\/|$)/.exec(targetNormalized);
-		const targetRoot = targetDrive ? `${targetDrive[1]}/` : "/";
-		const targetQueue = (targetDrive ? targetNormalized.slice(targetRoot.length) : targetNormalized.replace(/^\/+/, ""))
-			.split("/")
-			.filter(Boolean);
-		queue.unshift(...targetQueue);
-		current = targetRoot;
+		const targetNormalized = linkTarget.replace(/\\/g, "/");
+		if (isAbsolute(linkTarget)) {
+			const targetDrive = /^([A-Za-z]:)(\/|$)/.exec(targetNormalized);
+			const targetRoot = targetDrive ? `${targetDrive[1]}/` : "/";
+			const targetQueue = (targetDrive ? targetNormalized.slice(targetRoot.length) : targetNormalized.replace(/^\/+/, ""))
+				.split("/")
+				.filter(Boolean);
+			queue.unshift(...targetQueue);
+			current = targetRoot;
+		} else {
+			// Relative symlink targets expand from `current` (the link's already-resolved parent) without
+			// lexically collapsing `symlink/..` ahead of symlink traversal.
+			const targetQueue = targetNormalized.split("/").filter(Boolean);
+			queue.unshift(...targetQueue);
+		}
 	}
 	return current;
 }
 
 export function canonicalExistingPath(target: string): string {
-	return resolveSymlinkAwarePath(resolve(target));
+	return resolveSymlinkAwarePath(isAbsolute(target) ? target : joinRawPath(process.cwd(), target));
 }
 
 /** Prefer deriving the real main repository root from the `.git` file pointer (tolerating a start from a subdirectory), falling back to the path regex when unreadable. */
@@ -254,7 +267,7 @@ export function isWorktreeOutOfBoundsWritePath(
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
 	// `$TMPDIR/...` is a literal worktree-relative path for Pi's `write`/`edit` (no env expansion), so it gets the same
 	// canonical containment check as any other relative path (a "."-pointing `$TMPDIR` symlink would otherwise be a bypass).
-	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
+	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw))
 		.replace(/\\/g, "/")
 		.replace(/\/+$/, "");
 	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
@@ -308,7 +321,7 @@ export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoo
 	if (!normalizedRaw) return false;
 	const gitRoot = repoRoot ? canonicalExistingPath(repoRoot) : findNearestGitRoot(cwd);
 	if (!gitRoot) return false;
-	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
+	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw))
 		.replace(/\\/g, "/")
 		.replace(/\/+$/, "");
 	const normRoot = gitRoot.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -326,7 +339,7 @@ export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, rep
 	const trimmed = normalizeToolInputPath(rawPath).trim();
 	if (!trimmed) return false;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
-	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
+	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw))
 		.replace(/\\/g, "/")
 		.replace(/\/+$/, "");
 	const baseRoot = (
@@ -360,7 +373,7 @@ export function findWriteScopeViolationPath(
 	if (!trimmed) return undefined;
 	if (isReadOnlyTaskAllowedWritePath(trimmed, cwd, repoRoot)) return undefined;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
-	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
+	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw))
 		.replace(/\\/g, "/")
 		.replace(/\/+$/, "");
 	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");

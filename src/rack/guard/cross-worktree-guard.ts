@@ -133,6 +133,48 @@ function lnCreatesSymbolicLink(args: readonly string[]): boolean {
 	return false;
 }
 
+/** Whether `ln` requests GNU `--relative` / `-r` (targets are resolved relative to cwd, not the link directory). */
+function lnUsesRelative(args: readonly string[]): boolean {
+	for (const arg of args) {
+		if (arg === "--") break;
+		if (!arg.startsWith("-") || arg === "-") continue;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (matchLongOptionPrefixName(name, "--relative", 4)) return true;
+			continue;
+		}
+		for (let i = 1; i < arg.length; i++) {
+			const ch = arg[i]!;
+			if (ch === "r") return true;
+			if (ch === "t" || ch === "S") break;
+		}
+	}
+	return false;
+}
+
+/** Whether `ln` disables placing links inside an existing destination directory (`-T` / `--no-target-directory` / `-n` / `--no-dereference`). */
+function lnDisablesDirDest(args: readonly string[]): boolean {
+	for (const arg of args) {
+		if (arg === "--") break;
+		if (!arg.startsWith("-") || arg === "-") continue;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (matchLongOptionPrefixName(name, "--no-target-directory", 6) || matchLongOptionPrefixName(name, "--no-dereference", 6)) {
+				return true;
+			}
+			continue;
+		}
+		for (let i = 1; i < arg.length; i++) {
+			const ch = arg[i]!;
+			if (ch === "T" || ch === "n") return true;
+			if (ch === "t" || ch === "S") break;
+		}
+	}
+	return false;
+}
+
 const CROSS_WT_COMPRESSION_COMMANDS = new Set([
 	"gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd", "compress", "uncompress", "lz4", "unlz4",
 	"lzma", "unlzma", "pigz", "pbzip2", "brotli", "lzop", "7z", "7za", "7zr", "rar", "unrar", "lzip", "lrzip", "zopfli", "plzip",
@@ -373,8 +415,10 @@ function isForeignRepoPath(
 	const trimmed = rawPath.trim();
 	if (trimmed === UNRESOLVED_PATH) return true;
 	if (!trimmed || trimmed === "/dev/null" || /^\/dev\/fd\/\d+$/.test(trimmed)) return false;
-	const resolved = isAbsolute(trimmed) ? trimmed : resolve(currentCwd, trimmed);
-	return isWorktreeOutOfBoundsWritePath(resolved, baseCwd, true, repoRoot, ownWorktreesDir);
+	const joined = isAbsolute(trimmed)
+		? trimmed
+		: `${currentCwd.replace(/\\/g, "/").replace(/\/+$/, "") || "/"}/${trimmed.replace(/^[\\/]+/, "")}`;
+	return isWorktreeOutOfBoundsWritePath(joined, baseCwd, true, repoRoot, ownWorktreesDir);
 }
 
 const EXECUTABLE_GIT_CONFIG_KEYS = new Set([
@@ -2610,6 +2654,8 @@ function tokensMutateForeignFiles(
 			// (`ln -s ../../../../src/newfile.ts src/link` lands in the main repo from `src/`) and falsely blocks
 			// harmless ones. Judge symbolic targets from the directory the link is created in.
 			const lnSymbolic = cmd === "ln" && lnCreatesSymbolicLink(rest);
+			const lnRelative = lnSymbolic && lnUsesRelative(rest);
+			const lnNoDirDest = cmd === "ln" && lnDisablesDirDest(rest);
 			let linkDir: string | undefined;
 			let linkNameIndex = -1;
 			if (cmd === "ln") {
@@ -2623,8 +2669,22 @@ function tokensMutateForeignFiles(
 					linkNameIndex = operands.length - 1;
 					const linkName = operands[linkNameIndex]!;
 					if (!linkName.unresolved) {
-						if (isAbsolute(linkName.text)) linkDir = dirname(linkName.text);
-						else if (currentCwd !== CWD_UNKNOWN) linkDir = dirname(resolve(currentCwd, linkName.text));
+						const linkPath = isAbsolute(linkName.text)
+							? linkName.text
+							: currentCwd !== CWD_UNKNOWN
+								? resolve(currentCwd, linkName.text)
+								: undefined;
+						if (linkPath !== undefined) {
+							let destIsDir = operands.length >= 3 || linkName.text.endsWith("/");
+							if (!destIsDir && !lnNoDirDest) {
+								try {
+									if (statSync(canonicalExistingPath(linkPath)).isDirectory()) destIsDir = true;
+								} catch {
+									// Nonexistent destination: `ln` creates the symlink at `linkPath` itself.
+								}
+							}
+							linkDir = destIsDir ? linkPath : dirname(linkPath);
+						}
 					}
 				} else if (!targetDirectoryUsed && currentCwd !== CWD_UNKNOWN) {
 					// Single operand (or `--target-directory`): the link is created in the cwd, which is the resolution base.
@@ -2634,7 +2694,8 @@ function tokensMutateForeignFiles(
 			for (let operandIndex = 0; operandIndex < operands.length; operandIndex++) {
 				const operand = operands[operandIndex]!;
 				if (operand.unresolved) return true;
-				const symbolicTarget = lnSymbolic && operandIndex !== linkNameIndex && linkDir !== undefined;
+				// GNU `ln -sr` (`--relative`) resolves TARGET relative to cwd, not `linkDir`.
+				const symbolicTarget = lnSymbolic && !lnRelative && operandIndex !== linkNameIndex && linkDir !== undefined;
 				const baseDir = symbolicTarget ? linkDir : currentCwd;
 				if (
 					isForeignRepoPath(
@@ -3852,7 +3913,8 @@ function parseGitCloneTargets(
 	let directory: ResolvedOptionTarget | undefined;
 	let source: ResolvedOptionTarget | undefined;
 	let local = false;
-	let noLocal = false;
+	let noLocalFlag = false;
+	let noHardlinksFlag = false;
 	const separateGitDirs: ResolvedOptionTarget[] = [];
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i]!;
@@ -3864,14 +3926,19 @@ function parseGitCloneTargets(
 			if (arg.startsWith("--")) {
 				if (matchLongOptionPrefix(arg, "--local", 4).matched) {
 					local = true;
+					noLocalFlag = false;
 					continue;
 				}
 				if (matchLongOptionPrefix(arg, "--no-local", 5).matched) {
-					noLocal = true;
+					noLocalFlag = true;
+					continue;
+				}
+				if (matchLongOptionPrefix(arg, "--hardlinks", 5).matched) {
+					noHardlinksFlag = false;
 					continue;
 				}
 				if (matchLongOptionPrefix(arg, "--no-hardlinks", 5).matched) {
-					noLocal = true;
+					noHardlinksFlag = true;
 					continue;
 				}
 				for (const [canonical, minPrefixLength] of GIT_CLONE_LONG_OPTIONS_WITH_VALUE) {
@@ -3902,7 +3969,10 @@ function parseGitCloneTargets(
 			let consumesNext = false;
 			for (let j = 0; j < chars.length; j++) {
 				const ch = chars[j]!;
-				if (ch === "l") local = true;
+				if (ch === "l") {
+					local = true;
+					noLocalFlag = false;
+				}
 				if (GIT_CLONE_SHORT_OPTS_WITH_VALUE.has(ch)) {
 					if (j === chars.length - 1) consumesNext = true;
 					break;
@@ -3920,7 +3990,7 @@ function parseGitCloneTargets(
 			else directory = target;
 		}
 	}
-	return { directory, source, local, noLocal, separateGitDirs };
+	return { directory, source, local, noLocal: noLocalFlag || noHardlinksFlag, separateGitDirs };
 }
 
 const GIT_APPLY_OPTS_WITH_VALUE = new Set([

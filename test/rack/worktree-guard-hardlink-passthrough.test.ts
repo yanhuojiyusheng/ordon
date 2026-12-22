@@ -117,6 +117,9 @@ describe("worktree-guard: hardlink passthrough via rsync --link-dest and git clo
 			`git clone --local "${siblingWt}" ./cloned`,
 			`X="${repo}"; git clone --local "$X" ./cloned`,
 			`git clone --local $UNKNOWN ./cloned`,
+			`git clone --no-local --local "${repo}" ./cloned`,
+			`git clone --no-local -l "${repo}" ./cloned`,
+			`git clone --no-hardlinks --hardlinks "${repo}" ./cloned`,
 		];
 		for (const command of blocked) {
 			expect(
