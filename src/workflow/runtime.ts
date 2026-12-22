@@ -103,7 +103,7 @@ import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
-import { redactCommandSecrets, type SnapshotMemory } from "./report.js";
+import { clipText, redactCommandSecrets, type SnapshotMemory } from "./report.js";
 import { verifyDeliverableFile } from "./deliverable.js";
 import {
 	clearStoppedLedgerForHost,
@@ -1007,9 +1007,41 @@ export class StewardRuntime {
 		// A crash can leave the "receipt not routed" marker set with nothing durable holding the notice (boss queue and batchers are in-memory): recover it
 		// once per pending task, routed through the normal path so the real sink settles the marker by task+version.
 		this.delivery.recoverPendingReceipts();
+		this.emitInterruptedBgTaskNotices();
 		this.scheduleTempCleanup();
 		// A restart may find durable temporary-release holds whose bg_task/worktree blocker is already gone; retry once after wiring is complete.
 		void this.retryDeferredTemporaryReleases();
+	}
+
+	private emitInterruptedBgTaskNotices(): void {
+		const grouped = this.bgTasks.consumeInterruptedByOwner();
+		for (const [owner, tasks] of grouped) {
+			if (tasks.length === 0) continue;
+			const noun = tasks.length === 1 ? "1 background task was" : `${tasks.length} background tasks were`;
+			const lines = [
+				"[INTERRUPTED]",
+				`${noun} cancelled during runtime restart.`,
+				...tasks.map((t) => {
+					const title = t.label ?? clipText(t.command, 48, "…");
+					const relLog = relative(this.paths.projectRoot, t.logFile) || t.logFile;
+					const logNote = existsSync(t.logFile) ? `log available (${relLog})` : "no log";
+					return `${t.id} · ${title} · ${logNote}`;
+				}),
+			];
+			const text = lines.join("\n");
+			if (owner === "boss") {
+				this.announceToBoss(text, false, { deferrable: true });
+			} else {
+				const member = this.team.members[owner];
+				if (!member) continue;
+				this.deliverReceipt(owner, text, {
+					from: "steward",
+					department: member.department,
+					generation: member.generation,
+					deferrable: true,
+				});
+			}
+		}
 	}
 
 	private clearTempCleanupTimers(): void {

@@ -973,3 +973,103 @@ it("failed bg_task completion receipt and status list all failing test titles ev
 		manager.cancelAll("test cleanup");
 	}
 });
+
+it("persists interrupted bg_task terminal records across runtime restart, delivers one-time [INTERRUPTED] notice, advances seq, and redacts secrets", async () => {
+	const dir = freshGitRepo("bg-restart-persist");
+	const startCommit = gitIn(dir, "rev-parse", "--short=8", "HEAD");
+	const paths = stewardPaths(dir);
+	const boss1: string[] = [];
+	const rt1 = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-restart-1",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			boss1.push(text);
+			return true;
+		},
+	});
+	trackRuntime(rt1);
+	hireMembers(rt1.team, rt1.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(rt1.paths, rt1.team);
+	rt1.start();
+
+	const started = rt1.runBgTask("boss", {
+		action: "start",
+		label: "full regression check",
+		command: "echo sk-ant-secret123456789012345678 && sleep 20",
+	});
+	expect(started.ok, started.text).toBe(true);
+	expect(started.task?.id).toBe("bg-1");
+	await new Promise((r) => setTimeout(r, 80));
+
+	// Simulate Pi `/reload`: stop old runtime immediately (before child `close` fires).
+	rt1.stop();
+
+	// Persisted ledger exists and is M13-redacted.
+	const persistedRaw = readFileSync(join(paths.root, "bg-tasks.json"), "utf8");
+	expect(persistedRaw).not.toContain("sk-ant-secret123456789012345678");
+	expect(persistedRaw).toContain("runtime stopped");
+
+	// Start new runtime on the same project directory.
+	const boss2: string[] = [];
+	const rt2 = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-restart-2",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			boss2.push(text);
+			return true;
+		},
+	});
+	trackRuntime(rt2);
+	rt2.start();
+
+	// 1) One-time objective [INTERRUPTED] notice delivered to boss.
+	const interrupted = boss2.find((m) => m.includes("[INTERRUPTED]"));
+	expect(interrupted).toBeTruthy();
+	expect(interrupted).toContain("1 background task was cancelled during runtime restart.");
+	expect(interrupted).toContain("bg-1");
+	expect(interrupted).toContain("full regression check");
+	expect(interrupted).toContain("log available");
+
+	// 2) `list` and `status` expose cancelled terminal metadata (Reason, Started, Stopped, Commit, Log).
+	const listRes = rt2.runBgTask("boss", { action: "list" });
+	expect(listRes.ok).toBe(true);
+	expect(listRes.text).toContain("bg-1 [cancelled");
+	expect(listRes.text).toContain("runtime stopped");
+
+	const statusRes = rt2.runBgTask("boss", { action: "status", id: "bg-1" });
+	expect(statusRes.ok, statusRes.text).toBe(true);
+	expect(statusRes.text).toContain("status=cancelled");
+	expect(statusRes.text).toContain("Reason: runtime stopped");
+	expect(statusRes.text).toMatch(/^Started: \d{2}:\d{2}:\d{2}$/m);
+	expect(statusRes.text).toMatch(/^Stopped: \d{2}:\d{2}:\d{2}$/m);
+	expect(statusRes.text).toContain(`Commit: ${startCommit}`);
+	expect(statusRes.text).not.toContain("Verified commit:");
+	expect(statusRes.text).toContain("Log:");
+
+	// 3) Next task after restart advances seq (bg-2, never overwrites bg-1).
+	const after = rt2.runBgTask("boss", { action: "start", command: "echo ok" });
+	expect(after.ok, after.text).toBe(true);
+	expect(after.task?.id).toBe("bg-2");
+	await waitFor(() => rt2.bgTasks.status("boss", "bg-2").task?.status === "passed");
+	rt2.stop();
+
+	// 4) Third restart does NOT re-emit [INTERRUPTED] for already-notified bg-1, yet keeps both records queryable.
+	const boss3: string[] = [];
+	const rt3 = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-restart-3",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			boss3.push(text);
+			return true;
+		},
+	});
+	trackRuntime(rt3);
+	rt3.start();
+	expect(boss3.some((m) => m.includes("[INTERRUPTED]"))).toBe(false);
+	expect(rt3.runBgTask("boss", { action: "status", id: "bg-1" }).ok).toBe(true);
+	expect(rt3.runBgTask("boss", { action: "status", id: "bg-2" }).ok).toBe(true);
+	rt3.stop();
+});

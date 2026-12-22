@@ -11,6 +11,7 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, realpathSync, writeSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
+import { withStateLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import {
 	containsWorktreeNodeModulesSymlinkCommand,
@@ -18,6 +19,7 @@ import {
 	WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
 	WORKTREE_PURE_SLEEP_BLOCK_REASON,
 } from "../rack/worktree-guard.js";
+import { writeJsonAtomic } from "../team/team.js";
 import { containsGitPushCommand } from "./git-push-guard.ts";
 import { formatDuration } from "./metrics.js";
 import { clipText, readRegularFileSync, redactCommandSecrets } from "./report.js";
@@ -49,6 +51,9 @@ const BG_TASK_FAILURE_ITEM_MAX_CHARS = 160;
 const ROLLING_MEMORY_LINES = 400;
 const ROLLING_SUMMARY_MAX_CHARS = 64 * 1024;
 const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
+const BG_TASKS_STATE_FILE = "bg-tasks.json";
+const BG_ID_RE = /^bg-(\d+)$/;
+const RUNTIME_STOPPED_REASON = "runtime stopped";
 const STATE_PATHSPECS = [
 	":(exclude).pi/steward",
 	":(exclude).pi/steward/**",
@@ -90,6 +95,8 @@ export interface BgTaskView {
 	finishedAt?: number;
 	exitCode?: number | null;
 	signal?: string | null;
+	cancelledReason?: string;
+	interruptedPending?: boolean;
 	startBranch?: string;
 	startCommit?: string;
 	startFullCommit?: string;
@@ -531,6 +538,224 @@ function formatSummaryTable(entries: readonly BgTaskSummaryEntry[]): string[] {
 	return entries.map((e) => `${e.name.padEnd(width)}${e.status}`);
 }
 
+interface PersistedBgTaskRecord {
+	id: string;
+	owner: string;
+	ownerDepartment?: string;
+	ownerGeneration?: number;
+	command: string;
+	label?: string;
+	dir: string;
+	dirLabel: string;
+	taskId?: string;
+	status: BgTaskStatus;
+	startedAt: number;
+	lastOutputAt: number;
+	finishedAt?: number;
+	exitCode?: number | null;
+	signal?: string | null;
+	cancelledReason?: string;
+	interruptedPending?: boolean;
+	startBranch?: string;
+	startCommit?: string;
+	startFullCommit?: string;
+	startDirty?: boolean;
+	endBranch?: string;
+	endCommit?: string;
+	endFullCommit?: string;
+	endDirty?: boolean;
+	aheadCommits?: number;
+	diverged?: boolean;
+	taintedByMerge: boolean;
+	taintReasons: string[];
+	logFile: string;
+	logTruncated: boolean;
+	sandboxed?: boolean;
+	runnerPid?: number;
+}
+
+interface PersistedBgTaskLedger {
+	version: 1;
+	nextSeq: number;
+	tasks: PersistedBgTaskRecord[];
+}
+
+export function bgTasksStateFile(paths: Pick<StewardPaths, "root">): string {
+	return join(paths.root, BG_TASKS_STATE_FILE);
+}
+
+function isProcessAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+function parseBgSeq(id: string): number {
+	const match = BG_ID_RE.exec(id);
+	if (!match) return 0;
+	const n = Number.parseInt(match[1]!, 10);
+	return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function formatBgTimeOfDay(ms: number): string {
+	const d = new Date(ms);
+	const pad = (n: number): string => String(n).padStart(2, "0");
+	return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function readPersistedBgLedger(file: string): { ok: true; ledger: PersistedBgTaskLedger } | { ok: false } {
+	const text = readRegularFileSync(file);
+	if (text === undefined) {
+		return { ok: true, ledger: { version: 1, nextSeq: 0, tasks: [] } };
+	}
+	try {
+		const parsed = JSON.parse(text) as Partial<PersistedBgTaskLedger>;
+		if (!parsed || typeof parsed !== "object" || parsed.version !== 1 || !Array.isArray(parsed.tasks)) {
+			return { ok: false };
+		}
+		const nextSeq = typeof parsed.nextSeq === "number" && Number.isFinite(parsed.nextSeq) && parsed.nextSeq >= 0
+			? Math.floor(parsed.nextSeq)
+			: 0;
+		const validStatuses = new Set<BgTaskStatus>(["running", "passed", "failed", "cancelled", "timed_out"]);
+		const tasks: PersistedBgTaskRecord[] = [];
+		for (const item of parsed.tasks) {
+			if (!item || typeof item !== "object") continue;
+			if (typeof item.id !== "string" || !item.id.trim()) continue;
+			if (typeof item.owner !== "string" || !item.owner.trim()) continue;
+			if (typeof item.command !== "string") continue;
+			if (typeof item.dir !== "string" || typeof item.dirLabel !== "string") continue;
+			if (typeof item.logFile !== "string") continue;
+			if (typeof item.status !== "string" || !validStatuses.has(item.status as BgTaskStatus)) continue;
+			if (typeof item.startedAt !== "number" || !Number.isFinite(item.startedAt)) continue;
+			tasks.push({
+				...item,
+				command: redactCommandSecrets(item.command),
+				...(item.label ? { label: redactCommandSecrets(item.label) } : {}),
+				...(item.cancelledReason ? { cancelledReason: redactCommandSecrets(item.cancelledReason) } : {}),
+				taintedByMerge: item.taintedByMerge === true,
+				taintReasons: Array.isArray(item.taintReasons)
+					? item.taintReasons.filter((r): r is string => typeof r === "string").map((r) => redactCommandSecrets(r))
+					: [],
+				lastOutputAt:
+					typeof item.lastOutputAt === "number" && Number.isFinite(item.lastOutputAt)
+						? item.lastOutputAt
+						: item.startedAt,
+				logTruncated: item.logTruncated === true,
+			});
+		}
+		return { ok: true, ledger: { version: 1, nextSeq, tasks } };
+	} catch {
+		return { ok: false };
+	}
+}
+
+function prunePersistedBgTasks(tasks: readonly PersistedBgTaskRecord[]): PersistedBgTaskRecord[] {
+	const byOwner = new Map<string, PersistedBgTaskRecord[]>();
+	const keep: PersistedBgTaskRecord[] = [];
+	for (const rec of tasks) {
+		if (rec.status === "running" || rec.interruptedPending === true) {
+			keep.push(rec);
+			continue;
+		}
+		const list = byOwner.get(rec.owner) ?? [];
+		list.push(rec);
+		byOwner.set(rec.owner, list);
+	}
+	for (const list of byOwner.values()) {
+		list.sort((a, b) => (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt));
+		keep.push(...list.slice(0, BG_TASK_MAX_RETAINED_COMPLETED));
+	}
+	return keep;
+}
+
+function toPersistedRecord(task: InternalBgTask, finishedAtFallback?: number): PersistedBgTaskRecord {
+	const finishedAt = task.finishedAt ?? finishedAtFallback;
+	return {
+		id: task.id,
+		owner: task.owner,
+		...(task.ownerDepartment ? { ownerDepartment: task.ownerDepartment } : {}),
+		...(task.ownerGeneration !== undefined ? { ownerGeneration: task.ownerGeneration } : {}),
+		command: redactCommandSecrets(task.command),
+		...(task.label ? { label: redactCommandSecrets(task.label) } : {}),
+		dir: task.dir,
+		dirLabel: task.dirLabel,
+		...(task.taskId ? { taskId: task.taskId } : {}),
+		status: task.status,
+		startedAt: task.startedAt,
+		lastOutputAt: task.lastOutputAt,
+		...(finishedAt !== undefined ? { finishedAt } : {}),
+		...(task.exitCode !== undefined ? { exitCode: task.exitCode } : {}),
+		...(task.signal !== undefined ? { signal: task.signal } : {}),
+		...(task.cancelledReason ? { cancelledReason: redactCommandSecrets(task.cancelledReason) } : {}),
+		...(task.interruptedPending ? { interruptedPending: true } : {}),
+		...(task.startBranch ? { startBranch: task.startBranch } : {}),
+		...(task.startCommit ? { startCommit: task.startCommit } : {}),
+		...(task.startFullCommit ? { startFullCommit: task.startFullCommit } : {}),
+		...(task.startDirty !== undefined ? { startDirty: task.startDirty } : {}),
+		...(task.endBranch ? { endBranch: task.endBranch } : {}),
+		...(task.endCommit ? { endCommit: task.endCommit } : {}),
+		...(task.endFullCommit ? { endFullCommit: task.endFullCommit } : {}),
+		...(task.endDirty !== undefined ? { endDirty: task.endDirty } : {}),
+		...(task.aheadCommits !== undefined ? { aheadCommits: task.aheadCommits } : {}),
+		...(task.diverged !== undefined ? { diverged: task.diverged } : {}),
+		taintedByMerge: task.taintedByMerge,
+		taintReasons: task.taintReasons.map((r) => redactCommandSecrets(r)),
+		logFile: task.logFile,
+		logTruncated: task.logTruncated,
+		...(task.sandboxed ? { sandboxed: true } : {}),
+		...(task.status === "running" ? { runnerPid: process.pid } : {}),
+	};
+}
+
+function hydrateInternalTask(rec: PersistedBgTaskRecord): InternalBgTask {
+	return {
+		id: rec.id,
+		owner: rec.owner,
+		...(rec.ownerDepartment ? { ownerDepartment: rec.ownerDepartment } : {}),
+		...(rec.ownerGeneration !== undefined ? { ownerGeneration: rec.ownerGeneration } : {}),
+		command: rec.command,
+		...(rec.label ? { label: rec.label } : {}),
+		dir: rec.dir,
+		canonicalDir: canonicalPath(rec.dir),
+		dirLabel: rec.dirLabel,
+		...(rec.taskId ? { taskId: rec.taskId } : {}),
+		status: rec.status,
+		startedAt: rec.startedAt,
+		lastOutputAt: rec.lastOutputAt,
+		...(rec.finishedAt !== undefined ? { finishedAt: rec.finishedAt } : {}),
+		...(rec.exitCode !== undefined ? { exitCode: rec.exitCode } : {}),
+		...(rec.signal !== undefined ? { signal: rec.signal } : {}),
+		...(rec.cancelledReason ? { cancelledReason: rec.cancelledReason } : {}),
+		...(rec.interruptedPending ? { interruptedPending: true } : {}),
+		...(rec.startBranch ? { startBranch: rec.startBranch } : {}),
+		...(rec.startCommit ? { startCommit: rec.startCommit } : {}),
+		...(rec.startFullCommit ? { startFullCommit: rec.startFullCommit } : {}),
+		...(rec.startDirty !== undefined ? { startDirty: rec.startDirty } : {}),
+		...(rec.endBranch ? { endBranch: rec.endBranch } : {}),
+		...(rec.endCommit ? { endCommit: rec.endCommit } : {}),
+		...(rec.endFullCommit ? { endFullCommit: rec.endFullCommit } : {}),
+		...(rec.endDirty !== undefined ? { endDirty: rec.endDirty } : {}),
+		...(rec.aheadCommits !== undefined ? { aheadCommits: rec.aheadCommits } : {}),
+		...(rec.diverged !== undefined ? { diverged: rec.diverged } : {}),
+		taintedByMerge: rec.taintedByMerge,
+		taintReasons: [...rec.taintReasons],
+		logFile: rec.logFile,
+		logTruncated: rec.logTruncated,
+		...(rec.sandboxed ? { sandboxed: true } : {}),
+		logBytes: 0,
+		partialStdout: "",
+		partialStderr: "",
+		tailLines: [],
+		summaryBuffer: "",
+		failures: new BgFailureCollector(),
+		settled: true,
+	};
+}
+
 function formatCommitVerificationLines(
 	task: BgTaskView,
 	live?: BgGitSnapshot,
@@ -549,6 +774,16 @@ function formatCommitVerificationLines(
 	const branchChanged = Boolean(task.startBranch && currentBranch && task.startBranch !== currentBranch);
 	const commitChanged = currentCommit !== task.startCommit;
 	const wasTainted = task.taintedByMerge;
+
+	if (task.status === "cancelled") {
+		const branchPart = task.startBranch ? ` (${task.startBranch})` : "";
+		const dirtyPart = task.startDirty ? " (dirty working tree)" : "";
+		lines.push(`Commit: ${task.startCommit}${branchPart}${dirtyPart}`);
+		if (commitChanged || branchChanged) {
+			lines.push(`Current commit: ${currentCommit}${currentBranch && branchChanged ? ` (branch ${currentBranch})` : ""}`);
+		}
+		return lines;
+	}
 
 	if (wasTainted) {
 		lines.push(`Started commit: ${task.startCommit}${task.startBranch ? ` (${task.startBranch})` : ""}`);
@@ -646,6 +881,8 @@ function toView(task: InternalBgTask): BgTaskView {
 		...(task.finishedAt !== undefined ? { finishedAt: task.finishedAt } : {}),
 		...(task.exitCode !== undefined ? { exitCode: task.exitCode } : {}),
 		...(task.signal !== undefined ? { signal: task.signal } : {}),
+		...(task.cancelledReason ? { cancelledReason: task.cancelledReason } : {}),
+		...(task.interruptedPending ? { interruptedPending: true } : {}),
 		...(task.startBranch ? { startBranch: task.startBranch } : {}),
 		...(task.startCommit ? { startCommit: task.startCommit } : {}),
 		...(task.startFullCommit ? { startFullCommit: task.startFullCommit } : {}),
@@ -674,6 +911,152 @@ export class BgTaskManager {
 	constructor(paths: StewardPaths, onComplete: (event: BgTaskCompletionEvent) => void) {
 		this.paths = paths;
 		this.onComplete = onComplete;
+		this.hydrate();
+	}
+
+	private stateFile(): string {
+		return bgTasksStateFile(this.paths);
+	}
+
+	private hydrate(): void {
+		const file = this.stateFile();
+		if (!existsSync(file)) return;
+		const loaded = readPersistedBgLedger(file);
+		if (!loaded.ok) return;
+		let maxSeq = loaded.ledger.nextSeq;
+		let reconciled = false;
+		const nextTasks: PersistedBgTaskRecord[] = [];
+		for (const raw of loaded.ledger.tasks) {
+			maxSeq = Math.max(maxSeq, parseBgSeq(raw.id));
+			if (raw.status === "running") {
+				// Reconcile orphaned `running` rows only when the owning OS process is gone (or unknown),
+				// keeping concurrent same-process `BgTaskManager` instances isolated.
+				if (raw.runnerPid === undefined || (raw.runnerPid !== process.pid && !isProcessAlive(raw.runnerPid))) {
+					const updated: PersistedBgTaskRecord = {
+						...raw,
+						status: "cancelled",
+						cancelledReason:
+							raw.runnerPid === undefined ? "runtime restarted before task finished" : "runtime exited unexpectedly",
+						finishedAt: raw.finishedAt ?? Date.now(),
+						interruptedPending: true,
+					};
+					delete updated.runnerPid;
+					nextTasks.push(updated);
+					this.tasks.set(updated.id, hydrateInternalTask(updated));
+					reconciled = true;
+				} else {
+					nextTasks.push(raw);
+				}
+				continue;
+			}
+			nextTasks.push(raw);
+			this.tasks.set(raw.id, hydrateInternalTask(raw));
+		}
+		this.seq = Math.max(this.seq, maxSeq);
+		if (reconciled) {
+			try {
+				withStateLock(this.paths, () => {
+					const fresh = readPersistedBgLedger(file);
+					if (!fresh.ok) return;
+					const reconciledById = new Map(
+						nextTasks.filter((t) => t.status === "cancelled" && t.interruptedPending).map((t) => [t.id, t] as const),
+					);
+					const merged = fresh.ledger.tasks.map((rec) => {
+						const rep = reconciledById.get(rec.id);
+						if (!rep || rec.status !== "running") return rec;
+						return rep;
+					});
+					writeJsonAtomic(file, {
+						version: 1,
+						nextSeq: Math.max(fresh.ledger.nextSeq, maxSeq),
+						tasks: prunePersistedBgTasks(merged),
+					} satisfies PersistedBgTaskLedger);
+				});
+			} catch {
+				// Best-effort reconciliation write; hydrated in-memory records remain visible.
+			}
+		}
+	}
+
+	private persistTaskRecord(
+		task: InternalBgTask,
+		options?: { bumpSeq?: number; preserveTerminalIfAlreadyCancelled?: boolean; finishedAtFallback?: number },
+	): void {
+		const file = this.stateFile();
+		const snapshot = toPersistedRecord(task, options?.finishedAtFallback);
+		try {
+			withStateLock(this.paths, () => {
+				const loaded = readPersistedBgLedger(file);
+				if (!loaded.ok) return;
+				const idx = loaded.ledger.tasks.findIndex((rec) => rec.id === snapshot.id);
+				let nextRecord = snapshot;
+				if (idx >= 0 && options?.preserveTerminalIfAlreadyCancelled) {
+					const existing = loaded.ledger.tasks[idx]!;
+					// A trailing `close` event from a previous runtime instance after synchronous `terminateTask`
+					// (or after the new runtime already emitted `[INTERRUPTED]`) must never overwrite the terminal
+					// cancellation reason or re-arm `interruptedPending`.
+					if (existing.status === "cancelled" && existing.logFile === snapshot.logFile) {
+						nextRecord = {
+							...snapshot,
+							status: "cancelled",
+							...(existing.cancelledReason ? { cancelledReason: existing.cancelledReason } : {}),
+							...(existing.finishedAt !== undefined ? { finishedAt: existing.finishedAt } : {}),
+							...(existing.interruptedPending ? { interruptedPending: true } : {}),
+						};
+						if (!existing.interruptedPending) delete nextRecord.interruptedPending;
+					}
+				}
+				const tasks = [...loaded.ledger.tasks];
+				if (idx >= 0) tasks[idx] = nextRecord;
+				else tasks.push(nextRecord);
+				writeJsonAtomic(file, {
+					version: 1,
+					nextSeq: Math.max(loaded.ledger.nextSeq, options?.bumpSeq ?? 0, parseBgSeq(snapshot.id)),
+					tasks: prunePersistedBgTasks(tasks),
+				} satisfies PersistedBgTaskLedger);
+			});
+		} catch {
+			// Best-effort persistence: never break running bg_task lifecycle on lock/disk faults.
+		}
+	}
+
+	/** Atomically consume all unnotified interrupted `bg_task` records grouped by owner (called once at runtime start). */
+	consumeInterruptedByOwner(): Map<string, BgTaskView[]> {
+		const grouped = new Map<string, BgTaskView[]>();
+		const file = this.stateFile();
+		if (!existsSync(file)) return grouped;
+		try {
+			withStateLock(this.paths, () => {
+				const loaded = readPersistedBgLedger(file);
+				if (!loaded.ok) return;
+				let changed = false;
+				const nextTasks = loaded.ledger.tasks.map((rec) => {
+					if (rec.status !== "cancelled" || rec.interruptedPending !== true) return rec;
+					changed = true;
+					const cleared: PersistedBgTaskRecord = { ...rec };
+					delete cleared.interruptedPending;
+					const inMem = this.tasks.get(rec.id);
+					if (inMem && inMem.logFile === rec.logFile) {
+						delete inMem.interruptedPending;
+					}
+					const view = toView(hydrateInternalTask(cleared));
+					const list = grouped.get(rec.owner) ?? [];
+					list.push(view);
+					grouped.set(rec.owner, list);
+					return cleared;
+				});
+				if (changed) {
+					writeJsonAtomic(file, {
+						version: 1,
+						nextSeq: loaded.ledger.nextSeq,
+						tasks: prunePersistedBgTasks(nextTasks),
+					} satisfies PersistedBgTaskLedger);
+				}
+			});
+		} catch {
+			// Best-effort consume.
+		}
+		return grouped;
 	}
 
 	private logDir(): string {
@@ -859,6 +1242,7 @@ export class BgTaskManager {
 		};
 
 		this.tasks.set(id, task);
+		this.persistTaskRecord(task, { bumpSeq: this.seq });
 
 		const ingestChunk = (stream: "stdout" | "stderr", chunk: Buffer | string) => {
 			const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
@@ -1076,6 +1460,10 @@ export class BgTaskManager {
 		}
 
 		this.pruneCompleted();
+		this.persistTaskRecord(task, {
+			bumpSeq: this.seq,
+			preserveTerminalIfAlreadyCancelled: task.status === "cancelled",
+		});
 
 		// Explicitly cancelled tasks (by user/owner, pause, fire, or shutdown) do not push an unsolicited completion wake.
 		if (task.status === "cancelled") return;
@@ -1193,9 +1581,11 @@ export class BgTaskManager {
 			const exitPart =
 				task.status === "running"
 					? ""
-					: task.exitCode !== null && task.exitCode !== undefined
-						? ` exit=${task.exitCode}`
-						: "";
+					: task.status === "cancelled" && task.cancelledReason
+						? ` · ${task.cancelledReason}`
+						: task.exitCode !== null && task.exitCode !== undefined
+							? ` exit=${task.exitCode}`
+							: "";
 			lines.push(`- ${task.id} [${task.status}${exitPart} · ${elapsed}] ${task.dirLabel} · ${name}${gitNote}`);
 		}
 		return { ok: true, text: lines.join("\n"), runningIds };
@@ -1224,6 +1614,13 @@ export class BgTaskManager {
 			`[BG TASK ${task.id}] status=${task.status}${task.exitCode !== undefined && task.exitCode !== null ? ` exit=${task.exitCode}` : ""} · ${elapsed}`,
 			`Command: ${task.command}`,
 			`Dir: ${task.dirLabel}${task.startBranch ? ` (${task.startBranch})` : ""}`,
+			...(task.status === "cancelled" && task.cancelledReason ? [`Reason: ${task.cancelledReason}`] : []),
+			...(task.status === "cancelled"
+				? [
+						`Started: ${formatBgTimeOfDay(task.startedAt)}`,
+						...(task.finishedAt !== undefined ? [`Stopped: ${formatBgTimeOfDay(task.finishedAt)}`] : []),
+					]
+				: []),
 		];
 
 		const summaryEntries = extractBgCheckSummary(task.summaryBuffer, task.exitCode);
@@ -1316,13 +1713,22 @@ export class BgTaskManager {
 	}
 
 	private terminateTask(task: InternalBgTask, reason: string): void {
+		const safeReason = redactCommandSecrets(reason);
+		const cancelledAt = Date.now();
 		task.status = "cancelled";
-		task.cancelledReason = reason;
+		task.cancelledReason = safeReason;
+		if (safeReason === RUNTIME_STOPPED_REASON) {
+			task.interruptedPending = true;
+		}
 		if (task.timeoutTimer) {
 			clearTimeout(task.timeoutTimer);
 			task.timeoutTimer = undefined;
 		}
-		this.recordOutputLine(task, `[steward] bg_task cancelled (${reason}).`);
+		this.recordOutputLine(task, `[steward] bg_task cancelled (${safeReason}).`);
+		// Persist synchronously before signaling the child (with `finishedAtFallback` so in-memory `task.finishedAt`
+		// still waits for `finishTask()` to close `logFd`) so an immediate `/reload` sees the terminal record and
+		// `[INTERRUPTED]` notice even before the old child emits `close`.
+		this.persistTaskRecord(task, { bumpSeq: this.seq, finishedAtFallback: cancelledAt });
 		const pid = task.pid;
 		const child = task.child;
 		killProcessGroup(pid, child);
