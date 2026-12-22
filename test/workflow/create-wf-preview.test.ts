@@ -383,3 +383,94 @@ it("separates Worktree, Access, and Settlement accurately for non-isolated write
 	expect(runCalls).toHaveLength(0);
 	expect(existsSync(join(dir, "sample-output.txt"))).toBe(false);
 });
+
+it("surfaces [Potential write overlap] warnings in create_wf preview for cross-component and live-task collisions without intra-component false positives", async () => {
+	const dir = freshGitRepo("wf-preview-overlap");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "lin", codename: "Lin", role: "worker", department: "" },
+		{ name: "mei", codename: "Mei", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const { rt, runCalls } = makeRuntime(dir);
+	const holdGates: Array<() => void> = [];
+	rt.pool.runTask = async (member) => {
+		runCalls.push(member);
+		return await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+			holdGates.push(() => resolve({ status: "done", text: "done" }));
+		});
+	};
+
+	try {
+		const bossTool = createCreateWfTool(() => rt);
+		const textOf = (res: { content: Array<{ type: string; text?: string }> }) =>
+			res.content[0]?.type === "text" ? (res.content[0].text ?? "") : "";
+
+		// 1) Connected nodes in the SAME component share one pipeline worktree -> NO false intra-component overlap warning
+		const sameComp = await bossTool.execute(
+			"tc-preview-same-comp",
+			{
+				preview: true,
+				nodes: {
+					a: { target: "lin", goal: "Part 1", writeScope: ["a.ts"] },
+					b: { target: "mei", goal: "Part 2", writeScope: ["a.ts"] },
+				},
+				edges: ["a -> b"],
+			},
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(sameComp.isError).toBeFalsy();
+		expect(textOf(sameComp)).not.toContain("[Potential write overlap]");
+
+		// 2) Two disconnected parallel components sharing writeScope: ["a.ts"] -> emits [Potential write overlap]
+		const crossComp = await bossTool.execute(
+			"tc-preview-cross-comp",
+			{
+				preview: true,
+				nodes: {
+					a: { target: "lin", goal: "Parallel branch 1", writeScope: ["a.ts"] },
+					b: { target: "mei", goal: "Parallel branch 2", writeScope: ["a.ts"] },
+				},
+			},
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(crossComp.isError).toBeFalsy();
+		expect(textOf(crossComp)).toContain("[Potential write overlap]");
+		expect(textOf(crossComp)).toContain("a.ts");
+		expect(crossComp.details).toMatchObject({ ok: true, preview: true });
+		expect((crossComp.details as { warnings?: string[] }).warnings?.length).toBeGreaterThan(0);
+
+		// Confirm zero side effects so far
+		expect(Object.keys(readWorkflowLedger(paths).workflows)).toHaveLength(0);
+		expect(runCalls).toHaveLength(0);
+
+		// 3) Live in-flight workflow holding writeScope: ["a.ts"] -> preview against it warns without launching
+		const live = await rt.createWf("boss", { target: "lin", goal: "In-flight edit", writeScope: ["a.ts"] });
+		expect(live.ok, live.message).toBe(true);
+		const callsAfterLive = runCalls.length;
+		const wtAfterLive = rt.worktreeList().length;
+
+		const vsLive = await bossTool.execute(
+			"tc-preview-vs-live",
+			{ preview: true, target: "mei", goal: "Competing edit", writeScope: ["a.ts"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(vsLive.isError).toBeFalsy();
+		expect(textOf(vsLive)).toContain("[Potential write overlap]");
+		expect(textOf(vsLive)).toContain("a.ts");
+		expect(Object.keys(readWorkflowLedger(paths).workflows)).toEqual([live.wfId]);
+		expect(runCalls).toHaveLength(callsAfterLive);
+		expect(rt.worktreeList()).toHaveLength(wtAfterLive);
+	} finally {
+		for (const fn of holdGates) fn();
+	}
+});

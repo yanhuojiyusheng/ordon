@@ -49,7 +49,14 @@ import {
 	computeIntegrationDrift,
 	runIntegrationCandidateChecks,
 } from "./acceptance-runner.js";
-import { deriveTaskTitle, type TaskPatchInput, type WriteScopeEntry } from "./brief.js";
+import {
+	deriveTaskTitle,
+	findWriteScopeOverlaps,
+	normalizeWriteScopeList,
+	type ActiveWriteScope,
+	type TaskPatchInput,
+	type WriteScopeEntry,
+} from "./brief.js";
 import type { DeliverableVerdict } from "./deliverable.js";
 import {
 	compileWorkflowComponents,
@@ -93,7 +100,7 @@ import type {
 	UpdateTaskResult,
 } from "./runtime-types.js";
 import { clearPendingWorktreeMergeMarker, readTaskHistory, readTaskHistoryAll, type TaskHistoryRecord } from "./task-history.js";
-import { resolveTaskLineageForHost } from "./tasks/dispatch.js";
+import { collectWriteScopeOverlapWarningsForHost, resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { recordWorkflowPoolRoute } from "./tasks/pool-scheduler.js";
 import { computeWorktreeContentFingerprint } from "./acceptance-runner.js";
 import { formatOrgOverviewTree } from "./capacity.js";
@@ -2988,6 +2995,156 @@ function computePreviewWaves(comp: CompiledComponent): string[][] {
 	return waves.filter((w) => w.length > 0);
 }
 
+/** Pure, read-only `writeScope` overlap check for `create_wf({ preview: true })` (live tasks + cross-component batch collisions). */
+function collectPreviewWriteScopeOverlaps(
+	host: RuntimeHost,
+	team: Team,
+	actor: string,
+	ownerDepartment: string,
+	components: readonly CompiledComponent[],
+	reworkExisting?: GraphWorkflowRecord,
+): { warnings: string[]; parallelNotes: string[] } {
+	const warnings: string[] = [];
+	const parallelNotes: string[] = [];
+	const seenWarnings = new Set<string>();
+	const seenParallel = new Set<string>();
+	const pushWarning = (line: string): void => {
+		if (!seenWarnings.has(line)) {
+			seenWarnings.add(line);
+			warnings.push(line);
+		}
+	};
+	const pushParallel = (line: string): void => {
+		if (!seenParallel.has(line)) {
+			seenParallel.add(line);
+			parallelNotes.push(line);
+		}
+	};
+
+	const filteredLiveTasks = new Map<string, AssignedTaskRecord>();
+	for (const [tid, rec] of host.assignedTasks.entries()) {
+		if (reworkExisting && rec.workflowId === reworkExisting.id) continue;
+		filteredLiveTasks.set(tid, rec);
+	}
+	const livePoolActiveScopes: ActiveWriteScope[] = [];
+	for (const rec of filteredLiveTasks.values()) {
+		if (rec.target === "boss" || rec.readOnly === true || !host.isWriteTask(rec.target)) continue;
+		const member = team.members[rec.target];
+		const department = member?.department || rec.assignerDepartment || undefined;
+		if (rec.state === "active" || rec.state === "queued") {
+			const declared = normalizeWriteScopeList(
+				rec.brief?.writeScope ?? rec.run?.writeScope ?? host.pending.get(rec.taskId)?.writeScope,
+			);
+			if (declared.length === 0) continue;
+			livePoolActiveScopes.push({
+				taskId: rec.taskId,
+				target: rec.target,
+				codename: host.codenameOf(rec.target),
+				...(department ? { department } : {}),
+				state: rec.state,
+				writeScope: declared,
+			});
+		} else if (rec.state === "pending_review") {
+			const wt = host.worktreeOf(rec.taskId);
+			if (!wt || isDepartmentWorktree(wt)) continue;
+			const declared = normalizeWriteScopeList(rec.brief?.writeScope);
+			const touched = rec.deliverableTouchedFiles ?? [];
+			if (declared.length === 0 && touched.length === 0) continue;
+			livePoolActiveScopes.push({
+				taskId: rec.taskId,
+				target: rec.target,
+				codename: host.codenameOf(rec.target),
+				...(department ? { department } : {}),
+				state: "pending_review",
+				unmergedWorktree: true,
+				writeScope: declared,
+				...(touched.length > 0 ? { touchedFiles: touched } : {}),
+			});
+		}
+	}
+
+	const formatOverlapHits = (overlap: ReturnType<typeof findWriteScopeOverlaps>[number]): string =>
+		overlap.hits
+			.slice(0, 6)
+			.map((h) => {
+				const pathPart = h.incomingPattern === h.otherPath ? h.otherPath : `${h.incomingPattern} <-> ${h.otherPath}`;
+				if (h.sharedSymbols?.length) return `${pathPart} [symbol: ${h.sharedSymbols.join(", ")}]`;
+				if (h.otherSymbols?.length || h.incomingSymbols?.length) {
+					const side = h.otherSymbols?.length
+						? `other [${h.otherSymbols.join(", ")}]`
+						: `incoming [${h.incomingSymbols!.join(", ")}]`;
+					return `${pathPart} (${side} vs whole file)`;
+				}
+				return pathPart;
+			})
+			.join(", ");
+
+	const priorBatchScopes: ActiveWriteScope[] = [];
+	for (let i = 0; i < components.length; i += 1) {
+		const comp = components[i]!;
+		const compScopes: ActiveWriteScope[] = [];
+		for (const id of comp.nodeOrder) {
+			const node = comp.nodes[id];
+			if (!node || node.kind !== "agent" || node.readOnly === true) continue;
+			const declared = normalizeWriteScopeList(node.writeScope);
+			if (declared.length === 0) continue;
+			const rawTarget = node.target ?? "";
+			const pool = resolvePoolInScope(team, rawTarget, ownerDepartment);
+			const isWorkerPool = Boolean(pool && pool.role === "worker");
+			const targetForOverlap = isWorkerPool ? `pool:${pool!.name}` : rawTarget;
+			const ownerLabel = isWorkerPool ? `pool:${pool!.name}` : `${host.codenameOf(rawTarget)}(${rawTarget})`;
+
+			if (isWorkerPool) {
+				for (const overlap of findWriteScopeOverlaps(declared, livePoolActiveScopes, targetForOverlap)) {
+					const line = `${overlap.taskId} (${overlap.codename}(${overlap.target}) · ${overlap.state}) -> ${formatOverlapHits(overlap)}`;
+					if (overlap.severity === "disjoint_symbols") pushParallel(line);
+					else pushWarning(line);
+				}
+			} else {
+				const liveRes = collectWriteScopeOverlapWarningsForHost(host, actor, rawTarget, node.writeScope, {
+					readOnly: node.readOnly,
+					tasks: filteredLiveTasks,
+				});
+				for (const w of liveRes.warnings) pushWarning(w);
+				for (const p of liveRes.parallelNotes) pushParallel(p);
+			}
+
+			// Cross-component batch check (nodes in the same component share one pipeline worktree and are NOT flagged).
+			if (priorBatchScopes.length > 0) {
+				for (const overlap of findWriteScopeOverlaps(declared, priorBatchScopes, targetForOverlap)) {
+					const line = `Component ${i + 1}/${id} (${ownerLabel}) vs ${overlap.taskId} (${overlap.codename}) -> ${formatOverlapHits(overlap)}`;
+					if (overlap.severity === "disjoint_symbols") pushParallel(line);
+					else pushWarning(line);
+				}
+			}
+
+			compScopes.push({
+				taskId: `Component ${i + 1}/${id}`,
+				target: targetForOverlap,
+				codename: ownerLabel,
+				...(ownerDepartment ? { department: ownerDepartment } : {}),
+				state: "queued",
+				unmergedWorktree: true,
+				writeScope: declared,
+			});
+		}
+		priorBatchScopes.push(...compScopes);
+	}
+
+	return { warnings, parallelNotes };
+}
+
+function appendPreviewOverlapBlocks(baseMessage: string, overlap: { warnings: string[]; parallelNotes: string[] }): string {
+	const parts = [baseMessage];
+	if (overlap.warnings.length > 0) {
+		parts.push(`[Potential write overlap]\n${overlap.warnings.map((w) => `- ${w}`).join("\n")}`);
+	}
+	if (overlap.parallelNotes.length > 0) {
+		parts.push(`[Same-file parallel (disjoint symbols)]\n${overlap.parallelNotes.map((n) => `- ${n}`).join("\n")}`);
+	}
+	return parts.join("\n\n");
+}
+
 /** Pure, side-effect-free compilation preview renderer shared by Boss and Manager `create_wf({ preview: true })`. */
 function formatWorkflowPreview(
 	host: RuntimeHost,
@@ -3278,16 +3435,27 @@ export async function createWfForHost(
 		if (!guard.ok) return { ok: false, message: guard.message };
 
 		if (req.preview === true) {
+			const overlap = collectPreviewWriteScopeOverlaps(
+				host,
+				team,
+				actor,
+				existing.ownerDepartment,
+				[component],
+				existing,
+			);
+			const baseMsg = formatWorkflowPreview(host, team, existing.owner, existing.ownerDepartment, [component], req.nodes, {
+				topName: req.name ?? existing.name,
+				reworkExisting: existing,
+				paused: host.isPaused,
+			});
 			return {
 				ok: true,
 				preview: true,
 				wfId: existing.id,
 				round: existing.round + 1,
-				message: formatWorkflowPreview(host, team, existing.owner, existing.ownerDepartment, [component], req.nodes, {
-					topName: req.name ?? existing.name,
-					reworkExisting: existing,
-					paused: host.isPaused,
-				}),
+				...(overlap.warnings.length > 0 ? { warnings: overlap.warnings } : {}),
+				...(overlap.parallelNotes.length > 0 ? { parallelNotes: overlap.parallelNotes } : {}),
+				message: appendPreviewOverlapBlocks(baseMsg, overlap),
 			};
 		}
 
@@ -3374,13 +3542,23 @@ export async function createWfForHost(
 	}
 
 	if (req.preview === true) {
+		const overlap = collectPreviewWriteScopeOverlaps(
+			host,
+			team,
+			actor,
+			scope.ownerDepartment,
+			components,
+		);
+		const baseMsg = formatWorkflowPreview(host, team, scope.owner, scope.ownerDepartment, components, req.nodes, {
+			topName: req.name,
+			paused: host.isPaused,
+		});
 		return {
 			ok: true,
 			preview: true,
-			message: formatWorkflowPreview(host, team, scope.owner, scope.ownerDepartment, components, req.nodes, {
-				topName: req.name,
-				paused: host.isPaused,
-			}),
+			...(overlap.warnings.length > 0 ? { warnings: overlap.warnings } : {}),
+			...(overlap.parallelNotes.length > 0 ? { parallelNotes: overlap.parallelNotes } : {}),
+			message: appendPreviewOverlapBlocks(baseMsg, overlap),
 		};
 	}
 
