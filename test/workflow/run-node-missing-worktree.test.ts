@@ -12,7 +12,7 @@ import { describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
-import { mutateWorkflowLedger, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -190,5 +190,114 @@ describe("run nodes fail closed when the pipeline worktree directory is missing"
 		expect(gate.blockReason ?? "").toMatch(/worktree/i);
 		expect(existsSync(join(h.dir, "MAIN_GATE_RAN.txt"))).toBe(false);
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("settles the workflow to blocked when a resumed run node is the last running node and blocks synchronously", async () => {
+		const h = makeHarness("steward-run-missing-settle-");
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				work: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] },
+				gate: { run: ["echo leaked > MAIN_GATE_RAN.txt"] },
+			},
+			edges: [{ from: "work", to: "gate", when: "always" }],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId);
+		expect(wt).toBeTruthy();
+
+		// Finish work first, then vanish the worktree and simulate restarting with only gate running.
+		const workTaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.work!.taskId!;
+		const delivered = deliverAs(h, "w1", workTaskId, "Edited a.ts");
+		expect(delivered.ok, delivered.text).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.nodes.work?.state === "done",
+			10_000,
+			"work node done",
+		);
+		rmSync(wt!.path, { recursive: true, force: true });
+		mutateWorkflowLedger(h.paths, (ledger, markDirty) => {
+			const wf = ledger.workflows[wfId]!;
+			wf.status = "running";
+			wf.nodes.gate!.state = "running";
+			wf.nodes.gate!.blockReason = undefined;
+			markDirty();
+		});
+
+		h.rt.resumeTasks();
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "blocked",
+			10_000,
+			"workflow transitions from running to blocked on sync run-node failure",
+		);
+		const wf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wf.status).toBe("blocked");
+		expect(wf.nodes.gate!.state).toBe("blocked");
+		expect(existsSync(join(h.dir, "MAIN_GATE_RAN.txt"))).toBe(false);
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("falls back to the main directory for boss write -> run workflows outside a git repository", async () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-run-nongit-")));
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+
+		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+		trackRuntime(rt);
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+		rt.pool.runTask = async (member: string) =>
+			await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+				gates.set(member, resolve);
+			});
+
+		const created = await rt.createWf("boss", {
+			nodes: {
+				work: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] },
+				gate: { run: ["test -f a.ts"] },
+			},
+			edges: ["work -> gate"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await waitFor(() => gates.has("w1"), 10_000, "w1 running in non-git project");
+
+		const workTaskId = readWorkflowLedger(paths).workflows[wfId]!.nodes.work!.taskId!;
+		const sender = rt.reload().members.w1!;
+		const delivery = (
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (
+						m: typeof sender,
+						ev: { kind: "deliver"; generation: number; taskId: string; expectedVersion?: number; fields: { summary: string } },
+					) => { ok: boolean; text?: string };
+				};
+			}
+		).delivery.deliverDeliverable(sender, {
+			kind: "deliver",
+			generation: sender.generation ?? 1,
+			taskId: workTaskId,
+			expectedVersion: 1,
+			fields: { summary: "Edited a.ts" },
+		});
+		expect(delivery.ok, delivery.text).toBe(true);
+		gates.get("w1")?.({ status: "done", text: "Edited a.ts" });
+
+		await waitFor(
+			() => readWorkflowHistory(paths).some((rec) => rec.id === wfId && rec.status === "completed"),
+			10_000,
+			"non-git boss write -> run workflow completed",
+		);
+		const archived = readWorkflowHistory(paths).find((rec) => rec.id === wfId)!;
+		expect(archived.nodeSummary.find((n) => n.id === "gate")?.state).toBe("passed");
 	});
 });

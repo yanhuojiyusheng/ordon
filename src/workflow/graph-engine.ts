@@ -1581,10 +1581,15 @@ async function dispatchAgent(
 	}
 }
 
-function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, nodeId: string): void {
+function launchRun(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wfId: string,
+	nodeId: string,
+): { failure?: { nodeId: string; reason: string } } {
 	let wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
 	let node = wf ? ownNode(wf, nodeId) : undefined;
-	if (!wf || !node || wf.status !== "running" || node.kind !== "run" || node.state !== "running") return;
+	if (!wf || !node || wf.status !== "running" || node.kind !== "run" || node.state !== "running") return {};
 	const activation = node.activations;
 	const key = runKey(wf.id, node.id);
 	const commands = node.run ?? [];
@@ -1593,66 +1598,49 @@ function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, 
 	// the department main-branch worktree). This check must run on every launch — including workflows whose worktree was
 	// already allocated once (`wf.worktreeId === wf.id`) — because the directory can vanish while the ledger record/index
 	// survives; a missing or unusable worktree fails closed instead of falling back to the main repository/department
-	// directory.
+	// directory. Outside a git repository (when no worktree was ever allocated), fall back to the main directory just
+	// like `dispatchAgent`.
 	const needsPipelineWorktree = workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id;
+	let allowNonGitFallback = false;
 	if (needsPipelineWorktree) {
 		if (wf.owner !== "boss" && wf.worktreeId !== wf.id) {
 			const prospectiveCwd = worktreePath(host.cwd, wf.id, host.paths.teamName);
 			const preBad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, prospectiveCwd, commands);
 			if (preBad) {
-				markNodeBlocked(
-					host,
-					wf.id,
-					node.id,
-					preBad.isCrossWorktree
-						? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(preBad.command), 160, "…")}`
-						: `Run command blocked by execution policy: ${preBad.reason}`,
-				);
-				return;
+				const reason = preBad.isCrossWorktree
+					? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(preBad.command), 160, "…")}`
+					: `Run command blocked by execution policy: ${preBad.reason}`;
+				return markNodeBlocked(host, wf.id, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
 			}
 		}
 		const ensured = ensureWorkflowPipelineWorktree(host, wf);
 		if (!ensured.ok) {
-			markNodeBlocked(
-				host,
-				wf.id,
-				node.id,
-				`failed to allocate isolated worktree for run node "${node.id}": ${ensured.message}`,
-			);
-			return;
+			const reason = `failed to allocate isolated worktree for run node "${node.id}": ${ensured.message}`;
+			return markNodeBlocked(host, wf.id, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
 		}
 		if (ensured.nonGit) {
-			// Without a git repository there is no isolated pipeline worktree: block every run node (any owner) rather
-			// than executing it in the main repository root.
-			markNodeBlocked(
-				host,
-				wf.id,
-				node.id,
-				`failed to allocate isolated worktree for run node "${node.id}": ${ensured.message ?? "not inside a git repository"}`,
-			);
-			return;
+			if (wf.worktreeId === wf.id) {
+				const reason = `failed to allocate isolated worktree for run node "${node.id}": ${ensured.message ?? "not inside a git repository"}`;
+				return markNodeBlocked(host, wf.id, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
+			}
+			allowNonGitFallback = true;
 		}
 		if (ensured.warning) host.onWarning(ensured.warning);
 		wf = ensured.wf;
 		node = ownNode(wf, nodeId) ?? node;
 	}
 	const target = resolveWorkflowRunTarget(host, wf);
-	if (needsPipelineWorktree && !target.isolated) {
-		markNodeBlocked(host, wf.id, node.id, `failed to resolve isolated worktree for run node "${node.id}"`);
-		return;
+	if (needsPipelineWorktree && !allowNonGitFallback && !target.isolated) {
+		const reason = `failed to resolve isolated worktree for run node "${node.id}"`;
+		return markNodeBlocked(host, wf.id, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
 	}
 	if (wf.owner !== "boss") {
 		const bad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, target.cwd, commands);
 		if (bad) {
-			markNodeBlocked(
-				host,
-				wf.id,
-				node.id,
-				bad.isCrossWorktree
-					? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(bad.command), 160, "…")}`
-					: `Run command blocked by execution policy: ${bad.reason}`,
-			);
-			return;
+			const reason = bad.isCrossWorktree
+				? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(bad.command), 160, "…")}`
+				: `Run command blocked by execution policy: ${bad.reason}`;
+			return markNodeBlocked(host, wf.id, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
 		}
 	}
 
@@ -1737,6 +1725,7 @@ function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, 
 			error,
 		});
 	});
+	return {};
 }
 
 async function applyRunOutcome(
@@ -1865,7 +1854,10 @@ async function executeEffects(
 				}
 			}
 		}
-		for (const id of fx.runs) launchRun(host, hooks, wfId, id);
+		for (const id of fx.runs) {
+			const launched = launchRun(host, hooks, wfId, id);
+			if (launched.failure) blocked.push(launched.failure);
+		}
 		for (const item of fx.dispatch) {
 			const dispatched = await dispatchAgent(host, hooks, wfId, item, options.actorGeneration);
 			if (dispatched.failure) blocked.push(dispatched.failure);
@@ -2577,8 +2569,37 @@ export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: Work
 			continue;
 		}
 		if (wf.status !== "running") continue;
+		const runFailures: Array<{ nodeId: string; reason: string }> = [];
 		for (const node of Object.values(wf.nodes)) {
-			if (node.kind === "run" && node.state === "running") launchRun(host, hooks, wf.id, node.id);
+			if (node.kind === "run" && node.state === "running") {
+				try {
+					const launched = launchRun(host, hooks, wf.id, node.id);
+					if (launched.failure) runFailures.push(launched.failure);
+				} catch (error) {
+					host.onWarning(
+						`workflow ${wf.id} run-node resume for "${node.id}" skipped (kept for a later resume): ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			}
+		}
+		if (runFailures.length > 0) {
+			try {
+				const settled = settleQuiescence(host, hooks, wf.id, runFailures);
+				if (settled.triggerWfId) {
+					void triggerDownstreamWorkflows(host, hooks, settled.triggerWfId).catch((error) => {
+						appendCrashLog({
+							source: "workflow-resume-run-block",
+							cwd: host.cwd,
+							summary: `downstream trigger after resumed run block failed for ${wf.id}: ${(error as Error).message}`,
+							error,
+						});
+					});
+				}
+			} catch (error) {
+				host.onWarning(
+					`workflow ${wf.id} quiescence settlement after resumed run block skipped: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
 		}
 		reconcileGhostAgentNodesForHost(host, hooks, wf);
 		reconcileRunningWorkflowEdgesForHost(host, hooks, wf.id);
