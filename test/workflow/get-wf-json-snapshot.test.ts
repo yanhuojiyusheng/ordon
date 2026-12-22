@@ -130,6 +130,7 @@ it("Boss get_wf({ format: 'json' }) returns scoped structured snapshot for pools
 		await waitFor(() => started.has("pw1") && started.has("lin"), 5_000, "pw1 and lin running");
 
 		const bossTool = createGetWfTool(() => rt);
+		expect(bossTool.outputSchema).toBeDefined();
 		const res = await bossTool.execute(
 			"tc-json-all",
 			{ section: "all", format: "json" },
@@ -144,6 +145,14 @@ it("Boss get_wf({ format: 'json' }) returns scoped structured snapshot for pools
 		expect(rawText).not.toContain("supersecretvalue12345");
 
 		const snapshot = JSON.parse(rawText) as GetWfJsonSnapshot;
+		// Codemode programmatic callers receive `structuredContent` directly as a parsed object (no `JSON.parse` needed),
+		// while `format: "text"` continues to resolve to a string and errors omit `structuredContent` so codemode rejects.
+		expect(typeof res.structuredContent).toBe("object");
+		expect(res.structuredContent).toEqual(snapshot);
+
+		const textRes = await bossTool.execute("tc-text-default", {}, undefined, undefined, {} as never);
+		expect(textRes.isError).toBeFalsy();
+		expect(typeof textRes.structuredContent).toBe("string");
 		expect(snapshot.schemaVersion).toBe(1);
 		expect(snapshot.scope).toEqual({ actor: "boss", role: "boss", department: "" });
 
@@ -198,6 +207,7 @@ it("Boss get_wf({ format: 'json' }) returns scoped structured snapshot for pools
 		);
 		expect(missRes.isError).toBe(true);
 		expect(missRes.details).toMatchObject({ ok: false, format: "json" });
+		expect(missRes.structuredContent).toBeUndefined();
 	} finally {
 		for (const fn of holdGates) fn();
 	}
@@ -244,9 +254,16 @@ it("Member & Manager disk-side get_wf({ format: 'json' }) enforces hierarchical 
 		const mgrTool = createMemberGetWfTool((wfId, section, filter, format) =>
 			readMemberTasksFromDisk(paths.root, "rmgr", "manager", wfId, 1, section, filter, undefined, format),
 		);
+		expect(mgrTool.outputSchema).toBeDefined();
 		const mgrRes = await mgrTool.execute("tc-mgr-json", { section: "all", format: "json" }, undefined, undefined, {} as never);
 		expect(mgrRes.isError).toBeFalsy();
 		const mgrSnap = JSON.parse(mgrRes.content[0]?.type === "text" ? mgrRes.content[0].text : "") as GetWfJsonSnapshot;
+		expect(typeof mgrRes.structuredContent).toBe("object");
+		expect(mgrRes.structuredContent).toEqual(mgrSnap);
+
+		const mgrTextRes = await mgrTool.execute("tc-mgr-text", {}, undefined, undefined, {} as never);
+		expect(mgrTextRes.isError).toBeFalsy();
+		expect(typeof mgrTextRes.structuredContent).toBe("string");
 		expect(mgrSnap.scope).toEqual({ actor: "rmgr", role: "manager", department: "runtime" });
 		expect(mgrSnap.members?.map((m) => m.name)).toEqual(["rw1"]);
 		expect(mgrSnap.workflows?.map((w) => w.id)).toEqual([mgrWf.wfId]);
@@ -273,6 +290,7 @@ it("Member & Manager disk-side get_wf({ format: 'json' }) enforces hierarchical 
 		);
 		expect(leafOverreach.isError).toBe(true);
 		expect(leafOverreach.details).toMatchObject({ ok: false, format: "json" });
+		expect(leafOverreach.structuredContent).toBeUndefined();
 
 		// 3) Corrupt tasks.json must fail closed with isError: true even for format: "json"
 		writeFileSync(join(paths.root, "tasks.json"), "{corrupt json", "utf8");

@@ -4,7 +4,9 @@ import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../../wor
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { TASK_LEDGER_UNREADABLE_PREFIX, TASK_NOT_FOUND_PREFIX } from "../../workflow/runtime-tasks.js";
 import { WF_DEFINITION_REFUSED_PREFIX } from "../../workflow/wf-snapshot.js";
-import { bossGetWfParametersSchema, getWfToolDocs } from "../wf-schema.js";
+import { bossGetWfParametersSchema, getWfOutputSchema, getWfToolDocs } from "../wf-schema.js";
+
+type ToolStructuredContent = NonNullable<Awaited<ReturnType<ToolDefinition["execute"]>>["structuredContent"]>;
 
 export function createGetWfTool(
 	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
@@ -16,6 +18,7 @@ export function createGetWfTool(
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
 		parameters: bossGetWfParametersSchema,
+		outputSchema: getWfOutputSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			const wfId = params.wfId?.trim();
@@ -39,10 +42,16 @@ export function createGetWfTool(
 					// Keep text-only fallback if error or non-JSON text was returned.
 				}
 			}
+			const isErr = missing || unreadable;
+			const structuredContent: ToolStructuredContent | undefined = isErr
+				? undefined
+				: parsedData !== undefined
+					? (parsedData as ToolStructuredContent)
+					: text;
 			return {
 				content: [{ type: "text", text }],
 				details: {
-					ok: !missing && !unreadable,
+					ok: !isErr,
 					...(wfId ? { wfId } : {}),
 					...(params.member ? { member: params.member } : {}),
 					...(params.module ? { module: params.module } : {}),
@@ -50,7 +59,8 @@ export function createGetWfTool(
 					format: effectiveFormat,
 					...(parsedData !== undefined ? { data: parsedData } : {}),
 				},
-				...(missing || unreadable ? { isError: true } : {}),
+				...(structuredContent !== undefined ? { structuredContent } : {}),
+				...(isErr ? { isError: true } : {}),
 			};
 		},
 	};

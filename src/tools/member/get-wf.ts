@@ -2,7 +2,9 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { MEMBER_TASK_LEDGER_UNREADABLE_PREFIX, MEMBER_TASK_NOT_FOUND_PREFIX } from "../../rack/member-tasks.ts";
 import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../../workflow/member-profile.ts";
 import { WF_DEFINITION_REFUSED_PREFIX } from "../../workflow/wf-snapshot.ts";
-import { getWfToolDocs, memberGetWfParametersSchema } from "../wf-schema.ts";
+import { getWfOutputSchema, getWfToolDocs, memberGetWfParametersSchema } from "../wf-schema.ts";
+
+type ToolStructuredContent = NonNullable<Awaited<ReturnType<ToolDefinition["execute"]>>["structuredContent"]>;
 
 export function createMemberGetWfTool(
 	readWorkflows: (
@@ -19,6 +21,7 @@ export function createMemberGetWfTool(
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
 		parameters: memberGetWfParametersSchema,
+		outputSchema: getWfOutputSchema,
 		async execute(_id, params) {
 			const wfId = params.wfId?.trim() || undefined;
 			const filter =
@@ -48,10 +51,16 @@ export function createMemberGetWfTool(
 					// Keep text-only fallback if error or non-JSON text was returned.
 				}
 			}
+			const isErr = missing || unreadable;
+			const structuredContent: ToolStructuredContent | undefined = isErr
+				? undefined
+				: parsedData !== undefined
+					? (parsedData as ToolStructuredContent)
+					: text;
 			return {
 				content: [{ type: "text", text }],
 				details: {
-					ok: !missing && !unreadable,
+					ok: !isErr,
 					...(wfId ? { wfId } : {}),
 					...(filter?.member ? { member: filter.member } : {}),
 					...(filter?.module ? { module: filter.module } : {}),
@@ -59,7 +68,8 @@ export function createMemberGetWfTool(
 					format: effectiveFormat,
 					...(parsedData !== undefined ? { data: parsedData } : {}),
 				},
-				...(missing || unreadable ? { isError: true } : {}),
+				...(structuredContent !== undefined ? { structuredContent } : {}),
+				...(isErr ? { isError: true } : {}),
 			};
 		},
 	};

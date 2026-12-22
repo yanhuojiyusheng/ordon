@@ -98,6 +98,7 @@ it("reads a live workflow definition that round-trips cleanly into create_wf({ p
 		const res = await bossTool.execute("tc-def-live", { wfId, format: "definition" }, undefined, undefined, {} as never);
 		expect(res.isError).toBeFalsy();
 		const snap = JSON.parse(res.content[0]?.type === "text" ? res.content[0].text : "") as GetWfDefinitionSnapshot;
+		expect(res.structuredContent).toEqual(snap);
 		expect(snap.schemaVersion).toBe(1);
 		expect(snap.wfId).toBe(wfId);
 		expect(snap.source).toBe("live");
@@ -230,6 +231,7 @@ it("honestly marks archived workflow definitions incomplete with missingFields, 
 		const noIdBoss = await bossTool.execute("tc-def-noid", { format: "definition" }, undefined, undefined, {} as never);
 		expect(noIdBoss.isError).toBe(true);
 		expect(noIdBoss.details).toMatchObject({ ok: false, format: "definition" });
+		expect(noIdBoss.structuredContent).toBeUndefined();
 
 		// 4) Owner-only isolation on disk-side Manager & Leaf Member:
 		const mgrWf = await rt.createWf("rmgr", { target: "rw1", goal: "Dept secret goal", readOnly: true });

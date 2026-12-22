@@ -291,7 +291,7 @@ export const bossGetWfParametersSchema = Type.Object({
 	format: Type.Optional(
 		Type.Enum(["text", "json", "definition"], {
 			description:
-				'Output format: "text" (default), "json" (structured scoped snapshot), or "definition" (owner-only static create_wf definition for wfId)',
+				'Output format: "text" (default, string), "json" (structured scoped snapshot; resolves directly to an object in codemode), or "definition" (owner-only static create_wf definition for wfId; resolves to an object in codemode)',
 		}),
 	),
 });
@@ -309,13 +309,24 @@ export const memberGetWfParametersSchema = Type.Object({
 	format: Type.Optional(
 		Type.Enum(["text", "json", "definition"], {
 			description:
-				'Output format: "text" (default), "json" (structured scoped snapshot), or "definition" (owner-only static create_wf definition for wfId)',
+				'Output format: "text" (default, string), "json" (structured scoped snapshot; resolves directly to an object in codemode), or "definition" (owner-only static create_wf definition for wfId; resolves to an object in codemode)',
 		}),
 	),
 });
 
 export type BossGetWfParams = Static<typeof bossGetWfParametersSchema>;
 export type MemberGetWfParams = Static<typeof memberGetWfParametersSchema>;
+
+/**
+ * Codemode programmatic output schema for `get_wf`:
+ * - `format: "text"` resolves to a string
+ * - `format: "json"` / `"definition"` resolves directly to the parsed JSON object (no `JSON.parse` needed in codemode)
+ * Direct model calls continue to receive `content: [{ type: "text", text }]` unchanged.
+ */
+export const getWfOutputSchema = Type.Union([
+	Type.String(),
+	Type.Record(Type.String(), Type.Unknown()),
+]);
 
 // ---------------------------------------------------------------------------
 // Single-source tool descriptions for wf-* tools (Boss & Manager isomorphic)
