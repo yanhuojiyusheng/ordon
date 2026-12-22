@@ -21,6 +21,8 @@ it("guard fails closed on unresolved substitutions in git subcommand position", 
 		"git $(echo -n pu; echo -n sh) origin main",
 		"git $(printf pu; printf sh) origin main",
 		"git $($(echo -n pu; echo sh)) origin main",
+		"git $($(echo echo push))",
+		"git $($(echo echo push)) origin main",
 	];
 	for (const command of commands) {
 		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
@@ -33,6 +35,8 @@ it("guard fails closed on unresolved substitutions in command-head position", ()
 		'"$(cat /tmp/pushcmd)" push',
 		"$(cat /tmp/pushcmd)",
 		'bash -c "$(cat /tmp/pushcmd) push"',
+		"$($(echo echo git push))",
+		'"$(true)"$(cat /tmp/payload)',
 	];
 	for (const command of commands) {
 		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);

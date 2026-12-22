@@ -621,7 +621,16 @@ function inferSubstitutionOutput(body: string, depth = 0): string | undefined {
 		scanned.substitutions.length === 1 &&
 		loneSegment.trim().replaceAll(QUOTED_SUBSTITUTION_MARK, "") === SUBSTITUTION_PLACEHOLDER
 	) {
-		return outputs[0];
+		// In bash, `$($(echo echo push))` runs the inner command (`echo echo push` -> `echo push`) and then
+		// executes the resulting text as the outer command (`echo push` -> `push`). Evaluate the inner command
+		// text first; only propagate a lone bare identifier (e.g. `ok` in nested `$(...$(echo ok)...)`) when
+		// it is not itself a known emitter, and fail closed (`undefined`) on multi-word/complex commands.
+		const innerCommand = outputs[0];
+		if (innerCommand === undefined) return undefined;
+		const evaluated = inferSubstitutionOutput(innerCommand, depth + 1);
+		if (evaluated !== undefined) return evaluated;
+		const trimmedInner = innerCommand.trim();
+		return /^[A-Za-z0-9_-]+$/.test(trimmedInner) ? trimmedInner : undefined;
 	}
 	const restored = restoreSubstitutionPlaceholders(scanned.segments, scanned.substitutions, outputs);
 	let out = "";
@@ -2274,10 +2283,13 @@ function tokensRunGitPush(
 		return gitTokensRunPush(tokens.slice(i + 1), aliasState.aliases, new Set(), 0, depth, aliasState);
 	}
 	if (commandWord.includes(SUBSTITUTION_PLACEHOLDER)) {
-		// An unresolved command substitution in command-head position may resolve to `git`/`git push`. Unquoted, it
-		// can word-split into several words; double-quoted, it is one word, so only trailing words that look like a
-		// git invocation (`"$(cat x)" push`) fail closed while a lone `bash -c "$(pwd)"` stays allowed.
-		if (!rawCommandWord.includes(QUOTED_SUBSTITUTION_MARK) || aliasState.unresolvedConfig || gitEnvMayRunGitPush(gitEnv, depth)) {
+		// An unresolved command substitution in command-head position may resolve to `git`/`git push`. If ANY
+		// substitution in the token is unquoted (`"$(true)"$(cat payload)`), it can word-split into several words;
+		// only when every substitution is double-quoted (`"$(pwd)"`) is it guaranteed to stay a single word.
+		const hasUnquotedSub = rawCommandWord
+			.replaceAll(`${QUOTED_SUBSTITUTION_MARK}${SUBSTITUTION_PLACEHOLDER}`, "")
+			.includes(SUBSTITUTION_PLACEHOLDER);
+		if (hasUnquotedSub || aliasState.unresolvedConfig || gitEnvMayRunGitPush(gitEnv, depth)) {
 			return true;
 		}
 		return gitTokensRunPush(tokens.slice(i + 1), aliasState.aliases, new Set(), 0, depth, aliasState);
