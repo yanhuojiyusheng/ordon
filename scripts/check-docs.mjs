@@ -1271,6 +1271,53 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 	for (const [label, len, maxChars] of budgets) {
 		assert(len <= maxChars, `${label} has ${len} characters, over the SSOT budget of ${maxChars}`);
 	}
+
+	// Single-source anti-drift gate: shared prompt partials and shared tool-spec modules must remain the sole
+	// source of truth so Boss and Manager copies can never drift back into duplicated literals.
+	assert(
+		read("src/prompts/boss.md").includes("{{orgAxioms}}") &&
+			read("src/prompts/boss.md").includes("{{wfControls}}") &&
+			read("src/prompts/manager.md").includes("{{orgAxioms}}") &&
+			read("src/prompts/manager.md").includes("{{wfControls}}"),
+		"boss.md and manager.md must both compose from shared {{orgAxioms}} and {{wfControls}} partials",
+	);
+	assert(
+		orgAxioms.includes("context-aware") &&
+			orgAxioms.includes("zero-bias") &&
+			orgAxioms.includes("<=1 standing `explorer`") &&
+			orgAxioms.includes("temporary: true"),
+		"src/prompts/org-axioms.md must define context-aware reviewer, zero-bias explorer, standing explorer cap, and temporary: true bursts",
+	);
+	for (const [file, specModule] of [
+		["src/tools/boss/hire.ts", "hire-schema"],
+		["src/tools/member/hire.ts", "hire-schema"],
+		["src/tools/boss/pool.ts", "pool-schema"],
+		["src/tools/member/pool.ts", "pool-schema"],
+		["src/tools/boss/create-wf.ts", "wf-schema"],
+		["src/tools/member/create-wf.ts", "wf-schema"],
+		["src/tools/boss/update-wf.ts", "wf-schema"],
+		["src/tools/member/update-wf.ts", "wf-schema"],
+		["src/tools/boss/finish-wf.ts", "wf-schema"],
+		["src/tools/member/finish-wf.ts", "wf-schema"],
+		["src/tools/boss/get-wf.ts", "wf-schema"],
+		["src/tools/member/get-wf.ts", "wf-schema"],
+		["src/tools/boss/dept.ts", "org-tool-schemas"],
+		["src/tools/member/dept.ts", "org-tool-schemas"],
+		["src/tools/boss/fire.ts", "org-tool-schemas"],
+		["src/tools/member/fire.ts", "org-tool-schemas"],
+		["src/tools/boss/note.ts", "org-tool-schemas"],
+		["src/tools/member/note.ts", "org-tool-schemas"],
+		["src/tools/boss/bg-task.ts", "org-tool-schemas"],
+		["src/tools/member/bg-task.ts", "org-tool-schemas"],
+		["src/tools/boss/board.ts", "org-tool-schemas"],
+		["src/tools/member/board.ts", "org-tool-schemas"],
+		["src/tools/boss/plan.ts", "org-tool-schemas"],
+		["src/tools/member/plan.ts", "org-tool-schemas"],
+		["src/tools/boss/talk.ts", "org-tool-schemas"],
+		["src/tools/member/talk.ts", "org-tool-schemas"],
+	]) {
+		assert(read(file).includes(specModule), `${file} must import its shared schema/docs from ${specModule} instead of duplicating them`);
+	}
 });
 
 // This round's refactor contract gate: unified wf-* tools, member sync RPC, the direct-command gate, empty-shell
