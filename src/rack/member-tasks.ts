@@ -13,7 +13,7 @@ import { dirname, join, resolve } from "node:path";
 import { WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, verificationFileRel, worktreeIndexFileRel } from "../project/state-paths.ts";
 import { actingVacantDeptsOfActor, isSameOrDescendantDepartmentLike } from "../team/dept-tree.ts";
 import { deriveTaskTitle, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
-import { inspectDepartmentDeliveryUnits, parseNumstatZ, runGit, type DepartmentDeliveryReport } from "../workflow/dept-unit-inspect.ts";
+import { formatDepartmentOutputsForReady, inspectDepartmentDeliveryUnits, parseNumstatZ, runGit, type DepartmentDeliveryReport } from "../workflow/dept-unit-inspect.ts";
 import { sanitizeStoredWorkflow, type GraphWorkflowHistoryRecord, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
 import { renderWorkflowGraph, renderWorkflowSummaryLine } from "../workflow/graph-render.ts";
 import {
@@ -948,6 +948,20 @@ function inspectDiskSubDeptDeliveryReport(
 	});
 }
 
+function collectDiskSubDeptDeliveryReports(
+	stewardRoot: string,
+	actorScope: ActorReadScope,
+): DepartmentDeliveryReport[] {
+	if (!actorScope.isManager || !actorScope.ownerDept || actorScope.directChildDepts.length === 0) return [];
+	const wfHistory = readDiskWorkflowHistoryMap(stewardRoot);
+	const reports: DepartmentDeliveryReport[] = [];
+	for (const d of actorScope.directChildDepts) {
+		const rep = inspectDiskSubDeptDeliveryReport(stewardRoot, actorScope.ownerDept, d.name, wfHistory);
+		if (rep?.ok && rep.readyUnits.length > 0) reports.push(rep);
+	}
+	return reports;
+}
+
 function formatDiskWorkflowReadyOrDecisions(
 	wfs: readonly GraphWorkflowRecord[],
 	heading: "[READY]" | "[DECISIONS]",
@@ -986,14 +1000,19 @@ function formatDiskWorkflowReadyOrDecisions(
  * merge in `graph-engine.ts`), so a running/blocked/awaiting workflow never drops the manager's delegated task rows.
  * With no workflow summary the task queue text is returned untouched.
  */
-function mergeDiskWorkflowQueue(heading: "[READY]" | "[DECISIONS]", wfBlock: string, queueBlock: string): string {
-	if (!wfBlock) return queueBlock;
+function mergeDiskWorkflowQueue(
+	heading: "[READY]" | "[DECISIONS]",
+	wfBlock: string,
+	queueBlock: string,
+	deptOutputsBlock = "",
+): string {
+	if (!wfBlock && !deptOutputsBlock) return queueBlock;
 	const dropHeading = (text: string): string => {
 		const lines = text.split("\n");
 		if (lines[0] === heading) lines.shift();
 		return lines.join("\n").trim();
 	};
-	const blocks = [dropHeading(queueBlock), dropHeading(wfBlock)].filter(Boolean);
+	const blocks = [dropHeading(queueBlock), dropHeading(wfBlock), deptOutputsBlock].filter(Boolean);
 	return blocks.length > 0 ? `${heading}\n${blocks.join("\n\n")}` : heading;
 }
 
@@ -2453,12 +2472,14 @@ export function readMemberTasksFromDisk(
 	}
 
 	if (section === "ready") {
-		const wfReady = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[READY]", stewardRoot, readDiskTeamJson(stewardRoot), all);
-		return withDiagnostics(mergeDiskWorkflowQueue("[READY]", wfReady, formatDiskReadyQueue(stewardRoot, delegated)));
+		const wfReady = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[READY]", stewardRoot, diskTeam, all);
+		const deptOutputsBlock = formatDepartmentOutputsForReady(collectDiskSubDeptDeliveryReports(stewardRoot, actorScope));
+		return withDiagnostics(mergeDiskWorkflowQueue("[READY]", wfReady, formatDiskReadyQueue(stewardRoot, delegated), deptOutputsBlock));
 	}
 	if (section === "decisions") {
-		const wfDec = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[DECISIONS]", stewardRoot, readDiskTeamJson(stewardRoot), all);
-		return withDiagnostics(mergeDiskWorkflowQueue("[DECISIONS]", wfDec, formatDiskDecisionsQueue(stewardRoot, delegated)));
+		const wfDec = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[DECISIONS]", stewardRoot, diskTeam, all);
+		const deptOutputsBlock = formatDepartmentOutputsForReady(collectDiskSubDeptDeliveryReports(stewardRoot, actorScope));
+		return withDiagnostics(mergeDiskWorkflowQueue("[DECISIONS]", wfDec, formatDiskDecisionsQueue(stewardRoot, delegated), deptOutputsBlock));
 	}
 
 	const formatDiskInlinePlan = (raw: unknown): string => {

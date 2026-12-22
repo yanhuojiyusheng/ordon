@@ -404,13 +404,20 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 		expect(rackDef, `definition parity for ${wfId}`).toEqual(hostDef);
 	}
 
-	// 3) Manager text views include both inherited and vacant-child workflows on Host & Rack.
+	// 3) Manager text views include both inherited and vacant-child workflows on Host & Rack,
+	// and `ready` / `decisions` also surface sub-department ready delivery units (`wf-be0001`).
 	for (const section of [undefined, "ready", "decisions"] as const) {
 		const hostText = rt.getWfText("newmgr", section ? { section } : {});
 		const rackText = readMemberTasksFromDisk(paths.root, "newmgr", "manager", undefined, undefined, section);
 		for (const expectedId of ["wf-inh0001", "wf-vac0001"]) {
 			expect(hostText, `host text (${section ?? "default"}) should list ${expectedId}`).toContain(expectedId);
 			expect(rackText, `rack text (${section ?? "default"}) should list ${expectedId}`).toContain(expectedId);
+		}
+		if (section === "ready" || section === "decisions") {
+			expect(hostText, `host text (${section}) should include [DEPARTMENT OUTPUTS (1)]`).toContain("[DEPARTMENT OUTPUTS (1)]");
+			expect(hostText, `host text (${section}) should include wf-be0001`).toContain("wf-be0001");
+			expect(rackText, `rack text (${section}) should include [DEPARTMENT OUTPUTS (1)]`).toContain("[DEPARTMENT OUTPUTS (1)]");
+			expect(rackText, `rack text (${section}) should include wf-be0001`).toContain("wf-be0001");
 		}
 	}
 
