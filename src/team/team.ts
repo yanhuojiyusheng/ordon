@@ -1470,6 +1470,8 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 			member.department = "";
 			if (member.role === "manager") member.role = "worker";
 		}
+	} else if (member.role === "manager") {
+		member.role = "worker";
 	}
 	team.recalls = (team.recalls ?? []).filter((item) => item.name !== entry.name);
 	if (team.recalls.length === 0) team.recalls = undefined;

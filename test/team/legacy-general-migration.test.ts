@@ -146,6 +146,42 @@ describe("legacy general department migration on loadTeam", () => {
 		expect(disk.members.w3?.department, "on-disk recalled member stays boss-direct").toBe("");
 	});
 
+	it("demotes a recalled legacy general manager to worker so boss-direct never holds a manager", async () => {
+		const { dir, paths } = makePaths("steward-legacy-general-recall-mgr-");
+		const now = Date.now();
+		writeFileSync(
+			paths.team,
+			JSON.stringify(
+				legacyRoster(dir, {
+					departments: [],
+					members: { w1: legacyMember("w1", "Ada", "worker", "") },
+					recalls: [
+						{
+							name: "gm1",
+							member: legacyMember("gm1", "Olaf", "manager", "general"),
+							firedAt: now,
+							deadline: now + 30 * 60_000,
+							reason: "fire",
+						},
+					],
+				}),
+			),
+			"utf8",
+		);
+
+		const loaded = loadTeam(paths);
+		expect(loaded.recalls?.[0]?.member.department).toBe("");
+		expect(loaded.recalls?.[0]?.member.role).toBe("worker");
+
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-legacy-general-recall-mgr", deliverToBoss: () => {} });
+		trackRuntime(rt);
+		const recalled = await rt.recall("gm1");
+		expect(recalled.ok, recalled.message).toBe(true);
+		const restored = rt.reload().members.gm1!;
+		expect(departmentOf(restored)).toBe("");
+		expect(restored.role).toBe("worker");
+	});
+
 	it("teardown safety: a normal roster round-trips through fire/recall unchanged", async () => {
 		const { dir, paths } = makePaths("steward-legacy-general-normal-");
 		writeFileSync(

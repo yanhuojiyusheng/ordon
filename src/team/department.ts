@@ -913,6 +913,7 @@ export function migrateDirect(team: Team): boolean {
 	for (const entry of team.recalls ?? []) {
 		if (LEGACY_DIRECT.has((entry.member?.department ?? "").trim())) {
 			entry.member.department = DIRECT;
+			if (entry.member.role === "manager") entry.member.role = "worker";
 			changed = true;
 		}
 	}
