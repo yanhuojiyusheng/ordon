@@ -14,6 +14,7 @@ import {
 } from "../../src/tools/wf-schema.ts";
 import {
 	compileWorkflowComponents,
+	nodeRequiresExplicitVerdict,
 	type GraphWorkflowRecord,
 } from "../../src/workflow/graph-model.ts";
 import { renderWorkflowGraph } from "../../src/workflow/graph-render.ts";
@@ -722,5 +723,50 @@ describe("v3 edge parser & connected component compiler", () => {
 		const compact = renderWorkflowGraph(singleWf, { compactSingle: true });
 		expect(compact.split("\n")).toHaveLength(1);
 		expect(compact).toContain("wf-single1");
+	});
+
+	it("exempts unconditional (always) read-only fan-in nodes from mandatory pass/fail verdicts while preserving terminal and conditional gates", () => {
+		// 1) Pure (always) read-only fan-in: p1/p2 feed synth unconditionally -> NO verdict required on p1/p2,
+		// while terminal read-only synth (multi-node exit, outs.length === 0) still requires an explicit verdict.
+		const [fanIn] = compileWorkflowComponents(
+			{
+				nodes: {
+					p1: { target: "e1", goal: "Probe module A" },
+					p2: { target: "r1", goal: "Probe module B" },
+					synth: { target: "r2", goal: "Synthesize findings" },
+				},
+				edges: ["p1 -> synth (always)", "p2 -> synth (always)"],
+			},
+			compileOpts(),
+		);
+		expect(nodeRequiresExplicitVerdict(fanIn!, fanIn!.nodes.p1)).toBe(false);
+		expect(nodeRequiresExplicitVerdict(fanIn!, fanIn!.nodes.p2)).toBe(false);
+		expect(nodeRequiresExplicitVerdict(fanIn!, fanIn!.nodes.synth)).toBe(true);
+
+		// 2) Conditional read-only edge (default pass or explicit fail) still strictly requires verdict.
+		const [cond] = compileWorkflowComponents(
+			{
+				nodes: {
+					check: { target: "r1", goal: "Check contract" },
+					fix: { target: "w1", goal: "Fix if failed", writeScope: ["src/a.ts"] },
+				},
+				edges: ["check -> fix (fail)"],
+			},
+			compileOpts(),
+		);
+		expect(nodeRequiresExplicitVerdict(cond!, cond!.nodes.check)).toBe(true);
+
+		// 3) Terminal read-only evaluator after a write step (fix -> review) still strictly requires verdict.
+		const [terminalEval] = compileWorkflowComponents(
+			{
+				nodes: {
+					fix: { target: "w1", goal: "Fix bug", writeScope: ["src/a.ts"] },
+					review: { target: "r1", goal: "Review fix" },
+				},
+				edges: ["fix -> review"],
+			},
+			compileOpts(),
+		);
+		expect(nodeRequiresExplicitVerdict(terminalEval!, terminalEval!.nodes.review)).toBe(true);
 	});
 });
