@@ -28,6 +28,7 @@ import {
 	parentOf,
 	siblingManagersOf,
 } from "../team/department.js";
+import { poolsInScope } from "../team/pool.js";
 import { DEFAULT_CONFIG, type Member, type MemberStatus, type StewardConfig, type Team } from "../team/types.js";
 import { resolveTaskGoal, REWORK_SECTION_MARKER } from "./brief.js";
 import { INVISIBLE_CHARS } from "./runtime-types.js";
@@ -381,22 +382,48 @@ function directSpanHint(
  * high-frequency live state inside a resident injected block re-anchors every round and breaks the GPT/OpenAI prefix cache; live progress is carried by
  * `create_wf` / `report` messages in the conversation stream and by `get_wf()` calls on demand.
  */
+function formatPoolsLine(team: Team, dept: string, label: string): string | undefined {
+	const pools = poolsInScope(team, dept);
+	if (pools.length === 0) return undefined;
+	const entries = pools.map((p) => {
+		const count = p.members.filter((name) => Boolean(team.members[name])).length;
+		return `${p.name}(${p.role}×${count}${p.temporary ? ", temp" : ""})`;
+	});
+	return `${label}: ${entries.join(" · ")}`;
+}
+
+function poolsSigOf(team: Team, dept?: string): string {
+	const list = dept === undefined ? (team.pools ?? []) : poolsInScope(team, dept);
+	return [...list]
+		.sort((a, b) => a.name.localeCompare(b.name))
+		.map((p) => `${p.name}:${p.role}:${p.department}:${p.temporary ? "T" : ""}:${[...p.members].sort().join("+")}`)
+		.join(";");
+}
+
 function formatBossTeam(team: Team, { direct, secondTier, allVisible }: LeaderVisibility): string {
-	if (allVisible.length === 0) return "";
+	const bossPools = poolsInScope(team, "");
+	if (allVisible.length === 0 && bossPools.length === 0) return "";
 	const dups = duplicateCodenames(allVisible);
 	const lines: string[] = [];
+	const priority = secondTier.length > 0 ? " (assign first)" : "";
 	if (direct.length > 0) {
-		const directStaff = direct.filter((m) => !departmentOf(m));
+		const directStaff = direct.filter((m) => !departmentOf(m) && !m.pool);
 		const l1Managers = direct.filter((m) => Boolean(departmentOf(m)));
-		const priority = secondTier.length > 0 ? " (assign first)" : "";
 		if (directStaff.length > 0) {
 			lines.push(`Direct reports${priority}: ${directStaff.map((m) => memberLabel(m, m.name, dups)).join(" · ")}`);
+		}
+		const poolsLine = formatPoolsLine(team, "", `Pools${priority}`);
+		if (poolsLine) {
+			lines.push(poolsLine);
 		}
 		if (l1Managers.length > 0) {
 			lines.push(
 				`Departments${priority}: ${l1Managers.map((m) => `${memberLabel(m, m.name, dups)}/${deptDisplayTag(team, departmentOf(m))}`).join(" · ")}`,
 			);
 		}
+	} else {
+		const poolsLine = formatPoolsLine(team, "", `Pools${priority}`);
+		if (poolsLine) lines.push(poolsLine);
 	}
 	for (const tier of secondTier) {
 		lines.push(formatSecondTierDepartmentLine(team, tier, dups));
@@ -521,10 +548,13 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 
 	if (next.length > 0) lines.push(`[NOW]\n${next.join("\n")}`);
 
-	const rosterSig = [...members]
-		.sort((a, b) => a.name.localeCompare(b.name))
-		.map((m) => `${m.name}:${m.codename}:${m.role}:${m.temporary ? "T" : ""}:${m.department ?? ""}:${departmentBy(team, departmentOf(m))?.temporary ? "T" : ""}:${parentOf(team, departmentOf(m)) ?? ""}`)
-		.join(",");
+	const rosterSig = [
+		[...members]
+			.sort((a, b) => a.name.localeCompare(b.name))
+			.map((m) => `${m.name}:${m.codename}:${m.role}:${m.temporary ? "T" : ""}:${m.pool ?? ""}:${m.department ?? ""}:${departmentBy(team, departmentOf(m))?.temporary ? "T" : ""}:${parentOf(team, departmentOf(m)) ?? ""}`)
+			.join(","),
+		poolsSigOf(team),
+	].join("#");
  // Other roster/board/root-task/pause/finished-state changes triggered by boss's own tools (the tool_result is already at the end of the context) go into lazyScope,
  // riding along for free on compaction/TTL plus the 33-round fallback (plan updates still enter no scope at all).
 	const bossSlots = taskRenderSlots(bossTasks);
@@ -906,11 +936,15 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		);
 	}
 	if (isHead) {
-		const ownDirectStaff = directReports.filter((p) => departmentOf(p) === dept);
+		const ownDirectStaff = directReports.filter((p) => departmentOf(p) === dept && !p.pool);
 		const ownChildManagers = directReports.filter((p) => departmentOf(p) !== dept);
 		const priority = secondTier.length > 0 ? " (assign first)" : "";
 		if (ownDirectStaff.length > 0) {
 			teamLines.push(`Reports · ${deptDisplayTag(team, dept)} direct${priority}: ${ownDirectStaff.map((p) => formatPeerInline(p, member.name, dups)).join(" · ")}`);
+		}
+		const ownPoolsLine = formatPoolsLine(team, dept, `Reports · ${deptDisplayTag(team, dept)} pools${priority}`);
+		if (ownPoolsLine) {
+			teamLines.push(ownPoolsLine);
 		}
 		if (ownChildManagers.length > 0) {
 			teamLines.push(
@@ -1074,7 +1108,8 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		actionableTasks.map((t) => `${t.taskId}:${t.state}:${renderedTaskSignature(t, slots)}`).join(","),
 	].join("|");
 	const lazyScope = [
-		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.temporary ? "T" : ""}:${m.department ?? ""}:${departmentBy(team, departmentOf(m))?.temporary ? "T" : ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),
+		visibleAll.map((m) => `${m.name}:${m.codename}:${m.role}:${m.temporary ? "T" : ""}:${m.pool ?? ""}:${m.department ?? ""}:${departmentBy(team, departmentOf(m))?.temporary ? "T" : ""}:${parentOf(team, departmentOf(m)) ?? ""}`).join(","),
+		isHead ? poolsSigOf(team, dept) : "",
   // The parent task title is rendered only for Current ("parent task: ... - title"); the other entries cannot see it.
 		slots.current?.parentTitle ?? "",
 		lazyOwnBoardSig,

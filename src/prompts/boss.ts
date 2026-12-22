@@ -78,9 +78,22 @@ export function buildTaskStaffingPrompt(
 		.map(([role, count]) => `${role} ${count}`)
 		.join(", ");
 
+	const pools = team.pools ?? [];
+	const poolPart =
+		pools.length > 0
+			? `; ${pools.length} ${pools.length === 1 ? "pool" : "pools"}: ${pools
+					.map((p) => {
+						const liveCount = p.members.filter((name) => Boolean(team.members[name])).length;
+						const tag = p.temporary ? " [temp]" : "";
+						const scopeTag = p.department ? ` in ${p.department}` : "";
+						return `${p.name}${tag} (${liveCount} ${p.role}${scopeTag})`;
+					})
+					.join(", ")}`
+			: "";
+
 	let summary: string;
 	if (team.departments.length === 0) {
-		summary = `The team currently has ${members.length} direct members (${roleBreakdown}); no departments yet`;
+		summary = `The team currently has ${members.length} direct members (${roleBreakdown}); no departments yet${poolPart}`;
 	} else {
 		const deptBriefs = team.departments.map((d) => {
 			const count = membersOf(team, d.name).length;
@@ -97,7 +110,7 @@ export function buildTaskStaffingPrompt(
 				: standingCount === 0
 					? `${tempCount} temporary departments`
 					: `${standingCount} standing / ${tempCount} temporary departments`;
-		summary = `The team currently has ${members.length} members (${roleBreakdown}; ${directMembers.length} direct reports including top-level managers, ${deptCountLabel}: ${deptBriefs.join(", ")})`;
+		summary = `The team currently has ${members.length} members (${roleBreakdown}; ${directMembers.length} direct reports including top-level managers, ${deptCountLabel}: ${deptBriefs.join(", ")}${poolPart})`;
 	}
 
 	return applyDirectSpanThreshold(
