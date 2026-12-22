@@ -2514,17 +2514,6 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	const footerLines: string[] = [];
 	if (capacityLine) {
 		footerLines.push(capacityLine);
-		if (childSummaries.length > 0 || computed.poolSummaries.length > 0) {
-			const orgBlock = renderOrgOverviewFromComputation(computed, {
-				team,
-				owner,
-				showIdleNames,
-				...(input.readyOutputsByDept ? { readyOutputsByDept: input.readyOutputsByDept } : {}),
-				...(input.awaitingWorkflows !== undefined ? { awaitingWorkflows: input.awaitingWorkflows } : {}),
-				...(input.blockedWorkflows !== undefined ? { blockedWorkflows: input.blockedWorkflows } : {}),
-			});
-			if (orgBlock) footerLines.push(orgBlock);
-		}
 	}
 	if (readyBlock) footerLines.push(readyBlock);
 	if (decisionsBlock) footerLines.push(decisionsBlock);

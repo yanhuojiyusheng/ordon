@@ -120,12 +120,15 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 		expect(mgrOrg).toContain("└─ Direct · 4 workers · 3 active · 1 idle (rt4)");
 		expect(mgrOrg).not.toContain("ux1");
 
-		// Outbound capacity footer includes [ORG] for structured orgs and strips cleanly & idempotently!
+		// Tier-1 outbound capacity footer stays compact single-line [Capacity] without multi-line [ORG],
+		// while legacy [Capacity]\n[ORG] footers still strip cleanly & idempotently!
 		const footer = buildCapacityFooter({ owner: "boss", team, tasks, now });
 		expect(footer.trimStart().startsWith("[Capacity] ")).toBe(true);
-		expect(footer).toContain("[ORG]\nBoss");
-		expect(footer).toContain("pool:fix · 3 workers · 3 active · 8 queued");
+		expect(footer).not.toContain("[ORG]");
+		expect(footer).toContain("pool:fix");
 		expect(stripCapacityFooter(`Receipt body${footer}`)).toBe("Receipt body");
+		const legacyFooter = `${footer}\n${bossOrg}`;
+		expect(stripCapacityFooter(`Receipt body${legacyFooter}`)).toBe("Receipt body");
 	});
 
 	it("omits redundant [ORG] in outbound footer for a simple flat team, while get_wf() surfaces [ORG] with live department ready outputs", () => {
