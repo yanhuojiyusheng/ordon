@@ -1667,4 +1667,51 @@ describe("cost view & plain-text scheduling integration", () => {
 		expect(snap.scheduling.orchestration?.bossActiveQueries).toBe(3);
 		expect(snap.scheduling.orchestration?.repeatedQueries).toBe(0);
 	});
+
+	it("preserves create_wf preview subAction as read-only planning without resetting repeated-query detection", () => {
+		const extract = (args: Record<string, unknown>) =>
+			extractAssistantAction({
+				role: "assistant",
+				content: [{ type: "toolCall", name: "create_wf", arguments: args }],
+			}).toolCalls[0]!;
+
+		const singlePreview = extract({ preview: true, target: "lin", goal: "sample sk-ant-secret" });
+		expect(singlePreview.subAction).toBe("preview");
+		expect(singlePreview.target).toBe("lin");
+		expect(JSON.stringify(singlePreview)).not.toContain("sample");
+		expect(extract({ preview: true, nodes: { a: { target: "lin", goal: "x" } } }).subAction).toBe("preview");
+		expect(extract({ preview: true, wfId: "wf-123" }).subAction).toBe("preview");
+
+		expect(
+			classifyBossTurnCategory(
+				makeTurn({
+					trigger: { kind: "user", from: "user" },
+					action: { toolCalls: [singlePreview] },
+				}),
+			),
+		).toBe("planning");
+
+		const t0 = 1_700_000_000_000;
+		const snap = buildCostSnapshot({
+			members: [],
+			metrics: [],
+			traces: [
+				makeTurn({
+					ts: t0 + 1_000,
+					turnIndex: 0,
+					trigger: { kind: "user", from: "user" },
+					action: {
+						toolCalls: [
+							{ name: "get_wf", argsChars: 2, subAction: "all" },
+							singlePreview,
+							{ name: "get_wf", argsChars: 2, subAction: "all" },
+						],
+					},
+				}),
+			],
+			roster: [],
+			now: t0 + 60_000,
+		});
+		expect(snap.scheduling.orchestration?.repeatedQueries).toBe(1);
+	});
 });

@@ -251,7 +251,7 @@ export function classifyBossTurnCategory(rec: TokenTraceRecord): BossSchedulingC
 	// 3. Task dispatch & staff messaging
 	const hasDispatch = calls.some(
 		(tc) =>
-			(tc.name === "create_wf" && tc.subAction !== "boss") ||
+			(tc.name === "create_wf" && tc.subAction !== "boss" && tc.subAction !== "preview") ||
 			(tc.name === "create_task" && tc.subAction !== "boss") ||
 			DISPATCH_TOOLS.has(tc.name),
 	);
@@ -265,7 +265,7 @@ export function classifyBossTurnCategory(rec: TokenTraceRecord): BossSchedulingC
 	const hasPlanning = calls.some(
 		(tc) =>
 			PLANNING_TOOLS.has(tc.name) ||
-			(tc.name === "create_wf" && tc.subAction === "boss") ||
+			(tc.name === "create_wf" && (tc.subAction === "boss" || tc.subAction === "preview")) ||
 			(tc.name === "create_task" && tc.subAction === "boss") ||
 			(!isReportLikeWake && EXPLORE_TOOLS.has(tc.name) && trigger.from !== "get_task" && trigger.from !== "get_wf"),
 	);
@@ -642,7 +642,6 @@ export function analyzeSchedulingCost(input: SchedulingCostInput): SchedulingCos
 
 const INBOUND_EVENT_TRIGGERS = new Set(["user", "receipt", "report", "talk", "handover"]);
 const MUTATING_BOSS_TOOLS = new Set([
-	"create_wf",
 	"update_wf",
 	"finish_wf",
 	"create_task",
@@ -668,6 +667,7 @@ function isBossActiveQueryCall(tc: TokenTraceToolCall): boolean {
 }
 
 function isBossStateMutatingCall(tc: TokenTraceToolCall): boolean {
+	if (tc.name === "create_wf") return tc.subAction !== "preview";
 	if (MUTATING_BOSS_TOOLS.has(tc.name)) return true;
 	if (tc.name === "worktree" && tc.subAction !== undefined && !REVIEW_WORKTREE_ACTIONS.has(tc.subAction)) return true;
 	if (tc.name === "pool" && tc.subAction !== undefined && tc.subAction !== "list") return true;

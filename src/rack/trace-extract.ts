@@ -222,6 +222,7 @@ function extractSafeSubAction(toolName: string, rawArgs: unknown): string | unde
 		return allowed.has(raw) ? raw : undefined;
 	}
 	if (toolName === "create_wf") {
+		if (argsObj.preview === true) return "preview";
 		if (typeof argsObj.wfId === "string" && argsObj.wfId.trim()) return "rework";
 		if (Array.isArray(argsObj.items)) return "batch";
 		if (argsObj.nodes && typeof argsObj.nodes === "object") return "graph";
