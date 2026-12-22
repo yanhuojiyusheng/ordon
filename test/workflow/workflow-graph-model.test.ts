@@ -222,6 +222,31 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 			),
 		).toThrow(/add a back-edge like "rev -> work \(fail, max=2\)"/);
 	});
+
+	it("rejects agent-only context/pipe on run nodes while keeping valid run and agent nodes compatible", () => {
+		for (const stray of [{ context: "extra facts" }, { pipe: "full" as const }]) {
+			expect(() =>
+				compileWorkflowComponents({ nodes: { gate: { run: ["echo ok"], ...stray } } }, compileOpts()),
+			).toThrow(/Run node "gate" only accepts run and integration \(got (context|pipe)\)/);
+		}
+
+		// Valid run nodes (bare string or array run + integration) keep compiling.
+		const [gate] = compileWorkflowComponents(
+			{ nodes: { gate: { run: "pnpm test", integration: "always" } } },
+			compileOpts(),
+		);
+		expect(gate?.nodes.gate?.kind).toBe("run");
+		expect(gate?.nodes.gate?.integration).toBe("always");
+		expect(gate?.nodes.gate?.pipe).toBe("none");
+
+		// Agent nodes keep accepting context and pipe.
+		const [agent] = compileWorkflowComponents(
+			{ nodes: { work: { target: "w1", goal: "Write", context: "notes", pipe: "full" } } },
+			compileOpts(),
+		);
+		expect(agent?.nodes.work?.context).toBe("notes");
+		expect(agent?.nodes.work?.pipe).toBe("full");
+	});
 });
 
 describe("v3 edge parser & connected component compiler", () => {

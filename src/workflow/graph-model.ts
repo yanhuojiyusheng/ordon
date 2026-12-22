@@ -543,9 +543,18 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 	const base = { id, state: "waiting" as const, activations: 0, updatedAt: ctx.now };
 
 	if (hasRun) {
-		const stray = (["writeScope", "files", "readOnly", "isolate", "independent", "contextMode", "goal", "title"] as const).filter(
-			(k) => input[k] !== undefined,
-		);
+		const stray = ([
+			"writeScope",
+			"files",
+			"readOnly",
+			"isolate",
+			"independent",
+			"contextMode",
+			"context",
+			"pipe",
+			"goal",
+			"title",
+		] as const).filter((k) => input[k] !== undefined);
 		if (stray.length) {
 			throw new Error(
 				`Run node "${id}" only accepts run and integration (got ${stray.join(", ")}); put agent fields on a separate target node and link them via edges.`,
