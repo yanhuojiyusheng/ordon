@@ -4073,6 +4073,7 @@ export function getWfTextForHost(
 		owner: actor,
 		team,
 		tasks: [...host.assignedTasks.values()],
+		pending: host.pending,
 		readyOutputsByDept,
 		awaitingWorkflows: awaiting.length,
 		blockedWorkflows: blocked.length,

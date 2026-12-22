@@ -216,7 +216,7 @@ it("formatStalledCard, findIdleStalledTargets, and get_task live [TEAM STATUS] d
 		expect(teamText).toContain("Yan(worker)");
 		expect(teamText).toContain("(retrying 2/5");
 		expect(teamText).toContain("retry: API rate limit · next retry:");
-		expect(teamText).toContain("Yu(reviewer) · direct · idle");
+		expect(teamText).toContain("Yu(reviewer) · direct · available");
 
 		// 1b) get_task({ taskId }) distinguishes last progress report from live runtime activity
 		const chenTaskDetail = rt.getTaskText({ taskId: "t-chen" });

@@ -552,6 +552,9 @@ export function getTaskTextForHost(
 			const byStatus = new Map(host.tracker.all().map((s) => [s.name, s]));
 			const pendingByMember = new Map<string, string[]>();
 			const planByMember = new Map<string, TaskPlanSnapshot>();
+			// Allocation map (same predicate as `[ORG]` / `[Capacity]`): tracks whether a member is currently
+			// occupied by an open non-waiting task, independent of whether the rack subprocess has reported `running` yet.
+			const allocatedTaskByMember = new Map<string, string>();
 			for (const rec of memberRecords) {
 				if (rec.state === "pending_review") {
 					const list = pendingByMember.get(rec.target) ?? [];
@@ -560,13 +563,49 @@ export function getTaskTextForHost(
 				} else if (rec.state === "active" && rec.plan && !planByMember.has(rec.target)) {
 					planByMember.set(rec.target, rec.plan);
 				}
+				if (
+					rec.target !== "boss" &&
+					rec.waitingDependency !== true &&
+					rec.waitingPool !== true &&
+					rec.reportedDone !== true &&
+					(rec.state === "active" || rec.state === "queued")
+				) {
+					if (!allocatedTaskByMember.has(rec.target) || rec.state === "active") {
+						allocatedTaskByMember.set(rec.target, rec.taskId);
+					}
+				}
+			}
+			for (const [taskId, pendingJob] of host.pending) {
+				if (pendingJob.target && pendingJob.target !== "boss" && !allocatedTaskByMember.has(pendingJob.target)) {
+					allocatedTaskByMember.set(pendingJob.target, taskId);
+				}
 			}
 			const statusLines = ["[TEAM STATUS]"];
 			for (const member of [...members].sort((a, b) => a.name.localeCompare(b.name))) {
 				const st = byStatus.get(member.name);
-				const state = st?.state ?? "idle";
-				const dept = member.department?.trim() || "direct";
-				const job = st?.taskId ? ` · ${st.taskId}` : "";
+				const trackerState = st?.state ?? "idle";
+				const allocatedTaskId = allocatedTaskByMember.get(member.name);
+				const live = formatMemberLiveActivity(st, now);
+				const liveBadge = live ? live.badge : "";
+				// Separate Allocation (`assigned` vs `available`) from Execution (`starting`, `running (...)`, `stuck (...)`, etc.)
+				// so freshly dispatched members never read `idle` during rack cold-start while `[ORG]` and `[ASSIGNED TASKS]` show them active.
+				let statusSegment: string;
+				if (allocatedTaskId) {
+					const execPart =
+						trackerState === "idle"
+							? "starting"
+							: `${trackerState}${liveBadge}`;
+					statusSegment = `assigned · ${execPart}`;
+				} else if (trackerState === "running" || trackerState === "stuck") {
+					statusSegment = `assigned · ${trackerState}${liveBadge}`;
+				} else if (trackerState === "idle") {
+					statusSegment = "available";
+				} else {
+					statusSegment = trackerState;
+				}
+				const dept = member.pool ? `pool:${member.pool}` : member.department?.trim() || "direct";
+				const displayTaskId = st?.taskId ?? allocatedTaskId;
+				const job = displayTaskId ? ` · ${displayTaskId}` : "";
 				const activePlan = planByMember.get(member.name);
 				const planPart = activePlan
 					? (() => {
@@ -579,10 +618,8 @@ export function getTaskTextForHost(
 				const reviews = pendingByMember.get(member.name) ?? [];
 				const reviewPart = reviews.length > 0 ? ` · pending_review: ${reviews.join(", ")}` : "";
 				const note = st ? safeStatusNote(st.note) : undefined;
-				const notePart = note && !(state === "idle" && note === "last task failed") ? ` · ${note}` : "";
-				const live = formatMemberLiveActivity(st, now);
-				const liveBadge = live ? live.badge : "";
-				statusLines.push(`- ${host.codenameOf(member.name)}(${member.role}) · ${dept} · ${state}${liveBadge}${job}${planPart}${reviewPart}${notePart}`);
+				const notePart = note && !(trackerState === "idle" && !allocatedTaskId && note === "last task failed") ? ` · ${note}` : "";
+				statusLines.push(`- ${host.codenameOf(member.name)}(${member.role}) · ${dept} · ${statusSegment}${job}${planPart}${reviewPart}${notePart}`);
 				if (live) {
 					statusLines.push(`  ${live.detailLine}`);
 				}

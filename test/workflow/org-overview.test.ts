@@ -185,4 +185,63 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 		expect(wfOverview).toContain("└─ Direct  · 2 workers · 2 idle (w1, w2)");
 		expect(wfOverview).not.toContain("rt1");
 	});
+
+	it("keeps [ORG] and [TEAM STATUS] consistent by separating Allocation (assigned/available) from Execution (starting/running)", async () => {
+		const dir = freshTeamDir();
+		execFileSync("git", ["init", "-b", "master"], { cwd: dir });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+		execFileSync("git", ["add", "."], { cwd: dir });
+		execFileSync("git", ["commit", "-m", "init"], { cwd: dir });
+
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "chen", codename: "Chen", role: "worker", department: "" },
+			{ name: "yan", codename: "Yan", role: "worker", department: "" },
+			{ name: "mei", codename: "Mei", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		// Simulate cold-start spawn delay so tracker stays at default/idle right after create_wf!
+		rt.pool.setMemberDir = async () => await new Promise(() => {});
+		rt.pool.runTask = async () => await new Promise(() => {});
+
+		const created = await rt.createWf("boss", {
+			nodes: {
+				a: { target: "chen", goal: "Task A", writeScope: ["a.ts"] },
+				b: { target: "yan", goal: "Task B", readOnly: true },
+			},
+		});
+		expect(created.ok, created.message).toBe(true);
+
+		// Right after dispatch (before rack reports running):
+		// [ORG] shows 2 active · 1 idle (mei), and [TEAM STATUS] shows chen & yan as `assigned · starting` (NEVER `idle`!),
+		// while mei is `available`.
+		const duringStartup = rt.getWfText("boss");
+		expect(duringStartup).toContain("Direct · 3 workers · 2 active · 1 idle (mei)");
+		expect(duringStartup).toMatch(/Chen\(worker\) · direct · assigned · starting · t-/);
+		expect(duringStartup).toMatch(/Yan\(worker\) · direct · assigned · starting · t-/);
+		expect(duringStartup).toContain("Mei(worker) · direct · available");
+
+		// Once yan's rack process starts running and enters awaiting_model, [TEAM STATUS] transitions cleanly:
+		const yanTask = [...rt.assignedTasks.values()].find((t) => t.target === "yan")!;
+		rt.tracker.begin("yan", yanTask.taskId);
+		rt.tracker.observe("yan", { kind: "request_start" });
+		const afterStart = rt.getWfText("boss");
+		expect(afterStart).toMatch(/Chen\(worker\) · direct · assigned · starting · t-/);
+		expect(afterStart).toMatch(/Yan\(worker\) · direct · assigned · running \(awaiting_model/);
+		expect(afterStart).toContain("Mei(worker) · direct · available");
+	});
 });
