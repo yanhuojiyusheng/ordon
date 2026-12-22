@@ -11,10 +11,11 @@ import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture, peek, type Snapsho
 
 const badge = (open: boolean) => (open ? "[In-flight 1]" : "In-flight 1");
 
-function topRow(width: number, title: string, tasksOpen: boolean): string {
+function topRow(width: number, title: string, tasksOpen: boolean, extra?: Partial<SnapshotSource>): string {
 	const source: SnapshotSource = makeSnapshotSource(makeTeamFixture(1, 2), {
 		currentTask: title,
 		pendingTasks: new Map([["T-1", { target: "m1", text: "Coordinate frontend refactor" }]]),
+		...extra,
 	});
 	const feed = new ViewFeed();
 	const fakeTui = dev<TUI>({ terminal: { rows: 30, columns: width }, requestRender() {} });
@@ -62,4 +63,20 @@ it("top bar in-flight badge is always rendered whole or omitted, never clipped m
 			}
 		}
 	}
+});
+
+it("reserves alert badge width alongside in-flight badge so a long title never pushes the in-flight badge off", () => {
+	const row = topRow(95, "T".repeat(40), false, {
+		statuses: new Map([["m1", { state: "stuck", updatedAt: Date.now() }]]),
+	});
+	expect(row).toContain("⚠1");
+	expect(row).toContain(badge(false));
+});
+
+it("still renders a truncated task title at narrow widths where the in-flight badge cannot fit", () => {
+	// At width 58, remaining left space after project + right clock/cost is < taskBadgeW (15) but > 6,
+	// so the title should appear truncated rather than vanishing completely alongside the omitted badge.
+	const row = topRow(58, "NarrowTitleCheck", true);
+	expect(row).not.toContain(badge(true));
+	expect(row).toContain("Narrow");
 });

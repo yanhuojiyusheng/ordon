@@ -257,14 +257,22 @@ function drawTopBar(
 	const maxLeftX = Math.max(x, rightX - 1);
 	x += canvas.drawText(x, 0, ` pi-steward · ${snapshot.project} `, palette.style("accent", { bold: true }), maxLeftX - x, true, palette.ascii);
 
+	const alertIcon = palette.ascii ? "!" : "⚠";
+	const alertBadge = snapshot.alertCount > 0 ? ` ${alertIcon}${snapshot.alertCount} ` : undefined;
+	const alertBadgeW = alertBadge ? visibleWidth(alertBadge) : 0;
+
 	const taskBadge = snapshot.tasks.length > 0
 		? fill(lang, state.tasksOpen ? TXT.topBar.tasksOpen : TXT.topBar.tasksIdle, { n: snapshot.tasks.length })
 		: undefined;
-	// Reserve the badge's real width before laying out the title: a fixed 9-cell guard let a 14+/16+ cell badge clip mid-word
-	// // (`drawText(..., ellipsis = false)` drops the tail silently), hiding the count instead of truncating the title.
+	// Reserve the real width of whichever badges fit before laying out the title: reserving unconditionally would
+	// push the title budget <= 0 when a badge cannot fit, while omitting alertBadgeW lets an alert push taskBadge off.
 	const taskBadgeW = taskBadge ? visibleWidth(taskBadge) : 0;
+	const avail = maxLeftX - x;
+	const reserveAlertW = alertBadge && avail >= alertBadgeW ? alertBadgeW : 0;
+	const reserveTaskW = taskBadge && avail - reserveAlertW >= taskBadgeW ? taskBadgeW : 0;
+	const titleBudget = avail - reserveAlertW - reserveTaskW;
 
-	if (snapshot.taskTitle && x + 6 < maxLeftX) {
+	if (snapshot.taskTitle && titleBudget > 6) {
 		const bossCounts = snapshot.boss.plan?.steps.length ? planCounts(snapshot.boss.plan) : undefined;
 		const tag = bossCounts
 			? fill(lang, TXT.unit.steps, bossCounts)
@@ -272,14 +280,13 @@ function drawTopBar(
 				? phaseLabel(snapshot.draftPhase, lang)
 				: undefined;
 		const taskStr = `${hChar} ${snapshot.taskTitle}${tag ? ` (${tag})` : ""} `;
-		x += canvas.drawText(x, 0, taskStr, palette.style("text"), maxLeftX - x - taskBadgeW, true, palette.ascii);
+		x += canvas.drawText(x, 0, taskStr, palette.style("text"), titleBudget, true, palette.ascii);
 	}
 
-	if (snapshot.alertCount > 0 && x + 5 < maxLeftX) {
+	if (alertBadge && x + alertBadgeW <= maxLeftX) {
 		const blink = Math.floor(state.now / 500) % 2 === 0;
-		const alertIcon = palette.ascii ? "!" : "⚠";
 		const alertStyle = palette.style("warning", { bold: true, inverse: blink });
-		x += canvas.drawText(x, 0, ` ${alertIcon}${snapshot.alertCount} `, alertStyle, maxLeftX - x, false, palette.ascii);
+		x += canvas.drawText(x, 0, alertBadge, alertStyle, maxLeftX - x, false, palette.ascii);
 	}
 
 	if (taskBadge && x + taskBadgeW <= maxLeftX) {
