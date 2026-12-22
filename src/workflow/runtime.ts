@@ -1170,7 +1170,13 @@ export class StewardRuntime {
 
 	private async pauseWorkInner(reason?: string): Promise<PauseResult> {
 		if (this.closing || this.stopped) {
-			return { ok: false, pausedTasks: 0, pausedMembers: [], message: "steward is shut down or shutting down; cannot pause." };
+			return {
+				ok: false,
+				pausedTasks: 0,
+				pausedMembers: [],
+				message: "steward is shut down or shutting down; cannot pause.",
+				messageZh: "steward 已关闭或正在清理，无法暂停。",
+			};
 		}
 		// * The "already paused" answer must be checked against the file, not against memory: another foreground may have resumed meanwhile
 		// * (its resume removes `pause.json`), and answering "already paused" without writing anything would silently lose this pause request.
@@ -1191,6 +1197,7 @@ export class StewardRuntime {
 				pausedTasks: this.pausedTasks.length,
 				pausedMembers: members,
 				message: `The team is already paused (${members.length} working member(s) saved, ${this.pausedTasks.length} in-flight task(s); idle members stay idle). Call resume (or /steward resume) to continue.`,
+				messageZh: `团队已处于暂停状态（已保存 ${members.length} 名工作成员、${this.pausedTasks.length} 条在途任务；空闲成员保持 idle）。需要恢复时请调用 resume 或 /steward resume。`,
 			};
 		}
 
@@ -1244,6 +1251,7 @@ export class StewardRuntime {
 				pausedTasks: 0,
 				pausedMembers: [],
 				message: "No member work is running or waiting; all members are idle, so there is nothing to pause.",
+				messageZh: "当前没有运行中或等待中的成员工作，所有成员均为空闲（idle），无需暂停。",
 			};
 		}
 
@@ -1300,6 +1308,10 @@ export class StewardRuntime {
 			foreignRunning.length > 0
 				? ` ${foreignRunning.length} task(s) (${foreignRunning.join(", ")}) are running in another foreground; they cannot be aborted from here and keep running until that foreground notices the pause.`
 				: "";
+		const foreignNoteZh =
+			foreignRunning.length > 0
+				? ` ${foreignRunning.length} 项任务（${foreignRunning.join("、")}）正在另一个前台运行；本处无法中止，它们会继续运行直到该前台注意到暂停。`
+				: "";
 
 		const runningPromises = this.tasks.pausePendingTasks(new Set(taskSnapshot.map((t) => t.taskId)));
 		const waitRunning = runningPromises.length > 0
@@ -1351,9 +1363,11 @@ export class StewardRuntime {
 		// // The summary only reports names whose pause state was really written, otherwise it would say "2 paused" while the tracker holds one interrupted.
 		const pausedList = pausedNow;
 		// Same notify path as the other summaries: codenames may come from a hand-edited team.json, so both halves are sanitized.
-		const who = pausedList.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`).join(", ");
-		const whoText = pausedList.length > 0 ? ` (${who})` : "";
+		const whoNames = pausedList.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`);
+		const whoText = whoNames.length > 0 ? ` (${whoNames.join(", ")})` : "";
+		const whoTextZh = whoNames.length > 0 ? `（${whoNames.join("、")}）` : "";
 		const reasonSuffix = cleanReason ? ` (reason: ${cleanReason})` : "";
+		const reasonSuffixZh = cleanReason ? `（原因：${cleanReason}）` : "";
 		// // The count reports the merged full set (this round's in-flight plus last round's retry leftovers): all of them will be picked up on resume,
 		// // and reporting only `taskSnapshot.length` would hide "1 item still waiting for retry" from the summary.
 		// // With only retry members and nobody working, the summary must not say "everyone idle": work still waits for the next "continue" retry.
@@ -1361,11 +1375,19 @@ export class StewardRuntime {
 		const summary = pausedList.length > 0
 					? `Paused ${pausedList.length} working member(s)${whoText}; kept ${savedCount} in-flight task(s) and the current state${reasonSuffix}${waiting > 0 ? `, plus ${waiting} member(s) awaiting retry` : ""}; idle members stay idle. Call resume (or /steward resume) to continue.`
 					: `Paused (nothing is running in this session${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /steward resume) to continue.`;
+		// The Chinese counterpart is built alongside the English `message` (which stays the only model-facing text): the zh CLI echo shows it verbatim.
+		const summaryZh = pausedList.length > 0
+					? `已暂停 ${pausedList.length} 名工作成员${whoTextZh}，保留 ${savedCount} 条在途任务与当前状态${reasonSuffixZh}${waiting > 0 ? `，另有 ${waiting} 名成员待重试` : ""}；空闲成员保持 idle。恢复时请调用 resume 或 /steward resume。`
+					: `已暂停（本会话当前没有正在运行的工作${waiting > 0 ? `，另有 ${waiting} 名成员将在下次「继续」时重试` : ""}），保留 ${savedCount} 条在途任务${reasonSuffixZh}。恢复时请调用 resume 或 /steward resume。`;
 		// * A pause that never reached the disk is still in effect for this session, but it dies with it: say so instead of reporting a clean pause.
 		const persistNote = persistFailure
 			? ` Warning: the pause state could not be written to disk (${persistFailure}); it only applies to this session and can be lost on restart.`
 			: "";
+		const persistNoteZh = persistFailure
+			? ` 警告：暂停状态写入磁盘失败（${persistFailure}）；它只在本次会话内生效，重启后可能丢失。`
+			: "";
 		const finalSummary = `${summary}${foreignNote}${persistNote}`;
+		const finalSummaryZh = `${summaryZh}${foreignNoteZh}${persistNoteZh}`;
 		this.emitViz({
 			kind: "message",
 			from: "system",
@@ -1379,6 +1401,7 @@ export class StewardRuntime {
 			pausedTasks: savedCount,
 			pausedMembers: pausedList,
 			message: finalSummary,
+			messageZh: finalSummaryZh,
 		};
 	}
 
@@ -1418,7 +1441,13 @@ export class StewardRuntime {
 
 	private async resumeWorkInner(): Promise<ResumeResult> {
 		if (this.closing || this.stopped) {
-			return { ok: false, resumedTasks: 0, resumedMembers: [], message: "steward is shut down or shutting down; cannot resume." };
+			return {
+				ok: false,
+				resumedTasks: 0,
+				resumedMembers: [],
+				message: "steward is shut down or shutting down; cannot resume.",
+				messageZh: "steward 已关闭或正在清理，无法恢复。",
+			};
 		}
 
 		this.reload();
@@ -1445,6 +1474,10 @@ export class StewardRuntime {
 					resetIdle > 0
 											? `Nothing paused needs resuming; reset ${resetIdle} leftover interrupted member(s) with no in-flight task back to idle.`
 						: "Nothing paused needs resuming.",
+				messageZh:
+					resetIdle > 0
+						? `当前没有已暂停的工作需要恢复；已将 ${resetIdle} 名无在途工单的遗留中断成员复位为 idle。`
+						: "当前没有已暂停的工作需要恢复。",
 			};
 		}
 
@@ -1458,6 +1491,7 @@ export class StewardRuntime {
 				resumedTasks: 0,
 				resumedMembers: [],
 				message: `Could not resume: the shared pause file could not be removed (${cleared.error}); the team stays paused and nothing was resumed.`,
+				messageZh: `无法恢复：共享暂停文件删除失败（${cleared.error}）；团队保持暂停，未恢复任何工作。`,
 			};
 		}
 		this.paused = false;
@@ -1595,7 +1629,9 @@ export class StewardRuntime {
 		await this.retryDeferredTemporaryReleases();
 
 		const resumedMembers = [...resumedMemberSet];
-		const who = resumedMembers.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`).join(", ");
+		const whoNames = resumedMembers.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`);
+		const who = whoNames.join(", ");
+		const whoZh = whoNames.join("、");
 		const pendingRetry = [...this.retryMembers.keys()];
 		// // The retry task count uses the set actually attempted this round (not `pausedTasks.length`, which is always 0 with a sessionId).
 		const retryTaskCount = retryTasks.length;
@@ -1603,13 +1639,24 @@ export class StewardRuntime {
 		const retryNote = [
 			pendingRetry.length > 0 ? `${pendingRetry.length} member(s) failed to wake` : "",
 			retryTaskCount > 0 ? `${retryTaskCount} in-flight task(s) awaiting retry` : "",
+		].filter((part) => part.length > 0).join(", ");
+		const retryNoteZh = [
+			pendingRetry.length > 0 ? `${pendingRetry.length} 名成员唤醒失败` : "",
+			retryTaskCount > 0 ? `${retryTaskCount} 条在途任务待重试` : "",
 		].filter((part) => part.length > 0).join("、");
 		const retrySuffix = retryNote.length > 0 ? `; plus ${retryNote}` : "";
+		const retrySuffixZh = retryNoteZh.length > 0 ? `；另有 ${retryNoteZh}` : "";
 		const message = resumedMembers.length > 0
 					? `Work resumed: re-injected the latest state block to wake ${resumedMembers.length} previously working member(s) (${who})${resumedTasks > 0 ? `, resumed ${resumedTasks} in-flight task(s)` : ""}${retrySuffix}; idle members stay idle.`
 			: pendingRetry.length > 0 || retryTaskCount > 0
 				? `Left the paused state, but ${pendingRetry.length} member(s) still failed to wake and ${retryTaskCount} in-flight task(s) are still awaiting retry; run resume again once fixed.`
 				: "Left the paused state (the paused members or tasks have ended/been removed); nothing left to wake; idle members stay idle.";
+		// The Chinese counterpart is built alongside the English `message` (which stays the only model-facing text): the zh CLI echo shows it verbatim.
+		const messageZh = resumedMembers.length > 0
+			? `已恢复工作：重新注入最新状态块唤醒 ${resumedMembers.length} 名原工作成员（${whoZh}）${resumedTasks > 0 ? `，续跑 ${resumedTasks} 条在途任务` : ""}${retrySuffixZh}；空闲成员保持 idle。`
+			: pendingRetry.length > 0 || retryTaskCount > 0
+				? `已退出暂停，但仍有 ${pendingRetry.length} 名成员唤醒失败、${retryTaskCount} 条在途任务待重试；修好后请再次执行 resume。`
+				: "已退出暂停状态（暂停前的成员或任务已结束/移除），当前无待唤醒成员；空闲成员保持 idle。";
 
 		this.emitViz({
 			kind: "message",
@@ -1624,6 +1671,7 @@ export class StewardRuntime {
 			resumedTasks,
 			resumedMembers,
 			message,
+			messageZh,
 		};
 	}
 

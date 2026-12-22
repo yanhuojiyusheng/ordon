@@ -20,6 +20,9 @@ import { resolveCommandHelp } from "../../src/extension/steward.js";
 import { stewardPaths } from "../../src/project/paths.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { createPauseTool } from "../../src/tools/boss/pause.js";
+import { createResumeTool } from "../../src/tools/boss/resume.js";
+import { TOOL_CTX, toolText } from "./_receipt-fixture.js";
 import { readStewardSubcommands } from "../helpers/steward-subcommands.js";
 
 /** Repository root (this file lives in `test/extension/`). */
@@ -373,6 +376,98 @@ it("stop receipts: refusals, empty roster, single member and 'all' keep messageZ
 			message: "Stopped work of all members (cancelled 0 task(s))",
 			messageZh: "已停止全体成员的工作（取消 0 条任务）",
 		});
+	} finally {
+		runtime.stop();
+	}
+});
+
+/**
+ * Pause/resume receipt gate: the model-facing `message` stays English (the `pause`/`resume` tools read only that), while
+ * the `/steward pause|resume` CLI echoes `messageZh` under a zh config and never leaks Chinese under an en config.
+ */
+it("pause/resume receipts: the model-facing message stays English while the zh CLI echo shows the Chinese copy", async () => {
+	// 1) Idle team: both early-exit receipts carry both languages and follow the CLI language.
+	{
+		const idle = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		try {
+			const paused = await idle.pauseWork();
+			expect(paused, `an idle team pause must keep both languages: ${JSON.stringify(paused)}`).toMatchObject({
+				ok: true,
+				message: "No member work is running or waiting; all members are idle, so there is nothing to pause.",
+				messageZh: "当前没有运行中或等待中的成员工作，所有成员均为空闲（idle），无需暂停。",
+			});
+			expect(CJK.test(paused.message), "the model-facing pause message must stay English").toBe(false);
+			expect(await echoWith(idle, "zh", "pause")).toBe("当前没有运行中或等待中的成员工作，所有成员均为空闲（idle），无需暂停。");
+			expect(await echoWith(idle, "en", "pause")).toBe("No member work is running or waiting; all members are idle, so there is nothing to pause.");
+			const resumed = await idle.resumeWork();
+			expect(resumed, `an idle team resume must keep both languages: ${JSON.stringify(resumed)}`).toMatchObject({
+				ok: true,
+				message: "Nothing paused needs resuming.",
+				messageZh: "当前没有已暂停的工作需要恢复。",
+			});
+			expect(await echoWith(idle, "zh", "resume")).toBe("当前没有已暂停的工作需要恢复。");
+			expect(await echoWith(idle, "en", "resume")).toBe("Nothing paused needs resuming.");
+		} finally {
+			idle.stop();
+		}
+	}
+
+	// 2) Working member: the full pause summary, the "already paused" receipt and the resume summary all follow the language.
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	try {
+		runtime.tracker.hydrate();
+		runtime.tracker.begin("w1");
+		runtime.pool.abort = async () => {};
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async () => "";
+
+		const paused = await runtime.pauseWork("have a meeting first");
+		expect(paused, `pausing the working member must keep both languages: ${JSON.stringify(paused)}`).toMatchObject({
+			ok: true,
+			pausedMembers: ["w1"],
+			message:
+				"Paused 1 working member(s) (Alex(w1)); kept 0 in-flight task(s) and the current state (reason: have a meeting first); idle members stay idle. Call resume (or /steward resume) to continue.",
+			messageZh:
+				"已暂停 1 名工作成员（Alex(w1)），保留 0 条在途任务与当前状态（原因：have a meeting first）；空闲成员保持 idle。恢复时请调用 resume 或 /steward resume。",
+		});
+		expect(CJK.test(paused.message), "the model-facing pause summary must stay English").toBe(false);
+
+		// The model tool reads `message` only (English); the CLI echoes `messageZh` under zh and `message` under en.
+		const pauseTool = createPauseTool(() => runtime);
+		const pauseToolText = toolText(await pauseTool.execute("c-pause", {}, undefined, undefined, TOOL_CTX), "pause");
+		expect(pauseToolText, "the pause tool must report the English receipt to the model").toBe(
+			"The team is already paused (1 working member(s) saved, 0 in-flight task(s); idle members stay idle). Call resume (or /steward resume) to continue.",
+		);
+		expect(await echoWith(runtime, "zh", "pause")).toBe(
+			"团队已处于暂停状态（已保存 1 名工作成员、0 条在途任务；空闲成员保持 idle）。需要恢复时请调用 resume 或 /steward resume。",
+		);
+		expect(await echoWith(runtime, "en", "pause")).toBe(
+			"The team is already paused (1 working member(s) saved, 0 in-flight task(s); idle members stay idle). Call resume (or /steward resume) to continue.",
+		);
+
+		const resumeTool = createResumeTool(() => runtime);
+		const resumeToolText = toolText(await resumeTool.execute("c-resume", {}, undefined, undefined, TOOL_CTX), "resume");
+		expect(resumeToolText, "the resume tool must report the English receipt to the model").toBe(
+			"Work resumed: re-injected the latest state block to wake 1 previously working member(s) (Alex(w1)); idle members stay idle.",
+		);
+		expect(await echoWith(runtime, "zh", "resume")).toBe("当前没有已暂停的工作需要恢复。");
+
+		// A second round driven through the CLI: pause again while w1 is working, then read the zh resume receipt.
+		const pausedAgain = await runtime.pauseWork();
+		expect(pausedAgain.message, `the second pause must be the full summary: ${JSON.stringify(pausedAgain)}`).toBe(
+			"Paused 1 working member(s) (Alex(w1)); kept 0 in-flight task(s) and the current state; idle members stay idle. Call resume (or /steward resume) to continue.",
+		);
+		expect(pausedAgain.messageZh).toBe(
+			"已暂停 1 名工作成员（Alex(w1)），保留 0 条在途任务与当前状态；空闲成员保持 idle。恢复时请调用 resume 或 /steward resume。",
+		);
+		expect(await echoWith(runtime, "zh", "resume")).toBe(
+			"已恢复工作：重新注入最新状态块唤醒 1 名原工作成员（Alex(w1)）；空闲成员保持 idle。",
+		);
 	} finally {
 		runtime.stop();
 	}

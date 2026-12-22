@@ -926,7 +926,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			deps.onPause?.();
 			const result = await runtime.pauseWork(restText || undefined);
 			if (result.ok) deps.onExternalStateChange?.();
-			notify(ctx, result.message, result.ok ? "info" : "error");
+			// The backend receipt carries `messageZh` (the Chinese counterpart of the English `message` the model reads); the zh UI echoes it verbatim.
+			notify(ctx, pickLang(lang, { en: result.message, zh: result.messageZh ?? result.message }), result.ok ? "info" : "error");
 			return;
 		}
 		case "resume": {
@@ -936,7 +937,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			}
 			const result = await runtime.resumeWork();
 			if (result.ok) deps.onExternalStateChange?.();
-			notify(ctx, result.message, result.ok ? "info" : "error");
+			// Same bilingual receipt contract as pause/stop: en echoes the model-facing `message`, zh echoes `messageZh`.
+			notify(ctx, pickLang(lang, { en: result.message, zh: result.messageZh ?? result.message }), result.ok ? "info" : "error");
 			return;
 		}
 		case "stop": {

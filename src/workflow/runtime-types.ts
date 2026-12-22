@@ -121,6 +121,8 @@ export interface PauseResult {
 	pausedTasks: number;
 	pausedMembers: string[];
 	message: string;
+	/** The Chinese counterpart of `message` for the human-facing `/steward pause` echo; the model side only ever reads `message`. */
+	messageZh?: string;
 }
 
 export interface ResumeResult {
@@ -128,6 +130,8 @@ export interface ResumeResult {
 	resumedTasks: number;
 	resumedMembers: string[];
 	message: string;
+	/** The Chinese counterpart of `message` for the human-facing `/steward resume` echo; the model side only ever reads `message`. */
+	messageZh?: string;
 }
 
 /** /** One person in a single hire request. */
