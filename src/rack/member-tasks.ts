@@ -32,7 +32,7 @@ import {
 } from "../workflow/task-deps.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 import { formatVerificationBlock, normalizeVerificationLedgerLenient } from "../workflow/verification.ts";
-import { collectWorkflowVerificationIds, renderMergeReadyWorkflowsBlock } from "../workflow/settlement-summary.ts";
+import { collectWorkflowVerificationIds, renderAwaitingSettlementWorkflowsBlock } from "../workflow/settlement-summary.ts";
 import { computeWorktreeContentFingerprint } from "../workflow/worktree-fingerprint.ts";
 
 export interface DiskTaskRecord {
@@ -854,7 +854,7 @@ function formatDiskWorkflowReadyOrDecisions(
 	const lines: string[] = [heading];
 	if (awaiting.length > 0) {
 		lines.push(
-			...renderMergeReadyWorkflowsBlock(
+			...renderAwaitingSettlementWorkflowsBlock(
 				awaiting.map((wf) => {
 					const verEntries = readDiskWorkflowVerifications(stewardRoot, wf);
 					const wtPath = verEntries.length > 0 ? resolveDiskWorktreePath(stewardRoot, wf.worktreeId ?? wf.id) : undefined;

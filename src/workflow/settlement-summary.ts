@@ -260,14 +260,18 @@ function formatPrimarySummaryLine(wf: GraphWorkflowRecord, projectRoot: string |
 }
 
 /**
- * Render the `MERGE READY (N)` section for a batch of `awaiting_settlement` workflows, including
- * diff + touched-file preview, runtime vs self-reported verification, evaluation verdict,
+ * Render the neutral `AWAITING SETTLEMENT (N)` dossier for a batch of `awaiting_settlement`
+ * workflows: output diff + touched files, runtime vs self-reported checks, evaluation verdict,
  * base-branch drift, cross-workflow sibling overlaps, and deliverable summary/path.
+ *
+ * Intentionally omits any prescriptive `merge: true` action snippet: awaiting settlement is a
+ * factual state, not an implicit recommendation to merge every deliverable (e.g. competing
+ * prototypes, research experiments, or mixed-result batches).
  */
-export function renderMergeReadyWorkflowsBlock(inputs: readonly SettlementWorkflowInput[]): string[] {
+export function renderAwaitingSettlementWorkflowsBlock(inputs: readonly SettlementWorkflowInput[]): string[] {
 	if (inputs.length === 0) return [];
 	const siblingOverlaps = computeSiblingOverlaps(inputs);
-	const lines: string[] = [`MERGE READY (${inputs.length})`];
+	const lines: string[] = [`AWAITING SETTLEMENT (${inputs.length})`];
 
 	for (let i = 0; i < inputs.length; i += 1) {
 		const item = inputs[i]!;
@@ -279,33 +283,24 @@ export function renderMergeReadyWorkflowsBlock(inputs: readonly SettlementWorkfl
 
 		const writers =
 			wf.contributors.length > 0 ? wf.contributors.map(formatMember).join(", ") : formatMember(wf.owner);
-		const diffPart = item.diff ? ` · Diff: ${formatDiffLine(item.diff)}` : "";
-		lines.push(`    Writers: ${writers}${diffPart}`);
+		const outputPart = item.diff ? ` · Output: ${formatDiffLine(item.diff)}` : "";
+		lines.push(`    Writers: ${writers}${outputPart}`);
 
 		const runtimeChecks = formatRuntimeChecks(wf, item.verificationEntries, item.liveFingerprint);
 		const reportedChecks = formatSelfReportedChecks(wf);
-		lines.push(`    Checks (runtime): ${runtimeChecks} · Reported: ${reportedChecks}`);
+		lines.push(`    Runtime: ${runtimeChecks} · Reported: ${reportedChecks}`);
 
 		const evalStatus = formatEvalStatus(wf, formatMember);
 		const driftPart = item.drift ? ` · Base drift: ${formatDriftStatus(item.drift)}` : "";
 		const sibling = siblingOverlaps.get(wf.id);
 		const siblingPart = sibling ? ` · Sibling overlap: ${sibling}` : "";
-		lines.push(`    Eval: ${evalStatus}${driftPart}${siblingPart}`);
+		lines.push(`    Evaluation: ${evalStatus}${driftPart}${siblingPart}`);
 
 		const summaryLine = formatPrimarySummaryLine(wf, item.projectRoot);
 		if (summaryLine) lines.push(summaryLine);
 		if (i < inputs.length - 1) lines.push("");
 	}
 
-	if (inputs.length >= 2) {
-		const sample = inputs
-			.slice(0, 5)
-			.map((item) => `{ wfId: "${item.wf.id}", merge: true }`)
-			.join(", ");
-		lines.push(`  -> finish_wf({ items: [${sample}${inputs.length > 5 ? ", ..." : ""}] })`);
-	} else {
-		lines.push(`  -> finish_wf({ wfId: "${inputs[0]!.wf.id}", merge: true })`);
-	}
 	return lines;
 }
 

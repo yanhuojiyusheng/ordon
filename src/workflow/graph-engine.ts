@@ -100,7 +100,7 @@ import { formatOrgOverviewTree } from "./capacity.js";
 import { formatDepartmentOutputsForReady } from "./dept-delivery-units.js";
 import {
 	collectWorkflowVerificationIds,
-	renderMergeReadyWorkflowsBlock,
+	renderAwaitingSettlementWorkflowsBlock,
 	type SettlementWorkflowInput,
 } from "./settlement-summary.js";
 import { clearTaskVerification, readTaskVerification } from "./verification-store.js";
@@ -4119,7 +4119,7 @@ export function getWfTextForHost(
 		const taskQueue = bodyLines.join("\n").trim();
 		const wfLines: string[] = [];
 		if (awaiting.length > 0) {
-			wfLines.push(...renderMergeReadyWorkflowsBlock(awaiting.map((wf) => buildSettlementWorkflowInput(host, wf))));
+			wfLines.push(...renderAwaitingSettlementWorkflowsBlock(awaiting.map((wf) => buildSettlementWorkflowInput(host, wf))));
 		}
 		if (blocked.length > 0) {
 			wfLines.push(`BLOCKED (${blocked.length})`);
