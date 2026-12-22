@@ -8,7 +8,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -115,7 +115,9 @@ it("previews multi-component compilation facts (parallel waves, pool/dept target
 
 	// Component 1: write pipeline with parallel fan-in + bounded loop + verdict node
 	expect(text).toContain("Component 1");
-	expect(text).toContain("Worktree: lazy wt/<wfId> (shared writers: c; requires finish_wf)");
+	expect(text).toContain("Worktree: lazy wt/<wfId> (shared writers: c)");
+	expect(text).toContain("Access: writable");
+	expect(text).toContain("Settlement: manual (requires finish_wf)");
 	expect(text).toContain("1: a, b [parallel]");
 	expect(text).toContain("2: c");
 	expect(text).toContain("3: d");
@@ -132,7 +134,9 @@ it("previews multi-component compilation facts (parallel waves, pool/dept target
 
 	// Component 2: disconnected read-only component routed via department name -> manager
 	expect(text).toContain("Component 2");
-	expect(text).toContain("Worktree: none (read-only; auto-completes without finish_wf)");
+	expect(text).toContain("Worktree: none");
+	expect(text).toContain("Access: read-only");
+	expect(text).toContain("Settlement: automatic (auto-completes without finish_wf)");
 	expect(text).toContain("dept:eng -> Lead(mgr) (read-only)");
 	expect(text).toContain("Outputs: recon [inferred]");
 
@@ -206,7 +210,7 @@ it("previews external upstream dependencies, explicit outputs, rework rounds, Ma
 		expect(mgrPreview.details).toMatchObject({ preview: true });
 		expect(mgrPreview.text).toContain("[WORKFLOW PREVIEW]");
 		expect(mgrPreview.text).toContain("Ew1(ew1) (writer, writeScope:1)");
-		expect(mgrPreview.text).toContain("run (1 cmd, 0-token host gate)");
+		expect(mgrPreview.text).toContain("run (1 cmd, 0-token host gate, read-only)");
 		expect(mgrPreview.text).toContain("Loops: gate -> work (fail, max=2)");
 
 		// 3) Invalid graph (unbounded cycle) fails closed with compiler error and zero side effects
@@ -235,4 +239,147 @@ it("previews external upstream dependencies, explicit outputs, rework rounds, Ma
 	} finally {
 		for (const fn of holdGates) fn();
 	}
+});
+
+it("separates Worktree, Access, and Settlement accurately for non-isolated writers, mutating/read-only run nodes, and manager targets", async () => {
+	const dir = freshGitRepo("wf-preview-axes");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "lin", codename: "Lin", role: "worker", department: "" },
+		{ name: "mgr", codename: "Lead", role: "manager", department: "eng" },
+	]);
+	saveTeam(paths, team);
+
+	const { rt, runCalls } = makeRuntime(dir);
+	const bossTool = createCreateWfTool(() => rt);
+	const textOf = (res: { content: Array<{ type: string; text?: string }> }) =>
+		res.content[0]?.type === "text" ? (res.content[0].text ?? "") : "";
+
+	// 1) Non-isolated writer (`isolate: false`): no pipeline worktree, still writable, automatic settlement
+	const nonIsoRes = await bossTool.execute(
+		"tc-preview-non-iso",
+		{ preview: true, target: "lin", goal: "Organize research notes", isolate: false },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(nonIsoRes.isError).toBeFalsy();
+	const nonIsoText = textOf(nonIsoRes);
+	expect(nonIsoText).toContain("Worktree: none");
+	expect(nonIsoText).toContain("Access: writable");
+	expect(nonIsoText).toContain("Settlement: automatic (auto-completes without finish_wf)");
+	expect(nonIsoText).toContain("Lin(lin) (writer, isolate=false)");
+	expect(nonIsoText).not.toContain("Access: read-only");
+
+	// 2) Boss mutating `run` node: no pipeline worktree, still writable, automatic settlement, no file created
+	const mutRunRes = await bossTool.execute(
+		"tc-preview-mut-run",
+		{
+			preview: true,
+			nodes: {
+				produce: {
+					run: "printf 'example' > sample-output.txt",
+				},
+			},
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(mutRunRes.isError).toBeFalsy();
+	const mutRunText = textOf(mutRunRes);
+	expect(mutRunText).toContain("Worktree: none");
+	expect(mutRunText).toContain("Access: writable");
+	expect(mutRunText).toContain("Settlement: automatic (auto-completes without finish_wf)");
+	expect(mutRunText).toContain("run (1 cmd, 0-token host gate, writable)");
+	expect(mutRunText).not.toContain("Access: read-only");
+	expect(existsSync(join(dir, "sample-output.txt"))).toBe(false);
+
+	// 3) Boss read-only `run` node
+	const roRunRes = await bossTool.execute(
+		"tc-preview-ro-run",
+		{
+			preview: true,
+			nodes: {
+				check: {
+					run: "git status",
+				},
+			},
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(roRunRes.isError).toBeFalsy();
+	const roRunText = textOf(roRunRes);
+	expect(roRunText).toContain("Worktree: none");
+	expect(roRunText).toContain("Access: read-only");
+	expect(roRunText).toContain("Settlement: automatic (auto-completes without finish_wf)");
+	expect(roRunText).toContain("run (1 cmd, 0-token host gate, read-only)");
+
+	// 4) Writable manager target (no pipeline worktree, still writable)
+	const deptRes = await bossTool.execute(
+		"tc-preview-dept-writer",
+		{ preview: true, target: "eng", goal: "Deliver dept milestone" },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(deptRes.isError).toBeFalsy();
+	const deptText = textOf(deptRes);
+	expect(deptText).toContain("Worktree: none");
+	expect(deptText).toContain("Access: writable");
+	expect(deptText).toContain("Settlement: automatic (auto-completes without finish_wf)");
+	expect(deptText).toContain("dept:eng -> Lead(mgr) (writer)");
+
+	// 5) Manager mutating `run` node via RPC: allocates lazy pipeline worktree + manual settlement
+	const mgr = rt.reload().members.mgr!;
+	const mgrMutRun = await rt.handleMemberRpc("mgr", {
+		kind: "create_wf",
+		requestId: "req-mgr-mut-run",
+		generation: mgr.generation ?? 1,
+		preview: true,
+		nodes: {
+			produce: {
+				run: "printf 'example' > sample-output.txt",
+			},
+		},
+	});
+	expect(mgrMutRun.ok, mgrMutRun.text).toBe(true);
+	expect(mgrMutRun.text).toContain("Worktree: lazy wt/<wfId> (for { run } gate)");
+	expect(mgrMutRun.text).toContain("Access: writable");
+	expect(mgrMutRun.text).toContain("Settlement: manual (requires finish_wf)");
+	expect(mgrMutRun.text).toContain("run (1 cmd, 0-token host gate, writable)");
+
+	// 6) Mixed isolated + non-isolated writer graph: shared writers lists only `a`, not `b`
+	const mixedRes = await bossTool.execute(
+		"tc-preview-mixed",
+		{
+			preview: true,
+			nodes: {
+				a: { target: "lin", goal: "Isolated" },
+				b: { target: "lin", goal: "Direct", isolate: false },
+			},
+			edges: ["a -> b"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(mixedRes.isError).toBeFalsy();
+	const mixedText = textOf(mixedRes);
+	expect(mixedText).toContain("Worktree: lazy wt/<wfId> (shared writers: a)");
+	expect(mixedText).not.toContain("shared writers: a, b");
+	expect(mixedText).toContain("Access: writable");
+	expect(mixedText).toContain("Settlement: manual (requires finish_wf)");
+	expect(mixedText).toContain("Lin(lin) (writer, isolate=false)");
+
+	// Zero side effects across all previews
+	expect(Object.keys(readWorkflowLedger(paths).workflows)).toHaveLength(0);
+	expect(rt.assignedTasks.size).toBe(0);
+	expect(rt.worktreeList()).toHaveLength(0);
+	expect(runCalls).toHaveLength(0);
+	expect(existsSync(join(dir, "sample-output.txt"))).toBe(false);
 });

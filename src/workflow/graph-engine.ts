@@ -1032,6 +1032,20 @@ function nodeUsesPipelineWorktree(host: RuntimeHost, node: GraphNodeRecord): boo
 	return targetMember?.role !== "manager";
 }
 
+function runNodeIsReadOnly(node: GraphNodeRecord, baseCwd: string): boolean {
+	if (node.kind !== "run" || !node.run?.length) return false;
+	return node.run.every((command) => isReadOnlyCommand(command, baseCwd));
+}
+
+function workflowHasMutatingRun(host: RuntimeHost, wf: GraphWorkflowRecord): boolean {
+	const baseCwd = resolveWorkflowRunTarget(host, wf).cwd;
+	return wf.nodeOrder.some((id) => {
+		const node = ownNode(wf, id);
+		if (!node || node.kind !== "run" || !node.run?.length) return false;
+		return !runNodeIsReadOnly(node, baseCwd);
+	});
+}
+
 /**
  * Whether a workflow runs inside its own pipeline worktree (`wf.worktreeId === wf.id`):
  * - any write agent step that dispatches into the shared pipeline worktree, or
@@ -1046,12 +1060,7 @@ function workflowNeedsPipelineWorktree(host: RuntimeHost, wf: GraphWorkflowRecor
 	});
 	if (hasWriteAgent) return true;
 	if (wf.owner === "boss") return false;
-	const baseCwd = resolveWorkflowRunTarget(host, wf).cwd;
-	return wf.nodeOrder.some((id) => {
-		const node = ownNode(wf, id);
-		if (!node || node.kind !== "run" || !node.run?.length) return false;
-		return !node.run.every((command) => isReadOnlyCommand(command, baseCwd));
-	});
+	return workflowHasMutatingRun(host, wf);
 }
 
 type EnsureWorkflowWorktreeResult =
@@ -3025,19 +3034,29 @@ function formatWorkflowPreview(
 		});
 		if (options.reworkExisting?.worktreeId) tempWf.worktreeId = options.reworkExisting.worktreeId;
 
-		const writers = comp.nodeOrder.filter((id) => isWriteNode(comp.nodes[id]));
+		const pipelineWriters = comp.nodeOrder.filter((id) => {
+			const node = comp.nodes[id];
+			return Boolean(node && nodeUsesPipelineWorktree(host, node));
+		});
+		const hasWritableAgent = comp.nodeOrder.some((id) => isWriteNode(comp.nodes[id]));
+		const hasWritableRun = workflowHasMutatingRun(host, tempWf);
 		const needsWt = Boolean(options.reworkExisting?.worktreeId) || workflowNeedsPipelineWorktree(host, tempWf);
 		const wtDesc = options.reworkExisting?.worktreeId
-			? `reuse wt/${options.reworkExisting.worktreeId} (requires finish_wf)`
+			? `reuse wt/${options.reworkExisting.worktreeId}`
 			: needsWt
-				? writers.length > 0
-					? `lazy wt/<wfId> (shared writers: ${writers.join(", ")}; requires finish_wf)`
-					: "lazy wt/<wfId> (for { run } gate; requires finish_wf)"
-				: "none (read-only; auto-completes without finish_wf)";
+				? pipelineWriters.length > 0
+					? `lazy wt/<wfId> (shared writers: ${pipelineWriters.join(", ")})`
+					: "lazy wt/<wfId> (for { run } gate)"
+				: "none";
+		const accessDesc = hasWritableAgent || hasWritableRun ? "writable" : "read-only";
+		const settlementDesc = needsWt ? "manual (requires finish_wf)" : "automatic (auto-completes without finish_wf)";
 
 		lines.push(
 			"",
-			`Component ${i + 1}${compLabel ? ` (${redactCommandSecrets(compLabel)})` : ""} · Worktree: ${wtDesc}`,
+			`Component ${i + 1}${compLabel ? ` (${redactCommandSecrets(compLabel)})` : ""}`,
+			`  Worktree: ${wtDesc}`,
+			`  Access: ${accessDesc}`,
+			`  Settlement: ${settlementDesc}`,
 		);
 
 		const waves = computePreviewWaves(comp);
@@ -3049,6 +3068,7 @@ function formatWorkflowPreview(
 		}
 
 		const idWidth = Math.max(4, ...comp.nodeOrder.map((id) => id.length));
+		const runBaseCwd = resolveWorkflowRunTarget(host, tempWf).cwd;
 		lines.push("  Nodes:");
 		for (const id of comp.nodeOrder) {
 			const node = comp.nodes[id]!;
@@ -3056,7 +3076,8 @@ function formatWorkflowPreview(
 			if (node.kind === "run") {
 				const cmds = node.run ?? [];
 				const integ = node.integration ? `, integration=${node.integration}` : "";
-				lines.push(`    ${padId}  -> run (${cmds.length} ${cmds.length === 1 ? "cmd" : "cmds"}${integ}, 0-token host gate)`);
+				const runAccess = runNodeIsReadOnly(node, runBaseCwd) ? "read-only" : "writable";
+				lines.push(`    ${padId}  -> run (${cmds.length} ${cmds.length === 1 ? "cmd" : "cmds"}${integ}, 0-token host gate, ${runAccess})`);
 				continue;
 			}
 			const target = node.target ?? "?";
@@ -3071,6 +3092,7 @@ function formatWorkflowPreview(
 			const tags: string[] = [];
 			if (node.readOnly) tags.push("read-only");
 			else tags.push("writer");
+			if (!node.readOnly && node.isolate === false) tags.push("isolate=false");
 			if (node.independent) tags.push("independent");
 			if (nodeRequiresExplicitVerdict(tempWf, node)) tags.push("verdict required");
 			if (node.writeScope && node.writeScope.length > 0) tags.push(`writeScope:${node.writeScope.length}`);
