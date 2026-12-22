@@ -151,15 +151,15 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(showText).toContain("wf-a1111111");
 		expect(showText).toContain("wf-b2222222");
 		expect(showText).toContain("wf-c3333333");
-		expect(showText).toContain("wf-a1111111 → wf-c3333333");
-		expect(showText).toContain("wf-b2222222 independent");
+		expect(showText).toContain("wf-a1111111 → wf-c3333333 [derived: patch]");
+		expect(showText).toContain("wf-b2222222 independent [derived]");
 		expect(showText).toContain('strategy: "linear"');
 
 		// 2) Boss get_wf({ section: "ready" }) automatically surfaces [DEPARTMENT OUTPUTS] even with 0 live workflows!
 		const readyText = rt.getWfText("boss", { section: "ready" });
 		expect(readyText).toContain("[DEPARTMENT OUTPUTS (1)]");
-		expect(readyText).toContain("wf-a1111111 → wf-c3333333");
-		expect(readyText).toContain("wf-b2222222 independent");
+		expect(readyText).toContain("wf-a1111111 → wf-c3333333 [derived: patch]");
+		expect(readyText).toContain("wf-b2222222 independent [derived]");
 
 		// 3) Atomic preflight guard: trying to land C alone (without prerequisite A) fails closed BEFORE touching master!
 		const headBefore = git(dir, ["rev-parse", "HEAD"]);
@@ -346,7 +346,7 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(git(dir, ["rev-parse", "HEAD"])).toBe(baseHead);
 	});
 
-	it("renders [check UNKNOWN] instead of [clean on base] when base verification cannot complete", () => {
+	it("renders [check UNKNOWN] instead of [clean on base] and distinguishes observed workflow edges, derived patch edges, and unknown units", () => {
 		const syntheticReport: DepartmentDeliveryReport = {
 			ok: true,
 			department: "runtime",
@@ -380,12 +380,20 @@ describe("department delivery units, dependency inference, and linear/selective 
 				},
 			],
 			landedUnits: [],
-			dependencies: [],
+			dependencies: [
+				{ from: "wf-x", to: "wf-y", reason: "workflow", provenance: "observed" },
+				{ from: "wf-y", to: "wf-z", reason: "patch", provenance: "derived" },
+			],
 			independentUnits: ["wf-u1"],
+			unknownUnits: ["wf-u1"],
 		};
 
 		const formatted = formatDepartmentDeliveryUnits(syntheticReport, { compact: true });
 		expect(formatted).toContain("[check UNKNOWN on master: git merge-tree exited with status 128]");
 		expect(formatted, "unverified unit must NEVER be rendered as clean").not.toContain("[clean on master]");
+		expect(formatted).toContain("wf-x → wf-y [observed: workflow]");
+		expect(formatted).toContain("wf-y → wf-z [derived: patch]");
+		expect(formatted).toContain("wf-u1 dependency unknown [unknown]");
+		expect(formatted, "unknown unit must NEVER be mislabeled as independent").not.toContain("wf-u1 independent");
 	});
 });

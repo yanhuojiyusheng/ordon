@@ -20,7 +20,8 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.ts";
+import { serializeLiveWorkflowForJson, type GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.ts";
+import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -281,4 +282,108 @@ it("Member & Manager disk-side get_wf({ format: 'json' }) enforces hierarchical 
 	} finally {
 		for (const fn of holdGates) fn();
 	}
+});
+
+it("serializeLiveWorkflowForJson exposes unified provenance (observed/reported/unknown) and freshness (fresh/stale/mixed) on settlement data", () => {
+	const now = 1_700_000_000_000;
+	const wf: GraphWorkflowRecord = {
+		version: 3,
+		id: "wf-prov01",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		status: "awaiting_settlement",
+		worktreeId: "wf-prov01",
+		nodeOrder: ["work", "rev"],
+		entryNodes: ["work"],
+		outputNodes: ["rev"],
+		contributors: ["lin"],
+		nodes: {
+			work: {
+				id: "work",
+				kind: "agent",
+				state: "done",
+				pipe: "summary",
+				target: "lin",
+				assignedMember: "lin",
+				activations: 1,
+				selfVerifySummary: "✓ manual check",
+				updatedAt: now,
+			},
+			rev: {
+				id: "rev",
+				kind: "agent",
+				state: "passed",
+				pipe: "summary",
+				target: "mei",
+				assignedMember: "mei",
+				readOnly: true,
+				verdict: "pass",
+				activations: 1,
+				updatedAt: now,
+			},
+		},
+		edges: [{ id: "e1", from: "work", to: "rev", when: "always", pipe: "summary", back: false }],
+		edgeStates: {},
+		edgeSeq: 1,
+		activitySeq: 0,
+		createdAt: now,
+		roundStartedAt: now,
+		updatedAt: now,
+	};
+
+	// 1) Mixed fresh + stale observed checks + reported evaluation + observed diff/drift
+	const mixed = serializeLiveWorkflowForJson(wf, {
+		now,
+		settlementInput: {
+			wf,
+			diff: { files: 1, added: 4, deleted: 1, touchedFiles: ["a.ts"] },
+			drift: { aheadCommits: 0, diverged: false, overlappingFiles: [] },
+			liveFingerprint: "fp-live",
+			verificationEntries: [
+				{
+					command: "pnpm vitest run test/a.test.ts",
+					normalizedCommand: "pnpm vitest run test/a.test.ts",
+					relCwd: ".",
+					fingerprint: "fp-live",
+					ok: true,
+					exitCode: 0,
+					durationMs: 300,
+					source: "worker",
+					at: now,
+				},
+				{
+					command: "pnpm typecheck",
+					normalizedCommand: "pnpm typecheck",
+					relCwd: ".",
+					fingerprint: "fp-stale",
+					ok: true,
+					exitCode: 0,
+					durationMs: 200,
+					source: "worker",
+					at: now - 1000,
+				},
+			],
+		},
+	});
+	expect(mixed.settlement?.diff?.provenance).toBe("observed");
+	expect(mixed.settlement?.drift?.provenance).toBe("observed");
+	expect(mixed.settlement?.runtimeChecks).toEqual({
+		passed: 1,
+		failed: 0,
+		stale: 1,
+		provenance: "observed",
+		freshness: "mixed",
+	});
+	expect(mixed.settlement?.evaluation).toEqual({ status: "pass", provenance: "reported" });
+	expect(mixed.settlement?.selfReportedChecks).toBe("✓ manual check");
+
+	// 2) Missing diff on a workflow that owns a worktree explicitly surfaces diffStatus: "unknown"
+	const unreadable = serializeLiveWorkflowForJson(wf, {
+		now,
+		settlementInput: { wf },
+	});
+	expect(unreadable.settlement?.diff).toBeUndefined();
+	expect(unreadable.settlement?.diffStatus).toBe("unknown");
 });

@@ -4483,6 +4483,17 @@ function getWfJsonForHost(
 			queuedPoolTasks,
 			readyOutputs: rep?.readyUnits.length ?? 0,
 			readyUnitIds: rep ? rep.readyUnits.map((u) => u.unitId) : [],
+			...(rep?.unknownUnits?.length ? { unknownUnitIds: [...rep.unknownUnits] } : {}),
+			...(rep?.dependencies.length
+				? {
+						dependencies: rep.dependencies.map((dep) => ({
+							from: dep.from,
+							to: dep.to,
+							provenance: dep.provenance,
+							reason: dep.reason,
+						})),
+					}
+				: {}),
 		};
 	});
 	const filteredDepartments =

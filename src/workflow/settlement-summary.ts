@@ -161,8 +161,12 @@ function formatSelfReportedChecks(wf: GraphWorkflowRecord): string {
 	return clipText(redactCommandSecrets(parts.join(" ; ")), 140, "…");
 }
 
-function formatEvalStatus(wf: GraphWorkflowRecord, formatMember: (name: string) => string): string {
+function formatEvalStatus(
+	wf: GraphWorkflowRecord,
+	formatMember: (name: string) => string,
+): { text: string; hasReportedVerdict: boolean } {
 	const parts: string[] = [];
+	let hasReportedVerdict = false;
 	for (const id of wf.nodeOrder) {
 		const node = ownNodeOf(wf, id);
 		if (!node || node.kind !== "agent" || node.state === "skipped") continue;
@@ -170,8 +174,10 @@ function formatEvalStatus(wf: GraphWorkflowRecord, formatMember: (name: string) 
 		if (!isEval) continue;
 		const who = node.assignedMember ? formatMember(node.assignedMember) : (node.target ?? node.id);
 		if (node.verdict === "pass" || node.state === "passed") {
+			hasReportedVerdict = true;
 			parts.push(`pass (${who})`);
 		} else if (node.verdict === "fail" || node.state === "failed") {
+			hasReportedVerdict = true;
 			parts.push(`fail (${who})`);
 		} else if (node.state === "blocked") {
 			parts.push(`blocked (${node.id})`);
@@ -179,7 +185,7 @@ function formatEvalStatus(wf: GraphWorkflowRecord, formatMember: (name: string) 
 			parts.push(`pending (${node.id})`);
 		}
 	}
-	return parts.length > 0 ? parts.slice(0, 3).join(", ") : "none";
+	return { text: parts.length > 0 ? parts.slice(0, 3).join(", ") : "none", hasReportedVerdict };
 }
 
 function formatDriftStatus(drift: SettlementDriftInfo): string {
@@ -283,18 +289,23 @@ export function renderAwaitingSettlementWorkflowsBlock(inputs: readonly Settleme
 
 		const writers =
 			wf.contributors.length > 0 ? wf.contributors.map(formatMember).join(", ") : formatMember(wf.owner);
-		const outputPart = item.diff ? ` · Output: ${formatDiffLine(item.diff)}` : "";
+		const outputPart = item.diff
+			? ` · Output: ${formatDiffLine(item.diff)}`
+			: wf.worktreeId
+				? " · Output: unknown (worktree unreadable)"
+				: "";
 		lines.push(`    Writers: ${writers}${outputPart}`);
 
-		const runtimeChecks = formatRuntimeChecks(wf, item.verificationEntries, item.liveFingerprint);
+		const observedChecks = formatRuntimeChecks(wf, item.verificationEntries, item.liveFingerprint);
 		const reportedChecks = formatSelfReportedChecks(wf);
-		lines.push(`    Runtime: ${runtimeChecks} · Reported: ${reportedChecks}`);
+		lines.push(`    Observed: ${observedChecks} · Reported: ${reportedChecks}`);
 
-		const evalStatus = formatEvalStatus(wf, formatMember);
+		const evalInfo = formatEvalStatus(wf, formatMember);
+		const evalLabel = evalInfo.hasReportedVerdict ? "Evaluation [reported]" : "Evaluation";
 		const driftPart = item.drift ? ` · Base drift: ${formatDriftStatus(item.drift)}` : "";
 		const sibling = siblingOverlaps.get(wf.id);
-		const siblingPart = sibling ? ` · Sibling overlap: ${sibling}` : "";
-		lines.push(`    Evaluation: ${evalStatus}${driftPart}${siblingPart}`);
+		const siblingPart = sibling ? ` · Sibling overlap [derived]: ${sibling}` : "";
+		lines.push(`    ${evalLabel}: ${evalInfo.text}${driftPart}${siblingPart}`);
 
 		const summaryLine = formatPrimarySummaryLine(wf, item.projectRoot);
 		if (summaryLine) lines.push(summaryLine);

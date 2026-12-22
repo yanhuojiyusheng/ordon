@@ -267,23 +267,28 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(text).toContain("AWAITING SETTLEMENT (3)");
 		expect(text, "must stay neutral and not imply every awaiting output should be merged").not.toContain("MERGE READY");
 		expect(text, "must not auto-suggest merge: true across mixed/competing outputs").not.toContain("merge: true");
-		// wf-001: runtime run gate pass (deduped against identical ledger command), self-reported separate, eval pass, clean drift, sibling overlap with wf-002
+		// wf-001: observed run gate pass (deduped against identical ledger command), self-reported separate, eval [reported], clean drift, sibling overlap [derived] with wf-002
 		expect(text).toContain("wf-001 · Fix cost report");
 		expect(text).toContain("Output: 3 files +42/-5 (src/metrics.ts, test/cost.test.ts, README.md)");
-		expect(text).toContain("Runtime: ✓ vitest: 12 passed [run] · Reported: ✓ pnpm vitest run cost.test.ts (12 passed)");
-		expect(text).toContain("Evaluation: pass (r1) · Base drift: clean · Sibling overlap: wf-002 (README.md)");
+		expect(text).toContain("Observed: ✓ vitest: 12 passed [run] · Reported: ✓ pnpm vitest run cost.test.ts (12 passed)");
+		expect(text).toContain("Evaluation [reported]: pass (r1) · Base drift: clean · Sibling overlap [derived]: wf-002 (README.md)");
 		expect(text).toContain("Summary: Looks clean");
 
-		// wf-002: stale runtime check must NOT look like a live pass; self-report stays distinct; risks count surfaced; base + sibling overlap surfaced
+		// wf-002: stale observed check must NOT look like a live pass; self-report stays distinct; risks count surfaced; base + sibling overlap surfaced
 		expect(text).toContain("wf-002 · Fix pool queue (r2)");
 		expect(text).toContain("Output: 4 files +83/-9 (README.md, src/pool.ts, test/pool.test.ts, +1)");
-		expect(text).toContain("Runtime: stale (1 prior run) · Reported: ✓ pnpm vitest run pool.test.ts (18 passed)");
-		expect(text).toContain("Evaluation: none · Base drift: OVERLAP (README.md) · Sibling overlap: wf-001 (README.md)");
+		expect(text).toContain("Observed: stale (1 prior run) · Reported: ✓ pnpm vitest run pool.test.ts (18 passed)");
+		expect(text).toContain("Evaluation: none · Base drift: OVERLAP (README.md) · Sibling overlap [derived]: wf-001 (README.md)");
 		expect(text).toContain("Summary: Re-drain waiting pool on member leave (2 risks)");
 
-		// wf-003: failed runtime bg check surfaced clearly; self-report none; eval pending
-		expect(text).toContain("Runtime: ✗ vitest: 1 failed [bg] · Reported: none");
+		// wf-003: failed observed bg check surfaced clearly; self-report none; eval pending
+		expect(text).toContain("Observed: ✗ vitest: 1 failed [bg] · Reported: none");
 		expect(text).toContain("Evaluation: pending (rev) · Base drift: +1 commit on master (no overlap)");
+
+		// wf with expected worktreeId whose diff could not be observed surfaces explicit `unknown` instead of silently hiding Output
+		const unreadableWf = makeWorkflowRecord({ id: "wf-unreadable", worktreeId: "wf-unreadable" });
+		const unreadableText = renderAwaitingSettlementWorkflowsBlock([{ wf: unreadableWf }]).join("\n");
+		expect(unreadableText).toContain("Output: unknown (worktree unreadable)");
 	});
 
 	it("E2E: Boss get_wf({ section: 'ready' }) and Manager disk ready view surface runtime vs self-reported verification, stale invalidation, eval, drift, and sibling overlap", async () => {
@@ -424,31 +429,31 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(ready).toContain("AWAITING SETTLEMENT (2)");
 		expect(ready).not.toContain("MERGE READY");
 		expect(ready).not.toContain("merge: true");
-		// wfA: fresh runtime check + separate self-report + eval pass + risk count + sibling overlap on shared.ts
+		// wfA: fresh observed check + separate self-report + eval [reported] pass + risk count + sibling overlap [derived] on shared.ts
 		expect(ready).toContain(`${wfAId} · Fix A`);
 		expect(ready).toContain("Writers: Yan(w1)");
-		expect(ready).toContain("Runtime: ✓ vitest: 4 passed [worker] · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
-		expect(ready).toContain("Evaluation: pass (Rev(r1))");
-		expect(ready).toContain(`Sibling overlap: ${wfBId} (shared.ts)`);
+		expect(ready).toContain("Observed: ✓ vitest: 4 passed [worker] · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
+		expect(ready).toContain("Evaluation [reported]: pass (Rev(r1))");
+		expect(ready).toContain(`Sibling overlap [derived]: ${wfBId} (shared.ts)`);
 		expect(ready).toContain("(1 risk)");
-		// wfB: NO runtime check (clearly distinguished from member self-report!), eval none, base drift overlap on b.ts
+		// wfB: NO observed check (clearly distinguished from member self-report!), eval none, base drift overlap on b.ts
 		expect(ready).toContain(`${wfBId} · Fix B`);
 		expect(ready).toContain("Writers: Kai(w2)");
-		expect(ready).toContain("Runtime: none · Reported: ✓ pnpm vitest run b.test.ts (3 passed)");
+		expect(ready).toContain("Observed: none · Reported: ✓ pnpm vitest run b.test.ts (3 passed)");
 		expect(ready).toContain("Evaluation: none · Base drift: OVERLAP (b.ts)");
-		expect(ready).toContain(`Sibling overlap: ${wfAId} (shared.ts)`);
+		expect(ready).toContain(`Sibling overlap [derived]: ${wfAId} (shared.ts)`);
 
 		// Mutate wtA after the recorded runtime verification -> must flip from fresh PASS to STALE!
 		writeFileSync(join(wtA, "a.ts"), "export const a = 11;\n");
 		const staleReady = rt.getWfText("boss", { section: "ready" });
-		expect(staleReady).toContain("Runtime: stale (1 prior run) · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
+		expect(staleReady).toContain("Observed: stale (1 prior run) · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
 
 		// Manager-side disk reader (`readMemberTasksFromDisk`) uses the same shared dossier format when a manager owns workflows.
 		const diskView = readMemberTasksFromDisk(paths.root, "boss", "manager", undefined, 1, "ready");
 		expect(diskView).toContain("AWAITING SETTLEMENT (2)");
 		expect(diskView).not.toContain("MERGE READY");
 		expect(diskView).not.toContain("merge: true");
-		expect(diskView).toContain("Runtime: stale (1 prior run) · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
-		expect(diskView).toContain("Runtime: none · Reported: ✓ pnpm vitest run b.test.ts (3 passed)");
+		expect(diskView).toContain("Observed: stale (1 prior run) · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
+		expect(diskView).toContain("Observed: none · Reported: ✓ pnpm vitest run b.test.ts (3 passed)");
 	});
 });

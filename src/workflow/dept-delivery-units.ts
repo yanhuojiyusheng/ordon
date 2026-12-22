@@ -175,6 +175,8 @@ export interface DepartmentDependencyEdge {
 	from: string;
 	to: string;
 	reason: "workflow" | "patch";
+	/** `"observed"` for authored workflow topology edges; `"derived"` for git merge-tree patch-conflict probes. */
+	provenance: "observed" | "derived";
 }
 
 export interface DepartmentDeliveryReport {
@@ -189,6 +191,8 @@ export interface DepartmentDeliveryReport {
 	landedUnits: DepartmentDeliveryUnit[];
 	dependencies: DepartmentDependencyEdge[];
 	independentUnits: string[];
+	/** Ready units whose base/dependency probe could not complete (`baseCheckStatus === "unknown"`). */
+	unknownUnits?: string[];
 	error?: string;
 }
 
@@ -332,7 +336,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 		const key = `${from}\0${to}`;
 		if (depKeySet.has(key) || from === to) return;
 		depKeySet.add(key);
-		dependencies.push({ from, to, reason });
+		dependencies.push({ from, to, reason, provenance: reason === "workflow" ? "observed" : "derived" });
 	};
 
 	const readyByWfId = new Map<string, DepartmentDeliveryUnit>();
@@ -413,7 +417,10 @@ export function inspectDepartmentDeliveryUnits(options: {
 		connected.add(d.from);
 		connected.add(d.to);
 	}
-	const independentUnits = readyUnits.filter((u) => !connected.has(u.unitId)).map((u) => u.unitId);
+	const unknownUnits = readyUnits.filter((u) => u.baseCheckStatus === "unknown").map((u) => u.unitId);
+	const independentUnits = readyUnits
+		.filter((u) => u.baseCheckStatus !== "unknown" && !connected.has(u.unitId))
+		.map((u) => u.unitId);
 
 	return {
 		ok: true,
@@ -427,6 +434,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 		landedUnits,
 		dependencies,
 		independentUnits,
+		...(unknownUnits.length > 0 ? { unknownUnits } : {}),
 	};
 }
 
@@ -467,13 +475,23 @@ export function formatDepartmentDeliveryUnits(report: DepartmentDeliveryReport, 
 		lines.push(`  ${idLabel}${shaTag}  ${title}  ·  ${diff}  ${statusTag}`);
 	}
 
-	if (report.dependencies.length > 0 || report.independentUnits.length > 0) {
+	const unknownIdSet = new Set<string>([
+		...(report.unknownUnits ?? []),
+		...report.readyUnits.filter((u) => u.baseCheckStatus === "unknown").map((u) => u.unitId),
+	]);
+	const independentDisplay = report.independentUnits.filter((id) => !unknownIdSet.has(id));
+	const unknownDisplay = [...unknownIdSet];
+	if (report.dependencies.length > 0 || independentDisplay.length > 0 || unknownDisplay.length > 0) {
 		lines.push("", "Dependencies:");
 		for (const dep of report.dependencies) {
-			lines.push(`  ${dep.from} → ${dep.to}`);
+			const provenance = dep.provenance ?? (dep.reason === "workflow" ? "observed" : "derived");
+			lines.push(`  ${dep.from} → ${dep.to} [${provenance}: ${dep.reason}]`);
 		}
-		if (report.independentUnits.length > 0) {
-			lines.push(`  ${report.independentUnits.join(", ")} independent`);
+		if (independentDisplay.length > 0) {
+			lines.push(`  ${independentDisplay.join(", ")} independent [derived]`);
+		}
+		if (unknownDisplay.length > 0) {
+			lines.push(`  ${unknownDisplay.join(", ")} dependency unknown [unknown]`);
 		}
 	}
 

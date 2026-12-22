@@ -9,10 +9,28 @@
 
 import { isAbsolute, relative } from "node:path";
 import type { WriteScopeEntry } from "./brief.ts";
-import type { GraphEdge, GraphNodeRecord, GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "./graph-model.ts";
+import {
+	nodeRequiresExplicitVerdict,
+	type GraphEdge,
+	type GraphNodeRecord,
+	type GraphWorkflowHistoryRecord,
+	type GraphWorkflowRecord,
+} from "./graph-model.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
 import type { SettlementWorkflowInput } from "./settlement-summary.ts";
 import { isTrustworthyVerificationCommand } from "./verification.ts";
+
+/**
+ * Unified epistemic provenance for runtime facts surfaced to models:
+ * - `observed`: directly measured/executed by host or Git (exit codes, diffs, merge-tree, authored graph edges)
+ * - `reported`: self-reported by an agent (deliverable verification claims, evaluation verdicts)
+ * - `derived`: heuristically inferred from other facts (patch-conflict dependency probes, file overlaps)
+ * - `unknown`: cannot be determined (missing/unreadable worktree or failed probe)
+ */
+export type FactProvenance = "observed" | "reported" | "derived" | "unknown";
+
+/** Validity/freshness of observed verification checks relative to the live worktree content fingerprint. */
+export type FactFreshness = "fresh" | "stale" | "mixed" | "none";
 
 export interface GetWfJsonNode {
 	id: string;
@@ -32,10 +50,13 @@ export interface GetWfJsonNode {
 }
 
 export interface GetWfJsonSettlement {
-	diff?: { files: number; added: number; deleted: number; binary?: number; touchedFiles?: string[] };
-	drift?: { aheadCommits: number; diverged: boolean; overlappingFiles: string[]; summary?: string };
-	runtimeChecks?: { passed: number; failed: number; stale: number };
+	diff?: { files: number; added: number; deleted: number; binary?: number; touchedFiles?: string[]; provenance: "observed" };
+	/** Set to `"unknown"` when the workflow has a worktree whose diff could not be observed. */
+	diffStatus?: "unknown";
+	drift?: { aheadCommits: number; diverged: boolean; overlappingFiles: string[]; summary?: string; provenance: "observed" };
+	runtimeChecks?: { passed: number; failed: number; stale: number; provenance: "observed"; freshness: FactFreshness };
 	selfReportedChecks?: string;
+	evaluation?: { status: "pass" | "fail" | "pending" | "blocked"; provenance: "reported" };
 }
 
 export interface GetWfJsonWorkflow {
@@ -87,6 +108,8 @@ export interface GetWfJsonDepartment {
 	queuedPoolTasks: number;
 	readyOutputs: number;
 	readyUnitIds: string[];
+	unknownUnitIds?: string[];
+	dependencies?: Array<{ from: string; to: string; provenance: "observed" | "derived"; reason: "workflow" | "patch" }>;
 }
 
 export interface GetWfJsonMember {
@@ -201,7 +224,30 @@ function summarizeRuntimeChecks(input: SettlementWorkflowInput): GetWfJsonSettle
 		else failed += 1;
 	}
 	if (passed === 0 && failed === 0 && stale === 0) return undefined;
-	return { passed, failed, stale };
+	const freshness: FactFreshness = stale === 0 ? "fresh" : passed + failed === 0 ? "stale" : "mixed";
+	return { passed, failed, stale, provenance: "observed", freshness };
+}
+
+function summarizeEvaluation(wf: GraphWorkflowRecord): GetWfJsonSettlement["evaluation"] {
+	let hasPass = false;
+	let hasFail = false;
+	let hasBlocked = false;
+	let hasPending = false;
+	for (const id of wf.nodeOrder) {
+		const node = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
+		if (!node || node.kind !== "agent" || node.state === "skipped") continue;
+		const isEval = node.verdict !== undefined || nodeRequiresExplicitVerdict(wf, node);
+		if (!isEval) continue;
+		if (node.verdict === "fail" || node.state === "failed") hasFail = true;
+		else if (node.verdict === "pass" || node.state === "passed") hasPass = true;
+		else if (node.state === "blocked") hasBlocked = true;
+		else if (node.state !== "done") hasPending = true;
+	}
+	if (hasFail) return { status: "fail", provenance: "reported" };
+	if (hasBlocked) return { status: "blocked", provenance: "reported" };
+	if (hasPending) return { status: "pending", provenance: "reported" };
+	if (hasPass) return { status: "pass", provenance: "reported" };
+	return undefined;
 }
 
 export function serializeLiveWorkflowForJson(
@@ -253,6 +299,7 @@ export function serializeLiveWorkflowForJson(
 	if (options.settlementInput) {
 		const s = options.settlementInput;
 		const runtimeChecks = summarizeRuntimeChecks(s);
+		const evaluation = summarizeEvaluation(wf);
 		const selfReports = wf.nodeOrder
 			.map((id) => (Object.hasOwn(wf.nodes, id) ? wf.nodes[id]?.selfVerifySummary?.trim() : undefined))
 			.filter((x): x is string => Boolean(x));
@@ -266,9 +313,12 @@ export function serializeLiveWorkflowForJson(
 							deleted: s.diff.deleted,
 							...(s.diff.binary ? { binary: s.diff.binary } : {}),
 							...(s.diff.touchedFiles?.length ? { touchedFiles: [...s.diff.touchedFiles] } : {}),
+							provenance: "observed" as const,
 						},
 					}
-				: {}),
+				: wf.worktreeId
+					? { diffStatus: "unknown" as const }
+					: {}),
 			...(s.drift
 				? {
 						drift: {
@@ -276,11 +326,13 @@ export function serializeLiveWorkflowForJson(
 							diverged: s.drift.diverged,
 							overlappingFiles: [...s.drift.overlappingFiles],
 							...(s.drift.summary ? { summary: redactCommandSecrets(s.drift.summary) } : {}),
+							provenance: "observed" as const,
 						},
 					}
 				: {}),
 			...(runtimeChecks ? { runtimeChecks } : {}),
 			...(selfReportedChecks ? { selfReportedChecks } : {}),
+			...(evaluation ? { evaluation } : {}),
 		};
 	}
 
