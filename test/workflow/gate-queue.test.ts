@@ -1,0 +1,242 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	computeCpuDeltaRatio,
+	defaultGateMaxConcurrency,
+	GateQueue,
+	parseProcMemAvailableBytes,
+	resolveGateQueueConfig,
+	type GatePermit,
+	type SystemLoadSnapshot,
+} from "../../src/workflow/gate-queue.ts";
+
+const GIB = 1024 * 1024 * 1024;
+
+function makeLoad(overrides: Partial<SystemLoadSnapshot> = {}): SystemLoadSnapshot {
+	const totalMemBytes = overrides.totalMemBytes ?? 16 * GIB;
+	const availableMemRatio = overrides.availableMemRatio ?? 0.5;
+	return {
+		cpuRatio: overrides.cpuRatio ?? 0.2,
+		availableMemRatio,
+		availableMemBytes: overrides.availableMemBytes ?? Math.floor(totalMemBytes * availableMemRatio),
+		totalMemBytes,
+		cpuCount: overrides.cpuCount ?? 8,
+	};
+}
+
+describe("GateQueue (domain-agnostic load-aware staggered FIFO scheduler)", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("parses Linux /proc/meminfo MemAvailable and computes CPU tick deltas safely", () => {
+		const meminfo = [
+			"MemTotal:       16384000 kB",
+			"MemFree:          512000 kB",
+			"MemAvailable:    6144000 kB",
+			"Buffers:          128000 kB",
+		].join("\n");
+		expect(parseProcMemAvailableBytes(meminfo)).toBe(6144000 * 1024);
+		expect(parseProcMemAvailableBytes("MemFree: 100 kB\n")).toBeUndefined();
+
+		expect(computeCpuDeltaRatio(undefined, { idle: 100, total: 200 })).toBeUndefined();
+		expect(computeCpuDeltaRatio({ idle: 100, total: 200 }, { idle: 100, total: 200 })).toBeUndefined();
+		expect(computeCpuDeltaRatio({ idle: 100, total: 200 }, { idle: 120, total: 300 })).toBeCloseTo(0.8, 5);
+		expect(computeCpuDeltaRatio({ idle: 100, total: 200 }, { idle: 200, total: 300 })).toBeCloseTo(0, 5);
+	});
+
+	it("derives aggressive yet bounded defaults from CPU count and clamps user config", () => {
+		expect(defaultGateMaxConcurrency(1)).toBe(1);
+		expect(defaultGateMaxConcurrency(2)).toBe(1);
+		expect(defaultGateMaxConcurrency(4)).toBe(3);
+		expect(defaultGateMaxConcurrency(8)).toBe(6);
+		expect(defaultGateMaxConcurrency(32)).toBe(6);
+
+		const resolved = resolveGateQueueConfig({
+			maxConcurrency: 99,
+			maxCpuRatio: 1.5,
+			minFreeMemRatio: 0.01,
+			warmupMs: -10,
+			pollMs: 5,
+		}, 8);
+		expect(resolved).toEqual({
+			maxConcurrency: 32,
+			maxCpuRatio: 0.99,
+			minFreeMemRatio: 0.05,
+			warmupMs: 0,
+			pollMs: 50,
+		});
+		const fallbackDefault = resolveGateQueueConfig(undefined, 8);
+		expect(fallbackDefault.maxConcurrency).toBe(6);
+	});
+
+	it("never launches 2+ gates simultaneously even on an idle host: enforces staggered warmup + fresh load evaluation", async () => {
+		vi.useFakeTimers();
+		let now = 10_000;
+		let currentLoad = makeLoad({ cpuRatio: 0.05, availableMemRatio: 0.8 });
+		const sampleCalls: number[] = [];
+		let baselineResets = 0;
+
+		const queue = new GateQueue({
+			config: { maxConcurrency: 4, maxCpuRatio: 0.85, minFreeMemRatio: 0.15, warmupMs: 2_000, pollMs: 2_500 },
+			sampleLoad: () => {
+				sampleCalls.push(now);
+				return currentLoad;
+			},
+			resetLoadBaseline: () => {
+				baselineResets += 1;
+			},
+			now: () => now,
+		});
+
+		const started: string[] = [];
+		const permits = new Map<string, GatePermit>();
+		const enqueue = (key: string) =>
+			queue.acquire(key).then((p) => {
+				if (p) {
+					started.push(key);
+					permits.set(key, p);
+				}
+			});
+
+		// 3 gates arrive at the exact same millisecond while the machine is idle.
+		const p1 = enqueue("wf-1:gate");
+		const p2 = enqueue("wf-2:gate");
+		const p3 = enqueue("wf-3:gate");
+		await Promise.resolve();
+
+		// Strictly only Gate #1 starts immediately; Gate #2 & #3 wait for warmup evaluation.
+		expect(started).toEqual(["wf-1:gate"]);
+		expect(baselineResets).toBe(1);
+		expect(sampleCalls).toEqual([]);
+		expect(queue.queuePosition("wf-2:gate")).toBe(1);
+		expect(queue.queuePosition("wf-3:gate")).toBe(2);
+
+		// Halfway through warmup (1000ms): still only Gate #1 running.
+		now += 1_000;
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(started).toEqual(["wf-1:gate"]);
+
+		// Suppose Gate #1 ramped up gently (CPU 40%, RAM 55% free) by the 2000ms mark -> Gate #2 admitted, Gate #3 still staggered.
+		currentLoad = makeLoad({ cpuRatio: 0.4, availableMemRatio: 0.55 });
+		now += 1_000;
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(started).toEqual(["wf-1:gate", "wf-2:gate"]);
+		expect(sampleCalls).toEqual([12_000]);
+		expect(baselineResets).toBe(2);
+		expect(queue.queuePosition("wf-3:gate")).toBe(1);
+
+		// Now suppose Gate #1 + Gate #2 push CPU to 91% -> at 4000ms Gate #3 MUST stay queued (throttled)!
+		currentLoad = makeLoad({ cpuRatio: 0.91, availableMemRatio: 0.5 });
+		now += 2_000;
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(started).toEqual(["wf-1:gate", "wf-2:gate"]);
+		expect(queue.snapshot().throttled).toBe(true);
+		expect(queue.queuePosition("wf-3:gate")).toBe(1);
+
+		// After pollMs (2500ms) load drops to 60% -> Gate #3 admitted!
+		currentLoad = makeLoad({ cpuRatio: 0.6, availableMemRatio: 0.5 });
+		now += 2_500;
+		await vi.advanceTimersByTimeAsync(2_500);
+		expect(started).toEqual(["wf-1:gate", "wf-2:gate", "wf-3:gate"]);
+		expect(queue.snapshot().queuedCount).toBe(0);
+		expect(queue.snapshot().throttled).toBe(false);
+
+		for (const permit of permits.values()) permit.release();
+		await Promise.all([p1, p2, p3]);
+		expect(queue.snapshot().runningCount).toBe(0);
+	});
+
+	it("preserves strict FIFO sequential execution under sustained memory/CPU pressure without starving running=0", async () => {
+		vi.useFakeTimers();
+		let now = 1_000;
+		// Host permanently saturated: 96% CPU and 5% free RAM.
+		const saturated = makeLoad({ cpuRatio: 0.96, availableMemRatio: 0.05 });
+
+		const queue = new GateQueue({
+			config: { maxConcurrency: 4, maxCpuRatio: 0.85, minFreeMemRatio: 0.15, warmupMs: 500, pollMs: 500 },
+			sampleLoad: () => saturated,
+			now: () => now,
+		});
+
+		const order: string[] = [];
+		const permits = new Map<string, GatePermit>();
+		const launch = (key: string) =>
+			queue.acquire(key).then((p) => {
+				if (p) {
+					order.push(key);
+					permits.set(key, p);
+				}
+			});
+
+		const p1 = launch("g1");
+		const p2 = launch("g2");
+		const p3 = launch("g3");
+		await Promise.resolve();
+
+		// Floor=1: g1 starts immediately despite 96% host CPU / 5% free RAM.
+		expect(order).toEqual(["g1"]);
+
+		// Advance past warmup + several polls: g2 and g3 stay queued while g1 runs.
+		now += 2_000;
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(order).toEqual(["g1"]);
+		expect(queue.snapshot().throttled).toBe(true);
+
+		// Releasing g1 drops running to 0 -> g2 starts IMMEDIATELY in FIFO order!
+		permits.get("g1")!.release();
+		await Promise.resolve();
+		expect(order).toEqual(["g1", "g2"]);
+		expect(queue.queuePosition("g3")).toBe(1);
+
+		// Releasing g2 starts g3 immediately.
+		permits.get("g2")!.release();
+		await Promise.resolve();
+		expect(order).toEqual(["g1", "g2", "g3"]);
+
+		permits.get("g3")!.release();
+		await Promise.all([p1, p2, p3]);
+		expect(queue.snapshot()).toMatchObject({ runningCount: 0, queuedCount: 0, throttled: false });
+	});
+
+	it("cancels queued gates cleanly on AbortSignal without spawning and handles duplicate-key permit releases safely", async () => {
+		vi.useFakeTimers();
+		const now = 5_000;
+		const saturated = makeLoad({ cpuRatio: 0.95, availableMemRatio: 0.1 });
+		const queue = new GateQueue({
+			config: { maxConcurrency: 3, warmupMs: 500, pollMs: 500 },
+			sampleLoad: () => saturated,
+			now: () => now,
+		});
+
+		const c1 = new AbortController();
+		const c2 = new AbortController();
+		const c3 = new AbortController();
+		const r1 = queue.acquire("same-key", c1.signal);
+		const r2 = queue.acquire("cancel-me", c2.signal);
+		const r3 = queue.acquire("same-key", c3.signal);
+
+		const permit1 = await r1;
+		expect(permit1).not.toBeNull();
+		expect(queue.queuePosition("cancel-me")).toBe(1);
+		expect(queue.queuePosition("same-key")).toBe(2);
+
+		// Abort queued middle waiter -> resolves null immediately and promotes next waiter to position 1.
+		c2.abort();
+		expect(await r2).toBeNull();
+		expect(queue.isQueued("cancel-me")).toBe(false);
+		expect(queue.queuePosition("same-key")).toBe(1);
+
+		// Release permit1 -> second waiter with identical key ("same-key") acquires its own distinct permit.
+		permit1!.release();
+		const permit3 = await r3;
+		expect(permit3).not.toBeNull();
+		expect(queue.snapshot().runningCount).toBe(1);
+
+		// Double-releasing old permit1 must NOT remove permit3 from running!
+		permit1!.release();
+		expect(queue.snapshot().runningCount).toBe(1);
+
+		permit3!.release();
+		expect(queue.snapshot().runningCount).toBe(0);
+	});
+});
