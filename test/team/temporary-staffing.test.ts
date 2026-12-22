@@ -625,6 +625,32 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(mgrState.state).toContain("Reports · eng pools: eng-fix(worker×2)");
 		expect(mgrState.state).not.toContain("Kai(worker)");
 		expect(mgrState.state).not.toContain("Leo(worker)");
+		// Pooled Boss-direct workers must also stay hidden from Manager's Peers line (only unpooled peers appear).
+		expect(mgrState.state).not.toContain("Ada(worker)");
+		expect(mgrState.state).not.toContain("Fay(explorer");
+		expect(mgrState.state).toContain("Echo(explorer)");
+
+		// Leaf member in eng likewise sees no pooled workers in Peers.
+		const leafState = buildMemberState({
+			member: latestTeam.members["dr1"]!,
+			team: latestTeam,
+			statuses: [],
+			tasks: [],
+		});
+		expect(leafState.state).not.toContain("Kai(worker)");
+		expect(leafState.state).not.toContain("Leo(worker)");
+
+		// Even when a department manager is vacant, Boss [TEAM] keeps its pooled members folded under pool:<name>.
+		const vacantTeam = structuredClone(latestTeam);
+		vacantTeam.departments.find((d) => d.name === "eng")!.manager = "";
+		const vacantBossState = buildStewardState({
+			team: vacantTeam,
+			statuses: [],
+			spanConfig: { directSpanRemindThreshold: 4, maxDepartmentDepth: 2 },
+		});
+		expect(vacantBossState?.state).toContain("pool:eng-fix(worker×2)");
+		expect(vacantBossState?.state).not.toContain("Kai(worker)");
+		expect(vacantBossState?.state).not.toContain("Leo(worker)");
 
 		const staffing = buildTaskStaffingPrompt(latestTeam);
 		expect(staffing).toContain("3 pools:");

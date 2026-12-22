@@ -74,7 +74,7 @@ interface Harness {
 
 function makeHarness(
 	prefix: string,
-	members: Array<{ name: string; codename: string; role: "worker" | "reviewer" | "explorer" | "manager"; department?: string }>,
+	members: Array<{ name: string; codename: string; role: "worker" | "reviewer" | "explorer" | "manager"; department?: string; parentDepartment?: string }>,
 ): Harness {
 	const dir = initGitRepo(prefix);
 	const paths = stewardPaths(dir);
@@ -83,7 +83,13 @@ function makeHarness(
 	hireMembers(
 		team,
 		paths,
-		members.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department ?? "" })),
+		members.map((m) => ({
+			name: m.name,
+			codename: m.codename,
+			role: m.role,
+			department: m.department ?? "",
+			...(m.parentDepartment ? { parentDepartment: m.parentDepartment } : {}),
+		})),
 	);
 	saveTeam(paths, team);
 
@@ -1000,5 +1006,265 @@ describe("writable verdict gate routing", () => {
 			}).ok,
 		).toBe(true);
 		await waitFor(() => wf2()?.status === "awaiting_settlement", 10_000, "pass edge routed and workflow settled");
+	});
+
+	it("Target Trinity: create_wf routes department names (and dept:<name>) to sitting managers across Boss/Manager hierarchy, blocks vacant/cross-level departments, and routes pool names via pool scheduler", async () => {
+		const h = makeHarness("wf-dept-pool-targets", [
+			{ name: "m_eng", codename: "Mia", role: "manager", department: "eng" },
+			{ name: "m_sub", codename: "Sam", role: "manager", department: "sub", parentDepartment: "eng" },
+			{ name: "m_qa", codename: "Quinn", role: "manager", department: "qa" },
+			{ name: "pw1", codename: "Ada", role: "worker", department: "" },
+			{ name: "pw2", codename: "Bo", role: "worker", department: "" },
+		]);
+		const poolRes = await h.rt.handlePoolAction("boss", {
+			action: "create",
+			name: "fix-pool",
+			role: "worker",
+			members: ["pw1", "pw2"],
+		});
+		expect(poolRes.ok, poolRes.message).toBe(true);
+
+		// 1) Boss dispatches by bare department name ("eng") -> routes directly to sitting manager m_eng.
+		const bossEng = await h.rt.createWf("boss", { target: "eng", goal: "Coordinate eng milestone" });
+		expect(bossEng.ok, bossEng.message).toBe(true);
+		const engWf = readWorkflowLedger(h.paths).workflows[bossEng.wfId!]!;
+		expect(engWf.nodes.step!.target).toBe("m_eng");
+		await h.waitForMemberRunning("m_eng");
+		expect((await h.rt.finishWf("boss", { wfId: bossEng.wfId!, outcome: "cancelled" })).ok).toBe(true);
+
+		// 2) Boss dispatches by explicit dept: prefix inside graph nodes -> routes to m_eng.
+		const bossPrefix = await h.rt.createWf("boss", {
+			nodes: { lead: { target: "dept:eng", goal: "Lead eng stream" } },
+		});
+		expect(bossPrefix.ok, bossPrefix.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[bossPrefix.wfId!]!.nodes.lead!.target).toBe("m_eng");
+		expect((await h.rt.finishWf("boss", { wfId: bossPrefix.wfId!, outcome: "cancelled" })).ok).toBe(true);
+
+		// 3) Boss targeting L2 sub-department ("sub") under sitting L1 manager is blocked without overrideManager, allowed with overrideManager: true.
+		const bossSkipBlocked = await h.rt.createWf("boss", { target: "sub", goal: "Skip level" });
+		expect(bossSkipBlocked.ok).toBe(false);
+		expect(bossSkipBlocked.message).toMatch(/overrideManager|sitting manager|eng/i);
+		const bossSkipOverride = await h.rt.createWf("boss", { target: "sub", goal: "Urgent override", overrideManager: true });
+		expect(bossSkipOverride.ok, bossSkipOverride.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[bossSkipOverride.wfId!]!.nodes.step!.target).toBe("m_sub");
+		expect((await h.rt.finishWf("boss", { wfId: bossSkipOverride.wfId!, outcome: "cancelled" })).ok).toBe(true);
+
+		// 4) L1 manager dispatches to direct sub-department ("sub") and sibling peer department ("qa") by name,
+		// while self ("eng") and sub-manager upward ("eng") are refused by authorize().
+		const mgrToSub = await h.rt.createWf("m_eng", { target: "sub", goal: "Sub-dept task" });
+		expect(mgrToSub.ok, mgrToSub.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[mgrToSub.wfId!]!.nodes.step!.target).toBe("m_sub");
+		expect((await h.rt.finishWf("m_eng", { wfId: mgrToSub.wfId!, outcome: "cancelled" })).ok).toBe(true);
+
+		const mgrToSibling = await h.rt.createWf("m_eng", { target: "qa", goal: "Sibling dept check" });
+		expect(mgrToSibling.ok, mgrToSibling.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[mgrToSibling.wfId!]!.nodes.step!.target).toBe("m_qa");
+		expect((await h.rt.finishWf("m_eng", { wfId: mgrToSibling.wfId!, outcome: "cancelled" })).ok).toBe(true);
+
+		const mgrToSelf = await h.rt.createWf("m_eng", { target: "eng", goal: "Self loop" });
+		expect(mgrToSelf.ok).toBe(false);
+		const subToParent = await h.rt.createWf("m_sub", { target: "eng", goal: "Upward dispatch" });
+		expect(subToParent.ok).toBe(false);
+
+		// 5) Boss dispatches by pool name ("fix-pool") -> scheduled via pool idle-claim to pw1 or pw2.
+		const bossPool = await h.rt.createWf("boss", { target: "fix-pool", goal: "Pool item", writeScope: ["a.ts"] });
+		expect(bossPool.ok, bossPool.message).toBe(true);
+		const poolWf = readWorkflowLedger(h.paths).workflows[bossPool.wfId!]!;
+		expect(poolWf.nodes.step!.target).toBe("fix-pool");
+		expect(["pw1", "pw2"]).toContain(poolWf.nodes.step!.assignedMember);
+		expect((await h.rt.finishWf("boss", { wfId: bossPool.wfId!, outcome: "cancelled" })).ok).toBe(true);
+
+		// 6) Vacant department fails closed with actionable lead appointment hint.
+		expect((await h.rt.fire(["m_qa"])).ok).toBe(true);
+		const vacantRes = await h.rt.createWf("boss", { target: "qa", goal: "Vacant dept" });
+		expect(vacantRes.ok).toBe(false);
+		expect(vacantRes.message).toMatch(/vacant/i);
+		expect(vacantRes.message).toContain('dept({ action: "lead"');
+	});
+
+	it("Pool rework affinity: rework rounds and inner fail-loops strictly route back to the original claimer (waiting if busy without blocking other pool work, and falling back if fired)", async () => {
+		const h = makeHarness("wf-pool-rework-affinity", [
+			{ name: "pw1", codename: "Ada", role: "worker", department: "" },
+			{ name: "pw2", codename: "Bo", role: "worker", department: "" },
+		]);
+		h.rt.pool.releaseMemberDir = async () => {};
+		h.rt.pool.setMemberWriteScope = async () => {};
+		h.rt.start();
+		expect(
+			(
+				await h.rt.handlePoolAction("boss", {
+					action: "create",
+					name: "fix-pool",
+					role: "worker",
+					members: ["pw1", "pw2"],
+				})
+			).ok,
+		).toBe(true);
+
+		// Round 1: launch wf1 on fix-pool -> one worker (original) claims it, writes a.ts, and delivers.
+		const r1 = await h.rt.createWf("boss", {
+			nodes: { fix: { target: "fix-pool", goal: "Implement v1", writeScope: ["a.ts"] } },
+		});
+		expect(r1.ok, r1.message).toBe(true);
+		const wf1Id = r1.wfId!;
+		const wf1 = () => readWorkflowLedger(h.paths).workflows[wf1Id]!;
+		const original = wf1().nodes.fix!.assignedMember!;
+		const other = original === "pw1" ? "pw2" : "pw1";
+		expect(wf1().poolRoutes?.["fix-pool"]).toBe(original);
+		expect(wf1().poolRoutes?.["fix-pool:fix"]).toBe(original);
+
+		await h.waitForMemberRunning(original);
+		const wt1 = h.rt.worktreeOf(wf1Id)!.path;
+		expect(
+			h.deliverAs(original, wf1().nodes.fix!.taskId!, "Implemented v1", {
+				onBeforeDeliver: () => writeFileSync(join(wt1, "a.ts"), "export const a = 10;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() => wf1().status === "awaiting_settlement" && h.rt.tracker.get(original)?.state === "idle",
+			10_000,
+			"wf1 awaiting settlement and original idle",
+		);
+
+		// Round 2 (both idle, original has newer lastEventAt): Boss reworks wf1 using shortcut `{ wfId, target: "fix-pool" }`
+		// -> MUST route strictly back to `original`, NOT `other`!
+		const r2 = await h.rt.createWf("boss", {
+			wfId: wf1Id,
+			target: "fix-pool",
+			goal: "Rework v2: tighten edge case",
+			writeScope: ["a.ts"],
+		});
+		expect(r2.ok, r2.message).toBe(true);
+		expect(wf1().nodes.step!.assignedMember).toBe(original);
+		await h.waitForMemberRunning(original);
+		expect(
+			h.deliverAs(original, wf1().nodes.step!.taskId!, "Fixed edge case", {
+				onBeforeDeliver: () => writeFileSync(join(wt1, "a.ts"), "export const a = 20;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(() => wf1().status === "awaiting_settlement", 10_000, "wf1 round 2 awaiting settlement");
+
+		// Round 3 (original is BUSY on an unrelated task, `other` is IDLE):
+		// Put `original` busy via a direct workflow wfBusy.
+		const busy = await h.rt.createWf("boss", { target: original, goal: "Busy task", writeScope: ["b.ts"] });
+		expect(busy.ok, busy.message).toBe(true);
+		const busyWfId = busy.wfId!;
+		await h.waitForMemberRunning(original);
+
+		// Boss reworks wf1 on fix-pool while `original` is busy and `other` is idle:
+		// MUST wait pinned to `original` instead of letting `other` steal wf1!
+		const r3 = await h.rt.createWf("boss", {
+			wfId: wf1Id,
+			target: "fix-pool",
+			goal: "Rework v3 while original busy",
+			writeScope: ["a.ts"],
+		});
+		expect(r3.ok, r3.message).toBe(true);
+		expect(wf1().nodes.step!.assignedMember).toBeUndefined();
+
+		// Meanwhile an unrelated brand-new pool task wfNew MUST still be claimed immediately by idle `other` (no head-of-line block).
+		const wfNew = await h.rt.createWf("boss", { target: "fix-pool", goal: "Unrelated task", writeScope: ["c.ts"] });
+		expect(wfNew.ok, wfNew.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[wfNew.wfId!]!.nodes.step!.assignedMember).toBe(other);
+		await h.waitForMemberRunning(other);
+
+		// Once `original` delivers its busy task, drainPoolQueue routes wf1 Round 3 straight back to `original`!
+		const busyTaskId = readWorkflowLedger(h.paths).workflows[busyWfId]!.nodes.step!.taskId!;
+		const busyWt = h.rt.worktreeOf(busyWfId)!.path;
+		const busyDeliver = h.deliverAs(original, busyTaskId, "Done busy task", {
+			onBeforeDeliver: () => writeFileSync(join(busyWt, "b.ts"), "export const b = 99;\n"),
+		});
+		expect(busyDeliver.ok).toBe(true);
+		await waitFor(
+			() => wf1().nodes.step?.assignedMember === original,
+			10_000,
+			"pinned rework claimed by original once idle",
+		);
+		await h.waitForMemberRunning(original);
+		expect(
+			h.deliverAs(original, wf1().nodes.step!.taskId!, "Completed v3", {
+				onBeforeDeliver: () => writeFileSync(join(wt1, "a.ts"), "export const a = 30;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(() => wf1().status === "awaiting_settlement", 10_000, "wf1 round 3 awaiting settlement");
+
+		// Clean up unrelated workflows so `other` becomes idle.
+		const wfNewTaskId = readWorkflowLedger(h.paths).workflows[wfNew.wfId!]!.nodes.step!.taskId!;
+		const wfNewWt = h.rt.worktreeOf(wfNew.wfId!)!.path;
+		expect(
+			h.deliverAs(other, wfNewTaskId, "Done unrelated task", {
+				onBeforeDeliver: () => writeFileSync(join(wfNewWt, "c.ts"), "export const c = 1;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() =>
+				readWorkflowLedger(h.paths).workflows[wfNew.wfId!]?.status === "awaiting_settlement" &&
+				h.rt.tracker.get(other)?.state === "idle",
+			10_000,
+			"wfNew awaiting settlement and other idle",
+		);
+		const cancelNew = await h.rt.finishWf("boss", { wfId: wfNew.wfId!, outcome: "cancelled" });
+		expect(cancelNew.ok, cancelNew.message).toBe(true);
+		const cancelBusy = await h.rt.finishWf("boss", { wfId: busyWfId, outcome: "cancelled" });
+		expect(cancelBusy.ok, cancelBusy.message).toBe(true);
+
+		// Inner fail-loop affinity: a fresh workflow `fix -> gate -> fix (fail, max=1)` routes the failed retry
+		// strictly back to the original claimer even though `other` is also idle.
+		const loopRes = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "fix-pool", goal: "Write ok.txt", writeScope: ["ok.txt"] },
+				gate: { run: ["test -f ok.txt && grep -q PASS ok.txt"] },
+			},
+			edges: ["fix -> gate", "gate -> fix (fail, max=1)"],
+		});
+		expect(loopRes.ok, loopRes.message).toBe(true);
+		const loopWfId = loopRes.wfId!;
+		const loopWf = () => readWorkflowLedger(h.paths).workflows[loopWfId]!;
+		const loopOriginal = loopWf().nodes.fix!.assignedMember!;
+		await h.waitForMemberRunning(loopOriginal);
+		const loopWt = h.rt.worktreeOf(loopWfId)!.path;
+		expect(
+			h.deliverAs(loopOriginal, loopWf().nodes.fix!.taskId!, "Attempt 1 (fails gate)", {
+				onBeforeDeliver: () => writeFileSync(join(loopWt, "ok.txt"), "FAIL\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() => loopWf().nodes.fix?.activations === 2 && loopWf().nodes.fix?.assignedMember === loopOriginal,
+			10_000,
+			"inner fail-loop returned to original claimer",
+		);
+		await h.waitForMemberRunning(loopOriginal);
+		expect(
+			h.deliverAs(loopOriginal, loopWf().nodes.fix!.taskId!, "Attempt 2 (passes gate)", {
+				onBeforeDeliver: () => writeFileSync(join(loopWt, "ok.txt"), "PASS\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() => loopWf().status === "awaiting_settlement" && h.rt.tracker.get(loopOriginal)?.state === "idle",
+			10_000,
+			"inner fail-loop settled and loopOriginal idle",
+		);
+		const cancelLoop = await h.rt.finishWf("boss", { wfId: loopWfId, outcome: "cancelled" });
+		expect(cancelLoop.ok, cancelLoop.message).toBe(true);
+
+		// Graceful fallback: if `original` is fired, Round 4 rework on fix-pool falls back cleanly to `other`.
+		expect((await h.rt.fire([original])).ok).toBe(true);
+		const r4 = await h.rt.createWf("boss", {
+			wfId: wf1Id,
+			target: "fix-pool",
+			goal: "Rework v4 after original left",
+			writeScope: ["a.ts"],
+		});
+		expect(r4.ok, r4.message).toBe(true);
+		expect(wf1().nodes.step!.assignedMember).toBe(other);
+		await h.waitForMemberRunning(other);
+		expect(
+			h.deliverAs(other, wf1().nodes.step!.taskId!, "Completed v4 fallback", {
+				onBeforeDeliver: () => writeFileSync(join(wt1, "a.ts"), "export const a = 40;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(() => wf1().status === "awaiting_settlement", 10_000, "wf1 round 4 awaiting settlement");
+		const cancelWf1 = await h.rt.finishWf("boss", { wfId: wf1Id, outcome: "cancelled" });
+		expect(cancelWf1.ok, cancelWf1.message).toBe(true);
 	});
 });
