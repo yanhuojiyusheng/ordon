@@ -11,6 +11,7 @@
  */
 
 import { expect, it, vi } from "vitest";
+import { ProjectBusyError } from "../../src/project/lock.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import type { GraphNodeRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
@@ -230,6 +231,140 @@ it("startup reconciliation blocks a ghost node with a clear reason when neither 
 		});
 		expect(rework.ok, `blocked workflow must accept a rework round: ${rework.message}`).toBe(true);
 	} finally {
+		rt.stop();
+	}
+});
+
+it("startup reconciliation hydrates deliverableVerdict/output from task history for verdict-gated ghost nodes", async () => {
+	const fixture = freshProject("ghost-task-recovery-verdict");
+	hireMembers(fixture.team, fixture.paths, [
+		{ name: "r1", codename: "Cora", role: "reviewer", department: "" },
+		{ name: "w1", codename: "Ada", role: "worker", department: "" },
+	]);
+	saveTeam(fixture.paths, fixture.team);
+	const now = Date.now();
+	const reviewTaskId = "t-ghost-review-pass";
+	mutateWorkflowLedger(fixture.paths, (ledger, markDirty) => {
+		ledger.workflows["wf-ghost-verdict"] = {
+			version: 3,
+			id: "wf-ghost-verdict",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			entryNodes: ["rev"],
+			outputNodes: ["rev"],
+			status: "running",
+			nodes: {
+				rev: {
+					id: "rev",
+					kind: "agent",
+					state: "running",
+					pipe: "summary",
+					target: "r1",
+					assignedMember: "r1",
+					taskId: reviewTaskId,
+					readOnly: true,
+					goal: "Review change",
+					activations: 1,
+					updatedAt: now,
+				},
+				fix: {
+					id: "fix",
+					kind: "agent",
+					state: "waiting",
+					pipe: "summary",
+					target: "w1",
+					goal: "Fix if failed",
+					activations: 0,
+					updatedAt: now,
+				},
+			},
+			nodeOrder: ["rev", "fix"],
+			edges: [{ id: "e1", from: "rev", to: "fix", when: "fail", max: 1, back: false }],
+			edgeStates: { e1: { token: "none", runs: 0 } },
+			edgeSeq: 1,
+			activitySeq: 1,
+			createdAt: now,
+			roundStartedAt: now,
+			updatedAt: now,
+		};
+		markDirty();
+	});
+	appendTaskHistory(fixture.paths, {
+		version: 1,
+		taskId: reviewTaskId,
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "r1",
+		targetLabel: "Cora",
+		targetRole: "reviewer",
+		department: "",
+		text: "Review change",
+		outcome: "done",
+		createdAt: now - 1_000,
+		finishedAt: now,
+		durationMs: 1_000,
+		closedBy: "r1",
+		closedByLabel: "Cora",
+		deliverableVerdict: "pass",
+		deliverablePath: ".pi/steward/teams/default/members/reviewer-Cora-r1/deliverables/t-ghost-review-pass.v1.md",
+		deliverableVersion: 1,
+		summary: "All checks clean",
+	});
+
+	const rt = makeRuntime(fixture.dir, "sess-ghost-verdict");
+	try {
+		rt.start();
+		rt.resumeTasks();
+		await waitFor(
+			() => readWorkflowHistory(fixture.paths).some((h) => h.id === "wf-ghost-verdict"),
+			5_000,
+			"verdict-gated ghost workflow completed from history",
+		);
+		const archived = readWorkflowHistory(fixture.paths).find((h) => h.id === "wf-ghost-verdict");
+		expect(archived?.status).toBe("completed");
+		expect(archived?.nodeSummary.find((n) => n.id === "rev")?.state).toBe("passed");
+	} finally {
+		rt.stop();
+	}
+});
+
+it("startup ghost reconciliation survives a busy state lock without aborting StewardRuntime.start()", () => {
+	const fixture = freshProject("ghost-task-recovery-busy");
+	hireMembers(fixture.team, fixture.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(fixture.paths, fixture.team);
+	seedGhostWorkflow(fixture.paths, "t-ghost-busy");
+
+	const warnings: string[] = [];
+	const rt = runtimeInternals(
+		new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-ghost-busy",
+			deliverToBoss: () => {},
+			onWarning: (msg) => warnings.push(msg),
+		}),
+	);
+	stubPool(rt);
+	const onEventSpy = vi.spyOn(rt.pool, "onMemberEvent");
+	const originalLocks = rt.paths.locks;
+	Object.defineProperty(rt.paths, "locks", {
+		configurable: true,
+		get() {
+			throw new ProjectBusyError("state.sqlite");
+		},
+	});
+	try {
+		expect(() => rt.start()).not.toThrow();
+		expect(onEventSpy).toHaveBeenCalledTimes(1);
+		expect(warnings.some((w) => w.includes("ghost-node reconciliation"))).toBe(true);
+	} finally {
+		Object.defineProperty(rt.paths, "locks", {
+			configurable: true,
+			writable: true,
+			value: originalLocks,
+		});
 		rt.stop();
 	}
 });

@@ -96,6 +96,7 @@ import { resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { computeWorktreeContentFingerprint } from "./acceptance-runner.js";
 import { clearTaskVerification, readTaskVerification } from "./verification-store.js";
 import { formatVerificationBlock } from "./verification.js";
+import { checkpointSharedWorktreeForStep } from "./worktree-coordinator.js";
 import {
 	formatDeliverWorktreeDiffDetailed,
 	ignoredArtifacts,
@@ -2239,8 +2240,28 @@ export function onWorkflowTaskSettledForHost(
 					skipOutgoing(wf, node.id);
 					dirty = true;
 				} else if (outcome === "done" && node.state === "running") {
+					const hist = ctx.taskHistoryMap.get(taskId);
+					if (hist) {
+						if (hist.target && !node.assignedMember) node.assignedMember = hist.target;
+						if (hist.summary && !node.outputSummary) {
+							node.outputSummary = clipText(redactCommandSecrets(hist.summary), MAX_UPSTREAM_SUMMARY_CHARS, "…");
+						}
+						if ((hist.deliverablePath || hist.reportPath) && !node.outputPath) {
+							node.outputPath = hist.deliverablePath || hist.reportPath;
+						}
+						if (hist.deliverableVersion !== undefined && node.evaluatedVersion === undefined) {
+							node.evaluatedVersion = hist.deliverableVersion;
+						}
+						if (hist.deliverableVerdict && node.verdict === undefined) {
+							node.verdict = hist.deliverableVerdict;
+						}
+						if (!node.readOnly && hist.target && !wf.contributors.includes(hist.target)) {
+							wf.contributors.push(hist.target);
+						}
+					}
 					// Step settled without a separate deliver RPC: fail closed on verdict nodes instead of silently assuming pass.
-					if (nodeRequiresExplicitVerdict(wf, node) && node.verdict === undefined) {
+					const needsVerdict = nodeRequiresExplicitVerdict(wf, node);
+					if (needsVerdict && node.verdict === undefined) {
 						const reason = `Node "${node.id}" drives conditional/gate workflow routing and settled without an explicit deliver({ verdict: "pass" | "fail" }).`;
 						node.state = "blocked";
 						node.blockReason = reason;
@@ -2249,13 +2270,21 @@ export function onWorkflowTaskSettledForHost(
 						dirty = true;
 						continue;
 					}
-					if (node.verdict) {
+					let failReason: string | undefined;
+					if (needsVerdict && node.verdict) {
+						const passed = node.verdict === "pass";
+						node.state = passed ? "passed" : "failed";
+						if (!passed) {
+							const who = hist?.targetLabel || node.assignedMember || node.target || node.id;
+							failReason = `Evaluation by ${who} returned fail: ${clipText(redactCommandSecrets(hist?.summary || node.outputSummary || "failed"), 420, "…")}`;
+						}
+					} else if (node.verdict) {
 						node.state = node.readOnly ? (node.verdict === "fail" ? "failed" : "passed") : "done";
 					} else {
 						node.state = "done";
 					}
 					node.updatedAt = ctx.now;
-					routeCompletion(ctx, wf, node, fx);
+					routeCompletion(ctx, wf, node, fx, failReason);
 					dirty = true;
 				}
 			}
@@ -2418,62 +2447,81 @@ function reconcileGhostAgentNodesForHost(host: RuntimeHost, hooks: WorkflowEngin
 	for (const node of runningAgents) {
 		const taskId = node.taskId;
 		if (taskId && (host.assignedTasks.has(taskId) || host.pending.has(taskId))) continue;
-		const liveRow = [...host.assignedTasks.values()].find(
-			(rec) => rec.workflowId === wf.id && rec.workflowNodeId === node.id,
-		);
-		if (liveRow) {
-			if (taskId !== liveRow.taskId) {
-				mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-					const liveWf = ownWorkflow(ledger, wf.id);
-					const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
-					if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
-					if (cur.taskId === liveRow.taskId) return false;
-					cur.taskId = liveRow.taskId;
-					cur.updatedAt = Date.now();
-					markDirty();
-					return true;
+		try {
+			const liveRow = [...host.assignedTasks.values()].find(
+				(rec) => rec.workflowId === wf.id && rec.workflowNodeId === node.id,
+			);
+			if (liveRow) {
+				if (taskId !== liveRow.taskId) {
+					mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+						const liveWf = ownWorkflow(ledger, wf.id);
+						const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
+						if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
+						if (cur.taskId === liveRow.taskId) return false;
+						cur.taskId = liveRow.taskId;
+						cur.updatedAt = Date.now();
+						markDirty();
+						return true;
+					});
+				}
+				continue;
+			}
+			const history = taskId ? historyOf(taskId) : undefined;
+			if (taskId && history?.outcome === "done") {
+				if (!node.readOnly && wf.worktreeId) {
+					checkpointSharedWorktreeForStep({
+						host,
+						worktreeId: wf.worktreeId,
+						workflowId: wf.id,
+						workflowNodeId: node.id,
+						workflowNodeKind: "work",
+						taskId,
+						senderName: history.target || node.assignedMember || node.target || "member",
+						readOnly: false,
+					});
+				}
+				// The step really completed before the notification was lost: replay the delivered settlement (idempotent).
+				onWorkflowTaskSettledForHost(host, hooks, taskId, "done");
+				continue;
+			}
+			const reason = history
+				? `Startup reconciliation: step task ${taskId} for node "${node.id}" was already closed in task history (${history.outcome}) but the workflow was never notified; marked blocked so the workflow can be reworked or finished.`
+				: `Startup reconciliation: step task ${taskId ?? "(unbound)"} for node "${node.id}" is missing from the task ledger and task history (the row was removed or never bound before the workflow notification); marked blocked so the workflow can be reworked or finished.`;
+			const ctx: EngineCtx = {
+				host,
+				wfHistoryMap: buildWfHistoryMap(host),
+				taskHistoryMap: buildTaskHistoryMap(host),
+				now: Date.now(),
+			};
+			const fx = newEffects();
+			const blocked = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+				const liveWf = ownWorkflow(ledger, wf.id);
+				const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
+				if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
+				if (taskId !== undefined && cur.taskId !== undefined && cur.taskId !== taskId) return false;
+				cur.state = "blocked";
+				cur.blockReason = reason;
+				cur.updatedAt = ctx.now;
+				fx.blocked.push({ nodeId: cur.id, reason });
+				advanceInLock(ctx, liveWf, fx);
+				markDirty();
+				return true;
+			});
+			if (blocked) {
+				void executeEffects(host, hooks, wf.id, fx).catch((error) => {
+					appendCrashLog({
+						source: "workflow-ghost-reconcile",
+						cwd: host.cwd,
+						summary: `workflow ghost-node reconciliation error for ${wf.id}: ${(error as Error).message}`,
+						error,
+					});
 				});
 			}
-			continue;
-		}
-		const history = taskId ? historyOf(taskId) : undefined;
-		if (taskId && history?.outcome === "done") {
-			// The step really completed before the notification was lost: replay the delivered settlement (idempotent).
-			onWorkflowTaskSettledForHost(host, hooks, taskId, "done");
-			continue;
-		}
-		const reason = history
-			? `Startup reconciliation: step task ${taskId} for node "${node.id}" was already closed in task history (${history.outcome}) but the workflow was never notified; marked blocked so the workflow can be reworked or finished.`
-			: `Startup reconciliation: step task ${taskId ?? "(unbound)"} for node "${node.id}" is missing from the task ledger and task history (the row was removed or never bound before the workflow notification); marked blocked so the workflow can be reworked or finished.`;
-		const ctx: EngineCtx = {
-			host,
-			wfHistoryMap: buildWfHistoryMap(host),
-			taskHistoryMap: buildTaskHistoryMap(host),
-			now: Date.now(),
-		};
-		const fx = newEffects();
-		const blocked = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-			const liveWf = ownWorkflow(ledger, wf.id);
-			const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
-			if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
-			if (taskId !== undefined && cur.taskId !== undefined && cur.taskId !== taskId) return false;
-			cur.state = "blocked";
-			cur.blockReason = reason;
-			cur.updatedAt = ctx.now;
-			fx.blocked.push({ nodeId: cur.id, reason });
-			advanceInLock(ctx, liveWf, fx);
-			markDirty();
-			return true;
-		});
-		if (blocked) {
-			void executeEffects(host, hooks, wf.id, fx).catch((error) => {
-				appendCrashLog({
-					source: "workflow-ghost-reconcile",
-					cwd: host.cwd,
-					summary: `workflow ghost-node reconciliation error for ${wf.id}: ${(error as Error).message}`,
-					error,
-				});
-			});
+		} catch (error) {
+			// A busy/failed state lock during startup must never abort StewardRuntime.start() before pool listeners wire up.
+			host.onWarning(
+				`workflow ${wf.id} ghost-node reconciliation for "${node.id}" skipped (kept for a later resume): ${error instanceof Error ? error.message : String(error)}`,
+			);
 		}
 	}
 }
