@@ -8,6 +8,7 @@ import { alignPools } from "../../src/team/pool.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -60,9 +61,13 @@ function makeHarness(prefix: string) {
 	rt.pool.setMemberDir = async () => {};
 	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
 	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
-	rt.pool.runTask = async (member: string) =>
+	rt.pool.runTask = async (member: string, _prompt: string, _timeoutMs?: number, signal?: AbortSignal) =>
 		await new Promise<{ status: "done" | "failed"; text: string; error?: string }>((resolve) => {
 			gates.set(member, resolve);
+			signal?.addEventListener("abort", () => {
+				if (gates.get(member) === resolve) gates.delete(member);
+				resolve({ status: "failed", text: "", error: "aborted" });
+			}, { once: true });
 		});
 
 	const waitRunning = (member: string) => waitFor(() => gates.has(member), 10_000, `member ${member} running`);
@@ -152,5 +157,40 @@ describe("boss rework of a department-pool workflow", () => {
 		expect(delivered.ok, delivered.text).toBe(true);
 		await waitFor(() => wf()?.status === "awaiting_settlement", 10_000, "rework round awaiting_settlement");
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("refuses Boss update_wf on a queued department-pool node without overrideManager", async () => {
+		const h = makeHarness("steward-wf-update-dept-pool-");
+		// Keep w1 busy so the engpool step can only wait in the pool queue (row target `pool:engpool`).
+		const busy = await h.rt.createTask("w1", "Busy holding task", "m1", undefined, { readOnly: true });
+		await h.waitRunning("w1");
+		const created = await h.rt.createWf("m1", { target: "engpool", goal: "Queued pool step", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+		const stepTaskId = wf().nodes.step!.taskId!;
+		const queued = readTaskLedger(h.paths).get(stepTaskId)!;
+		expect(queued.waitingPool).toBe(true);
+		expect(queued.target).toBe("pool:engpool");
+
+		// The queued row carries the pool pseudo-target, so the member skip-level gate cannot see the department:
+		// Boss must still be refused unless overrideManager: true is passed, and nothing may change.
+		const blocked = await h.rt.updateWf("boss", { wfId, goal: "Skip-level amend" });
+		expect(blocked.ok, "boss update_wf on a seated department's queued pool node must fail closed").toBe(false);
+		expect(blocked.message).toMatch(/Refused to skip levels/i);
+		expect(blocked.message).toContain("engpool");
+		expect(blocked.message).toContain("overrideManager: true");
+		expect(wf().nodes.step!.goal).toBe("Queued pool step");
+		expect(readTaskLedger(h.paths).get(stepTaskId)?.goal).toBe("Queued pool step");
+
+		// Explicit overrideManager: true amends the queued step contract and mirrors the node.
+		const allowed = await h.rt.updateWf("boss", { wfId, goal: "Amended pool step", overrideManager: true });
+		expect(allowed.ok, allowed.message).toBe(true);
+		expect(wf().nodes.step!.goal).toBe("Amended pool step");
+		expect(readTaskLedger(h.paths).get(stepTaskId)?.goal).toBe("Amended pool step");
+		expect(readTaskLedger(h.paths).get(stepTaskId)?.waitingPool).toBe(true);
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+		expect((await h.rt.finishTask("boss", busy.taskId, { outcome: "cancelled" })).ok).toBe(true);
 	});
 });

@@ -3181,6 +3181,16 @@ export async function updateWfForHost(
 		const override = (params as BossUpdateWfParams).overrideManager === true;
 		const blocked = liveTarget ? checkBossDirectCommandGate(team, liveTarget, "update_wf", override) : undefined;
 		if (blocked) return { ok: false, status: "blocked", message: blocked };
+		// A pool node whose task is still waiting in the shared queue stores the pseudo-target `pool:<name>` (not a member),
+		// so the member gate above cannot see the department behind it. Resolve the pool in this workflow's own department
+		// scope (with a fail-closed `pool:` fallback) and apply the direct-pool skip-level gate as well.
+		const targetPool =
+			(targetNode.target?.trim() ? resolvePoolInScope(team, targetNode.target, wf.ownerDepartment) : undefined) ??
+			(liveTarget?.trim().toLowerCase().startsWith("pool:") ? poolBy(team, liveTarget) : undefined);
+		if (targetPool) {
+			const poolBlocked = checkBossDirectPoolGate(team, targetPool, "update_wf", override);
+			if (poolBlocked) return { ok: false, status: "blocked", message: poolBlocked };
+		}
 	}
 
 	const targetTaskId = targetNode.taskId;
