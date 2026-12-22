@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
+import { formatDepartmentDeliveryUnits, type DepartmentDeliveryReport } from "../../src/workflow/dept-delivery-units.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { createWorktree, mergeWorktree, syncWorktree } from "../../src/workflow/worktree.js";
 
@@ -262,5 +263,129 @@ describe("department delivery units, dependency inference, and linear/selective 
 		}
 		// Zero remaining diff between master and dept-runtime.
 		expect(git(dir, ["diff", "HEAD", deptWt.branch])).toBe("");
+	});
+
+	it("shares the exact linear unit simulator between worktree show(integration, units) and worktree merge(strategy=linear, units), distinguishing whole-branch CLEAN from ordered linear CONFLICT", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		const bossTool = createWorktreeTool(() => rt);
+		const baseHead = git(dir, ["rev-parse", "HEAD"]);
+		const shortBase = baseHead.slice(0, 8);
+
+		// 1) Whole-branch preview of dept-runtime is CLEAN (all 3 commits together apply cleanly to master)
+		const branchPreview = await bossTool.execute(
+			"tc-prev-branch",
+			{ action: "show", id: deptWt.taskId, integration: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(branchPreview.isError).toBe(false);
+		const branchText = branchPreview.content[0]?.type === "text" ? branchPreview.content[0].text : "";
+		expect(branchText).toContain("Preview: branch (squash)");
+		expect(branchText).toContain(`Base: master@${shortBase}`);
+		expect(branchText).toContain("Result: CLEAN");
+
+		// 2) Linear preview of [wf-c3333333] alone catches the exact CONFLICT (missing prerequisite wf-a1111111)!
+		const conflictPreview = await bossTool.execute(
+			"tc-prev-linear-c",
+			{ action: "show", id: deptWt.taskId, integration: true, units: ["wf-c3333333"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(conflictPreview.isError).toBe(false);
+		const conflictText = conflictPreview.content[0]?.type === "text" ? conflictPreview.content[0].text : "";
+		expect(conflictText).toContain(`Preview: linear (${deptWt.taskId})`);
+		expect(conflictText).toContain(`Base: master@${shortBase}`);
+		expect(conflictText).toContain("Units: wf-c3333333");
+		expect(conflictText).toContain("Result: CONFLICT");
+		expect(conflictText).toContain("requires wf-a1111111");
+		expect(conflictText).toContain("pool.ts");
+
+		// 3) Linear preview of [wf-a1111111, wf-c3333333] in exact order verifies CLEAN!
+		const cleanPreview = await bossTool.execute(
+			"tc-prev-linear-ac",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: ["wf-a1111111", "wf-c3333333"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(cleanPreview.isError).toBe(false);
+		const cleanText = cleanPreview.content[0]?.type === "text" ? cleanPreview.content[0].text : "";
+		expect(cleanText).toContain(`Preview: linear (${deptWt.taskId})`);
+		expect(cleanText).toContain(`Base: master@${shortBase}`);
+		expect(cleanText).toContain("Units: wf-a1111111 → wf-c3333333");
+		expect(cleanText).toContain("Result: CLEAN");
+		expect(cleanText).toContain(`master@${shortBase} → wf-a1111111`);
+		expect(cleanText).toContain("wf-a1111111 → wf-c3333333");
+
+		// 4) Invalid unit id returns Result: UNKNOWN (never CLEAN) and marks tool error
+		const unknownPreview = await bossTool.execute(
+			"tc-prev-linear-unknown",
+			{ action: "show", id: deptWt.taskId, integration: true, units: ["wf-doesnotexist"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(unknownPreview.isError).toBe(true);
+		const unknownText = unknownPreview.content[0]?.type === "text" ? unknownPreview.content[0].text : "";
+		expect(unknownText).toContain("Result: UNKNOWN");
+		expect(unknownText).toContain("UNKNOWN:");
+
+		// 5) units on show WITHOUT integration: true is refused
+		const refusedShow = await bossTool.execute(
+			"tc-show-units-no-integration",
+			{ action: "show", id: deptWt.taskId, units: ["wf-a1111111"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(refusedShow.isError).toBe(true);
+
+		// Zero side effects on master from all previews
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(baseHead);
+	});
+
+	it("renders [check UNKNOWN] instead of [clean on base] when base verification cannot complete", () => {
+		const syntheticReport: DepartmentDeliveryReport = {
+			ok: true,
+			department: "runtime",
+			deptWorktreeId: "dept-runtime",
+			deptBranch: "steward/dept-runtime",
+			baseBranch: "master",
+			baseHead: "78c0d3f900000000000000000000000000000000",
+			deptHead: "1111111100000000000000000000000000000000",
+			readyUnits: [
+				{
+					unitId: "wf-u1",
+					wfId: "wf-u1",
+					sha: "1111111100000000000000000000000000000000",
+					shortSha: "1111111",
+					parent1: "78c0d3f900000000000000000000000000000000",
+					isMergeCommit: false,
+					subject: "Unit with failed merge-tree probe",
+					body: "",
+					title: "Unit with failed merge-tree probe",
+					contributors: ["Ada"],
+					files: 1,
+					added: 5,
+					deleted: 1,
+					touchedFiles: ["a.ts"],
+					landed: false,
+					baseCheckStatus: "unknown",
+					baseCheckError: "git merge-tree exited with status 128",
+					cleanOnBase: false,
+					requires: [],
+					conflictsWithBase: [],
+				},
+			],
+			landedUnits: [],
+			dependencies: [],
+			independentUnits: ["wf-u1"],
+		};
+
+		const formatted = formatDepartmentDeliveryUnits(syntheticReport, { compact: true });
+		expect(formatted).toContain("[check UNKNOWN on master: git merge-tree exited with status 128]");
+		expect(formatted, "unverified unit must NEVER be rendered as clean").not.toContain("[clean on master]");
 	});
 });

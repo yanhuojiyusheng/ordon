@@ -213,7 +213,10 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 		});
 
 		expect(preview.ok).toBe(true);
+		expect(preview.verdict).toBe("conflict");
+		expect(preview.mode).toBe("squash");
 		expect(preview.baseBranch).toBe("master");
+		expect(preview.baseHead).toBe(baseHeadBefore);
 		expect(preview.baseDirty).toBe(false);
 
 		// Individual checks against master
@@ -233,8 +236,12 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 		expect(preview.cleanOrder).toEqual(["wf-001", "wf-002", "wf-004"]);
 		expect(preview.heldBack).toEqual(["wf-003"]);
 
-		// Rendered report contains expected human-scannable sections.
-		expect(preview.text).toContain("[INTEGRATION PREVIEW · base: master]");
+		// Rendered report explicitly states simulation mode, base@sha, exact target order, and unified tri-state verdict.
+		expect(preview.text).toContain("[INTEGRATION PREVIEW]");
+		expect(preview.text).toContain("Preview: branch (squash)");
+		expect(preview.text).toContain(`Base: master@${baseHeadBefore.slice(0, 8)}`);
+		expect(preview.text).toContain("Targets: wf-001 → wf-002 → wf-003 → wf-004");
+		expect(preview.text).toContain("Result: CONFLICT");
 		expect(preview.text).toMatch(/wf-001\s+CLEAN/);
 		expect(preview.text).toMatch(/wf-002\s+CLEAN \(1 overlapping file\)/);
 		expect(preview.text).toMatch(/wf-003\s+CONFLICT/);
@@ -354,6 +361,7 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 			integration: true,
 		});
 		expect(mgrCrossDept.ok).toBe(false);
-		expect(mgrCrossDept.text).toContain("ERROR:");
+		expect(mgrCrossDept.text).toContain("Result: UNKNOWN");
+		expect(mgrCrossDept.text).toContain("UNKNOWN:");
 	});
 });

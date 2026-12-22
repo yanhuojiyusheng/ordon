@@ -4546,7 +4546,12 @@ export class StewardRuntime {
 
 	previewWorktreeIntegration(
 		ids: readonly string[],
-		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; errors?: ReadonlyMap<string, string> },
+		options?: {
+			targetDir?: string;
+			strategy?: WorktreeMergeStrategy | "linear";
+			units?: readonly string[];
+			errors?: ReadonlyMap<string, string>;
+		},
 	): ReturnType<WorktreeCoordinator["previewIntegration"]> {
 		return this.worktrees.previewIntegration(ids, options);
 	}

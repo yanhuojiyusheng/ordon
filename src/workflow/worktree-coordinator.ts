@@ -11,6 +11,7 @@ import {
 	formatDepartmentDeliveryUnits,
 	inspectDepartmentDeliveryUnits,
 	linearMergeDepartmentUnits,
+	previewDepartmentLinearUnits,
 	type DepartmentDeliveryReport,
 	type LinearDepartmentMergeResult,
 } from "./dept-delivery-units.js";
@@ -18,7 +19,9 @@ import { readRegularFileSync } from "./safe-read-file.js";
 import { formatIntegrationDriftBlock } from "./acceptance.js";
 import { computeIntegrationDrift } from "./acceptance-runner.js";
 import {
+	formatIntegrationPreview,
 	previewWorktreeIntegration,
+	type IntegrationPreviewMode,
 	type IntegrationPreviewResult,
 } from "./worktree-integration-preview.js";
 import {
@@ -1630,9 +1633,62 @@ export class WorktreeCoordinator {
 
 	previewIntegration(
 		ids: readonly string[],
-		options: { targetDir?: string; strategy?: WorktreeMergeStrategy; errors?: ReadonlyMap<string, string> } = {},
+		options: {
+			targetDir?: string;
+			strategy?: IntegrationPreviewMode;
+			units?: readonly string[];
+			errors?: ReadonlyMap<string, string>;
+		} = {},
 	): IntegrationPreviewResult {
 		const targetDir = options.targetDir ?? this.cwd;
+		const wantsLinear = options.strategy === "linear" || options.units !== undefined;
+		if (wantsLinear) {
+			const makeUnknown = (subjectId: string | undefined, error: string): IntegrationPreviewResult => {
+				const out: IntegrationPreviewResult = {
+					ok: false,
+					verdict: "unknown",
+					mode: "linear",
+					...(subjectId ? { subjectId } : {}),
+					baseBranch: "HEAD",
+					baseDirty: false,
+					sequence: [...(options.units ?? [])],
+					individual: [],
+					combined: [],
+					cleanOrder: [],
+					heldBack: [...(options.units ?? [])],
+					error,
+					text: "",
+				};
+				out.text = formatIntegrationPreview(out);
+				return out;
+			};
+			if (ids.length !== 1) {
+				return makeUnknown(
+					undefined,
+					'Refused: linear integration preview (strategy="linear" or units) requires a single department worktree id.',
+				);
+			}
+			const onlyId = ids[0]!;
+			const preError = options.errors?.get(onlyId);
+			if (preError) return makeUnknown(onlyId, preError);
+			const record = this.worktreeOf(onlyId);
+			if (!record) return makeUnknown(onlyId, `task ${onlyId} has no isolated checkout`);
+			if (!isDepartmentWorktree(record) || !record.department) {
+				return makeUnknown(
+					onlyId,
+					`Refused: linear integration preview (strategy="linear" or units) only applies to department worktrees (got ${onlyId}).`,
+				);
+			}
+			const wfHistory = new Map(readWorkflowHistory(this.paths).map((h) => [h.id, h] as const));
+			return previewDepartmentLinearUnits({
+				targetDir,
+				deptRecord: record,
+				departmentName: record.department,
+				...(options.units !== undefined ? { units: options.units } : {}),
+				wfHistory,
+			});
+		}
+
 		const items = ids.map((id) => {
 			const preError = options.errors?.get(id);
 			if (preError) return { id, error: preError };
@@ -1640,10 +1696,12 @@ export class WorktreeCoordinator {
 			if (!record) return { id, error: `task ${id} has no isolated checkout` };
 			return { id, record };
 		});
+		const branchStrategy: WorktreeMergeStrategy | undefined =
+			options.strategy === "squash" || options.strategy === "no-ff" ? options.strategy : undefined;
 		return previewWorktreeIntegration({
 			targetDir,
 			items,
-			...(options.strategy ? { strategy: options.strategy } : {}),
+			...(branchStrategy ? { strategy: branchStrategy } : {}),
 		});
 	}
 

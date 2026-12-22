@@ -15,18 +15,19 @@ const managerParameters = Type.Object({
 	integration: Type.Optional(
 		Type.Boolean({
 			description:
-				"show: zero-side-effect git merge-tree conflict preview against dept branch + sequential combined simulation in ids order",
+				"show: zero-side-effect git merge-tree conflict preview against dept branch (whole-branch in ids order, or linear unit replay when paired with strategy='linear'/units on a sub-dept id)",
 		}),
 	),
 	strategy: Type.Optional(
 		Type.Enum(["no-ff", "linear"], {
-			description: "merge (sub-dept): no-ff (default) or linear (replay sub-dept delivery units linearly)",
+			description: "merge or show(integration) (sub-dept): no-ff (default) or linear (replay sub-dept delivery units linearly)",
 		}),
 	),
 	units: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), {
 			minItems: 1,
-			description: "merge (sub-dept, strategy=linear): specific ready unit ids (wf-* or commit SHA) to land linearly in order",
+			description:
+				"merge or show(integration) on sub-dept (strategy=linear): specific ready unit ids (wf-* or commit SHA) to preview or land linearly in order",
 		}),
 	),
 	keepWorktree: Type.Optional(
@@ -91,11 +92,14 @@ export function createMemberWorktreeTool(
 				) {
 					return refused('worktree files, include, offset, limit, and integration are only supported with action: "show".');
 				}
-				if (action !== "merge" && (params.units !== undefined || params.strategy !== undefined)) {
-					return refused('worktree strategy and units are only supported with action: "merge".');
+				const allowsStrategyOrUnits = action === "merge" || (action === "show" && params.integration === true);
+				if (!allowsStrategyOrUnits && (params.units !== undefined || params.strategy !== undefined)) {
+					return refused(
+						'worktree strategy and units are only supported with action: "merge" or action: "show" with integration: true.',
+					);
 				}
-				if (action === "merge" && params.units !== undefined && params.strategy === "no-ff") {
-					return refused('worktree merge units requires strategy: "linear" (or omit strategy); cannot combine units with no-ff.');
+				if (allowsStrategyOrUnits && params.units !== undefined && params.strategy === "no-ff") {
+					return refused('worktree units requires strategy: "linear" (or omit strategy); cannot combine units with no-ff.');
 				}
 				if (action === "merge" && (params.strategy === "linear" || params.units !== undefined) && params.commit?.trim()) {
 					return refused('worktree merge cannot combine strategy="linear"/units with commit.');
@@ -161,8 +165,8 @@ export function createMemberWorktreeTool(
 						...(action === "show" && params.limit !== undefined ? { limit: params.limit } : {}),
 						...(action === "merge" && params.keepWorktree ? { keepWorktree: true } : {}),
 						...(action === "merge" && params.commit?.trim() ? { commit: params.commit.trim() } : {}),
-						...(action === "merge" && params.strategy ? { strategy: params.strategy } : {}),
-						...(action === "merge" && params.units !== undefined ? { units: params.units } : {}),
+						...(allowsStrategyOrUnits && params.strategy ? { strategy: params.strategy } : {}),
+						...(allowsStrategyOrUnits && params.units !== undefined ? { units: params.units } : {}),
 					},
 					emit,
 					callHost,

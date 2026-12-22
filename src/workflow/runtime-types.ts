@@ -543,7 +543,12 @@ export interface RuntimeHost {
 	inspectWorktree(taskId: string, options?: WorktreeShowOptions): { ok: boolean; message: string; messageZh?: string; diff?: string };
 	previewWorktreeIntegration(
 		ids: readonly string[],
-		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; errors?: ReadonlyMap<string, string> },
+		options?: {
+			targetDir?: string;
+			strategy?: WorktreeMergeStrategy | "linear";
+			units?: readonly string[];
+			errors?: ReadonlyMap<string, string>;
+		},
 	): ReturnType<WorktreeCoordinator["previewIntegration"]>;
 	listDepartmentDeliveryReports(options?: { ownerDepartment?: string }): ReturnType<WorktreeCoordinator["listDepartmentDeliveryReports"]>;
 	linearMergeDepartmentWorktree(

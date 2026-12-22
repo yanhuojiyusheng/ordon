@@ -789,9 +789,18 @@ export async function executeMemberWorktree(
 			}
 			const deptWt = sender.department ? host.departmentWorktreeOf(sender.department) : undefined;
 			const hasDeptWt = Boolean(deptWt && existsSync(deptWt.path));
+			if (event.units !== undefined && event.strategy === "no-ff") {
+				return {
+					ok: false,
+					text: 'Refused: worktree show integration preview with units requires strategy: "linear" (or omit strategy).',
+				};
+			}
+			const previewStrategy =
+				event.strategy ?? (event.units !== undefined ? "linear" : hasDeptWt ? "no-ff" : "squash");
 			const preview = host.previewWorktreeIntegration(ids, {
 				targetDir: hasDeptWt && deptWt ? deptWt.path : host.cwd,
-				strategy: hasDeptWt ? "no-ff" : "squash",
+				strategy: previewStrategy,
+				...(event.units !== undefined ? { units: event.units } : {}),
 				...(errors.size > 0 ? { errors } : {}),
 			});
 			return {
@@ -800,8 +809,12 @@ export async function executeMemberWorktree(
 				details: {
 					action: "show",
 					integration: true,
+					verdict: preview.verdict,
+					mode: preview.mode,
 					taskIds: ids,
 					baseBranch: preview.baseBranch,
+					...(preview.baseHead ? { baseHead: preview.baseHead } : {}),
+					sequence: preview.sequence,
 					cleanOrder: preview.cleanOrder,
 					heldBack: preview.heldBack,
 				},

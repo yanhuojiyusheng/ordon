@@ -16,20 +16,20 @@ const parameters = Type.Object({
 	integration: Type.Optional(
 		Type.Boolean({
 			description:
-				"show: zero-side-effect git merge-tree conflict preview against base + sequential combined simulation in ids order",
+				"show: zero-side-effect git merge-tree conflict preview against base (whole-branch in ids order, or linear unit replay when paired with strategy='linear'/units on a dept-* id)",
 		}),
 	),
 	strategy: Type.Optional(
 		Type.Enum(["squash", "no-ff", "linear"], {
 			description:
-				"merge: squash=single commit (root default), no-ff=preserve branch history, linear=replay ready dept units linearly (pair with units to pick a subset)",
+				"merge or show(integration): squash=single commit (root default), no-ff=preserve branch history, linear=replay ready dept units linearly (pair with units to pick a subset)",
 		}),
 	),
 	units: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), {
 			minItems: 1,
 			description:
-				"merge (dept, strategy=linear): specific ready unit ids (wf-* or commit SHA) to land linearly in order, holding back unselected units on the dept branch",
+				"merge or show(integration) on dept-* (strategy=linear): specific ready unit ids (wf-* or commit SHA) to preview or land linearly in exact order",
 		}),
 	),
 	message: Type.Optional(
@@ -102,9 +102,27 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				};
 			}
 
-			if (params.action !== "merge" && params.units !== undefined) {
+			const allowsStrategyOrUnits = params.action === "merge" || (params.action === "show" && params.integration === true);
+			if (!allowsStrategyOrUnits && params.units !== undefined) {
 				return {
-					content: [{ type: "text", text: 'Refused: units is only supported with action: "merge".' }],
+					content: [
+						{
+							type: "text",
+							text: 'Refused: units is only supported with action: "merge" or action: "show" with integration: true.',
+						},
+					],
+					details: { ok: false, action: params.action },
+					isError: true,
+				};
+			}
+			if (!allowsStrategyOrUnits && params.strategy !== undefined) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: 'Refused: strategy is only supported with action: "merge" or action: "show" with integration: true.',
+						},
+					],
 					details: { ok: false, action: params.action },
 					isError: true,
 				};
@@ -204,16 +222,35 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 							isError: true,
 						};
 					}
-					const preview = runtime.previewWorktreeIntegration(ids);
+					if (params.units !== undefined && params.strategy && params.strategy !== "linear") {
+						return {
+							content: [
+								{
+									type: "text",
+									text: 'Refused: worktree show integration preview with units requires strategy: "linear" (or omit strategy).',
+								},
+							],
+							details: { ok: false, action: "show", integration: true },
+							isError: true,
+						};
+					}
+					const preview = runtime.previewWorktreeIntegration(ids, {
+						...(params.strategy ? { strategy: params.strategy } : {}),
+						...(params.units !== undefined ? { units: params.units } : {}),
+					});
 					return {
 						content: [{ type: "text", text: preview.text }],
 						details: {
 							ok: preview.ok,
+							verdict: preview.verdict,
+							mode: preview.mode,
 							action: "show",
 							integration: true,
 							ids,
 							taskIds: ids,
 							baseBranch: preview.baseBranch,
+							...(preview.baseHead ? { baseHead: preview.baseHead } : {}),
+							sequence: preview.sequence,
 							cleanOrder: preview.cleanOrder,
 							heldBack: preview.heldBack,
 							individual: preview.individual,

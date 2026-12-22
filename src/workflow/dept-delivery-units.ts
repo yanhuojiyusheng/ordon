@@ -17,6 +17,14 @@ import { sanitizedGitEnv } from "../project/git-env.js";
 import type { GraphWorkflowHistoryRecord } from "./graph-model.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import { dirtyProjectFiles, pendingGitState, PROJECT_PATHS, type WorktreeRecord } from "./worktree.js";
+import {
+	formatIntegrationPreview,
+	simulateCommitSequence,
+	simulateGitMergeTree,
+	type CombinedIntegrationStep,
+	type IntegrationCheckVerdict,
+	type IntegrationPreviewResult,
+} from "./worktree-integration-preview.js";
 
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 30_000;
@@ -128,38 +136,6 @@ function parseNumstatZ(stdout: string): { files: number; added: number; deleted:
 	return { files, added, deleted, touchedFiles: [...new Set(touchedFiles)] };
 }
 
-function runMergeTreeWithBase(
-	repoDir: string,
-	mergeBase: string,
-	targetCommit: string,
-	unitCommit: string,
-): { ok: true; clean: boolean; treeSha: string; conflictingFiles: string[] } | { ok: false; error: string } {
-	const res = runGit(repoDir, [
-		"merge-tree",
-		"--write-tree",
-		`--merge-base=${mergeBase}`,
-		"--name-only",
-		"--no-messages",
-		"-z",
-		targetCommit,
-		unitCommit,
-	]);
-	if (res.error) return { ok: false, error: res.error.message };
-	if (res.status === 0) {
-		const treeSha = res.stdout.split("\0")[0]?.trim() ?? "";
-		if (!treeSha) return { ok: false, error: "git merge-tree returned an empty tree OID" };
-		return { ok: true, clean: true, treeSha, conflictingFiles: [] };
-	}
-	if (res.status === 1) {
-		const parts = res.stdout.split("\0");
-		const treeSha = parts[0]?.trim() ?? "";
-		const conflictingFiles = [...new Set(parts.slice(1).map((s) => s.trim()).filter(Boolean))];
-		return { ok: true, clean: false, treeSha, conflictingFiles };
-	}
-	const detail = res.stderr.trim() || res.stdout.trim() || `git merge-tree exited with status ${String(res.status)}`;
-	return { ok: false, error: redactCommandSecrets(detail) };
-}
-
 function stripDefaultStewardSubject(subject: string): string {
 	const cleaned = subject.trim();
 	const m = /^steward(?:\([^)]+\))?:\s*(?:merge\s+)?(.*)$/i.exec(cleaned);
@@ -183,6 +159,11 @@ export interface DepartmentDeliveryUnit {
 	deleted: number;
 	touchedFiles: string[];
 	landed: boolean;
+	/** Unified tri-state base verification outcome (`clean` | `conflict` | `unknown`). */
+	baseCheckStatus: IntegrationCheckVerdict;
+	/** Reason when `baseCheckStatus === "unknown"` (verification could not complete). */
+	baseCheckError?: string;
+	/** Convenience mirror of `baseCheckStatus === "clean"`. */
 	cleanOnBase: boolean;
 	/** Earlier ready unit IDs that must precede this unit (explicit workflow edge or patch applicability). */
 	requires: string[];
@@ -336,7 +317,8 @@ export function inspectDepartmentDeliveryUnits(options: {
 			deleted: stat.deleted,
 			touchedFiles: stat.touchedFiles,
 			landed,
-			cleanOnBase: true,
+			baseCheckStatus: landed ? "clean" : "unknown",
+			cleanOnBase: landed,
 			requires: [],
 			conflictsWithBase: [],
 		});
@@ -358,7 +340,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 		if (u.wfId) readyByWfId.set(u.wfId, u);
 	}
 
-	// Infer explicit workflow edges + real Git patch-applicability dependencies.
+	// Infer explicit workflow edges + real Git patch-applicability dependencies via the shared merge-tree simulator.
 	for (let k = 0; k < readyUnits.length; k += 1) {
 		const u = readyUnits[k]!;
 		const hist = u.wfId ? wfHistory?.get(u.wfId) : undefined;
@@ -372,17 +354,21 @@ export function inspectDepartmentDeliveryUnits(options: {
 			}
 		}
 
-		const solo = runMergeTreeWithBase(targetDir, u.parent1, baseHead, u.sha);
-		if (!solo.ok) {
+		const solo = simulateGitMergeTree(targetDir, baseHead, u.sha, u.parent1);
+		if (solo.verdict === "unknown") {
+			u.baseCheckStatus = "unknown";
+			u.baseCheckError = solo.error;
 			u.cleanOnBase = false;
 			continue;
 		}
-		if (solo.clean) {
+		if (solo.verdict === "clean") {
+			u.baseCheckStatus = "clean";
 			u.cleanOnBase = true;
 			continue;
 		}
 
 		// Solo cherry-pick onto baseHead conflicted: check whether earlier ready units sharing files unlock it!
+		u.baseCheckStatus = "conflict";
 		u.cleanOnBase = false;
 		const conflictSet = new Set(solo.conflictingFiles);
 		const unitFileSet = new Set(u.touchedFiles);
@@ -394,26 +380,29 @@ export function inspectDepartmentDeliveryUnits(options: {
 			let simAcc = baseHead;
 			const applied: DepartmentDeliveryUnit[] = [];
 			for (const prev of candidates) {
-				const step = runMergeTreeWithBase(targetDir, prev.parent1, simAcc, prev.sha);
-				if (!step.ok || !step.clean) continue;
+				const step = simulateGitMergeTree(targetDir, simAcc, prev.sha, prev.parent1);
+				if (step.verdict !== "clean") continue;
 				const nextCommit = gitTrim(targetDir, ["commit-tree", step.treeSha, "-p", simAcc, "-m", `dep-probe:${prev.unitId}`]);
 				if (!nextCommit) break;
 				simAcc = nextCommit;
 				applied.push(prev);
 			}
 			if (applied.length > 0) {
-				const afterDeps = runMergeTreeWithBase(targetDir, u.parent1, simAcc, u.sha);
-				if (afterDeps.ok && afterDeps.clean) {
+				const afterDeps = simulateGitMergeTree(targetDir, simAcc, u.sha, u.parent1);
+				if (afterDeps.verdict === "clean") {
 					for (const dep of applied) {
 						addDep(dep.unitId, u.unitId, "patch");
 						if (!u.requires.includes(dep.unitId)) u.requires.push(dep.unitId);
 					}
 					continue;
 				}
-				if (afterDeps.ok) {
-					u.conflictsWithBase = afterDeps.conflictingFiles;
+				if (afterDeps.verdict === "unknown") {
+					u.baseCheckStatus = "unknown";
+					u.baseCheckError = afterDeps.error;
 					continue;
 				}
+				u.conflictsWithBase = afterDeps.conflictingFiles;
+				continue;
 			}
 		}
 		u.conflictsWithBase = solo.conflictingFiles;
@@ -462,10 +451,14 @@ export function formatDepartmentDeliveryUnits(report: DepartmentDeliveryReport, 
 		const title = clipText(u.title, 44, "…");
 		const diff = `${u.files} ${u.files === 1 ? "file" : "files"} +${u.added}/-${u.deleted}`;
 		let statusTag: string;
-		if (u.requires.length > 0 && !u.cleanOnBase) {
+		if (u.baseCheckStatus === "unknown") {
+			const detail = u.baseCheckError ? `: ${clipText(u.baseCheckError, 60, "…")}` : "";
+			statusTag = `[check UNKNOWN on ${report.baseBranch}${detail}]`;
+		} else if (u.requires.length > 0 && u.baseCheckStatus !== "clean") {
 			statusTag = `[requires ${u.requires.join(", ")}]`;
-		} else if (u.conflictsWithBase.length > 0) {
-			statusTag = `[conflicts on ${report.baseBranch}: ${u.conflictsWithBase.slice(0, 2).join(", ")}]`;
+		} else if (u.baseCheckStatus === "conflict" || u.conflictsWithBase.length > 0) {
+			const files = u.conflictsWithBase.length > 0 ? `: ${u.conflictsWithBase.slice(0, 2).join(", ")}` : "";
+			statusTag = `[conflicts on ${report.baseBranch}${files}]`;
 		} else if (u.requires.length > 0) {
 			statusTag = `[clean on ${report.baseBranch}; after ${u.requires.join(", ")}]`;
 		} else {
@@ -532,6 +525,220 @@ function buildLinearCommitMessage(unit: DepartmentDeliveryUnit): string {
 	return bodyLines.length > 0 ? `${cleanSubject}\n\n${bodyLines.join("\n\n")}` : cleanSubject;
 }
 
+/** Shared unit selection & validation used by both `previewDepartmentLinearUnits` and `linearMergeDepartmentUnits`. */
+function resolveSelectedDepartmentUnits(
+	report: DepartmentDeliveryReport,
+	deptWorktreeId: string,
+	units?: readonly string[],
+):
+	| { ok: true; selected: DepartmentDeliveryUnit[]; heldBackUnits: string[] }
+	| { ok: false; message: string; messageZh: string } {
+	let selected: DepartmentDeliveryUnit[];
+	if (units !== undefined) {
+		const tokens = units.map((t) => t.trim()).filter(Boolean);
+		if (tokens.length === 0) {
+			return {
+				ok: false,
+				message: "Refused: linear unit list must contain at least one non-empty unit id or commit SHA.",
+				messageZh: "拒绝：linear 单元列表至少需要包含一个非空的单元 ID 或提交 SHA。",
+			};
+		}
+		const picked: DepartmentDeliveryUnit[] = [];
+		const pickedIds = new Set<string>();
+		for (const token of tokens) {
+			const matchReady = report.readyUnits.filter(
+				(u) =>
+					u.unitId === token ||
+					u.wfId === token ||
+					u.sha === token ||
+					(token.length >= 4 && u.sha.startsWith(token)),
+			);
+			if (matchReady.length === 0) {
+				const alreadyLanded = report.landedUnits.find(
+					(u) =>
+						u.unitId === token ||
+						u.wfId === token ||
+						u.sha === token ||
+						(token.length >= 4 && u.sha.startsWith(token)),
+				);
+				if (alreadyLanded) {
+					return {
+						ok: false,
+						message: `Refused: unit "${token}" (${alreadyLanded.unitId}) is already landed on ${report.baseBranch}.`,
+						messageZh: `拒绝：单元 "${token}"（${alreadyLanded.unitId}）已合入 ${report.baseBranch}。`,
+					};
+				}
+				return {
+					ok: false,
+					message: `Refused: unknown delivery unit "${token}" on ${deptWorktreeId}. Ready units: ${report.readyUnits.map((u) => u.unitId).join(", ") || "(none)"}.`,
+					messageZh: `拒绝：在 ${deptWorktreeId} 上找不到交付单元 "${token}"。当前就绪单元：${report.readyUnits.map((u) => u.unitId).join("、") || "（无）"}。`,
+				};
+			}
+			if (matchReady.length > 1) {
+				return {
+					ok: false,
+					message: `Refused: unit prefix "${token}" is ambiguous (${matchReady.map((u) => u.unitId).join(", ")}); specify a full unit id or longer SHA.`,
+					messageZh: `拒绝：单元前缀 "${token}" 存在歧义（${matchReady.map((u) => u.unitId).join("、")}），请提供完整单元 ID 或更长的 SHA。`,
+				};
+			}
+			const found = matchReady[0]!;
+			if (pickedIds.has(found.unitId)) {
+				return {
+					ok: false,
+					message: `Refused: duplicate unit "${found.unitId}" in linear units list.`,
+					messageZh: `拒绝：linear 单元列表中重复指定了 "${found.unitId}"。`,
+				};
+			}
+			pickedIds.add(found.unitId);
+			picked.push(found);
+		}
+		selected = picked;
+	} else {
+		selected = [...report.readyUnits];
+	}
+	const selectedSet = new Set(selected.map((u) => u.unitId));
+	const heldBackUnits = report.readyUnits.filter((u) => !selectedSet.has(u.unitId)).map((u) => u.unitId);
+	return { ok: true, selected, heldBackUnits };
+}
+
+/**
+ * Zero-side-effect linear unit-sequence integration preview (`worktree({ action: "show", id: "dept-*", integration: true, strategy: "linear", units })`).
+ * Executes the EXACT same `simulateCommitSequence(..., mode: "linear")` preflight as `linearMergeDepartmentUnits`.
+ */
+export function previewDepartmentLinearUnits(options: {
+	targetDir: string;
+	deptRecord: WorktreeRecord;
+	departmentName: string;
+	units?: readonly string[];
+	wfHistory?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
+}): IntegrationPreviewResult {
+	const { targetDir, deptRecord, departmentName, wfHistory } = options;
+	const report = inspectDepartmentDeliveryUnits({ targetDir, deptRecord, departmentName, wfHistory });
+	const dirtyStatus = dirtyProjectFiles(targetDir);
+	const baseDirty = dirtyStatus.ok && dirtyStatus.files.length > 0;
+	const baseShort = report.baseHead ? `${report.baseBranch}@${report.baseHead.slice(0, 8)}` : report.baseBranch;
+
+	if (!report.ok || !report.baseHead) {
+		const error = report.error ?? "failed to inspect department delivery units";
+		const out: IntegrationPreviewResult = {
+			ok: false,
+			verdict: "unknown",
+			mode: "linear",
+			subjectId: deptRecord.taskId,
+			baseBranch: report.baseBranch,
+			...(report.baseHead ? { baseHead: report.baseHead } : {}),
+			baseDirty,
+			sequence: [...(options.units ?? [])],
+			individual: [],
+			combined: [],
+			cleanOrder: [],
+			heldBack: [...(options.units ?? [])],
+			error,
+			text: "",
+		};
+		out.text = formatIntegrationPreview(out);
+		return out;
+	}
+
+	if (report.readyUnits.length === 0) {
+		const out: IntegrationPreviewResult = {
+			ok: true,
+			verdict: "clean",
+			mode: "linear",
+			subjectId: deptRecord.taskId,
+			baseBranch: report.baseBranch,
+			baseHead: report.baseHead,
+			baseDirty,
+			sequence: [],
+			individual: [],
+			combined: [],
+			cleanOrder: [],
+			heldBack: [],
+			text: "",
+		};
+		out.text = `${formatIntegrationPreview(out)}\n\n(no unlanded delivery units on ${deptRecord.taskId}; already up to date on ${baseShort})`;
+		return out;
+	}
+
+	const resolved = resolveSelectedDepartmentUnits(report, deptRecord.taskId, options.units);
+	if (!resolved.ok) {
+		const out: IntegrationPreviewResult = {
+			ok: false,
+			verdict: "unknown",
+			mode: "linear",
+			subjectId: deptRecord.taskId,
+			baseBranch: report.baseBranch,
+			baseHead: report.baseHead,
+			baseDirty,
+			sequence: [...(options.units ?? [])],
+			individual: [],
+			combined: [],
+			cleanOrder: [],
+			heldBack: [...(options.units ?? [])],
+			error: resolved.message,
+			text: "",
+		};
+		out.text = formatIntegrationPreview(out);
+		return out;
+	}
+
+	const { selected } = resolved;
+	const unitById = new Map(selected.map((u) => [u.unitId, u] as const));
+	const sim = simulateCommitSequence({
+		targetDir,
+		baseCommit: report.baseHead,
+		baseLabel: baseShort,
+		steps: selected.map((u) => ({
+			id: u.unitId,
+			commit: u.sha,
+			mergeBase: u.parent1,
+			touchedFiles: u.touchedFiles,
+		})),
+		mode: "linear",
+		continueOnFailure: false,
+		includeFirstStep: true,
+	});
+
+	const appliedSoFar = new Set<string>();
+	const combined: CombinedIntegrationStep[] = sim.steps.map((s) => {
+		const unit = unitById.get(s.toId);
+		let dependencyHint: string | undefined;
+		if (s.verdict === "conflict" && unit) {
+			const missingDeps = unit.requires.filter((dep) => !appliedSoFar.has(dep));
+			if (missingDeps.length > 0) dependencyHint = `requires ${missingDeps.join(", ")}`;
+		}
+		if (s.verdict === "clean") appliedSoFar.add(s.toId);
+		return {
+			fromLabel: s.fromLabel,
+			toId: s.toId,
+			status: s.verdict,
+			overlappingFiles: s.overlappingFiles,
+			conflictingFiles: s.conflictingFiles,
+			...(s.error ? { error: s.error } : {}),
+			...(dependencyHint ? { dependencyHint } : {}),
+		};
+	});
+
+	const out: IntegrationPreviewResult = {
+		ok: sim.verdict !== "unknown",
+		verdict: sim.verdict,
+		mode: "linear",
+		subjectId: deptRecord.taskId,
+		baseBranch: report.baseBranch,
+		baseHead: report.baseHead,
+		baseDirty,
+		sequence: selected.map((u) => u.unitId),
+		individual: [],
+		combined,
+		cleanOrder: sim.cleanOrder,
+		heldBack: sim.heldBack,
+		...(sim.firstFailure?.verdict === "unknown" && sim.firstFailure.error ? { error: sim.firstFailure.error } : {}),
+		text: "",
+	};
+	out.text = formatIntegrationPreview(out);
+	return out;
+}
+
 export function linearMergeDepartmentUnits(options: {
 	targetDir: string;
 	deptRecord: WorktreeRecord;
@@ -592,105 +799,51 @@ export function linearMergeDepartmentUnits(options: {
 		};
 	}
 
-	let selected: DepartmentDeliveryUnit[];
-	if (options.units !== undefined) {
-		const tokens = options.units.map((t) => t.trim()).filter(Boolean);
-		if (tokens.length === 0) {
-			return fail(
-				"Refused: linear merge units must contain at least one non-empty unit id or commit SHA.",
-				"拒绝：linear 合并的 units 至少需要包含一个非空的单元 ID 或提交 SHA。",
-			);
-		}
-		const picked: DepartmentDeliveryUnit[] = [];
-		const pickedIds = new Set<string>();
-		for (const token of tokens) {
-			const matchReady = report.readyUnits.filter(
-				(u) =>
-					u.unitId === token ||
-					u.wfId === token ||
-					u.sha === token ||
-					(token.length >= 4 && u.sha.startsWith(token)),
-			);
-			if (matchReady.length === 0) {
-				const alreadyLanded = report.landedUnits.find(
-					(u) =>
-						u.unitId === token ||
-						u.wfId === token ||
-						u.sha === token ||
-						(token.length >= 4 && u.sha.startsWith(token)),
-				);
-				if (alreadyLanded) {
-					return fail(
-						`Refused: unit "${token}" (${alreadyLanded.unitId}) is already landed on ${report.baseBranch}.`,
-						`拒绝：单元 "${token}"（${alreadyLanded.unitId}）已合入 ${report.baseBranch}。`,
-					);
-				}
-				return fail(
-					`Refused: unknown delivery unit "${token}" on ${deptRecord.taskId}. Ready units: ${report.readyUnits.map((u) => u.unitId).join(", ")}.`,
-					`拒绝：在 ${deptRecord.taskId} 上找不到交付单元 "${token}"。当前就绪单元：${report.readyUnits.map((u) => u.unitId).join("、")}。`,
-				);
-			}
-			if (matchReady.length > 1) {
-				return fail(
-					`Refused: unit prefix "${token}" is ambiguous (${matchReady.map((u) => u.unitId).join(", ")}); specify a full unit id or longer SHA.`,
-					`拒绝：单元前缀 "${token}" 存在歧义（${matchReady.map((u) => u.unitId).join("、")}），请提供完整单元 ID 或更长的 SHA。`,
-				);
-			}
-			const found = matchReady[0]!;
-			if (pickedIds.has(found.unitId)) {
-				return fail(
-					`Refused: duplicate unit "${found.unitId}" in linear merge units list.`,
-					`拒绝：linear 合并的 units 列表中重复指定了 "${found.unitId}"。`,
-				);
-			}
-			pickedIds.add(found.unitId);
-			picked.push(found);
-		}
-		selected = picked;
-	} else {
-		selected = [...report.readyUnits];
-	}
-
-	const selectedSet = new Set(selected.map((u) => u.unitId));
-	const heldBackUnits = report.readyUnits.filter((u) => !selectedSet.has(u.unitId)).map((u) => u.unitId);
+	const resolved = resolveSelectedDepartmentUnits(report, deptRecord.taskId, options.units);
+	if (!resolved.ok) return fail(resolved.message, resolved.messageZh);
+	const { selected, heldBackUnits } = resolved;
 	const effectiveKeepWorktree = options.keepWorktree === true || heldBackUnits.length > 0;
 
-	// Zero-side-effect atomic preflight across the entire requested sequence BEFORE touching targetDir!
-	let simAcc = report.baseHead;
-	const simulatedIds = new Set<string>();
-	for (const unit of selected) {
-		const check = runMergeTreeWithBase(targetDir, unit.parent1, simAcc, unit.sha);
-		if (!check.ok) {
+	// Zero-side-effect atomic preflight using the EXACT SAME shared sequential simulator as `worktree show --integration`!
+	const preflight = simulateCommitSequence({
+		targetDir,
+		baseCommit: report.baseHead,
+		baseLabel: `${report.baseBranch}@${report.baseHead.slice(0, 8)}`,
+		steps: selected.map((u) => ({
+			id: u.unitId,
+			commit: u.sha,
+			mergeBase: u.parent1,
+			touchedFiles: u.touchedFiles,
+		})),
+		mode: "linear",
+		continueOnFailure: false,
+		includeFirstStep: true,
+	});
+	if (preflight.verdict !== "clean") {
+		const failure = preflight.firstFailure;
+		const failedUnit = selected.find((u) => u.unitId === failure?.toId);
+		if (preflight.verdict === "unknown" || !failure || !failedUnit) {
+			const detail = failure?.error ?? "git merge-tree preflight could not complete";
 			return fail(
-				`Linear merge preflight failed on unit ${unit.unitId}: ${check.error}`,
-				`单元 ${unit.unitId} 的 linear 合并预检失败：${check.error}`,
+				`Linear merge preflight UNKNOWN on unit ${failure?.toId ?? "(unknown)"}: ${detail}`,
+				`单元 ${failure?.toId ?? "（未知）"} 的 linear 合并预检无法完成（UNKNOWN）：${detail}`,
 			);
 		}
-		if (!check.clean) {
-			const missingDeps = unit.requires.filter((dep) => !simulatedIds.has(dep));
-			const depHint =
-				missingDeps.length > 0
-					? ` (depends on ${missingDeps.join(", ")}, which must land before ${unit.unitId})`
-					: "";
-			const depHintZh =
-				missingDeps.length > 0
-					? `（依赖 ${missingDeps.join("、")}，需先于 ${unit.unitId} 合入）`
-					: "";
-			const filesBlock = check.conflictingFiles.map((f) => `- ${f}`).join("\n");
-			return fail(
-				`Linear merge preflight conflict at unit ${unit.unitId} (${unit.shortSha})${depHint}; target ${report.baseBranch} was NOT modified:\nconflicting files:\n${filesBlock}`,
-				`linear 合并预检在单元 ${unit.unitId}（${unit.shortSha}）发生冲突${depHintZh}，目标分支 ${report.baseBranch} 未作任何修改：\n冲突文件：\n${filesBlock}`,
-			);
-		}
-		const nextSim = gitTrim(targetDir, ["commit-tree", check.treeSha, "-p", simAcc, "-m", `preflight:${unit.unitId}`]);
-		if (!nextSim) {
-			return fail(
-				`Linear merge preflight could not build virtual commit for ${unit.unitId}.`,
-				`linear 合并预检无法为单元 ${unit.unitId} 构建虚拟提交。`,
-			);
-		}
-		simAcc = nextSim;
-		simulatedIds.add(unit.unitId);
+		const simulatedIds = new Set(preflight.cleanOrder);
+		const missingDeps = failedUnit.requires.filter((dep) => !simulatedIds.has(dep));
+		const depHint =
+			missingDeps.length > 0
+				? ` (depends on ${missingDeps.join(", ")}, which must land before ${failedUnit.unitId})`
+				: "";
+		const depHintZh =
+			missingDeps.length > 0
+				? `（依赖 ${missingDeps.join("、")}，需先于 ${failedUnit.unitId} 合入）`
+				: "";
+		const filesBlock = failure.conflictingFiles.map((f) => `- ${f}`).join("\n");
+		return fail(
+			`Linear merge preflight conflict at unit ${failedUnit.unitId} (${failedUnit.shortSha})${depHint}; target ${report.baseBranch} was NOT modified:\nconflicting files:\n${filesBlock}`,
+			`linear 合并预检在单元 ${failedUnit.unitId}（${failedUnit.shortSha}）发生冲突${depHintZh}，目标分支 ${report.baseBranch} 未作任何修改：\n冲突文件：\n${filesBlock}`,
+		);
 	}
 
 	// Execute sequential linear commits with atomic rollback on any unexpected error.
