@@ -96,6 +96,7 @@ import { clearPendingWorktreeMergeMarker, readTaskHistory, readTaskHistoryAll, t
 import { resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { recordWorkflowPoolRoute } from "./tasks/pool-scheduler.js";
 import { computeWorktreeContentFingerprint } from "./acceptance-runner.js";
+import { formatOrgOverviewTree } from "./capacity.js";
 import { formatDepartmentOutputsForReady } from "./dept-delivery-units.js";
 import {
 	collectWorkflowVerificationIds,
@@ -4055,6 +4056,27 @@ export function getWfTextForHost(
 		return blocks.length > 0 ? `${header}\n${blocks.join("\n\n")}${capTail}` : `${header}${capTail}`;
 	}
 
+	const baseView = hooks.getTaskText(section ? { section } : {});
+	// Fail-closed on corrupt task ledger: never prepend `[ORG]` (which would mask `isError` prefix checks and show misleading idle counts).
+	if (host.taskStore.readFault !== undefined || baseView.startsWith("Task ledger ")) {
+		return baseView;
+	}
+	const actorMember = actor === "boss" ? undefined : team.members[actor];
+	const deptReports =
+		actor === "boss"
+			? host.listDepartmentDeliveryReports()
+			: actorMember?.role === "manager" && actorMember.department
+				? host.listDepartmentDeliveryReports({ ownerDepartment: actorMember.department })
+				: [];
+	const readyOutputsByDept = new Map(deptReports.map((r) => [r.department, r.readyUnits.length] as const));
+	const orgOverview = formatOrgOverviewTree({
+		owner: actor,
+		team,
+		tasks: [...host.assignedTasks.values()],
+		readyOutputsByDept,
+		awaitingWorkflows: awaiting.length,
+		blockedWorkflows: blocked.length,
+	});
 	const wfSection =
 		visibleWfs.length > 0
 			? `[WORKFLOWS (${visibleWfs.length})]\n${visibleWfs.map((wf) => renderGraph(host, wf, wf.isSingleShortcut === true)).join("\n\n")}`
@@ -4064,6 +4086,5 @@ export function getWfTextForHost(
 		gateSnap && gateSnap.queuedCount > 0
 			? `[GATE QUEUE] ${gateSnap.runningCount}/${gateSnap.maxConcurrency} running · ${gateSnap.queuedCount} queued${gateSnap.throttled ? " (host load high)" : ""}`
 			: "";
-	const baseView = hooks.getTaskText(section ? { section } : {});
-	return [wfSection, gateLine, baseView].filter(Boolean).join("\n\n");
+	return [orgOverview, wfSection, gateLine, baseView].filter(Boolean).join("\n\n");
 }

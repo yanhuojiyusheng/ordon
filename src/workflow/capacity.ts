@@ -77,6 +77,7 @@ export const READY_FOOTER_MAX_ROWS = 8;
 
 const MAX_TRACKED_ALERTS = 128;
 const READY_BLOCK_PATTERN = String.raw`\[READY(?: Δ)?\][^\n]*(?:\n(?:ACCEPT|BLOCKED|REVIEWING|  )[^\n]*)*`;
+const ORG_BLOCK_PATTERN = String.raw`\[ORG\](?:\n(?:Boss[^\n]*|Dept [^\n]*| [├└]─ [^\n]*))+`;
 const DECISIONS_BLOCK_PATTERN = String.raw`\[DECISIONS\][^\n]*(?:\n(?:MERGE READY|REWORK|NEEDS DECISION|IN PROGRESS|  )[^\n]*)*`;
 const WAITING_DEP_BLOCK_PATTERN = String.raw`\[WAITING DEPENDENCY\](?:\n  [^\n]*)*`;
 const HINT_LINE_PATTERN = String.raw`\[(?:Hint|Org Hint)\][^\n]*(?:\n  [^\n]*)*`;
@@ -84,7 +85,9 @@ const NEXT_LINE_PATTERN = String.raw`\[Next\][^\n]*`;
 const TAIL_ALERT_LINE_PATTERN = String.raw`\[Tail-alert\][^\n]*`;
 const CAPACITY_FOOTER_RE = new RegExp(
 	String.raw`(?:^|\n\n)(?:` +
-		String.raw`\[Capacity\][^\n]*(?:\n${READY_BLOCK_PATTERN})?(?:\n${DECISIONS_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${NEXT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		String.raw`\[Capacity\][^\n]*(?:\n${ORG_BLOCK_PATTERN})?(?:\n${READY_BLOCK_PATTERN})?(?:\n${DECISIONS_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${NEXT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		"|" +
+		String.raw`${ORG_BLOCK_PATTERN}(?:\n${READY_BLOCK_PATTERN})?(?:\n${DECISIONS_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${NEXT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
 		String.raw`${READY_BLOCK_PATTERN}(?:\n${DECISIONS_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${NEXT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
@@ -233,6 +236,12 @@ export interface CapacityInput {
 	mergedCount?: number;
 	/** Optional outbound receipt body context used to suppress self-echoing tasks already shown in the receipt and gate `[Capacity]` to active scheduling context. */
 	payloadContext?: ReceiptPayloadContext;
+	/** Optional count of ready unlanded delivery units per direct department (surfaced on `[ORG]` rows). */
+	readyOutputsByDept?: ReadonlyMap<string, number>;
+	/** Optional count of owner-level workflows awaiting settlement (surfaced on `[ORG]` root header). */
+	awaitingWorkflows?: number;
+	/** Optional count of owner-level blocked workflows (surfaced on `[ORG]` root header). */
+	blockedWorkflows?: number;
 }
 
 /**
@@ -575,6 +584,7 @@ interface DeptSummary {
 	/** Active/queued non-manager leaf execution tasks inside `dept`'s subtree (excludes manager umbrella tickets). */
 	leafActiveTasks: CapacityTaskView[];
 	pendingReviewCount: number;
+	queuedPoolCount: number;
 	totalBusyStaff: number;
 	totalStaff: number;
 }
@@ -643,6 +653,7 @@ function summarizeChildDepartment(
 
 	const leafActiveTasks: CapacityTaskView[] = [];
 	let pendingReviewCount = 0;
+	let queuedPoolCount = 0;
 	for (const t of allTasks) {
 		const targetMember = team.members[t.target];
 		const isManagerTarget = targetMember?.role === "manager";
@@ -651,9 +662,11 @@ function summarizeChildDepartment(
 			subtreeManagerNames.has(t.target) ||
 			(!targetMember && t.assignerDepartment ? subtree.has(t.assignerDepartment) : false);
 		if (!inSubtree) continue;
-		if (t.state === "pending_review" || t.reportedDone === true) {
+		if (t.waitingPool === true) {
+			queuedPoolCount += 1;
+		} else if (t.state === "pending_review" || t.reportedDone === true) {
 			if (!isAutoClosingReviewDelivered(t)) pendingReviewCount += 1;
-		} else if (!isManagerTarget && !t.waitingDependency && !t.waitingPool && !isLegitimatelyQueuedBehindActive(t, activeTargets)) {
+		} else if (!isManagerTarget && !t.waitingDependency && !isLegitimatelyQueuedBehindActive(t, activeTargets)) {
 			leafActiveTasks.push(t);
 		}
 	}
@@ -674,6 +687,7 @@ function summarizeChildDepartment(
 		directVacantBuckets,
 		leafActiveTasks,
 		pendingReviewCount,
+		queuedPoolCount,
 		totalBusyStaff,
 		totalStaff,
 	};
@@ -1380,6 +1394,15 @@ function renderReadyBlock(
 	return lines.join("\n");
 }
 
+interface PoolCapacitySummary {
+	name: string;
+	role: "worker" | "reviewer" | "explorer";
+	temporary?: boolean;
+	busy: number;
+	total: number;
+	queued: number;
+}
+
 interface CapacitySummaryComputation {
 	isBoss: boolean;
 	mgrDept: string;
@@ -1387,6 +1410,7 @@ interface CapacitySummaryComputation {
 	activeTargets: Set<string>;
 	activeReviewsBySubject: Map<string, CapacityTaskView[]>;
 	directBuckets: RoleBuckets;
+	poolSummaries: PoolCapacitySummary[];
 	childSummaries: DeptSummary[];
 	directStaffTotal: number;
 	awaitingAcceptance: CapacityTaskView[];
@@ -1475,11 +1499,18 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		}
 	}
 
-	const poolSummaries = directPools.map((p) => {
+	const poolSummaries: PoolCapacitySummary[] = directPools.map((p) => {
 		const activeMembers = p.members.filter((name) => Boolean(team.members[name]) && !isUnavailable?.(name));
 		const busy = activeMembers.filter((name) => busyMembers.has(name)).length;
 		const queued = taskList.filter((t) => t.waitingPool === true && t.pool === p.name).length;
-		return { name: p.name, busy, total: activeMembers.length, queued };
+		return {
+			name: p.name,
+			role: p.role,
+			...(p.temporary ? { temporary: true } : {}),
+			busy,
+			total: activeMembers.length,
+			queued,
+		};
 	});
 	const poolChips = poolSummaries.map((p) => {
 		const qPart = p.queued > 0 ? ` (queued: ${p.queued})` : "";
@@ -1570,6 +1601,7 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		activeTargets,
 		activeReviewsBySubject,
 		directBuckets,
+		poolSummaries,
 		childSummaries,
 		directStaffTotal,
 		awaitingAcceptance,
@@ -1578,6 +1610,146 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		capacitySig,
 		renderCapacityLine,
 	};
+}
+
+function pluralRoleWord(role: "worker" | "reviewer" | "explorer", count: number): string {
+	return count === 1 ? role : `${role}s`;
+}
+
+function formatRoleCountList(buckets: RoleBuckets): string {
+	const parts: string[] = [];
+	const w = buckets.worker.busy.length + buckets.worker.idle.length;
+	const r = buckets.reviewer.busy.length + buckets.reviewer.idle.length;
+	const e = buckets.explorer.busy.length + buckets.explorer.idle.length;
+	if (w > 0) parts.push(`${w} ${pluralRoleWord("worker", w)}`);
+	if (r > 0) parts.push(`${r} ${pluralRoleWord("reviewer", r)}`);
+	if (e > 0) parts.push(`${e} ${pluralRoleWord("explorer", e)}`);
+	return parts.length > 0 ? parts.join(", ") : "0 staff";
+}
+
+function renderOrgOverviewFromComputation(
+	comp: CapacitySummaryComputation,
+	options: {
+		team: Team;
+		owner: string;
+		showIdleNames?: boolean;
+		readyOutputsByDept?: ReadonlyMap<string, number>;
+		awaitingWorkflows?: number;
+		blockedWorkflows?: number;
+	},
+): string {
+	const { team, owner } = options;
+	const showIdleNames = options.showIdleNames !== false;
+	const rows: Array<{ label: string; detail: string }> = [];
+
+	// 1) Direct child departments (hierarchically folded: never expose leaf member names under a sitting manager).
+	for (const s of comp.childSummaries) {
+		const label = `${s.dept.name}${s.dept.temporary ? "[temp]" : ""}`;
+		const parts: string[] = [];
+		if (s.managerName) {
+			const mgrMember = team.members[s.managerName];
+			const mgrDisplay = mgrMember?.codename?.trim() || s.managerName;
+			parts.push(`mgr ${mgrDisplay}${s.managerUnavailable ? "(paused)" : ""}`);
+		} else {
+			parts.push("vacant");
+		}
+		parts.push(formatRoleCountList(s.buckets));
+		if (s.totalStaff > 0) {
+			parts.push(s.totalBusyStaff > 0 ? `${s.totalBusyStaff} active` : "idle");
+		}
+		if (s.queuedPoolCount > 0) parts.push(`${s.queuedPoolCount} queued`);
+		if (s.pendingReviewCount > 0) parts.push(`${s.pendingReviewCount} review`);
+		const deptOutputs = options.readyOutputsByDept?.get(s.dept.name) ?? 0;
+		if (deptOutputs > 0) {
+			parts.push(`${deptOutputs} ready ${deptOutputs === 1 ? "output" : "outputs"}`);
+		}
+		rows.push({ label, detail: parts.join(" · ") });
+	}
+
+	// 2) Direct homogeneous pools.
+	for (const p of comp.poolSummaries) {
+		const label = `pool:${p.name}${p.temporary ? "[temp]" : ""}`;
+		const parts: string[] = [`${p.total} ${pluralRoleWord(p.role, p.total)}`];
+		if (p.total > 0) {
+			parts.push(p.busy > 0 ? `${p.busy} active` : "idle");
+		}
+		if (p.queued > 0) parts.push(`${p.queued} queued`);
+		rows.push({ label, detail: parts.join(" · ") });
+	}
+
+	// 3) Direct unpooled staff (aggregated by role; shows idle names only at direct tier).
+	const directTotal =
+		comp.directBuckets.worker.busy.length +
+		comp.directBuckets.worker.idle.length +
+		comp.directBuckets.reviewer.busy.length +
+		comp.directBuckets.reviewer.idle.length +
+		comp.directBuckets.explorer.busy.length +
+		comp.directBuckets.explorer.idle.length;
+	if (directTotal > 0) {
+		const directBusy =
+			comp.directBuckets.worker.busy.length +
+			comp.directBuckets.reviewer.busy.length +
+			comp.directBuckets.explorer.busy.length;
+		const directIdleNames = [
+			...comp.directBuckets.worker.idle,
+			...comp.directBuckets.reviewer.idle,
+			...comp.directBuckets.explorer.idle,
+		];
+		const parts: string[] = [formatRoleCountList(comp.directBuckets)];
+		if (directBusy > 0) parts.push(`${directBusy} active`);
+		if (directIdleNames.length > 0) {
+			const namesNote =
+				showIdleNames && directIdleNames.length <= 4 ? ` (${directIdleNames.join(", ")})` : "";
+			parts.push(`${directIdleNames.length} idle${namesNote}`);
+		}
+		rows.push({ label: "Direct", detail: parts.join(" · ") });
+	}
+
+	if (rows.length === 0) return "";
+
+	const attentionParts: string[] = [];
+	const totalReady = (options.awaitingWorkflows ?? 0) + comp.awaitingAcceptance.length;
+	const blockedTasks = comp.taskList.filter(
+		(t) =>
+			t.state === "active" &&
+			Boolean(t.lastBlockerText?.trim()) &&
+			isTaskOwnedByDispatcher(t, owner, comp.mgrDept, team),
+	).length;
+	const totalBlocked = (options.blockedWorkflows ?? 0) + blockedTasks;
+	if (totalReady > 0) attentionParts.push(`${totalReady} ready`);
+	if (totalBlocked > 0) attentionParts.push(`${totalBlocked} blocked`);
+	const attentionTag = attentionParts.length > 0 ? ` (${attentionParts.join(" · ")})` : "";
+
+	const ownerMember = comp.isBoss ? undefined : team.members[owner];
+	const rootLabel = comp.isBoss
+		? `Boss${attentionTag}`
+		: `Dept ${comp.mgrDept}${ownerMember ? ` (mgr ${ownerMember.codename?.trim() || owner})` : ""}${attentionTag}`;
+
+	const labelWidth = Math.max(...rows.map((r) => r.label.length));
+	const treeLines = rows.map((row, idx) => {
+		const branch = idx === rows.length - 1 ? " └─ " : " ├─ ";
+		return `${branch}${row.label.padEnd(labelWidth)} · ${row.detail}`;
+	});
+	return `[ORG]\n${rootLabel}\n${treeLines.join("\n")}`;
+}
+
+/**
+ * Render a compact, hierarchically folded `[ORG]` overview tree for Boss or a sitting Manager
+ * (organization structure, available capacity, pool backlogs, and items needing intervention).
+ */
+export function formatOrgOverviewTree(
+	input: CapacityInput & { showIdleNames?: boolean },
+): string {
+	const comp = computeCapacitySummary(input);
+	if (!comp) return "";
+	return renderOrgOverviewFromComputation(comp, {
+		team: input.team,
+		owner: input.owner,
+		...(input.showIdleNames !== undefined ? { showIdleNames: input.showIdleNames } : {}),
+		...(input.readyOutputsByDept ? { readyOutputsByDept: input.readyOutputsByDept } : {}),
+		...(input.awaitingWorkflows !== undefined ? { awaitingWorkflows: input.awaitingWorkflows } : {}),
+		...(input.blockedWorkflows !== undefined ? { blockedWorkflows: input.blockedWorkflows } : {}),
+	});
 }
 
 interface DecisionRow {
@@ -2336,7 +2508,20 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	const readyBlock = decisionsBlock ? "" : rawReadyBlock;
 
 	const footerLines: string[] = [];
-	if (capacityLine) footerLines.push(capacityLine);
+	if (capacityLine) {
+		footerLines.push(capacityLine);
+		if (childSummaries.length > 0 || computed.poolSummaries.length > 0) {
+			const orgBlock = renderOrgOverviewFromComputation(computed, {
+				team,
+				owner,
+				showIdleNames,
+				...(input.readyOutputsByDept ? { readyOutputsByDept: input.readyOutputsByDept } : {}),
+				...(input.awaitingWorkflows !== undefined ? { awaitingWorkflows: input.awaitingWorkflows } : {}),
+				...(input.blockedWorkflows !== undefined ? { blockedWorkflows: input.blockedWorkflows } : {}),
+			});
+			if (orgBlock) footerLines.push(orgBlock);
+		}
+	}
 	if (readyBlock) footerLines.push(readyBlock);
 	if (decisionsBlock) footerLines.push(decisionsBlock);
 	if (waitingDepsBlock) footerLines.push(waitingDepsBlock);
