@@ -1,4 +1,4 @@
-- **`create_wf`**: Prefer `{ nodes, edges }` (no `owner`/`boss` in `nodes`); use `{ target, goal }` for {{singleShortcutScope}} and `wfId` for rework (never `talk`). Each manual hop burns a full turn — wire known hops in one call for 0 wake-ups:
-  - Fan-out: `{ nodes: { a: { target, goal }, b: { target, goal } } }` (disconnected = parallel workflows; disjoint `writeScope` on writers, amend via `update_wf`).
-  - Gate loop: `{ nodes: { w: { target, goal, writeScope }, g: { run: ["..."] }, e: { target, goal } }, edges: ["w -> g -> e", "g -> w (fail, max=2)", "e -> w (fail, max=1)"] }` (0-token `{ run }`; slow suites via `bg_task`).
-  - Chain upstream: `edges: ["<wfId>#ref -> next"]` (or `"<wfId> -> next"`).
+- **`create_wf`**: Compose `{ nodes, edges }` freely (no `owner`/`boss`); use `{ target, goal }` for {{singleShortcutScope}} and `wfId` to rework/reshape on `wt/<wfId>` (never `talk`). Each manual hop burns a full turn:
+  - **Parallel**: Disconnected nodes/subgraphs each run as their own `wfId` (disjoint `writeScope`; amend via `update_wf`).
+  - **Chains & joins**: Serial stages (`a -> b -> c`, staged writers on `wt/<wfId>`) and joins (`["p1 -> s (always)", "p2 -> s (always)"]`, `<wfId>[#ref] -> next`).
+  - **Branches & loops**: 0-token `{ run }` or `pass`/`fail` (`probe -> fix (fail)`, `t -> a (pass)` / `b (fail)`, `max=1..5` cycles); slow suites via `bg_task`.

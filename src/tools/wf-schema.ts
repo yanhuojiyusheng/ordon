@@ -55,7 +55,7 @@ function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 		files: Type.Optional(Type.Array(Type.String(), d("Read-only reference paths or file:line"))),
 		writeScope: Type.Optional(describe ? writeScopeShorthandSchema : bareWriteScopeSchema),
 		readOnly: Type.Optional(
-			Type.Boolean(d("Read-only evaluation (auto-true for reviewer/explorer/independent)")),
+			Type.Boolean(d("Read-only step (no file writes; auto-true for reviewer/explorer/independent)")),
 		),
 		context: Type.Optional(Type.String(d("Extra facts not in [BOARD] or upstream pipe"))),
 		isolate: Type.Optional(Type.Boolean(d("Git worktree isolation (write default: true)"))),
@@ -87,7 +87,7 @@ export const wfNodeInputSchema = Type.Object(
 	},
 	{
 		description:
-			"Either an Agent step ({ target, goal, writeScope?, files?, context?, readOnly?, independent?, pipe?, ... } — identical to top-level fields) OR a host 0-token shell gate ({ run: [...] | string, integration? }).",
+			"Either an Agent step ({ target, goal, ... } targeting a member, manager/department, or pool) OR a host 0-token shell gate ({ run: string | string[], integration? }).",
 	},
 );
 
@@ -113,7 +113,8 @@ export const wfEdgeObjectSchema = Type.Object({
 export const wfEdgeInputSchema = Type.Union([
 	Type.String({
 		minLength: 1,
-		description: 'Edge DSL: "a -> b -> c", "gate -> work (fail, max=2)", "audit#F1 -> fix (fail, pipe=full)", "<upstreamWfId> -> join"',
+		description:
+			'Arrow DSL: "a -> b -> c" or "from[#ref] -> to [(always|pass|fail, max=1..5, pipe=summary|full|none)]" (from = nodeId or upstream <wfId>)',
 	}),
 	wfEdgeObjectSchema,
 ]);
@@ -127,7 +128,7 @@ const commonCreateWfProps = {
 	wfId: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Returned/blocked wfId to run rework round N+1 on its worktree",
+			description: "Returned/blocked wfId to run or reshape rework round N+1 on its existing wt/<wfId>",
 		}),
 	),
 	name: Type.Optional(Type.String({ minLength: 1, description: "Workflow label (<=48 chars)" })),
@@ -137,13 +138,13 @@ const commonCreateWfProps = {
 	nodes: Type.Optional(
 		Type.Record(Type.String(), wfNodeInputSchema, {
 			description:
-				"[graph] Map of nodeId -> { target, goal, ... } | { run: [...] }. Disconnected nodes/subgraphs split into parallel independent workflows; connected writers share one wt/<wfId> serially.",
+				"[graph] Map of nodeId -> Agent step | { run } gate. Disconnected subgraphs launch parallel independent workflows; connected read-only branches run in parallel, while connected writers share one wt/<wfId> serially or on opposite pass/fail branches.",
 		}),
 	),
 	edges: Type.Optional(
 		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
 			description:
-				'[graph] Directed edges (no "owner"), e.g. "a -> b -> c", "gate -> work (fail, max=2)", "audit#F1 -> fix (fail, pipe=full)", "<upstreamWfId> -> join". Cycles need max (1..5).',
+				'[graph] Directed edge(s) (string or array; no "owner"). Multiple incoming edges form a join barrier piping upstream outputs; default guard is pass from { run }/readOnly (use (always) to join regardless of verdict) and always from writers; cycles require max=1..5.',
 		}),
 	),
 	output: Type.Optional(outputSchema),
@@ -312,8 +313,8 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 	const snippetPrefix = scope === "boss" ? "Launch/rework workflows" : "Launch/rework department workflows";
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {
-		description: `Launch ${noun} or rework an existing wfId (round N+1). Two exclusive forms: (1) graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes) — disconnected subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>), connected hops (agents, host 0-token { run } gates, max=1..5 fail loops) run with 0 superior wake-ups; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}.`,
-		promptSnippet: `${snippetPrefix}: { nodes, edges } graph (parallel subgraphs + 0-token run gates & fail loops) or { target, goal } shortcut${snippetTail}.`,
+		description: `Launch ${noun} or rework/reshape a returned wfId (round N+1 on its wt/<wfId>). Two exclusive forms: (1) graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes) — disconnected subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>), while connected graphs (serial stages, multi-input joins, pass/fail branches, 0-token { run } gates, and max=1..5 bounded cycles) run end-to-end with 0 superior wake-ups; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}.`,
+		promptSnippet: `${snippetPrefix}: { nodes, edges } graph (parallel subgraphs, joins, branches, { run } gates & bounded loops) or { target, goal } shortcut${snippetTail}.`,
 	};
 }
 

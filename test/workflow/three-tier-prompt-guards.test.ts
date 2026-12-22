@@ -230,8 +230,9 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		expect(md).toContain("independent: true");
 		expect(md).toContain("{ run }");
 		expect(md).toContain("Each manual hop burns a full turn");
-		expect(md).toContain("w -> g -> e");
-		expect(md).toContain("<wfId>#ref -> next");
+		expect(md).toContain("a -> b -> c");
+		expect(md).toContain("<wfId>[#ref] -> next");
+		expect(md).toContain("probe -> fix (fail)");
 		expect(md).toContain("context-aware");
 		expect(md).toContain("zero-bias");
 		expect(md).not.toContain("rework_task");
