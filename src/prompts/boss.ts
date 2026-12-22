@@ -89,7 +89,15 @@ export function buildTaskStaffingPrompt(
 			const tag = d.temporary ? "[temp] " : "";
 			return `${d.name} ${tag}${count} members / ${mgrLabel}`;
 		});
-		summary = `The team currently has ${members.length} members (${roleBreakdown}; ${directMembers.length} direct reports including top-level managers, ${team.departments.length} standing departments: ${deptBriefs.join(", ")})`;
+		const standingCount = team.departments.filter((d) => !d.temporary).length;
+		const tempCount = team.departments.length - standingCount;
+		const deptCountLabel =
+			tempCount === 0
+				? `${standingCount} standing departments`
+				: standingCount === 0
+					? `${tempCount} temporary departments`
+					: `${standingCount} standing / ${tempCount} temporary departments`;
+		summary = `The team currently has ${members.length} members (${roleBreakdown}; ${directMembers.length} direct reports including top-level managers, ${deptCountLabel}: ${deptBriefs.join(", ")})`;
 	}
 
 	return applyDirectSpanThreshold(

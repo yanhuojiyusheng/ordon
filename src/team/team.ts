@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.js";
 import { type NotPromise, withPathLock, withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
-import { alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture, migrateDirect } from "./department.js";
+import { STANDING_EXPLORER_CAP_HINT, alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture, migrateDirect } from "./department.js";
 import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.js";
 import { redactCommandSecrets } from "../workflow/report.js";
 import { readRegularFileDetailedSync, readRegularFileSync } from "../workflow/safe-read-file.js";
@@ -1199,7 +1199,7 @@ export function validateHireMembers(
 			if (existingExplorer) {
 				const scopeLabel = deptKey ? `department "${deptKey}"` : "boss direct tier";
 				throw new TeamError(
-					`${scopeLabel} already has explorer "${existingExplorer}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits)`,
+					`${scopeLabel} already has explorer "${existingExplorer}"; ${STANDING_EXPLORER_CAP_HINT}`,
 					paths.team,
 				);
 			}
@@ -1446,7 +1446,7 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 		if (existingExplorer) {
 			const scopeLabel = finalDepartment ? `department "${finalDepartment}"` : "boss direct tier";
 			throw new TeamError(
-				`${scopeLabel} already has explorer "${existingExplorer.name}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits), so ${entry.name} cannot be recalled: suspend the current explorer first or wait until it leaves`,
+				`${scopeLabel} already has explorer "${existingExplorer.name}"; ${STANDING_EXPLORER_CAP_HINT}, so ${entry.name} cannot be recalled: suspend the current explorer first or wait until it leaves`,
 				"",
 			);
 		}

@@ -16,6 +16,7 @@ import {
 	childDepartments,
 	createDepartment as createDepartmentEntry,
 	departmentAncestors,
+	STANDING_EXPLORER_CAP_HINT,
 	departmentBy,
 	departmentDepth,
 	departmentLabel,
@@ -634,7 +635,7 @@ export class RosterController {
 				if (existingExplorer) {
 					return {
 						ok: false,
-						message: `department "${dept}" already has explorer "${existingExplorer}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits)`,
+						message: `department "${dept}" already has explorer "${existingExplorer}"; ${STANDING_EXPLORER_CAP_HINT}`,
 					};
 				}
 				addExplorer(dept, name);
@@ -655,7 +656,7 @@ export class RosterController {
 				if (existingExplorer) {
 					return {
 						ok: false,
-						message: `department "${deptName}" already has explorer "${existingExplorer}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits)`,
+						message: `department "${deptName}" already has explorer "${existingExplorer}"; ${STANDING_EXPLORER_CAP_HINT}`,
 					};
 				}
 				explorerOwners.get(currentDept)?.delete(member.name);

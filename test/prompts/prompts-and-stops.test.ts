@@ -167,11 +167,19 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 		]);
 		const existingStaffing = buildTaskStaffingPrompt(team);
 		expect(!/\{\{[^}]+\}\}/.test(existingStaffing), "existing-team staffing assessment guidance should have no unexpanded placeholders").toBeTruthy();
-				expect(
-					existingStaffing.includes("currently has 4 members") &&
-						existingStaffing.includes("Reuse idle members first"),
-					`existing-team staffing guidance should include the current state and reuse assessment: ${existingStaffing}`,
-				).toBeTruthy();
+		expect(
+			existingStaffing.includes("currently has 4 members") &&
+				existingStaffing.includes("1 standing departments") &&
+				existingStaffing.includes("Reuse idle members first"),
+			`existing-team staffing guidance should include the current state and reuse assessment: ${existingStaffing}`,
+		).toBeTruthy();
+
+		// Temporary departments are counted separately rather than mislabeled as standing departments.
+		hireMembers(team, paths, [
+			{ name: "tm1", codename: "Toby", role: "manager", department: "burst", temporary: true, departmentTemporary: true },
+		]);
+		const mixedStaffing = buildTaskStaffingPrompt(team);
+		expect(mixedStaffing).toContain("1 standing / 1 temporary departments");
 		for (const name of ["m1", "w1", "r1", "e1"]) {
 			const prompt = rolePrompt(team, team.members[name]!, paths);
 			expect(!/\{\{[^}]+\}\}/.test(prompt), `${name} prompt should contain no unexpanded placeholders`).toBeTruthy();

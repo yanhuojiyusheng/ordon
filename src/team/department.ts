@@ -336,6 +336,10 @@ export function markTemporaryDepartmentManagerDeparture(team: Team, dept: Depart
 	}
 }
 
+/** Single-source error suffix for the standing-explorer per-tier uniqueness guard (temporary explorers are exempt and may scale in pools). */
+export const STANDING_EXPLORER_CAP_HINT =
+	"keep at most 1 explorer (standing) per department or tier and queue tasks serially (use reviewer for context-aware shards, or a temporary: true explorer pool for parallel blind bursts)";
+
 /** Move a member out of its department and back under boss's direct command (if it was the manager, the department is left vacant and the member is demoted to worker). */
 export function moveMemberToDirect(team: Team, member: Member): void {
 	// Temporary explorers are exempt from the per-scope uniqueness rule, exactly as on the hiring path
@@ -349,10 +353,7 @@ export function moveMemberToDirect(team: Team, member: Member): void {
 				departmentOf(other) === DIRECT,
 		);
 		if (existing) {
-			throw new TeamError(
-				`boss direct tier already has explorer "${existing.name}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits)`,
-				"",
-			);
+			throw new TeamError(`boss direct tier already has explorer "${existing.name}"; ${STANDING_EXPLORER_CAP_HINT}`, "");
 		}
 	}
 	const from = departmentOf(member);
@@ -453,7 +454,7 @@ export function moveInto(team: Team, department: Department, member: Member, rol
 		);
 		if (existing) {
 			throw new TeamError(
-				`department "${department.name}" already has explorer "${existing.name}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits)`,
+				`department "${department.name}" already has explorer "${existing.name}"; ${STANDING_EXPLORER_CAP_HINT}`,
 				"",
 			);
 		}
