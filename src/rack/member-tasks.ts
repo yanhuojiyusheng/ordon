@@ -33,6 +33,14 @@ import {
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 import { formatVerificationBlock, normalizeVerificationLedgerLenient } from "../workflow/verification.ts";
 import { collectWorkflowVerificationIds, renderAwaitingSettlementWorkflowsBlock } from "../workflow/settlement-summary.ts";
+import {
+	serializeLiveWorkflowForJson,
+	type GetWfJsonDepartment,
+	type GetWfJsonMember,
+	type GetWfJsonPool,
+	type GetWfJsonSnapshot,
+	type GetWfJsonTask,
+} from "../workflow/wf-snapshot.ts";
 import { computeWorktreeContentFingerprint } from "../workflow/worktree-fingerprint.ts";
 
 export interface DiskTaskRecord {
@@ -49,6 +57,10 @@ export interface DiskTaskRecord {
 	workflowId?: string;
 	/** Originating workflow node id when this row is a workflow step task. */
 	workflowNodeId?: string;
+	/** Originating pool name when dispatched to a `MemberPool`. */
+	pool?: string;
+	/** `true` while sitting in a pool's shared waiting queue awaiting an idle member. */
+	waitingPool?: boolean;
 	reviewOf?: string;
 	reviewOfVersion?: number;
 	followUpOf?: string;
@@ -1764,6 +1776,341 @@ function formatDiskMemberProfiles(
 	);
 }
 
+interface DiskTeamJson {
+	members?: Record<
+		string,
+		{
+			name?: string;
+			codename?: string;
+			role?: string;
+			department?: string;
+			pool?: string;
+			temporary?: boolean;
+			sessionFile?: string;
+		}
+	>;
+	departments?: Array<{ name?: string; parent?: string; manager?: string; temporary?: boolean }>;
+	pools?: Array<{
+		name?: string;
+		role?: "worker" | "reviewer" | "explorer";
+		department?: string;
+		temporary?: boolean;
+		members?: string[];
+	}>;
+}
+
+function readDiskTeamJson(stewardRoot: string): DiskTeamJson {
+	const text = readRegularFileSync(join(stewardRoot, "team.json"));
+	if (!text) return {};
+	try {
+		const parsed = JSON.parse(text) as DiskTeamJson;
+		return parsed && typeof parsed === "object" ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+function readDiskMemberLiveStatus(
+	stewardRoot: string,
+	sessionRel: string | undefined,
+): { state?: string; taskId?: string; lastEventAt?: number; activityPhase?: string } | undefined {
+	if (!sessionRel?.trim()) return undefined;
+	const statusText = readRegularFileSync(join(dirname(resolve(stewardRoot, sessionRel)), "status.json"));
+	if (!statusText) return undefined;
+	try {
+		const parsed = JSON.parse(statusText) as {
+			state?: unknown;
+			taskId?: unknown;
+			lastEventAt?: unknown;
+			activityPhase?: unknown;
+		};
+		return {
+			...(typeof parsed.state === "string" ? { state: parsed.state } : {}),
+			...(typeof parsed.taskId === "string" ? { taskId: parsed.taskId } : {}),
+			...(typeof parsed.lastEventAt === "number" && Number.isFinite(parsed.lastEventAt) ? { lastEventAt: parsed.lastEventAt } : {}),
+			...(typeof parsed.activityPhase === "string" ? { activityPhase: parsed.activityPhase } : {}),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function serializeDiskTaskForJson(rec: DiskTaskRecord): GetWfJsonTask {
+	const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+	const rawTitle =
+		typeof rec.title === "string" && rec.title.trim()
+			? rec.title.trim()
+			: typeof rec.text === "string"
+				? deriveTaskTitle(undefined, rec.text)
+				: undefined;
+	const title = rawTitle ? clipText(redactCommandSecrets(rawTitle), 80, "…") : undefined;
+	const blocker =
+		typeof rec.lastBlockerText === "string" && rec.lastBlockerText.trim()
+			? clipText(redactCommandSecrets(rec.lastBlockerText.trim()), 160, "…")
+			: undefined;
+	const wfId = typeof rec.workflowId === "string" && rec.workflowId.trim() ? rec.workflowId.trim() : undefined;
+	const wfNodeId = typeof rec.workflowNodeId === "string" && rec.workflowNodeId.trim() ? rec.workflowNodeId.trim() : undefined;
+	const pool = typeof rec.pool === "string" && rec.pool.trim() ? rec.pool.trim() : undefined;
+	return {
+		taskId,
+		...(wfId ? { workflowId: wfId } : {}),
+		...(wfNodeId ? { workflowNodeId: wfNodeId } : {}),
+		target: typeof rec.target === "string" ? rec.target : "",
+		assigner: typeof rec.assigner === "string" ? rec.assigner : "",
+		state: typeof rec.state === "string" ? rec.state : "active",
+		...(title ? { title } : {}),
+		...(pool ? { pool } : {}),
+		...(rec.waitingPool === true ? { waitingPool: true } : {}),
+		...(rec.waitingDependency === true ? { waitingDependency: true } : {}),
+		...(rec.readOnly === true ? { readOnly: true } : {}),
+		...(rec.reportedDone === true ? { reportedDone: true } : {}),
+		...(typeof rec.deliverableVersion === "number" ? { deliverableVersion: rec.deliverableVersion } : {}),
+		...(typeof rec.deliverablePath === "string" && rec.deliverablePath.trim() ? { deliverablePath: rec.deliverablePath.trim() } : {}),
+		...(typeof rec.reworkCount === "number" && rec.reworkCount > 0 ? { reworkCount: rec.reworkCount } : {}),
+		createdAt: typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0,
+		...(blocker ? { lastBlockerText: blocker } : {}),
+	};
+}
+
+function formatDiskWfJsonSnapshot(input: {
+	stewardRoot: string;
+	memberName: string;
+	role: string;
+	taskId?: string;
+	section: string;
+	allTasks: readonly DiskTaskRecord[];
+	own: readonly DiskTaskRecord[];
+	delegated: readonly DiskTaskRecord[];
+	allWorkflows: readonly GraphWorkflowRecord[];
+	visibleWorkflows: readonly GraphWorkflowRecord[];
+	actingVacantDepts: ReadonlySet<string>;
+}): string {
+	const { stewardRoot, memberName, role, taskId, section, allTasks, own, delegated, allWorkflows, visibleWorkflows, actingVacantDepts } = input;
+	const now = Date.now();
+	const diskTeam = readDiskTeamJson(stewardRoot);
+	const rawMembers = diskTeam.members ?? {};
+	const selfMeta = rawMembers[memberName];
+	const myDept = (selfMeta?.department ?? "").trim();
+	const isManager = role === "manager";
+	const scope = { actor: memberName, role, department: myDept };
+
+	// Single-ID lookup
+	if (taskId) {
+		const matchedWf = visibleWorkflows.find((wf) => wf.id === taskId);
+		if (matchedWf) {
+			const isOwner =
+				isManager &&
+				(matchedWf.owner === memberName ||
+					Boolean(matchedWf.ownerDepartment && actingVacantDepts.has(matchedWf.ownerDepartment)));
+			const snapshot: GetWfJsonSnapshot = {
+				schemaVersion: 1,
+				scope,
+				section: "single",
+				generatedAt: now,
+				workflow: serializeLiveWorkflowForJson(matchedWf, {
+					now,
+					includeNotesFor: { actor: memberName, isOwner },
+				}),
+			};
+			return JSON.stringify(snapshot);
+		}
+		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
+		if (found) {
+			const snapshot: GetWfJsonSnapshot = {
+				schemaVersion: 1,
+				scope,
+				section: "single",
+				generatedAt: now,
+				task: serializeDiskTaskForJson(found),
+			};
+			return JSON.stringify(snapshot);
+		}
+		return `${MEMBER_TASK_NOT_FOUND_PREFIX}${taskId}`;
+	}
+
+	// Build Allocation map across disk tasks
+	const allocatedTaskByMember = new Map<string, string>();
+	for (const rec of allTasks) {
+		const target = typeof rec.target === "string" ? rec.target.trim() : "";
+		const tid = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+		const st = rec.state ?? "active";
+		if (
+			target &&
+			target !== "boss" &&
+			tid &&
+			rec.waitingDependency !== true &&
+			rec.waitingPool !== true &&
+			rec.reportedDone !== true &&
+			(st === "active" || st === "queued")
+		) {
+			if (!allocatedTaskByMember.has(target) || st === "active") {
+				allocatedTaskByMember.set(target, tid);
+			}
+		}
+	}
+
+	const wfById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
+	const filteredWfs =
+		section === "ready" || section === "decisions"
+			? visibleWorkflows.filter((wf) => wf.status === "awaiting_settlement" || wf.status === "blocked")
+			: visibleWorkflows;
+	const workflows = filteredWfs.map((wf) => serializeLiveWorkflowForJson(wf, { now }));
+
+	const rawDepts = diskTeam.departments ?? [];
+	const directChildDepts = isManager && myDept ? rawDepts.filter((d) => (d.parent ?? "").trim() === myDept) : [];
+	const isSubtreeOf = (deptName: string, root: string): boolean => {
+		let cur = deptName;
+		const seen = new Set<string>();
+		while (cur && !seen.has(cur)) {
+			if (cur === root) return true;
+			seen.add(cur);
+			const rec = rawDepts.find((d) => d.name === cur);
+			cur = (rec?.parent ?? "").trim();
+		}
+		return false;
+	};
+
+	const pools: GetWfJsonPool[] =
+		isManager && myDept
+			? (diskTeam.pools ?? [])
+					.filter((p) => (p.department ?? "").trim() === myDept && typeof p.name === "string" && p.name.trim())
+					.map((p) => {
+						const pName = p.name!.trim();
+						const pMembers = (p.members ?? []).filter((m) => Boolean(rawMembers[m]));
+						const active = pMembers.filter((m) => allocatedTaskByMember.has(m)).length;
+						const queued = allTasks.filter((t) => t.waitingPool === true && t.pool === pName).length;
+						return {
+							name: pName,
+							role: p.role ?? "worker",
+							department: myDept,
+							temporary: p.temporary === true,
+							total: pMembers.length,
+							active,
+							available: Math.max(0, pMembers.length - active),
+							queued,
+							members: pMembers,
+						};
+					})
+			: [];
+
+	const departments: GetWfJsonDepartment[] = directChildDepts
+		.filter((d) => typeof d.name === "string" && d.name.trim())
+		.map((d) => {
+			const dName = d.name!.trim();
+			const staff = Object.entries(rawMembers).filter(([, m]) => {
+				if (m.role === "manager") return false;
+				return isSubtreeOf((m.department ?? "").trim(), dName);
+			});
+			const activeStaff = staff.filter(([mName]) => allocatedTaskByMember.has(mName)).length;
+			const subPools = new Set(
+				(diskTeam.pools ?? [])
+					.filter((p) => typeof p.name === "string" && isSubtreeOf((p.department ?? "").trim(), dName))
+					.map((p) => p.name!.trim()),
+			);
+			const queuedPoolTasks = allTasks.filter(
+				(t) => t.waitingPool === true && typeof t.pool === "string" && subPools.has(t.pool),
+			).length;
+			const mgrName = d.manager?.trim() || undefined;
+			const mgrMeta = mgrName ? rawMembers[mgrName] : undefined;
+			return {
+				name: dName,
+				parent: myDept,
+				...(mgrName ? { manager: mgrName } : {}),
+				...(mgrMeta?.codename ? { managerCodename: mgrMeta.codename } : {}),
+				temporary: d.temporary === true,
+				totalStaff: staff.length,
+				activeStaff,
+				availableStaff: Math.max(0, staff.length - activeStaff),
+				queuedPoolTasks,
+				readyOutputs: 0,
+				readyUnitIds: [],
+			};
+		});
+
+	const visibleMemberEntries = isManager && myDept
+		? Object.entries(rawMembers).filter(([mName, m]) => {
+				if (mName === memberName) return false;
+				const md = (m.department ?? "").trim();
+				if (md === myDept) return true;
+				const child = directChildDepts.find((d) => d.name === md);
+				if (!child) return false;
+				return m.role === "manager" || !child.manager?.trim();
+			})
+		: selfMeta
+			? [[memberName, selfMeta] as const]
+			: [];
+
+	const members: GetWfJsonMember[] = [...visibleMemberEntries]
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([mName, m]) => {
+			const live = readDiskMemberLiveStatus(stewardRoot, m.sessionFile);
+			const trackerState = live?.state ?? "idle";
+			const allocatedTaskId = allocatedTaskByMember.get(mName);
+			const allocation: "assigned" | "available" =
+				allocatedTaskId || trackerState === "running" || trackerState === "stuck" ? "assigned" : "available";
+			const execution = allocatedTaskId && trackerState === "idle" ? "starting" : trackerState;
+			const displayTaskId = live?.taskId ?? allocatedTaskId;
+			const silentMs =
+				live?.lastEventAt && (trackerState === "running" || trackerState === "stuck")
+					? Math.max(0, now - live.lastEventAt)
+					: undefined;
+			return {
+				name: mName,
+				codename: m.codename?.trim() || mName,
+				role: m.role ?? "worker",
+				department: m.department ?? "",
+				...(m.pool ? { pool: m.pool } : {}),
+				temporary: m.temporary === true,
+				allocation,
+				execution,
+				...(displayTaskId ? { taskId: displayTaskId } : {}),
+				...(live?.activityPhase ? { activity: live.activityPhase } : {}),
+				...(silentMs !== undefined ? { silentMs } : {}),
+			};
+		});
+
+	const scopedTasks = isManager ? [...own, ...delegated] : [...own];
+	const seenTaskIds = new Set<string>();
+	const tasks: GetWfJsonTask[] = [];
+	for (const rec of scopedTasks) {
+		const tid = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+		if (!tid || seenTaskIds.has(tid)) continue;
+		seenTaskIds.add(tid);
+		const wfId = typeof rec.workflowId === "string" ? rec.workflowId.trim() : "";
+		const wfNodeId = typeof rec.workflowNodeId === "string" ? rec.workflowNodeId.trim() : "";
+		const st = rec.state ?? "active";
+		if (wfId) {
+			const wf = wfById.get(wfId);
+			const node = wf && wfNodeId ? wf.nodes[wfNodeId] : undefined;
+			const workflowTerminal =
+				(wf !== undefined && (wf.status === "completed" || wf.status === "cancelled")) ||
+				(!wf && rec.reportedDone === true);
+			const stepSuperseded = Boolean(
+				wf && wfNodeId && (!node || (node.taskId !== undefined && node.taskId !== tid) || node.historyTaskIds?.includes(tid)),
+			);
+			if ((workflowTerminal || stepSuperseded) && (st === "pending_review" || rec.reportedDone === true)) continue;
+			if (st === "pending_review" && rec.reportedDone === true) continue;
+		}
+		if ((section === "ready" || section === "decisions") && st !== "pending_review" && !rec.lastBlockerText) {
+			continue;
+		}
+		tasks.push(serializeDiskTaskForJson(rec));
+	}
+
+	const snapshot: GetWfJsonSnapshot = {
+		schemaVersion: 1,
+		scope,
+		section,
+		generatedAt: now,
+		workflows,
+		pools,
+		departments,
+		members,
+		tasks,
+	};
+	return JSON.stringify(snapshot);
+}
+
 export function readMemberTasksFromDisk(
 	stewardRoot: string,
 	memberName: string,
@@ -1773,9 +2120,24 @@ export function readMemberTasksFromDisk(
 	section?: "all" | "ready" | "decisions" | "profiles",
 	filter?: { member?: string; module?: string },
 	resolveContextWindow?: (provider: string, modelId: string) => number | undefined,
+	format?: "text" | "json",
 ): string {
 	if (!taskId?.trim() && (section === "profiles" || filter?.member?.trim() || filter?.module?.trim())) {
-		return formatDiskMemberProfiles(stewardRoot, memberName, role, filter, resolveContextWindow);
+		const profileText = formatDiskMemberProfiles(stewardRoot, memberName, role, filter, resolveContextWindow);
+		if (format === "json") {
+			if (profileText.startsWith(PROFILE_NOT_FOUND_PREFIX) || profileText.startsWith(PROFILE_DIRECT_CHAIN_PREFIX)) {
+				return profileText;
+			}
+			const selfDept = (readDiskTeamJson(stewardRoot).members?.[memberName]?.department ?? "").trim();
+			return JSON.stringify({
+				schemaVersion: 1,
+				scope: { actor: memberName, role, department: selfDept },
+				section: "profiles",
+				generatedAt: Date.now(),
+				profilesText: redactCommandSecrets(profileText),
+			});
+		}
+		return profileText;
 	}
 	const read = readDiskTaskLedger(stewardRoot);
 	if (!read.ok) {
@@ -1820,6 +2182,22 @@ export function readMemberTasksFromDisk(
 			(role === "manager" && (wf.owner === memberName || (wf.ownerDepartment && actingVacantDepts.has(wf.ownerDepartment)))) ||
 			Object.values(wf.nodes).some((n) => diskNodeNamesMember(n, memberName, memberPools)),
 	);
+
+	if (format === "json") {
+		return formatDiskWfJsonSnapshot({
+			stewardRoot,
+			memberName,
+			role,
+			taskId,
+			section: section ?? "all",
+			allTasks: all,
+			own,
+			delegated,
+			allWorkflows,
+			visibleWorkflows,
+			actingVacantDepts,
+		});
+	}
 
 	if (taskId) {
 		const matchedWf = visibleWorkflows.find((wf) => wf.id === taskId);

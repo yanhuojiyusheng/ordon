@@ -74,6 +74,7 @@ export const STRIP_TYPES_MODULES = [
 	"src/workflow/task-plan.ts",
 	"src/workflow/verification.ts",
 	"src/workflow/wait-barrier.ts",
+	"src/workflow/wf-snapshot.ts",
 	"src/workflow/worktree-fingerprint.ts",
 	"src/rack/rack.ts",
 ];

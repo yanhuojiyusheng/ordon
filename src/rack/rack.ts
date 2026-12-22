@@ -2028,11 +2028,21 @@ async function openMemberSession(
 			}
 			return undefined;
 		},
-		(taskId, section, filter) =>
-			readMemberTasksFromDisk(stewardRoot, name, role, taskId, generation, section, filter, (provider, modelId) => {
-				const model = modelRuntime.getModel(provider, modelId) ?? modelRuntime.getModels().find((m) => m.provider === provider && m.id === modelId);
-				return model?.contextWindow;
-			}),
+		(taskId, section, filter, format) =>
+			readMemberTasksFromDisk(
+				stewardRoot,
+				name,
+				role,
+				taskId,
+				generation,
+				section,
+				filter,
+				(provider, modelId) => {
+					const model = modelRuntime.getModel(provider, modelId) ?? modelRuntime.getModels().find((m) => m.provider === provider && m.id === modelId);
+					return model?.contextWindow;
+				},
+				format,
+			),
 		listOwnOpenTasks,
 		parentDepartment,
 		(request) => callHostRpc(name, generation, request),

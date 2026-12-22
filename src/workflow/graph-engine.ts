@@ -27,8 +27,8 @@ import {
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 } from "../rack/worktree-guard.js";
 import { authorize, checkBossDirectCommandGate, checkBossDirectPoolGate, locate, verifyActorGeneration } from "../team/authz.js";
-import { departmentBy, resolveDepartmentManagerTarget } from "../team/department.js";
-import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../team/pool.js";
+import { childDepartments, departmentBy, isDescendantDepartment, resolveDepartmentManagerTarget } from "../team/department.js";
+import { poolBy, poolsInScope, resolvePoolInScope, stripPoolPrefix } from "../team/pool.js";
 import { findMember } from "../team/team.js";
 import type { Member, Role, Team } from "../team/types.js";
 import {
@@ -103,6 +103,16 @@ import {
 	renderAwaitingSettlementWorkflowsBlock,
 	type SettlementWorkflowInput,
 } from "./settlement-summary.js";
+import {
+	serializeArchivedWorkflowForJson,
+	serializeLiveWorkflowForJson,
+	type GetWfJsonDepartment,
+	type GetWfJsonMember,
+	type GetWfJsonPool,
+	type GetWfJsonSnapshot,
+	type GetWfJsonTask,
+} from "./wf-snapshot.js";
+import { bossVisibleMembers } from "./inject.js";
 import { clearTaskVerification, readTaskVerification } from "./verification-store.js";
 import { formatVerificationBlock } from "./verification.js";
 import { checkpointSharedWorktreeForStep } from "./worktree-coordinator.js";
@@ -4179,6 +4189,413 @@ export async function finishWfForHost(
 	};
 }
 
+function serializeTaskRecordForJson(rec: {
+	taskId: string;
+	workflowId?: string;
+	workflowNodeId?: string;
+	target: string;
+	assigner: string;
+	state: string;
+	title?: string;
+	text?: string;
+	pool?: string;
+	waitingPool?: boolean;
+	waitingDependency?: boolean;
+	readOnly?: boolean;
+	reportedDone?: boolean;
+	deliverableVersion?: number;
+	deliverablePath?: string;
+	reworkCount?: number;
+	createdAt: number;
+	lastBlockerText?: string;
+}, projectRoot: string): GetWfJsonTask {
+	const rawTitle = rec.title?.trim() || (rec.text ? deriveTaskTitle(undefined, rec.text) : undefined);
+	const title = rawTitle ? clipText(redactCommandSecrets(rawTitle), 80, "…") : undefined;
+	const blocker = rec.lastBlockerText?.trim() ? clipText(redactCommandSecrets(rec.lastBlockerText.trim()), 160, "…") : undefined;
+	const delivPath = rec.deliverablePath?.trim()
+		? isAbsolute(rec.deliverablePath.trim())
+			? relative(projectRoot, rec.deliverablePath.trim())
+			: rec.deliverablePath.trim()
+		: undefined;
+	return {
+		taskId: rec.taskId,
+		...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
+		...(rec.workflowNodeId ? { workflowNodeId: rec.workflowNodeId } : {}),
+		target: rec.target,
+		assigner: rec.assigner,
+		state: rec.state,
+		...(title ? { title } : {}),
+		...(rec.pool ? { pool: rec.pool } : {}),
+		...(rec.waitingPool ? { waitingPool: true } : {}),
+		...(rec.waitingDependency ? { waitingDependency: true } : {}),
+		...(rec.readOnly ? { readOnly: true } : {}),
+		...(rec.reportedDone ? { reportedDone: true } : {}),
+		...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),
+		...(delivPath ? { deliverablePath: delivPath } : {}),
+		...(rec.reworkCount !== undefined && rec.reworkCount > 0 ? { reworkCount: rec.reworkCount } : {}),
+		createdAt: rec.createdAt,
+		...(blocker ? { lastBlockerText: blocker } : {}),
+	};
+}
+
+/** Structured scoped JSON snapshot for `get_wf({ format: "json" })` (Boss and host-side queries). */
+function getWfJsonForHost(
+	host: RuntimeHost,
+	hooks: Pick<WorkflowEngineHooks, "getTaskText"> & Partial<Pick<WorkflowEngineHooks, "acceptanceRunner">>,
+	actor: string,
+	params: BossGetWfParams | MemberGetWfParams,
+): string {
+	const team = host.reload();
+	host.reloadAssignedTasks();
+	if (host.taskStore.readFault !== undefined) {
+		return hooks.getTaskText({ section: "assigned" });
+	}
+	const now = Date.now();
+	const actorMember = actor === "boss" ? undefined : team.members[actor];
+	const isBoss = actor === "boss";
+	const ownerDept = isBoss ? "" : (actorMember?.department ?? "").trim();
+	const scope = {
+		actor,
+		role: isBoss ? "boss" : (actorMember?.role ?? "member"),
+		department: ownerDept,
+	};
+	const wfId = params.wfId?.trim() || undefined;
+	const ledger = readWorkflowLedger(host.paths);
+
+	// 1) Single-ID lookup (`wfId` passed)
+	if (wfId) {
+		const wf = ownWorkflow(ledger, wfId);
+		if (wf) {
+			const isOwner = isBoss || wf.owner === actor || (actorMember?.role === "manager" && Boolean(ownerDept) && wf.ownerDepartment === ownerDept);
+			const isParticipant = Object.values(wf.nodes).some((n) => {
+				if (n.assignedMember === actor) return true;
+				const target = n.target?.trim();
+				if (!target) return false;
+				return target === actor || Boolean(poolBy(team, target)?.members.includes(actor));
+			});
+			if (!isOwner && !isParticipant) {
+				return `${WF_NOT_FOUND_PREFIX} "${wfId}" (outside your visibility scope).`;
+			}
+			const snapshot: GetWfJsonSnapshot = {
+				schemaVersion: 1,
+				scope,
+				section: "single",
+				generatedAt: now,
+				workflow: serializeLiveWorkflowForJson(wf, {
+					now,
+					projectRoot: host.paths.projectRoot,
+					includeNotesFor: { actor, isOwner },
+					...(wf.status === "awaiting_settlement" ? { settlementInput: buildSettlementWorkflowInput(host, wf) } : {}),
+				}),
+			};
+			return JSON.stringify(snapshot);
+		}
+		const archived = readWorkflowHistory(host.paths).find((h) => h.id === wfId);
+		if (archived && (isBoss || archived.owner === actor)) {
+			const snapshot: GetWfJsonSnapshot = {
+				schemaVersion: 1,
+				scope,
+				section: "single",
+				generatedAt: now,
+				workflow: serializeArchivedWorkflowForJson(archived, {
+					now,
+					projectRoot: host.paths.projectRoot,
+				}),
+			};
+			return JSON.stringify(snapshot);
+		}
+		const liveTask = host.assignedTasks.get(wfId);
+		if (liveTask && (isBoss || liveTask.target === actor || liveTask.assigner === actor)) {
+			const snapshot: GetWfJsonSnapshot = {
+				schemaVersion: 1,
+				scope,
+				section: "single",
+				generatedAt: now,
+				task: serializeTaskRecordForJson(liveTask, host.paths.projectRoot),
+			};
+			return JSON.stringify(snapshot);
+		}
+		return `${WF_NOT_FOUND_PREFIX} "${wfId}".`;
+	}
+
+	const section = params.section ?? (isBoss ? "assigned" : "all");
+	if (section === "profiles" || params.member?.trim() || params.module?.trim()) {
+		// Delegate profile errors/filtering verbatim for now (keep error prefixes intact).
+		const profileText = hooks.getTaskText({ section: "profiles", member: params.member, module: params.module });
+		if (profileText.startsWith("Member profile") || profileText.startsWith("Task ledger")) return profileText;
+		return JSON.stringify({
+			schemaVersion: 1,
+			scope,
+			section: "profiles",
+			generatedAt: now,
+			profilesText: redactCommandSecrets(profileText),
+		});
+	}
+
+	if (section === "plan") {
+		const rootRec = [...host.assignedTasks.values()].find((r) => r.target === "boss" && r.state === "active");
+		const visibleMemberNames = new Set(
+			isBoss
+				? bossVisibleMembers(team).direct.map((m) => m.name)
+				: Object.values(team.members)
+						.filter((m) => (m.department ?? "").trim() === ownerDept)
+						.map((m) => m.name),
+		);
+		const memberPlans = [...host.assignedTasks.values()]
+			.filter((r) => r.target !== "boss" && r.state === "active" && r.plan && visibleMemberNames.has(r.target))
+			.map((r) => ({
+				member: r.target,
+				taskId: r.taskId,
+				...(r.title ? { title: redactCommandSecrets(r.title) } : {}),
+				steps: r.plan!.steps.map((s) => ({ title: redactCommandSecrets(s.title), status: s.status })),
+			}));
+		const snapshot: GetWfJsonSnapshot = {
+			schemaVersion: 1,
+			scope,
+			section: "plan",
+			generatedAt: now,
+			plan: {
+				...(rootRec?.plan
+					? {
+							root: {
+								taskId: rootRec.taskId,
+								...(rootRec.title ? { title: redactCommandSecrets(rootRec.title) } : {}),
+								steps: rootRec.plan.steps.map((s) => ({ title: redactCommandSecrets(s.title), status: s.status })),
+							},
+						}
+					: {}),
+				members: memberPlans,
+			},
+		};
+		return JSON.stringify(snapshot);
+	}
+
+	// Build authoritative Allocation map (identical to `[ORG]` and `[TEAM STATUS]`).
+	const allocatedTaskByMember = new Map<string, string>();
+	for (const rec of host.assignedTasks.values()) {
+		if (
+			rec.target !== "boss" &&
+			rec.waitingDependency !== true &&
+			rec.waitingPool !== true &&
+			rec.reportedDone !== true &&
+			(rec.state === "active" || rec.state === "queued")
+		) {
+			if (!allocatedTaskByMember.has(rec.target) || rec.state === "active") {
+				allocatedTaskByMember.set(rec.target, rec.taskId);
+			}
+		}
+	}
+	for (const [taskId, pendingJob] of host.pending) {
+		const existing = host.assignedTasks.get(taskId);
+		if (existing && (existing.reportedDone === true || existing.state === "pending_review")) continue;
+		if (pendingJob.target && pendingJob.target !== "boss" && !allocatedTaskByMember.has(pendingJob.target)) {
+			allocatedTaskByMember.set(pendingJob.target, taskId);
+		}
+	}
+
+	const isUnavailable = (name: string): boolean => host.stoppingMembers.has(name) || host.pausedTarget(name);
+
+	// 2) Visible workflows
+	const visibleWfs = Object.values(ledger.workflows).filter((wf) => {
+		if (isBoss) return true;
+		if (wf.owner === actor) return true;
+		if (actorMember?.role === "manager" && ownerDept && wf.ownerDepartment === ownerDept) return true;
+		return Object.values(wf.nodes).some((n) => n.assignedMember === actor || n.target === actor);
+	});
+	const filteredWfs =
+		section === "ready" || section === "decisions"
+			? visibleWfs.filter((wf) => wf.status === "awaiting_settlement" || wf.status === "blocked")
+			: visibleWfs;
+	const workflows = filteredWfs.map((wf) =>
+		serializeLiveWorkflowForJson(wf, {
+			now,
+			projectRoot: host.paths.projectRoot,
+			...(wf.status === "awaiting_settlement" ? { settlementInput: buildSettlementWorkflowInput(host, wf) } : {}),
+		}),
+	);
+
+	// 3) Visible pools in scope (direct-tier for Boss; own department for Manager)
+	const canManageScope = isBoss || actorMember?.role === "manager";
+	const pools: GetWfJsonPool[] = canManageScope
+		? poolsInScope(team, ownerDept).map((p) => {
+				const liveMembers = p.members.filter((m) => Boolean(team.members[m]) && !isUnavailable(m));
+				const active = liveMembers.filter((m) => allocatedTaskByMember.has(m)).length;
+				const queued = [...host.assignedTasks.values()].filter(
+					(t) => t.waitingPool === true && t.pool === p.name,
+				).length;
+				return {
+					name: p.name,
+					role: p.role,
+					department: p.department,
+					temporary: p.temporary === true,
+					total: liveMembers.length,
+					active,
+					available: Math.max(0, liveMembers.length - active),
+					queued,
+					members: [...liveMembers],
+				};
+			})
+		: [];
+
+	// 4) Direct child departments (hierarchically folded)
+	const deptReports = isBoss
+		? host.listDepartmentDeliveryReports()
+		: actorMember?.role === "manager" && ownerDept
+			? host.listDepartmentDeliveryReports({ ownerDepartment: ownerDept })
+			: [];
+	const reportByDept = new Map(deptReports.map((r) => [r.department, r] as const));
+	const directDepts = isBoss
+		? team.departments.filter((d) => !(d.parent ?? "").trim())
+		: actorMember?.role === "manager" && ownerDept
+			? childDepartments(team, ownerDept)
+			: [];
+	const departments: GetWfJsonDepartment[] = directDepts.map((d) => {
+		const subtreeStaff = Object.values(team.members).filter((m) => {
+			if (m.role === "manager" || isUnavailable(m.name)) return false;
+			const md = (m.department ?? "").trim();
+			return md === d.name || isDescendantDepartment(team, md, d.name);
+		});
+		const activeStaff = subtreeStaff.filter((m) => allocatedTaskByMember.has(m.name)).length;
+		const subtreePoolNames = new Set(
+			(team.pools ?? [])
+				.filter((p) => p.department === d.name || isDescendantDepartment(team, p.department, d.name))
+				.map((p) => p.name),
+		);
+		const queuedPoolTasks = [...host.assignedTasks.values()].filter(
+			(t) => t.waitingPool === true && Boolean(t.pool) && subtreePoolNames.has(t.pool!),
+		).length;
+		const mgrName = d.manager?.trim() || undefined;
+		const mgrMember = mgrName ? team.members[mgrName] : undefined;
+		const rep = reportByDept.get(d.name);
+		return {
+			name: d.name,
+			parent: d.parent ?? "",
+			...(mgrName ? { manager: mgrName } : {}),
+			...(mgrMember?.codename ? { managerCodename: mgrMember.codename } : {}),
+			...(mgrName && isUnavailable(mgrName) ? { managerPaused: true } : {}),
+			temporary: d.temporary === true,
+			totalStaff: subtreeStaff.length,
+			activeStaff,
+			availableStaff: Math.max(0, subtreeStaff.length - activeStaff),
+			queuedPoolTasks,
+			readyOutputs: rep?.readyUnits.length ?? 0,
+			readyUnitIds: rep ? rep.readyUnits.map((u) => u.unitId) : [],
+		};
+	});
+	const filteredDepartments =
+		section === "ready" || section === "decisions" ? departments.filter((d) => d.readyOutputs > 0) : departments;
+
+	// 5) Direct-tier visible members (respecting hierarchical folding + Allocation × Execution separation)
+	const visibleMemberObjs: Member[] = isBoss
+		? bossVisibleMembers(team).direct
+		: actorMember?.role === "manager" && ownerDept
+			? Object.values(team.members).filter((m) => {
+					if (m.name === actor) return false;
+					const md = (m.department ?? "").trim();
+					if (md === ownerDept) return true;
+					const directChild = directDepts.find((d) => d.name === md);
+					if (!directChild) return false;
+					return m.role === "manager" || !directChild.manager;
+				})
+			: actorMember
+				? [actorMember]
+				: [];
+
+	const members: GetWfJsonMember[] = [...visibleMemberObjs]
+		.sort((a, b) => a.name.localeCompare(b.name))
+		.map((m) => {
+			const st = host.tracker.get(m.name);
+			const trackerState = st?.state ?? "idle";
+			const allocatedTaskId = allocatedTaskByMember.get(m.name);
+			const allocation: "assigned" | "available" =
+				allocatedTaskId || trackerState === "running" || trackerState === "stuck" ? "assigned" : "available";
+			const execution = allocatedTaskId && trackerState === "idle" ? "starting" : trackerState;
+			const displayTaskId = st?.taskId ?? allocatedTaskId;
+			const silentMs =
+				st && typeof st.lastEventAt === "number" && st.lastEventAt > 0 && (trackerState === "running" || trackerState === "stuck")
+					? Math.max(0, now - st.lastEventAt)
+					: undefined;
+			const paused = host.pausedTarget(m.name);
+			return {
+				name: m.name,
+				codename: host.codenameOf(m.name),
+				role: m.role,
+				department: m.department ?? "",
+				...(m.pool ? { pool: m.pool } : {}),
+				temporary: m.temporary === true,
+				allocation,
+				execution,
+				...(displayTaskId ? { taskId: displayTaskId } : {}),
+				...(st?.activityPhase ? { activity: st.activityPhase } : {}),
+				...(silentMs !== undefined ? { silentMs } : {}),
+				...(paused ? { paused: true } : {}),
+			};
+		});
+
+	// 6) Open visible tasks (excluding terminal/superseded/auto-closing delivered workflow steps)
+	const visibleMemberSet = new Set(visibleMemberObjs.map((m) => m.name));
+	const visiblePoolSet = new Set(pools.map((p) => p.name));
+	const tasks: GetWfJsonTask[] = [];
+	for (const rec of host.assignedTasks.values()) {
+		if (rec.workflowId) {
+			const wf = ownWorkflow(ledger, rec.workflowId);
+			const node = rec.workflowNodeId && wf ? ownNode(wf, rec.workflowNodeId) : undefined;
+			const workflowTerminal =
+				(wf !== undefined && (wf.status === "completed" || wf.status === "cancelled")) ||
+				(!wf && rec.reportedDone === true);
+			const stepSuperseded = Boolean(
+				wf &&
+					rec.workflowNodeId &&
+					(!node || (node.taskId !== undefined && node.taskId !== rec.taskId) || node.historyTaskIds?.includes(rec.taskId)),
+			);
+			if ((workflowTerminal || stepSuperseded) && (rec.state === "pending_review" || rec.reportedDone === true)) {
+				continue;
+			}
+			if (rec.state === "pending_review" && rec.reportedDone === true) continue;
+		}
+		if (isBoss) {
+			if (rec.target === "boss" && section !== "all") continue;
+		} else if (actorMember?.role === "manager") {
+			const inScope =
+				rec.target === actor ||
+				rec.assigner === actor ||
+				visibleMemberSet.has(rec.target) ||
+				(rec.waitingPool === true && Boolean(rec.pool) && visiblePoolSet.has(rec.pool!));
+			if (!inScope) continue;
+		} else {
+			if (rec.target !== actor || rec.waitingDependency === true) continue;
+		}
+		if ((section === "ready" || section === "decisions") && rec.state !== "pending_review" && !rec.lastBlockerText) {
+			continue;
+		}
+		tasks.push(serializeTaskRecordForJson(rec, host.paths.projectRoot));
+	}
+
+	const gateSnap = hooks.acceptanceRunner?.gateQueueSnapshot();
+	const snapshot: GetWfJsonSnapshot = {
+		schemaVersion: 1,
+		scope,
+		section,
+		generatedAt: now,
+		workflows,
+		pools,
+		departments: filteredDepartments,
+		members,
+		tasks,
+		...(gateSnap
+			? {
+					gateQueue: {
+						running: gateSnap.runningCount,
+						maxConcurrency: gateSnap.maxConcurrency,
+						queued: gateSnap.queuedCount,
+						throttled: gateSnap.throttled,
+					},
+				}
+			: {}),
+	};
+	return JSON.stringify(snapshot);
+}
+
 /** Unified `get_wf`: inspect one workflow/task or view live workflows + triage/plan/profile sections. */
 export function getWfTextForHost(
 	host: RuntimeHost,
@@ -4186,6 +4603,9 @@ export function getWfTextForHost(
 	actor: string,
 	params: BossGetWfParams | MemberGetWfParams = {},
 ): string {
+	if (params.format === "json") {
+		return getWfJsonForHost(host, hooks, actor, params);
+	}
 	const team = host.reload();
 	host.reloadAssignedTasks();
 	const wfId = params.wfId?.trim() || undefined;

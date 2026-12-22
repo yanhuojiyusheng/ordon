@@ -28,6 +28,15 @@ export function createGetWfTool(
 				!wfId && (params.section === "profiles" || params.member?.trim() || params.module?.trim())
 					? "profiles"
 					: (params.section ?? "assigned");
+			const effectiveFormat = params.format ?? "text";
+			let parsedData: unknown;
+			if (effectiveFormat === "json" && !missing && !unreadable) {
+				try {
+					parsedData = JSON.parse(text);
+				} catch {
+					// Keep text-only fallback if error or non-JSON text was returned.
+				}
+			}
 			return {
 				content: [{ type: "text", text }],
 				details: {
@@ -36,6 +45,8 @@ export function createGetWfTool(
 					...(params.member ? { member: params.member } : {}),
 					...(params.module ? { module: params.module } : {}),
 					section: effectiveSection,
+					format: effectiveFormat,
+					...(parsedData !== undefined ? { data: parsedData } : {}),
 				},
 				...(missing || unreadable ? { isError: true } : {}),
 			};

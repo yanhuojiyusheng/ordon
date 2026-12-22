@@ -8,6 +8,7 @@ export function createMemberGetWfTool(
 		wfId?: string,
 		section?: "all" | "ready" | "decisions" | "profiles",
 		filter?: { member?: string; module?: string },
+		format?: "text" | "json",
 	) => string,
 ): ToolDefinition<typeof memberGetWfParametersSchema> {
 	const docs = getWfToolDocs("member");
@@ -26,7 +27,8 @@ export function createMemberGetWfTool(
 							...(params.module?.trim() ? { module: params.module.trim() } : {}),
 						}
 					: undefined;
-			const text = readWorkflows(wfId, params.section, filter);
+			const effectiveFormat = params.format ?? "text";
+			const text = readWorkflows(wfId, params.section, filter, effectiveFormat);
 			const missing =
 				(Boolean(wfId) && (text.startsWith("Workflow not found:") || text.startsWith(MEMBER_TASK_NOT_FOUND_PREFIX))) ||
 				text.startsWith(PROFILE_NOT_FOUND_PREFIX) ||
@@ -36,6 +38,14 @@ export function createMemberGetWfTool(
 				!wfId && (params.section === "profiles" || params.member?.trim() || params.module?.trim())
 					? "profiles"
 					: (params.section ?? "all");
+			let parsedData: unknown;
+			if (effectiveFormat === "json" && !missing && !unreadable) {
+				try {
+					parsedData = JSON.parse(text);
+				} catch {
+					// Keep text-only fallback if error or non-JSON text was returned.
+				}
+			}
 			return {
 				content: [{ type: "text", text }],
 				details: {
@@ -44,6 +54,8 @@ export function createMemberGetWfTool(
 					...(filter?.member ? { member: filter.member } : {}),
 					...(filter?.module ? { module: filter.module } : {}),
 					section: effectiveSection,
+					format: effectiveFormat,
+					...(parsedData !== undefined ? { data: parsedData } : {}),
 				},
 				...(missing || unreadable ? { isError: true } : {}),
 			};

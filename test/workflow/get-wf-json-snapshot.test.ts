@@ -1,0 +1,284 @@
+/**
+ * Tests for structured JSON querying via `get_wf({ format: "json" })` (Boss host-side & Member/Manager disk-side).
+ *
+ * Verifies:
+ * 1. Codemode-style JS filtering over `pools`, `departments`, `workflows`, `members`, and `tasks`.
+ * 2. Allocation × Execution consistency in `members[]` (`assigned`/`starting` vs `available`).
+ * 3. Hierarchical direct-chain visibility isolation (Boss folds dept staff; Manager sees own dept only; Leaf sees self only).
+ * 4. M13 secret redaction across JSON fields.
+ * 5. Fail-closed `isError: true` on unknown/out-of-scope `wfId` and corrupt task ledger.
+ */
+
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
+import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
+import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.ts";
+import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.ts";
+import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+
+function gitIn(dir: string, ...args: string[]): string {
+	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function freshGitRepo(tag: string): string {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
+	gitIn(dir, "init", "-b", "master");
+	gitIn(dir, "config", "user.email", "test@example.com");
+	gitIn(dir, "config", "user.name", "Test");
+	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
+	gitIn(dir, "add", "a.ts");
+	gitIn(dir, "commit", "-m", "init");
+	return dir;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 5_000, label = "condition"): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	throw new Error(`Timed out waiting for: ${label}`);
+}
+
+it("Boss get_wf({ format: 'json' }) returns scoped structured snapshot for pools, departments, workflows, members, and enforces hierarchical folding + M13 redaction", async () => {
+	const dir = freshGitRepo("get-wf-json-boss");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "lin", codename: "Lin", role: "worker", department: "" },
+		{ name: "mei", codename: "Mei", role: "worker", department: "" },
+		{ name: "rmgr", codename: "RMgr", role: "manager", department: "runtime" },
+		{ name: "rw1", codename: "RW1", role: "worker", department: "runtime" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-get-wf-json-boss",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+	const holdGates: Array<() => void> = [];
+	const started = new Set<string>();
+	rt.pool.runTask = async (member) => {
+		started.add(member);
+		return await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+			holdGates.push(() => resolve({ status: "done", text: "done" }));
+		});
+	};
+
+	try {
+		// Create a 1-member worker pool and queue 2 tasks on it (1 active, 1 queued).
+		const hired = await rt.hireWithExistingMoves(
+			[{ name: "pw1", codename: "PW1", role: "worker", department: "" }],
+			[],
+			undefined,
+			undefined,
+			[{ name: "fixers", role: "worker", temporary: false, hiredMembers: ["pw1"], existingMembers: [] }],
+		);
+		expect(hired.ok, hired.message).toBe(true);
+
+		// Create a ready delivery unit on department `runtime` so departments[].readyOutputs === 1!
+		const ensured = rt.ensureDepartmentWorktree("runtime");
+		expect(ensured.ok, ensured.message).toBe(true);
+		const deptWt = rt.departmentWorktreeOf("runtime")!;
+		const subWt = createWorktree({
+			root: dir,
+			taskId: "wf-dept0001",
+			owner: "rw1",
+			department: "runtime",
+			baseDir: deptWt.path,
+			parentTaskId: deptWt.taskId,
+		});
+		writeFileSync(join(subWt.path, "a.ts"), "export const a = 2;\n", "utf8");
+		gitIn(subWt.path, "add", "a.ts");
+		gitIn(subWt.path, "commit", "-m", "Runtime ready output");
+		expect(mergeWorktree(subWt, { targetDir: deptWt.path, strategy: "no-ff", message: "Runtime fix (wf-dept0001)" }).ok).toBe(true);
+
+		// Dispatch 2 workflows to `fixers` pool + 1 direct workflow to `lin` with a secret token in its name (M13 redaction test).
+		const poolWfs = await rt.createWf("boss", {
+			nodes: {
+				p1: { target: "fixers", goal: "Fix pool item 1", readOnly: true },
+				p2: { target: "fixers", goal: "Fix pool item 2", readOnly: true },
+			},
+		});
+		expect(poolWfs.ok, poolWfs.message).toBe(true);
+		const linWf = await rt.createWf("boss", {
+			target: "lin",
+			name: "Check token sk-ant-secret123456789012345678",
+			goal: "Inspect with Authorization: Bearer supersecretvalue12345",
+			readOnly: true,
+		});
+		expect(linWf.ok, linWf.message).toBe(true);
+		await waitFor(() => started.has("pw1") && started.has("lin"), 5_000, "pw1 and lin running");
+
+		const bossTool = createGetWfTool(() => rt);
+		const res = await bossTool.execute(
+			"tc-json-all",
+			{ section: "all", format: "json" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(res.isError).toBeFalsy();
+		const rawText = res.content[0]?.type === "text" ? res.content[0].text : "";
+		// M13 redaction: raw secret must NEVER appear anywhere in JSON output!
+		expect(rawText).not.toContain("sk-ant-secret123456789012345678");
+		expect(rawText).not.toContain("supersecretvalue12345");
+
+		const snapshot = JSON.parse(rawText) as GetWfJsonSnapshot;
+		expect(snapshot.schemaVersion).toBe(1);
+		expect(snapshot.scope).toEqual({ actor: "boss", role: "boss", department: "" });
+
+		// 1) Query queued pools (exact codemode pattern!)
+		const queuedPools = (snapshot.pools ?? [])
+			.filter((p) => p.queued > 0)
+			.map((p) => ({ name: p.name, queued: p.queued, available: p.available }));
+		expect(queuedPools).toEqual([{ name: "fixers", queued: 1, available: 0 }]);
+
+		// 2) Query departments with ready outputs
+		const deptsWithOutputs = (snapshot.departments ?? []).filter((d) => d.readyOutputs > 0);
+		expect(deptsWithOutputs).toHaveLength(1);
+		expect(deptsWithOutputs[0]).toMatchObject({
+			name: "runtime",
+			manager: "rmgr",
+			readyOutputs: 1,
+			readyUnitIds: ["wf-dept0001"],
+		});
+
+		// 3) Query available vs assigned members + verify hierarchical folding (rw1 hidden under sitting manager rmgr!)
+		const memberNames = (snapshot.members ?? []).map((m) => m.name);
+		expect(memberNames).toContain("lin");
+		expect(memberNames).toContain("mei");
+		expect(memberNames).toContain("rmgr");
+		expect(memberNames, "leaf member under sitting manager must stay hierarchically folded").not.toContain("rw1");
+
+		const linMember = snapshot.members!.find((m) => m.name === "lin")!;
+		const meiMember = snapshot.members!.find((m) => m.name === "mei")!;
+		expect(linMember.allocation).toBe("assigned");
+		expect(meiMember.allocation).toBe("available");
+		expect(meiMember.execution).toBe("idle");
+
+		// 4) Single wfId JSON lookup + miss returns isError: true
+		const singleRes = await bossTool.execute(
+			"tc-json-one",
+			{ wfId: linWf.wfId, format: "json" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(singleRes.isError).toBeFalsy();
+		const singleSnap = JSON.parse(singleRes.content[0]?.type === "text" ? singleRes.content[0].text : "") as GetWfJsonSnapshot;
+		expect(singleSnap.workflow?.id).toBe(linWf.wfId);
+		expect(singleSnap.workflow?.status).toBe("running");
+
+		const missRes = await bossTool.execute(
+			"tc-json-miss",
+			{ wfId: "wf-doesnotexist", format: "json" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(missRes.isError).toBe(true);
+		expect(missRes.details).toMatchObject({ ok: false, format: "json" });
+	} finally {
+		for (const fn of holdGates) fn();
+	}
+});
+
+it("Member & Manager disk-side get_wf({ format: 'json' }) enforces hierarchical visibility and fails closed on corrupt ledger", async () => {
+	const dir = freshGitRepo("get-wf-json-member");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "lin", codename: "Lin", role: "worker", department: "" },
+		{ name: "rmgr", codename: "RMgr", role: "manager", department: "runtime" },
+		{ name: "rw1", codename: "RW1", role: "worker", department: "runtime" },
+		{ name: "qmgr", codename: "QMgr", role: "manager", department: "qa" },
+		{ name: "qw1", codename: "QW1", role: "worker", department: "qa" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-get-wf-json-member",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const holdGates: Array<() => void> = [];
+	rt.pool.runTask = async () =>
+		await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+			holdGates.push(() => resolve({ status: "done", text: "done" }));
+		});
+
+	try {
+		const bossWf = await rt.createWf("boss", { target: "lin", goal: "Boss direct task", readOnly: true });
+		expect(bossWf.ok, bossWf.message).toBe(true);
+		const mgrWf = await rt.createWf("rmgr", { target: "rw1", goal: "Runtime dept task", readOnly: true });
+		expect(mgrWf.ok, mgrWf.message).toBe(true);
+
+		// 1) Manager `rmgr` via member get_wf tool (disk-side JSON): sees own dept member rw1 & own workflow, NOT lin/qmgr/qw1 or bossWf!
+		const mgrTool = createMemberGetWfTool((wfId, section, filter, format) =>
+			readMemberTasksFromDisk(paths.root, "rmgr", "manager", wfId, 1, section, filter, undefined, format),
+		);
+		const mgrRes = await mgrTool.execute("tc-mgr-json", { section: "all", format: "json" }, undefined, undefined, {} as never);
+		expect(mgrRes.isError).toBeFalsy();
+		const mgrSnap = JSON.parse(mgrRes.content[0]?.type === "text" ? mgrRes.content[0].text : "") as GetWfJsonSnapshot;
+		expect(mgrSnap.scope).toEqual({ actor: "rmgr", role: "manager", department: "runtime" });
+		expect(mgrSnap.members?.map((m) => m.name)).toEqual(["rw1"]);
+		expect(mgrSnap.workflows?.map((w) => w.id)).toEqual([mgrWf.wfId]);
+		expect(mgrSnap.workflows?.some((w) => w.id === bossWf.wfId)).toBe(false);
+
+		// 2) Leaf worker `rw1`: sees ONLY self, ONLY participating workflow, ZERO pools/departments, and out-of-scope wfId is refused!
+		const leafTool = createMemberGetWfTool((wfId, section, filter, format) =>
+			readMemberTasksFromDisk(paths.root, "rw1", "worker", wfId, 1, section, filter, undefined, format),
+		);
+		const leafRes = await leafTool.execute("tc-leaf-json", { section: "all", format: "json" }, undefined, undefined, {} as never);
+		expect(leafRes.isError).toBeFalsy();
+		const leafSnap = JSON.parse(leafRes.content[0]?.type === "text" ? leafRes.content[0].text : "") as GetWfJsonSnapshot;
+		expect(leafSnap.members?.map((m) => m.name)).toEqual(["rw1"]);
+		expect(leafSnap.pools).toEqual([]);
+		expect(leafSnap.departments).toEqual([]);
+		expect(leafSnap.workflows?.map((w) => w.id)).toEqual([mgrWf.wfId]);
+
+		const leafOverreach = await leafTool.execute(
+			"tc-leaf-overreach",
+			{ wfId: bossWf.wfId, format: "json" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(leafOverreach.isError).toBe(true);
+		expect(leafOverreach.details).toMatchObject({ ok: false, format: "json" });
+
+		// 3) Corrupt tasks.json must fail closed with isError: true even for format: "json"
+		writeFileSync(join(paths.root, "tasks.json"), "{corrupt json", "utf8");
+		const corruptRes = await leafTool.execute("tc-corrupt", { section: "all", format: "json" }, undefined, undefined, {} as never);
+		expect(corruptRes.isError).toBe(true);
+		expect(corruptRes.details).toMatchObject({ ok: false });
+	} finally {
+		for (const fn of holdGates) fn();
+	}
+});

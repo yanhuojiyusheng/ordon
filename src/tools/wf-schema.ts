@@ -288,6 +288,11 @@ export const bossGetWfParametersSchema = Type.Object({
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
 	module: Type.Optional(Type.String({ description: "profiles: filter by familiar module" })),
+	format: Type.Optional(
+		Type.Enum(["text", "json"], {
+			description: 'Output format: "text" (default) or "json" (structured scoped snapshot for filtering/codemode)',
+		}),
+	),
 });
 
 export const memberGetWfParametersSchema = Type.Object({
@@ -300,6 +305,11 @@ export const memberGetWfParametersSchema = Type.Object({
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
 	module: Type.Optional(Type.String({ description: "profiles: filter by familiar module" })),
+	format: Type.Optional(
+		Type.Enum(["text", "json"], {
+			description: 'Output format: "text" (default) or "json" (structured scoped snapshot for filtering/codemode)',
+		}),
+	),
 });
 
 export type BossGetWfParams = Static<typeof bossGetWfParametersSchema>;
