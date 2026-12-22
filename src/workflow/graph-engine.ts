@@ -93,6 +93,7 @@ import type {
 } from "./runtime-types.js";
 import { clearPendingWorktreeMergeMarker, readTaskHistory, readTaskHistoryAll, type TaskHistoryRecord } from "./task-history.js";
 import { resolveTaskLineageForHost } from "./tasks/dispatch.js";
+import { recordWorkflowPoolRoute } from "./tasks/pool-scheduler.js";
 import { computeWorktreeContentFingerprint } from "./acceptance-runner.js";
 import { clearTaskVerification, readTaskVerification } from "./verification-store.js";
 import { formatVerificationBlock } from "./verification.js";
@@ -1593,6 +1594,12 @@ async function dispatchAgent(
 			if (!cur.assignedMember && !res.waitingPool && res.target && !res.target.startsWith("pool:")) {
 				cur.assignedMember = res.target;
 			}
+			if (!res.waitingPool && res.target && !res.target.startsWith("pool:")) {
+				const targetPool = cur.target ? resolvePoolInScope(host.team, cur.target, liveWf.ownerDepartment) : undefined;
+				if (targetPool) {
+					recordWorkflowPoolRoute(liveWf, targetPool.name, node.id, res.target);
+				}
+			}
 			cur.updatedAt = Date.now();
 			markDirty();
 			return true;
@@ -2116,6 +2123,10 @@ export function onWorkflowTaskDeliveredForHost(
 		}
 		node.taskId ??= input.taskId;
 		node.assignedMember = input.sender.name;
+		const deliveredPool = node.target ? resolvePoolInScope(host.team, node.target, wf.ownerDepartment) : undefined;
+		if (deliveredPool) {
+			recordWorkflowPoolRoute(wf, deliveredPool.name, node.id, input.sender.name);
+		}
 		node.outputSummary = summaryLine;
 		if (input.deliverablePath) node.outputPath = input.deliverablePath;
 		node.evaluatedVersion = input.deliverableVersion;

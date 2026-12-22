@@ -180,6 +180,8 @@ export interface GraphWorkflowRecord {
 	worktreeId?: string;
 	/** Workflow-scoped handover notes keyed by target member name (newest-first, M13 redacted; survives inner loops and rework rounds, auto-cleaned on archive). */
 	notes?: Record<string, string[]>;
+	/** Pool rework-affinity routing table (`"<pool>"` and `"<pool>:<nodeId>"` -> last claiming member name; survives inner fail-loops and rework rounds, auto-cleaned on archive). */
+	poolRoutes?: Record<string, string>;
 	/** Distinct members who executed write steps across all rounds of this `wfId`. */
 	contributors: string[];
 	/** Entry nodes activated when the round starts (no internal/external forward incoming edges, or cycle entries). */
@@ -1531,6 +1533,27 @@ export function sanitizeStoredWorkflow(
 		}
 		if (hasNotes) notes = cleanNotes;
 	}
+	let poolRoutes: Record<string, string> | undefined;
+	if (rec.poolRoutes !== undefined) {
+		if (!storedIsPlainObject(rec.poolRoutes)) {
+			return { ok: false, reason: `workflow "${wfKey}" has invalid poolRoutes` };
+		}
+		const cleanRoutes = Object.create(null) as Record<string, string>;
+		let hasRoutes = false;
+		for (const [routeKey, memberName] of Object.entries(rec.poolRoutes)) {
+			if (!Object.hasOwn(rec.poolRoutes, routeKey) || storedPrototypeUnsafe(routeKey)) {
+				return {
+					ok: false,
+					reason: `workflow "${wfKey}" poolRoutes key "${routeKey}" uses a reserved JavaScript prototype property name`,
+				};
+			}
+			if (typeof memberName === "string" && memberName.trim().length > 0) {
+				cleanRoutes[routeKey] = memberName.trim();
+				hasRoutes = true;
+			}
+		}
+		if (hasRoutes) poolRoutes = cleanRoutes;
+	}
 	const roundsHistory: GraphRoundArchive[] = [];
 	if (Array.isArray(rec.roundsHistory)) {
 		for (const rawArchive of rec.roundsHistory) {
@@ -1552,6 +1575,7 @@ export function sanitizeStoredWorkflow(
 			reworkCount,
 			...(typeof rec.worktreeId === "string" && rec.worktreeId.trim() ? { worktreeId: rec.worktreeId.trim() } : {}),
 			...(notes ? { notes } : {}),
+			...(poolRoutes ? { poolRoutes } : {}),
 			contributors,
 			entryNodes,
 			outputNodes,

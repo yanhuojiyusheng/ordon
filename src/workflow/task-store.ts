@@ -125,6 +125,8 @@ export interface UnifiedTaskRecord {
 	waitingPool?: boolean;
 	/** Optional member names excluded from claiming this pool task (e.g. excluding a subject task's author from an eval). */
 	excludeTargets?: string[];
+	/** Optional pinned pool member for rework / fail-loop affinity: waits until this member is idle unless they leave the pool. */
+	pinnedMember?: string;
 	/** Optional parent live workflow id when created by the `workflow` engine. */
 	workflowId?: string;
 	/** Optional node id within `workflowId`. */
@@ -920,6 +922,11 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					else delete rec.excludeTargets;
 				} else {
 					delete rec.excludeTargets;
+				}
+				if (typeof entry.pinnedMember === "string" && entry.pinnedMember.trim()) {
+					rec.pinnedMember = entry.pinnedMember.trim();
+				} else {
+					delete rec.pinnedMember;
 				}
 				if (typeof entry.workflowId === "string" && entry.workflowId.trim()) {
 					rec.workflowId = entry.workflowId.trim();

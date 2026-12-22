@@ -21,7 +21,7 @@ import { isPoolRole, type MemberPool, type Team } from "../../team/types.js";
 import type { PoolToolParams } from "../../tools/pool-schema.js";
 import { makeStoredBrief, resolveTaskGoal, toTaskContract, type TaskBrief, type WriteScopeEntry } from "../brief.js";
 import type { GraphWorkflowRecord } from "../graph-model.js";
-import { readWorkflowLedger } from "../graph-store.js";
+import { mutateWorkflowLedger, ownNode, ownWorkflow, readWorkflowLedger } from "../graph-store.js";
 import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
 import { makeTaskId } from "../report.js";
 import { buildDependencyHistoryMap, notifyDependencyBlockedForHost, type DependencyBlockedNotice } from "./dependencies.js";
@@ -75,7 +75,92 @@ function workflowParticipants(wf: GraphWorkflowRecord): Set<string> {
 			if (ns.assignedMember) participants.add(ns.assignedMember);
 		}
 	}
+	for (const name of Object.values(wf.poolRoutes ?? {})) {
+		if (name) participants.add(name);
+	}
 	return participants;
+}
+
+/** Record a pool routing entry on `wf.poolRoutes` so inner fail-loops and rework rounds return to the actual claimer. */
+export function recordWorkflowPoolRoute(
+	wf: GraphWorkflowRecord,
+	poolName: string,
+	nodeId: string | undefined,
+	memberName: string,
+): void {
+	const cleanPool = poolName.trim();
+	const cleanMember = memberName.trim();
+	if (!cleanPool || !cleanMember) return;
+	if (!wf.poolRoutes) wf.poolRoutes = Object.create(null) as Record<string, string>;
+	wf.poolRoutes[cleanPool] = cleanMember;
+	const cleanNode = nodeId?.trim();
+	if (cleanNode) {
+		wf.poolRoutes[`${cleanPool}:${cleanNode}`] = cleanMember;
+	}
+}
+
+/**
+ * Resolve the pinned original claimer for a pool dispatch on an existing workflow (inner fail-loop or rework round N+1).
+ * Priority:
+ * 1) Exact `wf.poolRoutes["<pool>:<nodeId>"]`;
+ * 2) Workflow-wide `wf.poolRoutes["<pool>"]` (handles Round N+1 changing node id, e.g. single-node shortcut `"step"`);
+ * 3) Reverse-chronological fallback over `wf.roundsHistory` and `wf.contributors` for legacy workflows.
+ *
+ * Returns `undefined` for brand-new workflows, `independent: true` clean-room runs, or when the previous owner
+ * has left the pool / been fired / is excluded (allowing graceful fallback without deadlock).
+ */
+export function resolvePinnedPoolMember(
+	host: RuntimeHost,
+	pool: MemberPool,
+	options: {
+		workflowId?: string;
+		workflowNodeId?: string;
+		independent?: boolean;
+		excludeTargets?: readonly string[];
+	} = {},
+): string | undefined {
+	if (options.independent === true || !options.workflowId) return undefined;
+	const wf = ownWorkflow(readWorkflowLedger(host.paths), options.workflowId);
+	if (!wf) return undefined;
+
+	const isEligible = (name: string | undefined): name is string => {
+		const clean = name?.trim();
+		if (!clean) return false;
+		if (!pool.members.includes(clean)) return false;
+		if (options.excludeTargets?.includes(clean)) return false;
+		const member = host.team.members[clean];
+		if (!member || member.sessionFileUnavailable) return false;
+		return true;
+	};
+
+	const routes = wf.poolRoutes;
+	if (routes) {
+		const nodeKey = options.workflowNodeId ? `${pool.name}:${options.workflowNodeId}` : undefined;
+		if (nodeKey && Object.hasOwn(routes, nodeKey) && isEligible(routes[nodeKey])) {
+			return routes[nodeKey]!.trim();
+		}
+		if (Object.hasOwn(routes, pool.name) && isEligible(routes[pool.name])) {
+			return routes[pool.name]!.trim();
+		}
+	}
+
+	// Legacy fallback: scan previous rounds newest-first (exact node id first, then any pool member in that round).
+	if (wf.roundsHistory?.length) {
+		for (let i = wf.roundsHistory.length - 1; i >= 0; i -= 1) {
+			const summary = wf.roundsHistory[i]!.nodeSummary;
+			if (options.workflowNodeId) {
+				const sameNode = summary.find((ns) => ns.id === options.workflowNodeId && isEligible(ns.assignedMember));
+				if (sameNode?.assignedMember) return sameNode.assignedMember.trim();
+			}
+			for (let j = summary.length - 1; j >= 0; j -= 1) {
+				if (isEligible(summary[j]!.assignedMember)) return summary[j]!.assignedMember!.trim();
+			}
+		}
+	}
+	for (let i = wf.contributors.length - 1; i >= 0; i -= 1) {
+		if (isEligible(wf.contributors[i])) return wf.contributors[i]!.trim();
+	}
+	return undefined;
 }
 
 /**
@@ -592,6 +677,7 @@ export function enqueueWaitingPoolTaskForHost(
 		actorGeneration?: number;
 		reviewOfVersion?: number;
 		excludeTargets?: readonly string[];
+		pinnedMember?: string;
 		worktreeId?: string;
 		workflowId?: string;
 		workflowNodeId?: string;
@@ -638,6 +724,7 @@ export function enqueueWaitingPoolTaskForHost(
 		waitingPool: true,
 		...(normalizedDeps?.length ? { dependsOn: normalizedDeps } : {}),
 		...(input.excludeTargets?.length ? { excludeTargets: [...input.excludeTargets] } : {}),
+		...(input.pinnedMember?.trim() ? { pinnedMember: input.pinnedMember.trim() } : {}),
 		assigner,
 		assignerLabel: input.sender,
 		...(assignerDepartment ? { assignerDepartment } : {}),
@@ -840,11 +927,36 @@ export function drainPoolQueueForHost(
 			}
 		}
 
-		const memberName = pickBestIdlePoolMember(host, pool, {
-			files: row.dispatchSpec?.files ?? row.brief?.files,
-			writeScope: row.dispatchSpec?.writeScope ?? row.brief?.writeScope,
-			excludeTargets: row.excludeTargets,
-		});
+		const pinnedCandidate =
+			row.pinnedMember?.trim() ||
+			resolvePinnedPoolMember(host, pool, {
+				workflowId: row.workflowId,
+				workflowNodeId: row.workflowNodeId,
+				independent: row.independent,
+				excludeTargets: row.excludeTargets,
+			});
+		const pinnedStillValid =
+			Boolean(pinnedCandidate) &&
+			pool.members.includes(pinnedCandidate!) &&
+			!row.excludeTargets?.includes(pinnedCandidate!) &&
+			Boolean(host.team.members[pinnedCandidate!]) &&
+			!host.team.members[pinnedCandidate!]!.sessionFileUnavailable;
+
+		let memberName: string | undefined;
+		if (pinnedStillValid) {
+			// Strict rework affinity: wait for the original claimer to become idle rather than reassigning to another
+			// pool member (unpinned FIFO items behind this row can still be claimed by other idle members).
+			if (!isPoolMemberIdle(host, pinnedCandidate!, { excludeTargets: row.excludeTargets })) {
+				continue;
+			}
+			memberName = pinnedCandidate!;
+		} else {
+			memberName = pickBestIdlePoolMember(host, pool, {
+				files: row.dispatchSpec?.files ?? row.brief?.files,
+				writeScope: row.dispatchSpec?.writeScope ?? row.brief?.writeScope,
+				excludeTargets: row.excludeTargets,
+			});
+		}
 		if (!memberName) continue;
 
 		const spec = row.dispatchSpec;
@@ -886,6 +998,7 @@ export function drainPoolQueueForHost(
 					const live = tasks.get(row.taskId);
 					if (!live || live.waitingPool !== true) return;
 					delete live.waitingPool;
+					delete live.pinnedMember;
 					delete live.dependencyBlock;
 					delete live.dispatchSpec;
 					live.target = memberName;
@@ -918,6 +1031,26 @@ export function drainPoolQueueForHost(
 			host.onWarning(`Failed to claim pool task ${row.taskId} for ${memberName}: ${(error as Error).message}`);
 		}
 		if (!didClaim) continue;
+
+		if (row.workflowId) {
+			try {
+				mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+					const liveWf = ownWorkflow(ledger, row.workflowId!);
+					if (!liveWf) return;
+					if (row.workflowNodeId) {
+						const cur = ownNode(liveWf, row.workflowNodeId);
+						if (cur && cur.taskId === row.taskId) {
+							cur.assignedMember = memberName;
+							cur.updatedAt = Date.now();
+						}
+					}
+					recordWorkflowPoolRoute(liveWf, pName, row.workflowNodeId, memberName);
+					markDirty();
+				});
+			} catch {
+				// Best-effort route persistence; delivery will also record the binding.
+			}
+		}
 
 		try {
 			host.pending.set(row.taskId, pendingTask);

@@ -147,6 +147,21 @@ function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 	};
 	if (redactedNotes) out.notes = redactedNotes;
 	else delete out.notes;
+	let cleanRoutes: Record<string, string> | undefined;
+	if (wf.poolRoutes && typeof wf.poolRoutes === "object" && !Array.isArray(wf.poolRoutes)) {
+		const routes = emptyRecord<string>();
+		let hasRoutes = false;
+		for (const [routeKey, memberName] of Object.entries(wf.poolRoutes)) {
+			if (isPrototypeUnsafeKey(routeKey)) continue;
+			if (typeof memberName === "string" && memberName.trim().length > 0) {
+				routes[routeKey] = memberName.trim();
+				hasRoutes = true;
+			}
+		}
+		if (hasRoutes) cleanRoutes = routes;
+	}
+	if (cleanRoutes) out.poolRoutes = cleanRoutes;
+	else delete out.poolRoutes;
 	return out;
 }
 

@@ -15,8 +15,10 @@ import { resolvePoolInScope, stripPoolPrefix } from "../../team/pool.js";
 import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import {
 	enqueueWaitingPoolTaskForHost,
+	isPoolMemberIdle,
 	pickBestIdlePoolMember,
 	resolveDefaultWorkerPoolContextMode,
+	resolvePinnedPoolMember,
 	type PoolSchedulerHooks,
 } from "./pool-scheduler.js";
 import { formatVerificationBlock } from "../verification.js";
@@ -546,11 +548,21 @@ export async function createTaskForHost(
 				excludeTargets.push(subj.target);
 			}
 		}
-		const idleMember = pickBestIdlePoolMember(host, matchedPool, {
-			files: effectiveBrief?.files,
-			writeScope: effectiveBrief?.writeScope,
+		const pinnedMember = resolvePinnedPoolMember(host, matchedPool, {
+			workflowId: workflowMeta?.workflowId,
+			workflowNodeId: workflowMeta?.workflowNodeId,
+			independent,
 			excludeTargets,
 		});
+		const idleMember = pinnedMember
+			? isPoolMemberIdle(host, pinnedMember, { excludeTargets })
+				? pinnedMember
+				: undefined
+			: pickBestIdlePoolMember(host, matchedPool, {
+					files: effectiveBrief?.files,
+					writeScope: effectiveBrief?.writeScope,
+					excludeTargets,
+				});
 		if (idleMember) {
 			resolved = idleMember;
 			claimedFromPool = matchedPool.name;
@@ -585,6 +597,7 @@ export async function createTaskForHost(
 				actorGeneration,
 				...(reviewOfVersion !== undefined ? { reviewOfVersion } : {}),
 				...(excludeTargets.length > 0 ? { excludeTargets } : {}),
+				...(pinnedMember ? { pinnedMember } : {}),
 				...(workflowMeta
 					? {
 							...(workflowMeta.taskId ? { taskId: workflowMeta.taskId } : {}),
