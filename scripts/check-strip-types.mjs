@@ -16,6 +16,7 @@ export const STRIP_TYPES_MODULES = [
 	"src/project/crash-log.ts",
 	"src/project/git-env.ts",
 	"src/project/lock.ts",
+	"src/project/state-paths.ts",
 	"src/rack/bounded-close.ts",
 	"src/rack/guard/cross-worktree-guard.ts",
 	"src/rack/guard/exec-policy.ts",
@@ -62,6 +63,7 @@ export const STRIP_TYPES_MODULES = [
 	"src/workflow/brief.ts",
 	"src/workflow/clone-seed.ts",
 	"src/workflow/deliverable.ts",
+	"src/workflow/dept-unit-inspect.ts",
 	"src/workflow/git-push-guard.ts",
 	"src/workflow/graph-model.ts",
 	"src/workflow/graph-render.ts",
@@ -76,6 +78,8 @@ export const STRIP_TYPES_MODULES = [
 	"src/workflow/wait-barrier.ts",
 	"src/workflow/wf-snapshot.ts",
 	"src/workflow/worktree-fingerprint.ts",
+	"src/workflow/worktree-git-state.ts",
+	"src/workflow/worktree-integration-preview.ts",
 	"src/rack/rack.ts",
 ];
 

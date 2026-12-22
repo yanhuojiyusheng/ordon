@@ -6,17 +6,9 @@ import { readRegularFileSync } from "../workflow/safe-read-file.js";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { withStateLock } from "./lock.js";
 
-/**
- * Root directory of steward state.
- *
- * It lives in `.pi/steward` rather than `.steward` at the repo root: pi keeps its own project-level data
- * under `.pi/` (goals, subagent artifacts…), and steward is the same kind of thing; putting it at the repo
- * root is just noise.
- */
-export const STEWARD_DIR = ".pi/steward";
-/** Legacy location: old projects already have `.steward/`; reads check the new location first, then the legacy one. */
-export const LEGACY_STEWARD_DIR = ".steward";
-export const STEWARD_LOCK_DIR = ".pi/steward-locks";
+import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR } from "./state-paths.js";
+
+export { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR };
 /** Default team name (with no name chosen, state lives in `.pi/steward/teams/default/`). */
 export const DEFAULT_TEAM = "default";
 /** Team root directory name (all teams live under `.pi/steward/teams/<name>/`, the default team under `teams/default/`). */

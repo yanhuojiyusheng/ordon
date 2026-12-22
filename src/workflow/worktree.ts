@@ -1,15 +1,11 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { sanitizedGitEnv } from "../project/git-env.ts";
 import {
 	DEFAULT_TEAM,
-	LEGACY_STEWARD_DIR,
 	memberDir,
 	memberPathInside,
 	normalizeTeamName,
-	STEWARD_DIR,
 	STEWARD_LOCK_DIR,
 	stewardPaths,
 	stewardRoot,
@@ -18,14 +14,35 @@ import {
 } from "../project/paths.js";
 import { acquireProjectLock, ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE, withStateLock, withWorktreeLockRegistry } from "../project/lock.js";
 import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../rack/rack-protocol.js";
+import { STATE_PATHS } from "../project/state-paths.js";
 import { writeJsonAtomic } from "../team/team.js";
-import { shellJoin } from "./readonly.js";
 import { redactCommandSecrets } from "./report.js";
 import { readRegularFileDetailedSync, readRegularFileSync } from "./safe-read-file.js";
+import {
+	dirtyProjectFiles,
+	fastWorktreeConflictMarker,
+	git,
+	pendingGitState,
+	pendingReason,
+	pendingReasonPair,
+	pendingState,
+	PROJECT_PATHS,
+	splitNul,
+	type BilingualMessage,
+	type GitOutcome,
+} from "./worktree-git-state.js";
 
-export { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory };
-
-const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
+export {
+	dirtyProjectFiles,
+	fastWorktreeConflictMarker,
+	git,
+	pendingGitState,
+	PROJECT_PATHS,
+	WORKTREE_FILE_CATEGORIES,
+	type BilingualMessage,
+	type GitOutcome,
+	type WorktreeFileCategory,
+};
 /**
  * Full matching rule for state directories: keep `literal` at the top level (semantics unchanged) and add one **file-level** glob
  * covering same-named directories at any depth (e.g. `pkg/.pi/steward/`, `pkg/a/.steward/` under a sub-directory cwd).
@@ -35,16 +52,6 @@ const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
  */
 // For positive matching: the historical guard "does the branch contain Steward state commits" also checks nested paths (mergeWorktree).
 const STATE_PATHSPECS = [...STATE_PATHS.map((path) => `:(top,literal)${path}`), ...STATE_PATHS.map((path) => `:(top,glob)**/${path}/**`)];
-// Project paths taking part in the merge commit: all paths plus the excluded Steward state directories.
-// The exclusion cannot use `:(top,exclude,literal)`: `literal` treats a top-level state directory as a path the user explicitly named,
-// while it is usually ignored by `.gitignore` (this repo ignores `.pi/`), so `git add -A -- . ...` fails outright with
-// `The following paths are ignored by one of your .gitignore files: .pi` and the whole merge fails.
-// Instead use exclude + glob with a directory-level and a content-level path: the glob prefix covers both the top level and same-named directories at any depth,
-// and never triggers the "explicitly named ignored path" error; non-state content such as `.pi/other` is still committable.
-export const PROJECT_PATHS = [
-	".",
-	...STATE_PATHS.flatMap((path) => [`:(top,exclude,glob)**/${path}`, `:(top,exclude,glob)**/${path}/**`]),
-];
 /** Everything under a dependency directory exists in every worktree; listing it in a receipt only drowns the real deliverables. */
 const DEPENDENCY_PATHSPECS = [":(top,exclude,literal)node_modules", ":(top,exclude,glob)**/node_modules/**"];
 /** At most this many ignored deliverables are named in a receipt; the rest are reported as a count only. */
@@ -65,17 +72,6 @@ const IGNORED_DELIVERY_LIMIT = 10;
  * 3. **Single writer**: non-git repos or a single worker skip isolation and keep using the main directory (isolation costs something:
  *    an extra checkout, and members cannot see the main directory's new commits — do not enable it everywhere just to save trouble).
  */
-
-/** Result of one git command: a command that cannot run at all (git not installed) counts as failure, and never throws. */
-export interface GitOutcome {
-	ok: boolean;
-	stdout: string;
-	stderr: string;
-	/** Exit status of the failed command; undefined means the command could not run at all (e.g. git is missing). */
-	status?: number;
-	/** System error code when the command could not run at all (`ENOENT`, `EACCES`, ...). */
-	errorCode?: string;
-}
 
 export interface WorktreeRecord {
 	taskId: string;
@@ -128,12 +124,6 @@ export interface WorktreeValidity {
 	reasonZh?: string;
 }
 
-/** An en/zh pair of the same receipt: `en` goes to the model, `zh` is the verbatim pre-migration Chinese original (command path only). */
-export interface BilingualMessage {
-	en: string;
-	zh: string;
-}
-
 /**
  * Error thrown to callers: `message` is English, `messageZh` keeps the pre-migration Chinese original.
  *
@@ -149,17 +139,6 @@ export class WorktreeError extends Error {
 }
 
 /**
- * Strip only the trailing newline of git output; never `trim()`.
- *
- * `trim()` eats the leading space of the **first** filename in `-z` output: ` ignored.txt \0` from `git ls-files -z`
- * is trimmed to `ignored.txt`, the path is distorted and `existsSync` no longer finds it.
- */
-function stripFinalNewline(text: string): string {
-	// POSIX paths may genuinely end with a carriage return; consume only the LF that git adds.
-	return text.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
-}
-
-/**
  * Whether the path itself exists (without following symlinks).
  *
  * `existsSync` follows links: a broken link deliverable (`release-link -> missing`) is listed by git,
@@ -172,44 +151,6 @@ function listedPathMayExist(path: string): boolean {
 	} catch {
 		// Git listed this path; on permission or I/O errors its disappearance cannot be confirmed.
 		return true;
-	}
-}
-
-/** Parse `-z` output: split by NUL, preserving the raw byte form of paths (leading/trailing spaces, Chinese untouched). */
-function splitNul(text: string): string[] {
-	return text.split("\0").filter(Boolean);
-}
-
-/**
- * Run one git command in an arbitrary directory.
- *
- * No shell: branch names and paths are caller-composed strings, and a shell would open an injection surface.
- * With `allowFail` a non-zero exit also returns `ok:false` (checking "is this a git repo" relies on exactly that).
- */
-export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
-	try {
-		const stdout = execFileSync("git", args, {
-			cwd,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "pipe"],
-			// Merge/commit may write the index: do not let the editor or env vars like GIT_DIR drag it off course.
-			env: sanitizedGitEnv(process.env, {
-				GIT_EDITOR: "true",
-				GIT_SEQUENCE_EDITOR: "true",
-				GIT_TERMINAL_PROMPT: "0",
-			}),
-		});
-		return { ok: true, stdout: stripFinalNewline(stdout), stderr: "" };
-	} catch (error) {
-		const e = error as { stdout?: string; stderr?: string; message?: string; status?: number | null; code?: string };
-		if (!allowFail) throw new Error(`git ${args.join(" ")} failed: ${(e.stderr ?? e.message ?? "").trim()}`);
-		return {
-			ok: false,
-			stdout: stripFinalNewline(e.stdout ?? ""),
-			stderr: (e.stderr ?? e.message ?? "").trim(),
-			status: typeof e.status === "number" ? e.status : undefined,
-			errorCode: typeof e.code === "string" ? e.code : undefined,
-		};
 	}
 }
 
@@ -2180,74 +2121,6 @@ export function shouldKeepWorktree(ignored: { ok: boolean; files: readonly strin
 	return !ignored.ok || ignored.files.length > 0;
 }
 
-/**
- * List uncommitted changes to project code in the main directory (or any checkout), excluding `.pi/steward*` / `.steward*` state directories.
- * Use `-z` output so Chinese/space-containing paths are not octal-escaped by git; rename lines skip the old path and keep only the target.
- */
-export function dirtyProjectFiles(root: string, limit = 10): { ok: boolean; files: string[]; more: number } {
-	const status = git(root, ["status", "--porcelain", "-z", "--", ...PROJECT_PATHS]);
-	if (!status.ok) return { ok: false, files: [], more: 0 };
-	const raw = status.stdout;
-	if (!raw) return { ok: true, files: [], more: 0 };
-	const parts = raw.split("\0");
-	const found: string[] = [];
-	for (let i = 0; i < parts.length; i++) {
-		const entry = parts[i];
-		if (!entry || entry.length < 4) continue;
-		const code = entry.slice(0, 2);
-		const file = entry.slice(3);
-		// In `-z` mode R/C records are followed by an extra original-path field; skip it so the old path is not treated as an extra file.
-		if (code.includes("R") || code.includes("C")) i += 1;
-		if (file) found.push(file);
-	}
-	return { ok: true, files: found.slice(0, limit), more: Math.max(0, found.length - limit) };
-}
-
-/**
- * Zero-subprocess filesystem check for an unfinished Git conflict/operation marker inside a repo or linked worktree
- * (`MERGE_HEAD`, `rebase-merge`, `rebase-apply`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `sequencer/todo`).
- * Used on hot paths like outbound `[READY]` rendering where spawning `git` per worktree is unacceptable.
- */
-export function fastWorktreeConflictMarker(root: string): string | undefined {
-	if (!root) return undefined;
-	const dotGit = join(root, ".git");
-	let gitDir: string | undefined;
-	try {
-		const st = statSync(dotGit);
-		if (st.isDirectory()) {
-			gitDir = dotGit;
-		} else if (st.isFile()) {
-			const content = readRegularFileSync(dotGit);
-			if (content === undefined) return undefined;
-			const match = /^gitdir:\s*(.+)$/im.exec(content);
-			const raw = match?.[1]?.trim();
-			if (raw) gitDir = isAbsolute(raw) ? raw : resolve(root, raw);
-		}
-	} catch {
-		return undefined;
-	}
-	if (!gitDir) return undefined;
-	if (existsSync(join(gitDir, "MERGE_HEAD"))) return "MERGE_HEAD";
-	if (existsSync(join(gitDir, "rebase-merge"))) return "rebase-merge";
-	if (existsSync(join(gitDir, "rebase-apply"))) {
-		return existsSync(join(gitDir, "rebase-apply", "applying")) && !existsSync(join(gitDir, "rebase-apply", "rebasing"))
-			? "git-am"
-			: "rebase-apply";
-	}
-	if (existsSync(join(gitDir, "CHERRY_PICK_HEAD"))) return "CHERRY_PICK_HEAD";
-	if (existsSync(join(gitDir, "REVERT_HEAD"))) return "REVERT_HEAD";
-	if (existsSync(join(gitDir, "sequencer", "todo"))) return "sequencer";
-	return undefined;
-}
-
-/** Detect whether the directory sits in an unfinished git operation (MERGE_HEAD / rebase-merge / rebase-apply / CHERRY_PICK_HEAD / unmerged). */
-export function pendingGitState(root: string): { kind: PendingState["kind"]; reason: string; conflicting: string[] } | undefined {
-	const state = pendingState(root);
-	if (!state) return undefined;
-	const reason = pendingReason(root, state, false);
-	return { kind: state.kind, reason: reason.en, conflicting: state.conflicting };
-}
-
 export type WorktreeMergeStrategy = "squash" | "no-ff";
 export type DepartmentMergeStrategy = WorktreeMergeStrategy | "linear";
 
@@ -2847,236 +2720,6 @@ export function syncWorktree(
 		};
 	}
 	return { ok: false, fromBranch, reason: (synced.stderr || synced.stdout || "sync failed").trim(), conflicting: [] };
-}
-
-/**
- * Unmerged index entries of the main directory (`git diff --diff-filter=U`): the full list of conflicting files.
- * Non-empty when a merge stopped halfway; an empty array when the working tree is clean, and also when the command cannot run.
- */
-function unmergedFiles(root: string): string[] {
-	const listed = git(root, ["diff", "--name-only", "--diff-filter=U", "-z"]);
-	return listed.ok ? splitNul(listed.stdout) : [];
-}
-
-/**
- * Type of scene left by the previous unfinished operation in the main directory.
- *
- * merge / rebase / cherry-pick all leave the index unmerged, but the wrap-up commands differ completely:
- * always suggesting `git merge --abort` gives a wrong command in a rebase scene, so the kinds must be told apart.
- */
-type PendingState =
-	| { kind: "merge"; conflicting: string[] }
-	| { kind: "squash"; conflicting: string[] }
-	| { kind: "rebase"; conflicting: string[] }
-	| { kind: "am"; conflicting: string[] }
-	| { kind: "cherry-pick"; conflicting: string[] }
-	| { kind: "revert"; conflicting: string[] }
-	| { kind: "unmerged"; conflicting: string[] };
-
-/** Whether some git marker path exists in the main directory. */
-function markerExists(root: string, name: string): boolean {
-	const located = git(root, ["rev-parse", "--git-path", name]);
-	const gitPath = located.ok ? located.stdout.trim() : "";
-	// Under linked checkouts (`<root>/.git` is a file, submodules etc.) git returns **absolute** paths,
-	// so the root must not be prepended again; `resolve` handles both forms.
-	return Boolean(gitPath) && existsSync(resolve(root, gitPath));
-}
-
-/**
- * Queue type of a batch cherry-pick / revert sequencer.
- *
- * A conflicting `--no-commit` batch pick does not write CHERRY_PICK_HEAD; once conflicts are cleared the working tree is clean and neither the single marker nor
- * the unmerged index shows the scene — only the sequencer/todo remains. The first effective action decides pick or revert.
- */
-function sequencerKind(root: string): "cherry-pick" | "revert" | undefined {
-	const located = git(root, ["rev-parse", "--git-path", "sequencer/todo"]);
-	const todoPath = located.ok ? located.stdout.trim() : "";
-	if (!todoPath) return undefined;
-	let todo: string | undefined;
-	try {
-		// Non-blocking read: a FIFO/special placeholder at the sequencer todo path reads as "no sequencer" instead of hanging.
-		todo = readRegularFileSync(resolve(root, todoPath));
-	} catch {
-		return undefined;
-	}
-	if (todo === undefined) return undefined;
-	for (const line of todo.split("\n")) {
-		const verb = line.trim().split(/\s+/)[0];
-		if (verb === "pick") return "cherry-pick";
-		if (verb === "revert") return "revert";
-	}
-	return undefined;
-}
-
-/**
- * Whether the main directory sits on an unfinished operation, and which kind.
- *
- * Marker paths are always resolved through `git rev-parse --git-path`: in worktree / submodule scenarios
- * `<root>/.git` is a **file** pointing elsewhere, and hardcoding `<root>/.git/MERGE_HEAD` always reports "not found".
- * The single marker of a batch cherry-pick / revert may be missing during the `--no-commit` phase, so the sequencer/todo is checked too.
- * When no marker is recognized but the index still has unmerged entries, report only "unclear" and never guess abort arguments for the user.
- */
-function pendingState(root: string): PendingState | undefined {
-	const conflicting = unmergedFiles(root);
-	if (markerExists(root, "MERGE_HEAD")) return { kind: "merge", conflicting };
-	if (markerExists(root, "SQUASH_MSG") && conflicting.length > 0) return { kind: "squash", conflicting };
-	// `REBASE_HEAD` can be left behind by `git rebase --quit`/interruption and cannot serve as a scene marker on its own;
-	// a real rebase always has either rebase-merge (merge backend) or rebase-apply (am backend) throughout.
-	if (markerExists(root, "rebase-merge")) return { kind: "rebase", conflicting };
-	if (markerExists(root, "rebase-apply")) {
-		// `git am` also uses the `rebase-apply` directory: one with `applying` and no `rebasing` is an am session.
-		// Running `git rebase --abort` in that scene fails outright (the scene still stands); only `git am --abort` works.
-		if (markerExists(root, "rebase-apply/applying") && !markerExists(root, "rebase-apply/rebasing")) {
-			return { kind: "am", conflicting };
-		}
-		return { kind: "rebase", conflicting };
-	}
-	if (markerExists(root, "CHERRY_PICK_HEAD")) return { kind: "cherry-pick", conflicting };
-	if (markerExists(root, "REVERT_HEAD")) return { kind: "revert", conflicting };
-	const sequencer = sequencerKind(root);
-	if (sequencer) return { kind: sequencer, conflicting };
-	if (conflicting.length) return { kind: "unmerged", conflicting };
-	return undefined;
-}
-
-const PENDING_LABEL: Record<PendingState["kind"], BilingualMessage> = {
-	merge: {
-		en: "has an unfinished merge (state left behind by a previous merge conflict)",
-		zh: "有未完成的合并（上次合并冲突留下的现场）",
-	},
-	squash: {
-		en: "has an unfinished squash merge (state left behind by a previous squash conflict)",
-		zh: "有未完成的压缩合并（上次 squash 合并冲突留下的现场）",
-	},
-	rebase: {
-		en: "has an unfinished rebase (the previous rebase never finished)",
-		zh: "有未完成的 rebase（上次 rebase 未完成）",
-	},
-	am: {
-		en: "has an unfinished git am (state left behind by a previous patch conflict)",
-		zh: "有未完成的 git am（上次打补丁冲突留下的现场）",
-	},
-	"cherry-pick": {
-		en: "has an unfinished cherry-pick (state left behind by a previous pick conflict)",
-		zh: "有未完成的 cherry-pick（上次挑拣冲突留下的现场）",
-	},
-	revert: {
-		en: "has an unfinished revert (state left behind by a previous revert conflict)",
-		zh: "有未完成的 revert（上次回退冲突留下的现场）",
-	},
-	unmerged: {
-		en: "still has unmerged entries in the index (cannot tell whether a merge, rebase or cherry-pick left them)",
-		zh: "索引里还有未合并的条目（看不出是 merge、rebase 还是 cherry-pick 留下的）",
-	},
-};
-
-/** The wrap-up command for each scene type; `unmerged` has an unknown origin and deliberately gets no command. */
-const ABORT_COMMAND: Record<Exclude<PendingState["kind"], "unmerged">, string> = {
-	merge: "git merge --abort",
-	squash: "git reset --merge",
-	rebase: "git rebase --abort",
-	am: "git am --abort",
-	"cherry-pick": "git cherry-pick --abort",
-	revert: "git revert --abort",
-};
-
-/**
- * Hint with an abort action. Paths are always passed through `shellJoin` quoting,
- * so directories with spaces/quotes never produce a command that fails on execution.
- */
-function abortHint(root: string, kind: PendingState["kind"]): BilingualMessage {
-	if (kind === "unmerged") {
-		return {
-			en: "Run git status first to see what left these unmerged entries, resolve them, then retry the merge (the origin is unclear, so no abort command is suggested here).",
-			zh: "建议先执行 git status 看清这些未合并条目的来源，处理完再重试合并（类型拿不准，这里不替你猜 abort 参数）。",
-		};
-	}
-	const command = `${shellJoin(["cd", root])} && ${ABORT_COMMAND[kind]}`;
-	return {
-		en: `Run ${command} (or resolve it by hand after git status), then retry the merge.`,
-		zh: `建议先执行 ${command}（或用 git status 看清后手工解决），再重试合并。`,
-	};
-}
-
-/** Whether this failed merge actually left the isolated directory with an extra commit — the wording must say it truthfully. */
-interface IsolationCommit {
-	taskId: string;
-	committed: boolean;
-	message?: string;
-}
-
-const MAIN_DIRECTORY_LABEL: BilingualMessage = { en: "the main directory", zh: "主目录" };
-
-/**
- * Render the scene state as a human-readable reason (English for the model, Chinese original for the command path);
- * `producedNow` separates "just caused by this merge" from "left by the previous one".
- */
-function pendingReason(
-	root: string,
-	state: PendingState,
-	producedNow: boolean,
-	detail?: string,
-	isolation?: IsolationCommit,
-	where: BilingualMessage = MAIN_DIRECTORY_LABEL,
-): BilingualMessage {
-	const filesEn = state.conflicting.length
-		? `\nconflicting files:\n${state.conflicting.map((file) => `- ${file}`).join("\n")}`
-		: "";
-	const filesZh = state.conflicting.length ? `\n冲突文件：\n${state.conflicting.map((file) => `- ${file}`).join("\n")}` : "";
-	const markedEn =
-		state.kind === "merge"
-			? ` (${where.en} ${root} is stopped at MERGE_HEAD)`
-			: state.kind === "squash"
-				? ` (${where.en} ${root} is stopped at SQUASH_MSG)`
-				: ` (${where.en} ${root})`;
-	const markedZh =
-		state.kind === "merge"
-			? `（${where.zh} ${root} 停在 MERGE_HEAD）`
-			: state.kind === "squash"
-				? `（${where.zh} ${root} 停在 SQUASH_MSG）`
-				: `（${where.zh} ${root}）`;
-	const hint = abortHint(root, state.kind);
-	if (producedNow) {
-		// A scene with no conflicting files (e.g. stopped by a pre-merge-commit hook) cannot still be asserted as a content conflict.
-		const headlineEn = state.conflicting.length
-			? `this merge hit conflicts; the state was kept${markedEn}`
-			: `the merge did not finish; Git left the state behind${markedEn}`;
-		const headlineZh = state.conflicting.length ? `本次合并产生冲突，已保留现场${markedZh}` : `合并未完成，Git 已留下现场${markedZh}`;
-		const isoLabel = isolation?.message || `steward: ${isolation?.taskId ?? ""}`;
-		const isoNoteEn = isolation
-			? isolation.committed
-				? `the changes were committed in the isolation directory as ${isoLabel} (not merged)`
-				: "the isolation directory had no uncommitted changes (no new commit)"
-			: "";
-		const isoNoteZh = isolation
-			? isolation.committed
-				? `已在隔离目录把改动提交为 ${isoLabel}（未合并）`
-				: "隔离目录本来就没有未提交改动（未产生新提交）"
-			: "";
-		const isoEn = isoNoteEn ? `${isoNoteEn}. ` : "";
-		const isoZh = isoNoteZh ? `${isoNoteZh}。` : "";
-		return {
-			en: `${headlineEn}. ${isoEn}Nothing was aborted for you and no conflicting content in the main directory was touched. ${hint.en}${filesEn}\nraw output: ${detail ?? "merge failed"}`,
-			zh: `${headlineZh}。${isoZh}没有替你 abort，也没有改动主目录的冲突内容。${hint.zh}${filesZh}\n原始信息：${detail ?? "merge failed"}`,
-		};
-	}
-	return {
-		en: `${where.en} ${PENDING_LABEL[state.kind].en}. Nothing was changed in ${where.en} and no merge was attempted. ${filesEn}\n${hint.en}`,
-		zh: `${where.zh}${PENDING_LABEL[state.kind].zh}。本次没有对${where.zh}做任何改动，也没有尝试合并。${filesZh}\n${hint.zh}`,
-	};
-}
-
-/** The pair of fields the result object needs: `reason` for the model, `reasonZh` for the command path. */
-function pendingReasonPair(
-	root: string,
-	state: PendingState,
-	producedNow: boolean,
-	detail?: string,
-	isolation?: IsolationCommit,
-	where?: BilingualMessage,
-): { reason: string; reasonZh: string } {
-	const pair = pendingReason(root, state, producedNow, detail, isolation, where);
-	return { reason: pair.en, reasonZh: pair.zh };
 }
 
 /**

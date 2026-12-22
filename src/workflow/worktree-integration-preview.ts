@@ -17,9 +17,10 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sanitizedGitEnv } from "../project/git-env.js";
-import { redactCommandSecrets } from "./report.js";
-import { dirtyProjectFiles, pendingGitState, PROJECT_PATHS, type WorktreeMergeStrategy, type WorktreeRecord } from "./worktree.js";
+import { sanitizedGitEnv } from "../project/git-env.ts";
+import { redactCommandSecrets } from "./report.ts";
+import { dirtyProjectFiles, pendingGitState, PROJECT_PATHS } from "./worktree-git-state.ts";
+import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.ts";
 
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 30_000;

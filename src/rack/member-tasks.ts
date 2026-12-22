@@ -8,11 +8,11 @@
  *   never grandparent tasks, sibling subtasks or tasks of other departments).
  */
 
-import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { sanitizedGitEnv } from "../project/git-env.ts";
+import { existsSync, readdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, worktreeIndexFileRel } from "../project/state-paths.ts";
 import { deriveTaskTitle, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
+import { inspectDepartmentDeliveryUnits, parseNumstatZ, runGit, type DepartmentDeliveryReport } from "../workflow/dept-unit-inspect.ts";
 import { sanitizeStoredWorkflow, type GraphWorkflowHistoryRecord, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
 import { renderWorkflowGraph, renderWorkflowSummaryLine } from "../workflow/graph-render.ts";
 import {
@@ -52,6 +52,7 @@ import {
 	type GetWfJsonTask,
 } from "../workflow/wf-snapshot.ts";
 import { computeWorktreeContentFingerprint } from "../workflow/worktree-fingerprint.ts";
+import { fastWorktreeConflictMarker, PROJECT_PATHS } from "../workflow/worktree-git-state.ts";
 
 export interface DiskTaskRecord {
 	taskId?: string;
@@ -864,73 +865,13 @@ function formatDiskWorkflowDetail(
 	return lines.join("\n");
 }
 
-const DISK_PROJECT_PATHS = [".", ":(exclude).pi/steward", ":(exclude).pi/steward-locks"] as const;
-const DISK_UNIT_TRAILER_RE = /^Steward-Unit:\s*(\S+)\s*$/gim;
-const DISK_WF_ID_RE = /\b(wf-[0-9a-f]{6,})\b/i;
-
-function runDiskGit(cwd: string, args: readonly string[], input?: string): { status: number | null; stdout: string } {
-	try {
-		const res = spawnSync("git", args, {
-			cwd,
-			env: sanitizedGitEnv(),
-			encoding: "utf8",
-			maxBuffer: 4 * 1024 * 1024,
-			timeout: 15_000,
-			...(input !== undefined ? { input } : {}),
-		});
-		return { status: res.status, stdout: res.stdout ?? "" };
-	} catch {
-		return { status: null, stdout: "" };
-	}
-}
-
-function parseDiskNumstatZ(stdout: string): { files: number; added: number; deleted: number; touchedFiles: string[] } {
-	const tokens = stdout.split("\0");
-	let files = 0;
-	let added = 0;
-	let deleted = 0;
-	const touchedFiles: string[] = [];
-	for (let i = 0; i < tokens.length; i += 1) {
-		const entry = tokens[i];
-		if (!entry) continue;
-		const parts = entry.split("\t");
-		if (parts.length < 3) continue;
-		const a = parts[0] === "-" ? 0 : Number.parseInt(parts[0]!, 10);
-		const d = parts[1] === "-" ? 0 : Number.parseInt(parts[1]!, 10);
-		if (Number.isFinite(a)) added += a;
-		if (Number.isFinite(d)) deleted += d;
-		files += 1;
-		let filePath = parts.slice(2).join("\t");
-		if (!filePath && i + 2 < tokens.length) {
-			const oldPath = tokens[i + 1] ?? "";
-			const newPath = tokens[i + 2] ?? "";
-			i += 2;
-			filePath = newPath || oldPath;
-		}
-		if (filePath) touchedFiles.push(filePath);
-	}
-	return { files, added, deleted, touchedFiles: [...new Set(touchedFiles)] };
-}
-
-function extractDiskUnitTrailers(text: string): string[] {
-	const ids: string[] = [];
-	DISK_UNIT_TRAILER_RE.lastIndex = 0;
-	let match = DISK_UNIT_TRAILER_RE.exec(text);
-	while (match) {
-		const id = match[1]?.trim();
-		if (id) ids.push(id);
-		match = DISK_UNIT_TRAILER_RE.exec(text);
-	}
-	return ids;
-}
-
 function readDiskWorktreeIndexEntry(
 	stewardRoot: string,
 	wtId: string,
 ): { taskId?: string; kind?: string; department?: string; path?: string; branch?: string; base?: string; parentPath?: string } | undefined {
-	const safeSlug = wtId.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
-	if (!safeSlug) return undefined;
-	const text = readRegularFileSync(join(stewardRoot, "worktree-index", `${safeSlug}.json`));
+	const rel = worktreeIndexFileRel(wtId);
+	if (!rel) return undefined;
+	const text = readRegularFileSync(join(stewardRoot, rel));
 	if (text === undefined) return undefined;
 	try {
 		const parsed = JSON.parse(text) as Record<string, unknown>;
@@ -946,6 +887,25 @@ function readDiskWorktreeIndexEntry(
 	} catch {
 		return undefined;
 	}
+}
+
+function readDiskWorkflowHistoryMap(stewardRoot: string): Map<string, GraphWorkflowHistoryRecord> {
+	const map = new Map<string, GraphWorkflowHistoryRecord>();
+	const text = readRegularFileSync(join(stewardRoot, WORKFLOW_HISTORY_REL));
+	if (!text) return map;
+	for (const line of text.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		try {
+			const parsed = JSON.parse(trimmed) as GraphWorkflowHistoryRecord;
+			if (parsed && typeof parsed.id === "string" && parsed.id) {
+				map.set(parsed.id, parsed);
+			}
+		} catch {
+			// Skip malformed lines.
+		}
+	}
+	return map;
 }
 
 function buildDiskSettlementWorkflowInput(
@@ -965,9 +925,9 @@ function buildDiskSettlementWorkflowInput(
 
 	let diff: SettlementWorkflowInput["diff"];
 	if (wtPath && wtEntry?.kind !== "department" && wtEntry?.base?.trim()) {
-		const numstat = runDiskGit(wtPath, ["diff", "--numstat", "-z", wtEntry.base.trim(), "--", ...DISK_PROJECT_PATHS]);
+		const numstat = runGit(wtPath, ["diff", "--numstat", "-z", wtEntry.base.trim(), "--", ...PROJECT_PATHS]);
 		if (numstat.status === 0) {
-			const stat = parseDiskNumstatZ(numstat.stdout);
+			const stat = parseNumstatZ(numstat.stdout);
 			diff = {
 				files: stat.files,
 				added: stat.added,
@@ -1005,20 +965,21 @@ function buildDiskSettlementWorkflowInput(
 	};
 }
 
-function inspectDiskSubDeptReadyUnits(
+function inspectDiskSubDeptDeliveryReport(
 	stewardRoot: string,
 	myDept: string,
 	subDeptName: string,
-): { readyOutputs: number; readyUnitIds: string[] } {
-	const indexDir = join(stewardRoot, "worktree-index");
+	wfHistory: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
+): DepartmentDeliveryReport | undefined {
+	const indexDir = join(stewardRoot, WORKTREE_INDEX_DIR_NAME);
 	let entries: string[];
 	try {
 		entries = readdirSync(indexDir);
 	} catch {
-		return { readyOutputs: 0, readyUnitIds: [] };
+		return undefined;
 	}
 	let subRec:
-		| { kind?: string; department?: string; path?: string; branch?: string; parentPath?: string }
+		| { taskId: string; path: string; branch: string; parentPath?: string }
 		| undefined;
 	let ownDeptPath: string | undefined;
 	for (const file of entries) {
@@ -1031,13 +992,18 @@ function inspectDiskSubDeptReadyUnits(
 			const dept = typeof parsed.department === "string" ? parsed.department.trim() : "";
 			const wtPath = typeof parsed.path === "string" ? parsed.path.trim() : "";
 			if (dept === subDeptName) {
-				subRec = {
-					kind: "department",
-					department: dept,
-					...(wtPath ? { path: wtPath } : {}),
-					...(typeof parsed.branch === "string" ? { branch: parsed.branch.trim() } : {}),
-					...(typeof parsed.parentPath === "string" ? { parentPath: parsed.parentPath.trim() } : {}),
-				};
+				const branch = typeof parsed.branch === "string" ? parsed.branch.trim() : "";
+				const taskId = typeof parsed.taskId === "string" ? parsed.taskId.trim() : "";
+				if (branch) {
+					subRec = {
+						taskId: taskId || `dept-${subDeptName}`,
+						path: wtPath,
+						branch,
+						...(typeof parsed.parentPath === "string" && parsed.parentPath.trim()
+							? { parentPath: parsed.parentPath.trim() }
+							: {}),
+					};
+				}
 			} else if (myDept && dept === myDept && wtPath && existsSync(wtPath)) {
 				ownDeptPath = wtPath;
 			}
@@ -1045,98 +1011,15 @@ function inspectDiskSubDeptReadyUnits(
 			// Skip unreadable entries.
 		}
 	}
-	if (!subRec?.branch) return { readyOutputs: 0, readyUnitIds: [] };
+	if (!subRec?.branch) return undefined;
 	const targetDir = ownDeptPath ?? (subRec.parentPath && existsSync(subRec.parentPath) ? subRec.parentPath : undefined);
-	if (!targetDir) return { readyOutputs: 0, readyUnitIds: [] };
-
-	const baseHeadRes = runDiskGit(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
-	const baseHead = baseHeadRes.status === 0 ? baseHeadRes.stdout.trim() : "";
-	let deptHead = "";
-	const deptRefRes = runDiskGit(targetDir, ["rev-parse", "--verify", `refs/heads/${subRec.branch}^{commit}`]);
-	if (deptRefRes.status === 0) {
-		deptHead = deptRefRes.stdout.trim();
-	} else if (subRec.path && existsSync(subRec.path)) {
-		const altRes = runDiskGit(subRec.path, ["rev-parse", "--verify", "HEAD^{commit}"]);
-		if (altRes.status === 0) deptHead = altRes.stdout.trim();
-	}
-	if (!baseHead || !deptHead || baseHead === deptHead) return { readyOutputs: 0, readyUnitIds: [] };
-
-	const mergeBaseRes = runDiskGit(targetDir, ["merge-base", baseHead, deptHead]);
-	const mergeBase = mergeBaseRes.status === 0 ? mergeBaseRes.stdout.trim() : "";
-	const landedUnitIds = new Set<string>();
-	const landedPatchIds = new Set<string>();
-	if (mergeBase && mergeBase !== baseHead) {
-		const baseBodies = runDiskGit(targetDir, ["log", "--format=%B", "-n", "200", `${mergeBase}..${baseHead}`]);
-		if (baseBodies.status === 0) {
-			for (const id of extractDiskUnitTrailers(baseBodies.stdout)) landedUnitIds.add(id);
-		}
-		const baseLog = runDiskGit(targetDir, [
-			"log",
-			"--patch",
-			"--first-parent",
-			"--format=commit %H",
-			"-n",
-			"200",
-			`${mergeBase}..${baseHead}`,
-			"--",
-			...DISK_PROJECT_PATHS,
-		]);
-		if (baseLog.status === 0 && baseLog.stdout.trim()) {
-			const pidRes = runDiskGit(targetDir, ["patch-id", "--stable"], baseLog.stdout);
-			if (pidRes.status === 0) {
-				for (const line of pidRes.stdout.split(/\r?\n/)) {
-					const pid = line.trim().split(/\s+/)[0]?.trim();
-					if (pid) landedPatchIds.add(pid);
-				}
-			}
-		}
-	}
-
-	const logRes = runDiskGit(targetDir, [
-		"log",
-		"--first-parent",
-		"--reverse",
-		"--format=%H%x1f%P%x1f%s%x1f%b%x1e",
-		`${baseHead}..${deptHead}`,
-	]);
-	if (logRes.status !== 0) return { readyOutputs: 0, readyUnitIds: [] };
-
-	const readyUnitIds: string[] = [];
-	const usedUnitIds = new Set<string>();
-	for (const raw of logRes.stdout.split("\x1e")) {
-		const trimmed = raw.trim();
-		if (!trimmed) continue;
-		const fields = trimmed.split("\x1f");
-		const sha = fields[0]?.trim() ?? "";
-		const parents = (fields[1] ?? "").trim().split(/\s+/).filter(Boolean);
-		const subject = (fields[2] ?? "").trim();
-		const body = (fields[3] ?? "").trim();
-		if (!sha || parents.length === 0) continue;
-		const parent1 = parents[0]!;
-		const shortSha = sha.slice(0, 7);
-		const trailers = extractDiskUnitTrailers(body);
-		const subjectWf = DISK_WF_ID_RE.exec(subject)?.[1];
-		const rawUnitId = trailers[0] ?? subjectWf ?? shortSha;
-		const unitId = usedUnitIds.has(rawUnitId) ? shortSha : rawUnitId;
-		usedUnitIds.add(unitId);
-
-		const numstatRes = runDiskGit(targetDir, ["diff", "--numstat", "-z", parent1, sha, "--", ...DISK_PROJECT_PATHS]);
-		const stat = numstatRes.status === 0 ? parseDiskNumstatZ(numstatRes.stdout) : { files: 0, added: 0, deleted: 0, touchedFiles: [] };
-		const wfId = rawUnitId.startsWith("wf-") ? rawUnitId : undefined;
-		if (stat.files === 0 && !trailers.length && !wfId) continue;
-
-		let landed = landedUnitIds.has(unitId) || landedUnitIds.has(sha) || landedUnitIds.has(shortSha);
-		if (!landed && landedPatchIds.size > 0 && stat.files > 0) {
-			const diffRes = runDiskGit(targetDir, ["diff", parent1, sha, "--", ...DISK_PROJECT_PATHS]);
-			if (diffRes.status === 0 && diffRes.stdout.trim()) {
-				const pidRes = runDiskGit(targetDir, ["patch-id", "--stable"], diffRes.stdout);
-				const pid = pidRes.status === 0 ? pidRes.stdout.trim().split(/\s+/)[0]?.trim() : "";
-				if (pid && landedPatchIds.has(pid)) landed = true;
-			}
-		}
-		if (!landed) readyUnitIds.push(unitId);
-	}
-	return { readyOutputs: readyUnitIds.length, readyUnitIds };
+	if (!targetDir) return undefined;
+	return inspectDepartmentDeliveryUnits({
+		targetDir,
+		deptRecord: subRec,
+		departmentName: subDeptName,
+		wfHistory,
+	});
 }
 
 function formatDiskWorkflowReadyOrDecisions(
@@ -1227,46 +1110,13 @@ function compactDiskReadySnippet(raw: unknown, maxChars: number): string | undef
 	return clipText(lines[0]!.replace(/\s+/g, " "), maxChars, "…");
 }
 
-function fastDiskGitConflictMarker(wtPath: string): string | undefined {
-	if (!wtPath) return undefined;
-	const dotGit = join(wtPath, ".git");
-	let gitDir: string | undefined;
-	try {
-		const st = statSync(dotGit);
-		if (st.isDirectory()) {
-			gitDir = dotGit;
-		} else if (st.isFile()) {
-			// Non-blocking read: a FIFO/special placeholder swapped in at .git reads as "no gitdir" instead of hanging.
-			const content = readRegularFileSync(dotGit);
-			if (content === undefined) return undefined;
-			const match = /^gitdir:\s*(.+)$/im.exec(content);
-			const raw = match?.[1]?.trim();
-			if (raw) gitDir = isAbsolute(raw) ? raw : resolve(wtPath, raw);
-		}
-	} catch {
-		return undefined;
-	}
-	if (!gitDir) return undefined;
-	if (existsSync(join(gitDir, "MERGE_HEAD"))) return "MERGE_HEAD";
-	if (existsSync(join(gitDir, "rebase-merge"))) return "rebase-merge";
-	if (existsSync(join(gitDir, "rebase-apply"))) {
-		return existsSync(join(gitDir, "rebase-apply", "applying")) && !existsSync(join(gitDir, "rebase-apply", "rebasing"))
-			? "git-am"
-			: "rebase-apply";
-	}
-	if (existsSync(join(gitDir, "CHERRY_PICK_HEAD"))) return "CHERRY_PICK_HEAD";
-	if (existsSync(join(gitDir, "REVERT_HEAD"))) return "REVERT_HEAD";
-	if (existsSync(join(gitDir, "sequencer", "todo"))) return "sequencer";
-	return undefined;
-}
-
 function resolveDiskTaskWorktreeConflict(
 	stewardRoot: string,
 	taskId: string,
 	memberSessionFile?: string,
 ): string | undefined {
-	const safeSlug = taskId.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
-	const indexFile = safeSlug ? join(stewardRoot, "worktree-index", `${safeSlug}.json`) : "";
+	const rel = worktreeIndexFileRel(taskId);
+	const indexFile = rel ? join(stewardRoot, rel) : "";
 	// Non-blocking read: a FIFO/special placeholder at the index entry counts as missing.
 	const indexText = indexFile ? readRegularFileSync(indexFile) : undefined;
 	if (indexText !== undefined) {
@@ -1274,7 +1124,7 @@ function resolveDiskTaskWorktreeConflict(
 			const rec = JSON.parse(indexText) as { path?: unknown; kind?: unknown };
 			if (rec.kind === "department") return undefined;
 			if (typeof rec.path === "string" && rec.path.trim() && existsSync(rec.path)) {
-				return fastDiskGitConflictMarker(rec.path);
+				return fastWorktreeConflictMarker(rec.path);
 			}
 		} catch {
 			// Best-effort conflict inspection must never block get_task.
@@ -1282,7 +1132,7 @@ function resolveDiskTaskWorktreeConflict(
 	}
 	if (memberSessionFile) {
 		const candidate = join(dirname(resolve(stewardRoot, memberSessionFile)), "worktrees", taskId);
-		if (existsSync(candidate)) return fastDiskGitConflictMarker(candidate);
+		if (existsSync(candidate)) return fastWorktreeConflictMarker(candidate);
 	}
 	return undefined;
 }
@@ -2328,6 +2178,7 @@ function formatDiskWfJsonSnapshot(input: {
 					})
 			: [];
 
+	const wfHistory = directChildDepts.length > 0 ? readDiskWorkflowHistoryMap(stewardRoot) : new Map<string, GraphWorkflowHistoryRecord>();
 	const departments: GetWfJsonDepartment[] = directChildDepts
 		.filter((d) => typeof d.name === "string" && d.name.trim())
 		.map((d) => {
@@ -2347,7 +2198,8 @@ function formatDiskWfJsonSnapshot(input: {
 			).length;
 			const mgrName = d.manager?.trim() || undefined;
 			const mgrMeta = mgrName ? rawMembers[mgrName] : undefined;
-			const deptOutputs = inspectDiskSubDeptReadyUnits(stewardRoot, myDept, dName);
+			const rep = inspectDiskSubDeptDeliveryReport(stewardRoot, myDept, dName, wfHistory);
+			const readyUnits = rep?.ok ? rep.readyUnits : [];
 			return {
 				name: dName,
 				parent: myDept,
@@ -2358,8 +2210,19 @@ function formatDiskWfJsonSnapshot(input: {
 				activeStaff,
 				availableStaff: Math.max(0, staff.length - activeStaff),
 				queuedPoolTasks,
-				readyOutputs: deptOutputs.readyOutputs,
-				readyUnitIds: deptOutputs.readyUnitIds,
+				readyOutputs: readyUnits.length,
+				readyUnitIds: readyUnits.map((u) => u.unitId),
+				...(rep?.ok && rep.unknownUnits?.length ? { unknownUnitIds: [...rep.unknownUnits] } : {}),
+				...(rep?.ok && rep.dependencies.length
+					? {
+							dependencies: rep.dependencies.map((dep) => ({
+								from: dep.from,
+								to: dep.to,
+								provenance: dep.provenance,
+								reason: dep.reason,
+							})),
+						}
+					: {}),
 			};
 		});
 	const filteredDepartments =

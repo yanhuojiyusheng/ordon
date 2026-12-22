@@ -1,0 +1,338 @@
+/**
+ * Pure, strip-types-safe Git working-tree state probes shared by `worktree.ts`,
+ * `worktree-integration-preview.ts`, `dept-unit-inspect.ts`, and Rack disk queries.
+ *
+ * Strictly zero state mutations: only reads `.git` markers and runs read-only Git queries
+ * with `sanitizedGitEnv`. Relative value imports keep the `.ts` suffix for Node
+ * `--experimental-strip-types`.
+ */
+
+import { execFileSync } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { sanitizedGitEnv } from "../project/git-env.ts";
+import { STATE_PATHS } from "../project/state-paths.ts";
+import { shellJoin } from "./readonly.ts";
+import { readRegularFileSync } from "./report.ts";
+
+/**
+ * Project paths taking part in merge/diff/status: all paths minus Steward state directories.
+ * Uses file-level `:(top,exclude,glob)` patterns rather than `literal` so ignored top-level
+ * `.pi/` directories never fail `git add -A` while nested state directories at any depth are also excluded.
+ */
+export const PROJECT_PATHS = [
+	".",
+	...STATE_PATHS.flatMap((path) => [`:(top,exclude,glob)**/${path}`, `:(top,exclude,glob)**/${path}/**`]),
+];
+
+/** Result of one git command: a command that cannot run at all (git not installed) counts as failure, and never throws. */
+export interface GitOutcome {
+	ok: boolean;
+	stdout: string;
+	stderr: string;
+	/** Exit status of the failed command; undefined means the command could not run at all (e.g. git is missing). */
+	status?: number;
+	/** System error code when the command could not run at all (`ENOENT`, `EACCES`, ...). */
+	errorCode?: string;
+}
+
+/** An en/zh pair of the same receipt: `en` goes to the model, `zh` is the verbatim pre-migration Chinese original (command path only). */
+export interface BilingualMessage {
+	en: string;
+	zh: string;
+}
+
+/**
+ * Type of scene left by the previous unfinished operation in the directory.
+ */
+export type PendingState =
+	| { kind: "merge"; conflicting: string[] }
+	| { kind: "squash"; conflicting: string[] }
+	| { kind: "rebase"; conflicting: string[] }
+	| { kind: "am"; conflicting: string[] }
+	| { kind: "cherry-pick"; conflicting: string[] }
+	| { kind: "revert"; conflicting: string[] }
+	| { kind: "unmerged"; conflicting: string[] };
+
+/** Whether a failed merge actually left the isolated directory with an extra commit. */
+export interface IsolationCommit {
+	taskId: string;
+	committed: boolean;
+	message?: string;
+}
+
+/** Strip only the trailing newline of git output; never `trim()` (which corrupts leading spaces in `-z` paths). */
+export function stripFinalNewline(text: string): string {
+	return text.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "");
+}
+
+/** Parse `-z` output: split by NUL, preserving raw path bytes. */
+export function splitNul(text: string): string[] {
+	return text.split("\0").filter(Boolean);
+}
+
+/**
+ * Run one git command in an arbitrary directory without invoking a shell.
+ * With `allowFail` a non-zero exit returns `ok: false`.
+ */
+export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
+	try {
+		const stdout = execFileSync("git", args, {
+			cwd,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+			env: sanitizedGitEnv(process.env, {
+				GIT_EDITOR: "true",
+				GIT_SEQUENCE_EDITOR: "true",
+				GIT_TERMINAL_PROMPT: "0",
+			}),
+		});
+		return { ok: true, stdout: stripFinalNewline(stdout), stderr: "" };
+	} catch (error) {
+		const e = error as { stdout?: string; stderr?: string; message?: string; status?: number | null; code?: string };
+		if (!allowFail) throw new Error(`git ${args.join(" ")} failed: ${(e.stderr ?? e.message ?? "").trim()}`);
+		return {
+			ok: false,
+			stdout: stripFinalNewline(e.stdout ?? ""),
+			stderr: (e.stderr ?? e.message ?? "").trim(),
+			status: typeof e.status === "number" ? e.status : undefined,
+			errorCode: typeof e.code === "string" ? e.code : undefined,
+		};
+	}
+}
+
+/**
+ * Report dirty project files (excluding Steward state directories) via `-z` porcelain status.
+ */
+export function dirtyProjectFiles(root: string, limit = 10): { ok: boolean; files: string[]; more: number } {
+	const status = git(root, ["status", "--porcelain", "-z", "--", ...PROJECT_PATHS]);
+	if (!status.ok) return { ok: false, files: [], more: 0 };
+	const raw = status.stdout;
+	if (!raw) return { ok: true, files: [], more: 0 };
+	const parts = raw.split("\0");
+	const found: string[] = [];
+	for (let i = 0; i < parts.length; i++) {
+		const entry = parts[i];
+		if (!entry || entry.length < 4) continue;
+		const code = entry.slice(0, 2);
+		const file = entry.slice(3);
+		if (code.includes("R") || code.includes("C")) i += 1;
+		if (file) found.push(file);
+	}
+	return { ok: true, files: found.slice(0, limit), more: Math.max(0, found.length - limit) };
+}
+
+/**
+ * Zero-subprocess filesystem check for an unfinished Git conflict/operation marker inside a repo or linked worktree.
+ */
+export function fastWorktreeConflictMarker(root: string): string | undefined {
+	if (!root) return undefined;
+	const dotGit = join(root, ".git");
+	let gitDir: string | undefined;
+	try {
+		const st = statSync(dotGit);
+		if (st.isDirectory()) {
+			gitDir = dotGit;
+		} else if (st.isFile()) {
+			const content = readRegularFileSync(dotGit);
+			if (content === undefined) return undefined;
+			const match = /^gitdir:\s*(.+)$/im.exec(content);
+			const raw = match?.[1]?.trim();
+			if (raw) gitDir = isAbsolute(raw) ? raw : resolve(root, raw);
+		}
+	} catch {
+		return undefined;
+	}
+	if (!gitDir) return undefined;
+	if (existsSync(join(gitDir, "MERGE_HEAD"))) return "MERGE_HEAD";
+	if (existsSync(join(gitDir, "rebase-merge"))) return "rebase-merge";
+	if (existsSync(join(gitDir, "rebase-apply"))) {
+		return existsSync(join(gitDir, "rebase-apply", "applying")) && !existsSync(join(gitDir, "rebase-apply", "rebasing"))
+			? "git-am"
+			: "rebase-apply";
+	}
+	if (existsSync(join(gitDir, "CHERRY_PICK_HEAD"))) return "CHERRY_PICK_HEAD";
+	if (existsSync(join(gitDir, "REVERT_HEAD"))) return "REVERT_HEAD";
+	if (existsSync(join(gitDir, "sequencer", "todo"))) return "sequencer";
+	return undefined;
+}
+
+function unmergedFiles(root: string): string[] {
+	const listed = git(root, ["diff", "--name-only", "--diff-filter=U", "-z"]);
+	return listed.ok ? splitNul(listed.stdout) : [];
+}
+
+function markerExists(root: string, name: string): boolean {
+	const located = git(root, ["rev-parse", "--git-path", name]);
+	const gitPath = located.ok ? located.stdout.trim() : "";
+	return Boolean(gitPath) && existsSync(resolve(root, gitPath));
+}
+
+function sequencerKind(root: string): "cherry-pick" | "revert" | undefined {
+	const located = git(root, ["rev-parse", "--git-path", "sequencer/todo"]);
+	const todoPath = located.ok ? located.stdout.trim() : "";
+	if (!todoPath) return undefined;
+	let todo: string | undefined;
+	try {
+		todo = readRegularFileSync(resolve(root, todoPath));
+	} catch {
+		return undefined;
+	}
+	if (todo === undefined) return undefined;
+	for (const line of todo.split("\n")) {
+		const verb = line.trim().split(/\s+/)[0];
+		if (verb === "pick") return "cherry-pick";
+		if (verb === "revert") return "revert";
+	}
+	return undefined;
+}
+
+/** Whether the directory sits on an unfinished Git operation, and which kind. */
+export function pendingState(root: string): PendingState | undefined {
+	const conflicting = unmergedFiles(root);
+	if (markerExists(root, "MERGE_HEAD")) return { kind: "merge", conflicting };
+	if (markerExists(root, "SQUASH_MSG") && conflicting.length > 0) return { kind: "squash", conflicting };
+	if (markerExists(root, "rebase-merge")) return { kind: "rebase", conflicting };
+	if (markerExists(root, "rebase-apply")) {
+		if (markerExists(root, "rebase-apply/applying") && !markerExists(root, "rebase-apply/rebasing")) {
+			return { kind: "am", conflicting };
+		}
+		return { kind: "rebase", conflicting };
+	}
+	if (markerExists(root, "CHERRY_PICK_HEAD")) return { kind: "cherry-pick", conflicting };
+	if (markerExists(root, "REVERT_HEAD")) return { kind: "revert", conflicting };
+	const sequencer = sequencerKind(root);
+	if (sequencer) return { kind: sequencer, conflicting };
+	if (conflicting.length) return { kind: "unmerged", conflicting };
+	return undefined;
+}
+
+const PENDING_LABEL: Record<PendingState["kind"], BilingualMessage> = {
+	merge: {
+		en: "has an unfinished merge (state left behind by a previous merge conflict)",
+		zh: "有未完成的合并（上次合并冲突留下的现场）",
+	},
+	squash: {
+		en: "has an unfinished squash merge (state left behind by a previous squash conflict)",
+		zh: "有未完成的压缩合并（上次 squash 合并冲突留下的现场）",
+	},
+	rebase: {
+		en: "has an unfinished rebase (the previous rebase never finished)",
+		zh: "有未完成的 rebase（上次 rebase 未完成）",
+	},
+	am: {
+		en: "has an unfinished git am (state left behind by a previous patch conflict)",
+		zh: "有未完成的 git am（上次打补丁冲突留下的现场）",
+	},
+	"cherry-pick": {
+		en: "has an unfinished cherry-pick (state left behind by a previous pick conflict)",
+		zh: "有未完成的 cherry-pick（上次挑拣冲突留下的现场）",
+	},
+	revert: {
+		en: "has an unfinished revert (state left behind by a previous revert conflict)",
+		zh: "有未完成的 revert（上次回退冲突留下的现场）",
+	},
+	unmerged: {
+		en: "still has unmerged entries in the index (cannot tell whether a merge, rebase or cherry-pick left them)",
+		zh: "索引里还有未合并的条目（看不出是 merge、rebase 还是 cherry-pick 留下的）",
+	},
+};
+
+const ABORT_COMMAND: Record<Exclude<PendingState["kind"], "unmerged">, string> = {
+	merge: "git merge --abort",
+	squash: "git reset --merge",
+	rebase: "git rebase --abort",
+	am: "git am --abort",
+	"cherry-pick": "git cherry-pick --abort",
+	revert: "git revert --abort",
+};
+
+function abortHint(root: string, kind: PendingState["kind"]): BilingualMessage {
+	if (kind === "unmerged") {
+		return {
+			en: "Run git status first to see what left these unmerged entries, resolve them, then retry the merge (the origin is unclear, so no abort command is suggested here).",
+			zh: "建议先执行 git status 看清这些未合并条目的来源，处理完再重试合并（类型拿不准，这里不替你猜 abort 参数）。",
+		};
+	}
+	const command = `${shellJoin(["cd", root])} && ${ABORT_COMMAND[kind]}`;
+	return {
+		en: `Run ${command} (or resolve it by hand after git status), then retry the merge.`,
+		zh: `建议先执行 ${command}（或用 git status 看清后手工解决），再重试合并。`,
+	};
+}
+
+const MAIN_DIRECTORY_LABEL: BilingualMessage = { en: "the main directory", zh: "主目录" };
+
+export function pendingReason(
+	root: string,
+	state: PendingState,
+	producedNow: boolean,
+	detail?: string,
+	isolation?: IsolationCommit,
+	where: BilingualMessage = MAIN_DIRECTORY_LABEL,
+): BilingualMessage {
+	const filesEn = state.conflicting.length
+		? `\nconflicting files:\n${state.conflicting.map((file) => `- ${file}`).join("\n")}`
+		: "";
+	const filesZh = state.conflicting.length ? `\n冲突文件：\n${state.conflicting.map((file) => `- ${file}`).join("\n")}` : "";
+	const markedEn =
+		state.kind === "merge"
+			? ` (${where.en} ${root} is stopped at MERGE_HEAD)`
+			: state.kind === "squash"
+				? ` (${where.en} ${root} is stopped at SQUASH_MSG)`
+				: ` (${where.en} ${root})`;
+	const markedZh =
+		state.kind === "merge"
+			? `（${where.zh} ${root} 停在 MERGE_HEAD）`
+			: state.kind === "squash"
+				? `（${where.zh} ${root} 停在 SQUASH_MSG）`
+				: `（${where.zh} ${root}）`;
+	const hint = abortHint(root, state.kind);
+	if (producedNow) {
+		const headlineEn = state.conflicting.length
+			? `this merge hit conflicts; the state was kept${markedEn}`
+			: `the merge did not finish; Git left the state behind${markedEn}`;
+		const headlineZh = state.conflicting.length ? `本次合并产生冲突，已保留现场${markedZh}` : `合并未完成，Git 已留下现场${markedZh}`;
+		const isoLabel = isolation?.message || `steward: ${isolation?.taskId ?? ""}`;
+		const isoNoteEn = isolation
+			? isolation.committed
+				? `the changes were committed in the isolation directory as ${isoLabel} (not merged)`
+				: "the isolation directory had no uncommitted changes (no new commit)"
+			: "";
+		const isoNoteZh = isolation
+			? isolation.committed
+				? `已在隔离目录把改动提交为 ${isoLabel}（未合并）`
+				: "隔离目录本来就没有未提交改动（未产生新提交）"
+			: "";
+		const isoEn = isoNoteEn ? `${isoNoteEn}. ` : "";
+		const isoZh = isoNoteZh ? `${isoNoteZh}。` : "";
+		return {
+			en: `${headlineEn}. ${isoEn}Nothing was aborted for you and no conflicting content in the main directory was touched. ${hint.en}${filesEn}\nraw output: ${detail ?? "merge failed"}`,
+			zh: `${headlineZh}。${isoZh}没有替你 abort，也没有改动主目录的冲突内容。${hint.zh}${filesZh}\n原始信息：${detail ?? "merge failed"}`,
+		};
+	}
+	return {
+		en: `${where.en} ${PENDING_LABEL[state.kind].en}. Nothing was changed in ${where.en} and no merge was attempted. ${filesEn}\n${hint.en}`,
+		zh: `${where.zh}${PENDING_LABEL[state.kind].zh}。本次没有对${where.zh}做任何改动，也没有尝试合并。${filesZh}\n${hint.zh}`,
+	};
+}
+
+export function pendingReasonPair(
+	root: string,
+	state: PendingState,
+	producedNow: boolean,
+	detail?: string,
+	isolation?: IsolationCommit,
+	where?: BilingualMessage,
+): { reason: string; reasonZh: string } {
+	const pair = pendingReason(root, state, producedNow, detail, isolation, where);
+	return { reason: pair.en, reasonZh: pair.zh };
+}
+
+/** Detect whether the directory sits in an unfinished git operation (MERGE_HEAD / rebase-merge / rebase-apply / CHERRY_PICK_HEAD / unmerged). */
+export function pendingGitState(root: string): { kind: PendingState["kind"]; reason: string; conflicting: string[] } | undefined {
+	const state = pendingState(root);
+	if (!state) return undefined;
+	const reason = pendingReason(root, state, false);
+	return { kind: state.kind, reason: reason.en, conflicting: state.conflicting };
+}
