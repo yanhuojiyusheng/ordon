@@ -2486,6 +2486,51 @@ check("strip-types: package.json's check:strip-types list matches rack.ts's real
 	);
 });
 
+// Contract check for user-facing tool parameters and runtime display labels across README.md, README.zh-CN.md, and docs/TASK-MODEL.md
+// so newer capabilities (`preview`, `format: "json"|"definition"`, linear worktree preview/merge, `[ORG]`, Allocation vs Execution,
+// `AWAITING SETTLEMENT`, and `/steward cost` orchestration diagnostics) do not silently drift from live code.
+check("README & docs: user-facing tool signatures and key display labels stay aligned with live runtime", () => {
+	const readmeZh = read("README.zh-CN.md");
+	const taskModel = read("docs/TASK-MODEL.md");
+	const wfSchema = read("src/tools/wf-schema.ts");
+	const bossWorktreeTool = read("src/tools/boss/worktree.ts");
+	const settlementSummary = read("src/workflow/settlement-summary.ts");
+
+	// Live source pins what the docs must reflect.
+	assert(settlementSummary.includes("AWAITING SETTLEMENT"), "settlement-summary.ts must emit AWAITING SETTLEMENT");
+	assert(/\bpreview:\s*Type\.Optional\(/.test(wfSchema), "wf-schema.ts must expose create_wf preview parameter");
+	assert(/\bformat:\s*Type\.Optional\(/.test(wfSchema), "wf-schema.ts must expose get_wf format parameter");
+	assert(/\bintegration:\s*Type\.Optional\(/.test(bossWorktreeTool), "worktree tool must expose integration parameter");
+	assert(/\bunits:\s*Type\.Optional\(/.test(bossWorktreeTool), "worktree tool must expose units parameter");
+
+	for (const [label, docText] of [
+		["README.md", readme],
+		["README.zh-CN.md", readmeZh],
+	]) {
+		assert(
+			!docText.includes("`MERGE READY`"),
+			`${label} still references stale \`MERGE READY\` instead of \`AWAITING SETTLEMENT\``,
+		);
+		assert(docText.includes("AWAITING SETTLEMENT"), `${label} must document AWAITING SETTLEMENT`);
+		assert(docText.includes("preview: true"), `${label} must document create_wf({ preview: true })`);
+		assert(docText.includes('format: "json"'), `${label} must document get_wf({ format: "json" })`);
+		assert(docText.includes('format: "definition"'), `${label} must document get_wf({ format: "definition" })`);
+		assert(docText.includes('strategy: "linear"') && docText.includes("units:") && docText.includes("integration: true"), `${label} must document worktree linear selective merge and integration preview`);
+		assert(docText.includes("[ORG]"), `${label} must document the Tier-2 [ORG] overview tree`);
+		assert(docText.includes("Allocation") && docText.includes("Execution"), `${label} must document the Allocation vs Execution distinction`);
+		assert(
+			docText.includes("/steward cost") && (docText.includes("orchestration") || docText.includes("编排流转")),
+			`${label} must document /steward cost orchestration diagnostics`,
+		);
+	}
+
+	assert(taskModel.includes("preview: true"), "docs/TASK-MODEL.md must document create_wf({ preview: true })");
+	assert(taskModel.includes('format: "json"') && taskModel.includes('format: "definition"'), "docs/TASK-MODEL.md must document get_wf format json/definition");
+	assert(taskModel.includes("AWAITING SETTLEMENT"), "docs/TASK-MODEL.md must document AWAITING SETTLEMENT");
+	assert(taskModel.includes("[ORG]"), "docs/TASK-MODEL.md must document [ORG]");
+	assert(taskModel.includes("Allocation") && taskModel.includes("Execution"), "docs/TASK-MODEL.md must document Allocation vs Execution");
+});
+
 // Self-verification: the gate table counted `check(...)` registrations, so every one of them must have executed. A
 // registration inside an uncalled branch, or a counter drift, would otherwise leave the measured number self-certified.
 check("Self-check: every counted check:docs registration executed exactly once", () => {
