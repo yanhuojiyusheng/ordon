@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, relative } from "node:path";
 import { reportFile } from "../../project/paths.js";
-import { applyReviewVerdictToSubject } from "../delivery/submission.js";
+import { applyReviewVerdictToSubject, summarizeStoredDeliverableSelfReport } from "../delivery/submission.js";
 import { resolveReviewVerdict } from "../deliverable.js";
 import { profileStorageOf, recordMemberTaskCompletion } from "../member-profile.js";
 import { summarizeReceipt } from "../report.js";
@@ -367,6 +367,7 @@ function reconcilePublishedRuns(
 						body: closed.lastReportText ?? "",
 						...(closed.deliverablePath ? { deliverablePath: closed.deliverablePath } : {}),
 						...(closed.deliverableVerdict ? { explicitVerdict: closed.deliverableVerdict } : {}),
+						...summarizeStoredDeliverableSelfReport(closed),
 					});
 				}
 				// Auto-closed rows are gone from the ledger: any running workflow referencing one of these task ids as an

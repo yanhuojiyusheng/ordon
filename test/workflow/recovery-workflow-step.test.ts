@@ -8,7 +8,8 @@
 import { utimesSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import type { GraphNodeState, GraphWorkflowStatus } from "../../src/workflow/graph-model.ts";
+import type { DeliverableDecisionBrief } from "../../src/workflow/deliverable.ts";
+import type { GraphNodeRecord, GraphNodeState, GraphWorkflowStatus } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
@@ -29,7 +30,12 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<voi
 	throw new Error("Timed out waiting for condition");
 }
 
-function seedWorkflowStepFixture(tag: string, status: GraphWorkflowStatus, nodeState: GraphNodeState) {
+function seedWorkflowStepFixture(
+	tag: string,
+	status: GraphWorkflowStatus,
+	nodeState: GraphNodeState,
+	options: { deliverableDecision?: DeliverableDecisionBrief; extraNodes?: GraphNodeRecord[] } = {},
+) {
 	const fixture = freshProject(tag);
 	hireMembers(fixture.team, fixture.paths, [
 		{ name: "w1", codename: "Ada", role: "worker", department: "" },
@@ -54,6 +60,7 @@ function seedWorkflowStepFixture(tag: string, status: GraphWorkflowStatus, nodeS
 			deliverableVersion: 1,
 			deliverablePath: reportPath,
 			deliverableVerdict: "pass",
+			...(options.deliverableDecision ? { deliverableDecision: options.deliverableDecision } : {}),
 			workflowId: WF_ID,
 			workflowNodeId: "step",
 			workflowNodeKind: "work",
@@ -93,8 +100,9 @@ function seedWorkflowStepFixture(tag: string, status: GraphWorkflowStatus, nodeS
 					activations: 1,
 					updatedAt: now,
 				},
+				...Object.fromEntries((options.extraNodes ?? []).map((node) => [node.id, node])),
 			},
-			nodeOrder: ["step"],
+			nodeOrder: ["step", ...(options.extraNodes ?? []).map((node) => node.id)],
 			edges: [],
 			edgeStates: {},
 			edgeSeq: 0,
@@ -175,6 +183,53 @@ it("recovery/workflow step delivered after the hook closes the row and leaves th
 
 		expect(rt.resumeTasks()).toBe(0);
 		expect(readTaskHistory(fixture.paths).filter((row) => row.taskId === TASK_ID).length).toBe(1);
+	} finally {
+		rt.stop();
+	}
+});
+
+it("recovery/workflow step restores the node's self-verify summary and risks count from the persisted deliverable brief", async () => {
+	// Red/green: `reconcilePublishedRuns` omitted `selfVerifySummary` / `risksCount`, so the hook deleted the node's
+	// self-report that the live delivery path had recorded, and the settlement dossier showed `Reported: none`.
+	const now = Date.now();
+	const { fixture } = seedWorkflowStepFixture("recovery-wf-step-self-report", "running", "running", {
+		deliverableDecision: {
+			summary: "step delivered",
+			verification: [
+				{ name: "pnpm unit", result: "passed", detail: "12 passed" },
+				{ name: "pnpm check:docs", result: "skipped" },
+			],
+			risks: ["out-of-scope follow-up A"],
+			remainingIssues: ["P2 item B"],
+		},
+		// Keeps the workflow non-quiescent so the recovered step's node stays readable in the live ledger.
+		extraNodes: [
+			{
+				id: "tail",
+				kind: "agent",
+				state: "running",
+				pipe: "summary",
+				target: "w1",
+				assignedMember: "w1",
+				taskId: "t-wfstep-tail",
+				historyTaskIds: ["t-wfstep-tail"],
+				goal: "Keep running",
+				activations: 1,
+				updatedAt: now,
+			},
+		],
+	});
+	const rt = makeRuntime(fixture.dir);
+	try {
+		expect(rt.resumeTasks()).toBe(0);
+		expect(readTaskLedger(fixture.paths).get(TASK_ID), "workflow step row must be auto-closed").toBeUndefined();
+		const wf = readWorkflowLedger(fixture.paths).workflows[WF_ID];
+		expect(wf?.nodes.step?.outputSummary).toContain("step delivered");
+		expect(
+			wf?.nodes.step?.selfVerifySummary,
+			"crash recovery must pass selfVerifySummary exactly like the live delivery path",
+		).toBe("✓ pnpm unit (12 passed) · · pnpm check:docs");
+		expect(wf?.nodes.step?.risksCount, "crash recovery must pass risksCount exactly like the live delivery path").toBe(2);
 	} finally {
 		rt.stop();
 	}

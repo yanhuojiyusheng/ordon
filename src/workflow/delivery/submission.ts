@@ -29,6 +29,7 @@ import {
 	validateDeliverable,
 	verifyDeliverableFile,
 	writeDeliverableAtomic,
+	type DeliverableDecisionBrief,
 	type DeliverableFields,
 	type DeliverableFileCheck,
 	type DeliverableVerdict,
@@ -77,11 +78,10 @@ export function compactOneLineSummary(raw: string | undefined, maxChars: number)
 	return clipText(cleaned, maxChars, "…");
 }
 
-function summarizeDeliverableSelfReport(
-	fields: DeliverableFields | undefined,
+function summarizeSelfReportFromBrief(
+	brief: DeliverableDecisionBrief | undefined,
+	fallbackVerification?: string,
 ): { selfVerifySummary?: string; risksCount?: number } {
-	if (!fields) return {};
-	const brief = extractDeliverableDecisionBrief(fields);
 	let selfVerifySummary: string | undefined;
 	if (brief?.verification?.length) {
 		const parts = brief.verification.slice(0, 3).map((item) => {
@@ -92,13 +92,31 @@ function summarizeDeliverableSelfReport(
 		const extra = brief.verification.length > 3 ? ` +${brief.verification.length - 3}` : "";
 		selfVerifySummary = clipText(redactCommandSecrets(`${parts.join(" · ")}${extra}`), 160, "…");
 	} else {
-		selfVerifySummary = compactOneLineSummary(brief?.verificationSummary ?? fields.verification, 160);
+		selfVerifySummary = compactOneLineSummary(brief?.verificationSummary ?? fallbackVerification, 160);
 	}
 	const risksCount = (brief?.risks?.length ?? 0) + (brief?.remainingIssues?.length ?? 0);
 	return {
 		...(selfVerifySummary ? { selfVerifySummary } : {}),
 		...(risksCount > 0 ? { risksCount } : {}),
 	};
+}
+
+function summarizeDeliverableSelfReport(
+	fields: DeliverableFields | undefined,
+): { selfVerifySummary?: string; risksCount?: number } {
+	if (!fields) return {};
+	return summarizeSelfReportFromBrief(extractDeliverableDecisionBrief(fields), fields.verification);
+}
+
+/**
+ * Same self-report for a task row recovered after a crash: there are no in-memory deliverable fields left,
+ * so it is rebuilt from the decision brief persisted on the row at deliver time, keeping the workflow node's
+ * `selfVerifySummary` / `risksCount` identical to the live delivery path.
+ */
+export function summarizeStoredDeliverableSelfReport(
+	rec: Pick<AssignedTaskRecord, "deliverableDecision" | "deliverableVerifySummary">,
+): { selfVerifySummary?: string; risksCount?: number } {
+	return summarizeSelfReportFromBrief(rec.deliverableDecision, rec.deliverableVerifySummary);
 }
 
 /**
