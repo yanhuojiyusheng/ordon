@@ -172,6 +172,23 @@ export interface GraphRoundArchive {
 	nodeSummary: GraphRoundNodeSummary[];
 }
 
+export interface GraphWorkflowBaseSync {
+	branch: string;
+	commit: string;
+	at: number;
+	afterRound: number;
+	/** True while a conflict-kept sync merge (`MERGE_HEAD`) awaits rework resolution or explicit abort. */
+	conflictPending?: boolean;
+	conflicting?: string[];
+}
+
+/** True when a workflow's worktree was synced after its current round ran, making that round's prior gate checks stale. */
+export function isWorkflowVerificationStaleAfterSync(
+	wf: Pick<GraphWorkflowRecord, "round" | "baseSync">,
+): boolean {
+	return Boolean(wf.baseSync && wf.baseSync.afterRound >= wf.round);
+}
+
 export interface GraphWorkflowRecord {
 	version: 3;
 	id: string;
@@ -184,6 +201,8 @@ export interface GraphWorkflowRecord {
 	reworkCount: number;
 	/** Shared pipeline worktree id (`wf.id`) once any write node allocates a worktree. */
 	worktreeId?: string;
+	/** Most recent baseline sync metadata for this workflow's worktree (objective provenance; marks prior-round checks stale). */
+	baseSync?: GraphWorkflowBaseSync;
 	/** Workflow-scoped handover notes keyed by target member name (newest-first, M13 redacted; survives inner loops and rework rounds, auto-cleaned on archive). */
 	notes?: Record<string, string[]>;
 	/** Pool rework-affinity routing table (`"<pool>"` and `"<pool>:<nodeId>"` -> last claiming member name; survives inner fail-loops and rework rounds, auto-cleaned on archive). */
@@ -1584,6 +1603,25 @@ export function sanitizeStoredWorkflow(
 		}
 	}
 	const createdAt = storedFiniteOr(rec.createdAt, now);
+	let baseSync: GraphWorkflowBaseSync | undefined;
+	if (storedIsPlainObject(rec.baseSync)) {
+		const rawSync = rec.baseSync as Partial<GraphWorkflowBaseSync>;
+		const branch = typeof rawSync.branch === "string" ? rawSync.branch.trim() : "";
+		const commit = typeof rawSync.commit === "string" ? rawSync.commit.trim() : "";
+		if (branch && commit) {
+			const conflicting = Array.isArray(rawSync.conflicting)
+				? rawSync.conflicting.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+				: undefined;
+			baseSync = {
+				branch,
+				commit,
+				at: storedFiniteOr(rawSync.at, now),
+				afterRound: Math.max(0, Math.floor(storedFiniteOr(rawSync.afterRound, round))),
+				...(rawSync.conflictPending === true ? { conflictPending: true } : {}),
+				...(conflicting?.length ? { conflicting } : {}),
+			};
+		}
+	}
 
 	return {
 		ok: true,
@@ -1597,6 +1635,7 @@ export function sanitizeStoredWorkflow(
 			round,
 			reworkCount,
 			...(typeof rec.worktreeId === "string" && rec.worktreeId.trim() ? { worktreeId: rec.worktreeId.trim() } : {}),
+			...(baseSync ? { baseSync } : {}),
 			...(notes ? { notes } : {}),
 			...(poolRoutes ? { poolRoutes } : {}),
 			contributors,

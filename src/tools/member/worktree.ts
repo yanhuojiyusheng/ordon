@@ -7,10 +7,10 @@ import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type E
 const managerParameters = Type.Object({
 	action: Type.Enum(["list", "show", "init", "merge", "sync", "drop", "prune"], {
 		description:
-			"list=dept worktrees, show=diffs or integration conflict preview, init=create dept worktree, merge=merge sub-dept branch into dept branch (use finish_wf for wf-*), sync=pull superior baseline, drop=remove scratch/orphan, prune=clean stale",
+			"list=dept worktrees, show=diffs or integration conflict preview, init=create dept worktree, merge=merge sub-dept branch into dept branch (use finish_wf for wf-*), sync=pull latest baseline into own dept-* (omit id) or idle dept wf-* worktree(s), drop=remove scratch/orphan, prune=clean stale",
 	}),
-	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, or scratch-* (show/merge/drop)" })),
-	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop only)" })),
+	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, or scratch-* (show/merge/sync/drop; sync omits id for own dept-*)" })),
+	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/sync/drop only)" })),
 	...worktreeShowFields,
 	integration: Type.Optional(
 		Type.Boolean({
@@ -38,6 +38,17 @@ const managerParameters = Type.Object({
 	commit: Type.Optional(
 		Type.String({
 			description: "merge (sub-dept, implies keepWorktree): promote specific ancestor SHA",
+		}),
+	),
+	onConflict: Type.Optional(
+		Type.Enum(["abort", "keep"], {
+			description:
+				"sync (single target only): abort=roll back cleanly on conflict (default for wf-* and always used for batch ids), keep=leave conflict markers in worktree for resolution (default for dept-*)",
+		}),
+	),
+	abort: Type.Optional(
+		Type.Boolean({
+			description: "sync (single target only): cleanly abort an in-progress sync merge (MERGE_HEAD) and restore the pre-sync state",
 		}),
 	),
 });
@@ -104,6 +115,12 @@ export function createMemberWorktreeTool(
 				if (action === "merge" && (params.strategy === "linear" || params.units !== undefined) && params.commit?.trim()) {
 					return refused('worktree merge cannot combine strategy="linear"/units with commit.');
 				}
+				if (action !== "sync" && (params.onConflict !== undefined || params.abort !== undefined)) {
+					return refused('worktree onConflict and abort are only supported with action: "sync".');
+				}
+				if (action === "sync" && params.abort === true && params.onConflict !== undefined) {
+					return refused("worktree sync cannot combine abort: true with onConflict.");
+				}
 				const legacySingle = typeof rawParams.taskId === "string" ? rawParams.taskId : undefined;
 				const legacyBatch = Array.isArray(rawParams.taskIds) ? (rawParams.taskIds as string[]) : undefined;
 				const singleParam = params.id !== undefined ? params.id : legacySingle;
@@ -115,6 +132,12 @@ export function createMemberWorktreeTool(
 					return refused(
 						"worktree merge only accepts a single id (for sub-department branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
 					);
+				}
+				if (action === "sync" && batchParam !== undefined && params.abort === true) {
+					return refused("worktree sync abort: true only accepts a single id (not batch ids).");
+				}
+				if (action === "sync" && batchParam !== undefined && params.onConflict === "keep") {
+					return refused('batch worktree sync (ids) always rolls back conflicts cleanly; pass a single id to use onConflict: "keep".');
 				}
 				const taskId = singleParam?.trim();
 				const taskIds = batchParam !== undefined ? dedupeWorktreeIds(batchParam) : undefined;
@@ -167,6 +190,8 @@ export function createMemberWorktreeTool(
 						...(action === "merge" && params.commit?.trim() ? { commit: params.commit.trim() } : {}),
 						...(allowsStrategyOrUnits && params.strategy ? { strategy: params.strategy } : {}),
 						...(allowsStrategyOrUnits && params.units !== undefined ? { units: params.units } : {}),
+						...(action === "sync" && params.onConflict ? { onConflict: params.onConflict } : {}),
+						...(action === "sync" && params.abort === true ? { abort: true } : {}),
 					},
 					emit,
 					callHost,

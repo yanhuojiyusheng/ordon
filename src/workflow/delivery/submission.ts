@@ -58,9 +58,11 @@ import { readTaskVerification } from "../verification-store.js";
 import type { BufferedReceipt, WaitEventType } from "../wait-barrier.js";
 import { replaceBarrierBodies } from "./wait-barriers.js";
 import {
+	findUnresolvedMergeConflicts,
 	formatDeliverWorktreeDiffDetailed,
 	isDepartmentWorktree,
-	listChangedFiles,
+	listStepChangedFilesForWriteScope,
+	pendingGitState,
 	type DeliverWorktreeDiffResult,
 } from "../worktree.js";
 
@@ -400,9 +402,15 @@ export function deliverReportForHost(
 		const preDeliverDiff = hasPreIsolatedWt ? formatDeliverWorktreeDiffDetailed(preIsolatedWt!) : undefined;
 		// For shared pipeline worktrees, validate `writeScope` incrementally against `worktreeStartCommit` so sequential
 		// writers (`writeA -> writeB`) are only judged on the files changed by THIS step, never prior steps.
+		// During an in-progress sync merge (`MERGE_HEAD`), exclude cleanly auto-merged upstream files from blame.
+		const prePendingSyncMerge = hasPreIsolatedWt && preIsolatedWt ? pendingGitState(preIsolatedWt.path)?.kind === "merge" : false;
+		const preUnresolvedMergeConflicts =
+			prePendingSyncMerge && preIsolatedWt && !routeTask?.readOnly
+				? findUnresolvedMergeConflicts(preIsolatedWt.path).unresolvedFiles
+				: [];
 		const stepWriteScopeFiles =
-			hasPreIsolatedWt && routeTask?.worktreeStartCommit
-				? listChangedFiles(preIsolatedWt!.path, routeTask.worktreeStartCommit)
+			hasPreIsolatedWt && (routeTask?.worktreeStartCommit || prePendingSyncMerge)
+				? listStepChangedFilesForWriteScope(preIsolatedWt!.path, routeTask?.worktreeStartCommit)
 				: preDeliverDiff?.touchedFiles;
 		// Delivery stats for a department manager come from its actual department worktree (it has no isolated task worktree),
 		// while writeScope enforcement and the inline receipt diff stay bound to isolated task worktrees only.
@@ -584,6 +592,19 @@ export function deliverReportForHost(
 								: `its file ${pointerCheck.reason}, so this retry cannot be verified as an already-committed submission`;
 							deliverableRefusal = {
 								text: `Refused: task ${doneTaskId} already has v${committedVersion} committed, but ${why}; nothing was recorded — call get_wf to confirm the committed version, then deliver again: resending the identical committed body is an idempotent retry, while a revised deliverable with \`reworkResponse\` (required for a revised v2+ submission) is submitted as the next version v${committedVersion + 1}.`,
+							};
+							return { registered: false };
+						}
+						// Fail-closed: if the isolated worktree sits in an in-progress sync merge (`MERGE_HEAD`) and still has
+						// unresolved conflict markers in unmerged files, refuse `deliver` before recording anything so the member
+						// finishes conflict resolution first (Host completes the merge commit automatically on a clean deliver).
+						if (preUnresolvedMergeConflicts.length > 0) {
+							const preview =
+								preUnresolvedMergeConflicts.length <= 8
+									? preUnresolvedMergeConflicts.join(", ")
+									: `${preUnresolvedMergeConflicts.slice(0, 8).join(", ")} (+${preUnresolvedMergeConflicts.length - 8} more)`;
+							deliverableRefusal = {
+								text: `Refused: worktree for task ${doneTaskId} still has unresolved sync merge conflict markers (<<<<<<< / ======= / >>>>>>>) in: ${preview}. Resolve all conflict markers and re-verify before calling deliver.`,
 							};
 							return { registered: false };
 						}

@@ -6,7 +6,7 @@ import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
 import { isDeliveredAwaitingReview, readTasks } from "./task-journal.js";
 import { readTaskLedger, type TaskStore } from "./task-store.js";
-import { ownWorkflow, readWorkflowHistory, readWorkflowLedger } from "./graph-store.js";
+import { mutateWorkflowLedger, ownWorkflow, readWorkflowHistory, readWorkflowLedger } from "./graph-store.js";
 import {
 	formatDepartmentDeliveryUnits,
 	inspectDepartmentDeliveryUnits,
@@ -27,6 +27,7 @@ import {
 import {
 	WorktreeError,
 	type BilingualMessage,
+	abortWorktreeSync,
 	acquireWorktreeLock,
 	checkpointWorktreeCommit,
 	createWorktree,
@@ -102,7 +103,11 @@ export function workflowStepAwaitingDelivery(
  * reported as a warning instead of aborting the advance.
  */
 export function checkpointSharedWorktreeForStep(input: {
-	host: { worktreeOf(taskId: string): WorktreeRecord | undefined; onWarning(message: string): void };
+	host: {
+		worktreeOf(taskId: string): WorktreeRecord | undefined;
+		onWarning(message: string): void;
+		paths?: Pick<StewardPaths, "workflows" | "locks">;
+	};
 	worktreeId: string | undefined;
 	workflowId: string | undefined;
 	workflowNodeId: string | undefined;
@@ -121,6 +126,29 @@ export function checkpointSharedWorktreeForStep(input: {
 	);
 	if (!cp.ok) {
 		host.onWarning(`Workflow ${workflowId ?? worktreeId} step checkpoint commit failed: ${cp.reason}`);
+		return;
+	}
+	if (cp.mergeCompleted && workflowId && host.paths) {
+		try {
+			mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+				const wf = ownWorkflow(ledger, workflowId);
+				if (!wf?.baseSync) return;
+				const now = Date.now();
+				wf.baseSync = {
+					branch: wf.baseSync.branch,
+					commit: cp.head ? cp.head.slice(0, 8) : wf.baseSync.commit,
+					at: now,
+					// Merge completed inside the current round before any downstream gates run, so gates in this round are fresh.
+					afterRound: Math.min(wf.baseSync.afterRound, Math.max(0, wf.round - 1)),
+				};
+				wf.updatedAt = now;
+				markDirty();
+			});
+		} catch (error) {
+			host.onWarning(
+				`Workflow ${workflowId} baseSync metadata update after merge completion failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
 }
 
@@ -141,6 +169,31 @@ function sleepMs(ms: number): void {
  * Coordinate the isolated worktrees of parallel write tasks: assignment lock, directory switching, preview, merge and drop.
  */
 /** A pair of receipt texts: `message` for the model (English), `messageZh` is the verbatim pre-migration Chinese original (command path only). */
+/** Options for syncing a workflow (`wf-*`) or department (`dept-*`) worktree against its upstream baseline branch. */
+export interface SyncWorktreeOptions {
+	fromBranch?: string;
+	/** Conflict handling: `"abort"` rolls back cleanly (default for `wf-*`), `"keep"` leaves conflict markers in the worktree (default for `dept-*`). */
+	onConflict?: "abort" | "keep";
+	/** When true, cleanly abort an in-progress sync merge (`MERGE_HEAD`) and restore the pre-sync checkpoint. */
+	abort?: boolean;
+}
+
+/** Result of `WorktreeCoordinator.syncWorktree` / `StewardRuntime.syncWorktree`. */
+export interface SyncWorktreeResult {
+	ok: boolean;
+	alreadyUpToDate?: boolean;
+	aborted?: boolean;
+	conflictAborted?: boolean;
+	conflictKept?: boolean;
+	conflicting?: string[];
+	commit?: string;
+	fromBranch?: string;
+	fromCommit?: string;
+	checkpointed?: boolean;
+	message: string;
+	messageZh?: string;
+}
+
 /** One receipt: `message` for the model (English), `messageZh` is the verbatim pre-migration Chinese original (command path only). */
 type WorktreeReply = { ok: boolean; cleanupIncomplete?: boolean; message: string; messageZh?: string };
 
@@ -1416,27 +1469,89 @@ export class WorktreeCoordinator {
 		}
 	}
 
-	/** Bring the superior baseline branch's latest commits into the target worktree (typically a department main branch resolving its own advance conflicts with the superior). */
-	syncWorktree(
-		taskId: string,
-		options: { fromBranch?: string } = {},
-	): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string } {
+	/**
+	 * Bring the superior baseline branch's latest commits into a department (`dept-*`) or workflow (`wf-*`) worktree,
+	 * or cleanly abort an in-progress sync merge (`abort: true`).
+	 */
+	syncWorktree(taskId: string, options: SyncWorktreeOptions = {}): SyncWorktreeResult {
 		const record = this.worktreeOf(taskId);
 		if (!record) return { ok: false, ...msg(`worktree not found: ${taskId}`, `未找到工作树：${taskId}`) };
+		if (isScratchWorktree(record)) {
+			return {
+				ok: false,
+				...msg(
+					`Refused: worktree sync only supports workflow (wf-*) and department (dept-*) worktrees, not experimental scratch worktree ${taskId}.`,
+					`拒绝：worktree sync 仅支持流水线（wf-*）和部门（dept-*）工作树，不支持实验性草稿工作树 ${taskId}。`,
+				),
+			};
+		}
+		const isDept = isDepartmentWorktree(record);
+		if (!isDept) {
+			const claim = this.executionClaimRefusal(taskId);
+			if (claim) {
+				return {
+					ok: false,
+					...msg(`Refused to sync ${taskId}: ${claim.en}`, `拒绝同步 ${taskId}：${claim.zh}`),
+				};
+			}
+		}
 		const lockPath = worktreeLockFile(record.stateRoot ?? this.cwd, taskId, this.paths.teamName);
 		const gitLockPath = worktreeGitLockFile(record.stateRoot ?? this.cwd, taskId, this.paths.teamName);
 		let release: (() => void) | undefined;
 		let releaseGit: (() => void) | undefined;
 		try {
-			// The shared lock excludes boss's exclusive merge/drop while allowing the manager currently running inside the department worktree to sync itself;
-			// a short-lived exclusive git write lock further prevents cross-process merge and sync on that department worktree at the same time.
-			release = acquireWorktreeLock(lockPath, "shared");
+			// Department worktrees use a shared checkout lock so a manager resident inside `dept-*` can self-sync while excluding boss's merge/drop;
+			// workflow (`wf-*`) worktrees take an exclusive checkout lock because no member step may run while the baseline is moving.
+			release = acquireWorktreeLock(lockPath, isDept ? "shared" : "exclusive");
 			releaseGit = acquireWorktreeLock(gitLockPath, "exclusive");
 			const current = this.worktreeOf(taskId);
 			if (!current || current.path !== record.path) {
 				return { ok: false, ...msg(`worktree ${taskId} record has changed; refresh and retry.`, `工作树 ${taskId} 记录已变化，请刷新后重试。`) };
 			}
-			const synced = syncWorktree(current, options);
+			if (!isDept) {
+				const claim = this.executionClaimRefusal(taskId);
+				if (claim) {
+					return {
+						ok: false,
+						...msg(`Refused to sync ${taskId}: ${claim.en}`, `拒绝同步 ${taskId}：${claim.zh}`),
+					};
+				}
+			}
+			if (options.abort === true) {
+				const aborted = abortWorktreeSync(current);
+				if (!aborted.ok) {
+					return {
+						ok: false,
+						...(aborted.fromBranch ? { fromBranch: aborted.fromBranch } : {}),
+						...msg(
+							`failed to abort sync merge on ${taskId}: ${aborted.reason ?? "unknown reason"}`,
+							`中止 ${taskId} 的同步合并失败：${aborted.reasonZh ?? aborted.reason ?? "未知原因"}`,
+						),
+					};
+				}
+				return {
+					ok: true,
+					aborted: true,
+					...(aborted.fromBranch ? { fromBranch: aborted.fromBranch } : {}),
+					...(aborted.commit ? { commit: aborted.commit } : {}),
+					...msg(
+						`aborted in-progress sync merge on ${current.branch}; restored clean pre-sync state (${aborted.commit ?? "HEAD"}, dir ${current.path}).`,
+						`已中止 ${current.branch} 上进行中的同步合并，恢复到同步前干净状态（${aborted.commit ?? "HEAD"}，目录 ${current.path}）。`,
+					),
+				};
+			}
+			const abortOnConflict = isDept ? options.onConflict === "abort" : options.onConflict !== "keep";
+			const synced = syncWorktree(current, {
+				...(options.fromBranch ? { fromBranch: options.fromBranch } : {}),
+				abortOnConflict,
+				...(isDept
+					? {}
+					: {
+							autoCheckpoint: true,
+							checkpointMessage: `steward(${taskId}/pre-sync): checkpoint before sync`,
+						}),
+			});
+			const baseLabel = synced.fromBranch ?? current.base;
 			if (!synced.ok) {
 				const conflicts = synced.conflicting?.length
 					? `\nconflicting files:\n${synced.conflicting.map((f) => `- ${f}`).join("\n")}`
@@ -1444,30 +1559,88 @@ export class WorktreeCoordinator {
 				const conflictsZh = synced.conflicting?.length
 					? `\n冲突文件：\n${synced.conflicting.map((f) => `- ${f}`).join("\n")}`
 					: "";
+				if (synced.conflictAborted) {
+					const hintEn = isDept
+						? `\nWorktree stays clean at its pre-sync state. Omit onConflict (or pass onConflict: "keep") to keep conflict markers in ${current.path} for manual resolution.`
+						: `\nWorktree stays clean at its pre-sync state. Pass onConflict: "keep" to leave conflict markers in ${current.path} for a rework round to resolve.`;
+					const hintZh = isDept
+						? `\n工作树已保持同步前干净状态；若需在 ${current.path} 保留冲突标记手工解决，请省略 onConflict 或传 onConflict: "keep"。`
+						: `\n工作树已保持同步前干净状态；若需在 ${current.path} 保留冲突标记并派返工解决，请传 onConflict: "keep"。`;
+					return {
+						ok: false,
+						conflictAborted: true,
+						...(synced.conflicting ? { conflicting: synced.conflicting } : {}),
+						...(baseLabel ? { fromBranch: baseLabel } : {}),
+						...(synced.fromCommit ? { fromCommit: synced.fromCommit } : {}),
+						...(synced.checkpointed ? { checkpointed: true } : {}),
+						...msg(
+							`sync conflict against ${baseLabel} (rolled back cleanly):${conflicts}\n${synced.reason ?? "unknown reason"}${hintEn}`,
+							`与上级基线 ${baseLabel} 同步冲突（已干净回滚）：${conflictsZh}\n${synced.reasonZh ?? synced.reason ?? "未知原因"}${hintZh}`,
+						),
+					};
+				}
+				if (synced.conflictKept) {
+					const hintEn = isDept
+						? `\nResolve conflicts in ${current.path} or pass abort: true to roll back.`
+						: `\nConflict markers kept in ${current.path}. Dispatch a rework round via create_wf({ wfId: "${taskId}", ... }) to resolve them (Host completes the merge commit on deliver), or run worktree({ action: "sync", id: "${taskId}", abort: true }) to roll back.`;
+					const hintZh = isDept
+						? `\n请在 ${current.path} 解决冲突，或传 abort: true 回滚。`
+						: `\n冲突标记已保留在 ${current.path}：可派返工 create_wf({ wfId: "${taskId}", ... }) 解决（成员 deliver 时由 Host 自动完成合并提交），或传 abort: true 回滚。`;
+					return {
+						ok: false,
+						conflictKept: true,
+						...(synced.conflicting ? { conflicting: synced.conflicting } : {}),
+						...(baseLabel ? { fromBranch: baseLabel } : {}),
+						...(synced.fromCommit ? { fromCommit: synced.fromCommit } : {}),
+						...(synced.checkpointed ? { checkpointed: true } : {}),
+						...msg(
+							`sync conflict against ${baseLabel}; conflict markers kept in ${current.path}:${conflicts}\n${synced.reason ?? "unknown reason"}${hintEn}`,
+							`同步上级基线 ${baseLabel} 发生冲突，现场保留在 ${current.path}：${conflictsZh}\n${synced.reasonZh ?? synced.reason ?? "未知原因"}${hintZh}`,
+						),
+					};
+				}
 				return {
 					ok: false,
+					...(synced.conflicting ? { conflicting: synced.conflicting } : {}),
+					...(baseLabel ? { fromBranch: baseLabel } : {}),
+					...(synced.fromCommit ? { fromCommit: synced.fromCommit } : {}),
+					...(synced.checkpointed ? { checkpointed: true } : {}),
 					...msg(
-						`failed to sync the upstream baseline ${synced.fromBranch ?? current.base}; the worktree is kept at ${current.path}:\n${synced.reason ?? "unknown reason"}${conflicts}`,
-						`同步上级基线 ${synced.fromBranch ?? current.base} 失败，现场保留在 ${current.path}：\n${synced.reasonZh ?? synced.reason ?? "未知原因"}${conflictsZh}`,
+						`failed to sync the upstream baseline ${baseLabel}; the worktree is kept at ${current.path}:\n${synced.reason ?? "unknown reason"}${conflicts}`,
+						`同步上级基线 ${baseLabel} 失败，现场保留在 ${current.path}：\n${synced.reasonZh ?? synced.reason ?? "未知原因"}${conflictsZh}`,
 					),
 				};
 			}
 			if (synced.alreadyUpToDate) {
+				const cpNoteEn = synced.checkpointed ? " (checkpointed uncommitted changes first)" : "";
+				const cpNoteZh = synced.checkpointed ? "（已先为未提交改动打检查点）" : "";
 				return {
 					ok: true,
 					alreadyUpToDate: true,
+					...(baseLabel ? { fromBranch: baseLabel } : {}),
+					...(synced.fromCommit ? { fromCommit: synced.fromCommit } : {}),
+					...(synced.commit ? { commit: synced.commit } : {}),
+					...(synced.checkpointed ? { checkpointed: true } : {}),
 					...msg(
-						`${current.branch} already contains all the latest commits of the upstream baseline ${synced.fromBranch} (${synced.commit ?? "HEAD"}); no sync needed.`,
-						`${current.branch} 已包含上级基线 ${synced.fromBranch} 的全部最新提交（${synced.commit ?? "HEAD"}），无需同步。`,
+						`${current.branch} already contains all the latest commits of the upstream baseline ${baseLabel} (${synced.commit ?? "HEAD"}); no sync needed${cpNoteEn}.`,
+						`${current.branch} 已包含上级基线 ${baseLabel} 的全部最新提交（${synced.commit ?? "HEAD"}），无需同步${cpNoteZh}。`,
 					),
 				};
 			}
+			const cpNoteEn = synced.checkpointed ? "; checkpointed uncommitted changes first" : "";
+			const cpNoteZh = synced.checkpointed ? "，已先为未提交改动打检查点" : "";
+			const staleNoteEn = isDept ? "" : " Prior round verification checks are now marked stale.";
+			const staleNoteZh = isDept ? "" : " 本轮此前的验证结果已标记为过期。";
 			return {
 				ok: true,
 				alreadyUpToDate: false,
+				...(baseLabel ? { fromBranch: baseLabel } : {}),
+				...(synced.fromCommit ? { fromCommit: synced.fromCommit } : {}),
+				...(synced.commit ? { commit: synced.commit } : {}),
+				...(synced.checkpointed ? { checkpointed: true } : {}),
 				...msg(
-					`synced ${current.branch} to the latest commits of the upstream baseline ${synced.fromBranch} (${synced.commit ?? "?"}, dir ${current.path}).`,
-					`已将上级基线 ${synced.fromBranch} 最新提交同步至 ${current.branch}（${synced.commit ?? "?"}，目录 ${current.path}）。`,
+					`synced ${current.branch} to the latest commits of the upstream baseline ${baseLabel}${synced.fromCommit ? `@${synced.fromCommit}` : ""} (HEAD ${synced.commit ?? "?"}, dir ${current.path}${cpNoteEn}).${staleNoteEn}`,
+					`已将上级基线 ${baseLabel}${synced.fromCommit ? `@${synced.fromCommit}` : ""} 最新提交同步至 ${current.branch}（HEAD ${synced.commit ?? "?"}，目录 ${current.path}${cpNoteZh}）。${staleNoteZh}`,
 				),
 			};
 		} catch (error) {

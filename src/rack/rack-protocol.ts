@@ -793,6 +793,8 @@ export type RackEvent =
 			commit?: string;
 			strategy?: "no-ff" | "linear";
 			units?: string[];
+			onConflict?: "abort" | "keep";
+			abort?: boolean;
 	  }
 	/** A manager reading and writing its own department board, or reading a direct sub-department board read-only. */
 	| {

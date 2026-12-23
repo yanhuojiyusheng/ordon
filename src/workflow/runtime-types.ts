@@ -537,7 +537,10 @@ export interface RuntimeHost {
 		taskId: string,
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; abortOnConflict?: boolean },
 	): { ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string };
-	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string };
+	syncWorktree(
+		taskId: string,
+		options?: Parameters<WorktreeCoordinator["syncWorktree"]>[1],
+	): ReturnType<WorktreeCoordinator["syncWorktree"]>;
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;
 	inspectWorktree(taskId: string, options?: WorktreeShowOptions): { ok: boolean; message: string; messageZh?: string; diff?: string };

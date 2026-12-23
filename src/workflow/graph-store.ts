@@ -152,6 +152,20 @@ function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 	const out: GraphWorkflowRecord = {
 		...wf,
 		...(wf.name ? { name: redactCommandSecrets(wf.name) } : {}),
+		...(wf.baseSync
+			? {
+					baseSync: {
+						branch: redactCommandSecrets(wf.baseSync.branch),
+						commit: redactCommandSecrets(wf.baseSync.commit),
+						at: wf.baseSync.at,
+						afterRound: wf.baseSync.afterRound,
+						...(wf.baseSync.conflictPending === true ? { conflictPending: true } : {}),
+						...(wf.baseSync.conflicting?.length
+							? { conflicting: wf.baseSync.conflicting.map((f) => redactCommandSecrets(f)) }
+							: {}),
+					},
+				}
+			: {}),
 		...(wf.roundsHistory?.length ? { roundsHistory: wf.roundsHistory.map(redactRoundArchive) } : {}),
 		nodes,
 		edges,

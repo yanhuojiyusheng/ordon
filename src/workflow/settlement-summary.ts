@@ -9,7 +9,12 @@
  */
 
 import type { AcceptanceCheckSummaryEntry } from "./acceptance.ts";
-import { nodeRequiresExplicitVerdict, type GraphNodeRecord, type GraphWorkflowRecord } from "./graph-model.ts";
+import {
+	isWorkflowVerificationStaleAfterSync,
+	nodeRequiresExplicitVerdict,
+	type GraphNodeRecord,
+	type GraphWorkflowRecord,
+} from "./graph-model.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
 import {
 	isTrustworthyVerificationCommand,
@@ -82,11 +87,17 @@ function formatRuntimeChecks(
 ): string {
 	const freshItems: Array<{ ok: boolean; text: string }> = [];
 	const coveredRunCommands = new Set<string>();
+	const roundChecksStale = isWorkflowVerificationStaleAfterSync(wf);
+	let staleCount = 0;
 
 	for (const id of wf.nodeOrder) {
 		const node = ownNodeOf(wf, id);
 		if (!node || node.kind !== "run" || !node.gateResults?.length) continue;
 		for (const r of node.gateResults) {
+			if (roundChecksStale) {
+				staleCount += 1;
+				continue;
+			}
 			const normCmd = normalizeVerificationCommand(r.command);
 			if (normCmd) coveredRunCommands.add(normCmd);
 			const icon = r.ok ? "✓" : "✗";
@@ -107,7 +118,6 @@ function formatRuntimeChecks(
 		if (!prev || entry.at >= prev.at) latestByKey.set(key, entry);
 	}
 
-	let staleCount = 0;
 	const ledgerFresh: WorktreeVerificationEntry[] = [];
 	for (const entry of latestByKey.values()) {
 		const isFresh = !liveFp || entry.fingerprint === liveFp;
@@ -299,9 +309,14 @@ export function renderAwaitingSettlementWorkflowsBlock(inputs: readonly Settleme
 		const evalInfo = formatEvalStatus(wf, formatMember);
 		const evalLabel = evalInfo.hasReportedVerdict ? "Evaluation [reported]" : "Evaluation";
 		const driftPart = item.drift ? ` · Base drift: ${formatDriftStatus(item.drift)}` : "";
+		const syncPart = wf.baseSync?.conflictPending
+			? ` · Base sync: CONFLICT PENDING (${wf.baseSync.branch}@${wf.baseSync.commit})`
+			: isWorkflowVerificationStaleAfterSync(wf) && wf.baseSync
+				? ` · Base sync: ${wf.baseSync.branch}@${wf.baseSync.commit} (after r${wf.baseSync.afterRound}, prior checks stale)`
+				: "";
 		const sibling = siblingOverlaps.get(wf.id);
 		const siblingPart = sibling ? ` · Sibling overlap [derived]: ${sibling}` : "";
-		lines.push(`    ${evalLabel}: ${evalInfo.text}${driftPart}${siblingPart}`);
+		lines.push(`    ${evalLabel}: ${evalInfo.text}${driftPart}${syncPart}${siblingPart}`);
 
 		const summaryLine = formatPrimarySummaryLine(wf, item.projectRoot);
 		if (summaryLine) lines.push(summaryLine);

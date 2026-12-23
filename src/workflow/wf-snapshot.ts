@@ -10,9 +10,11 @@
 import { isAbsolute, relative } from "node:path";
 import type { WriteScopeEntry } from "./brief.ts";
 import {
+	isWorkflowVerificationStaleAfterSync,
 	nodeRequiresExplicitVerdict,
 	type GraphEdge,
 	type GraphNodeRecord,
+	type GraphWorkflowBaseSync,
 	type GraphWorkflowHistoryRecord,
 	type GraphWorkflowRecord,
 } from "./graph-model.ts";
@@ -70,6 +72,7 @@ export interface GetWfJsonWorkflow {
 	round: number;
 	reworkCount: number;
 	hasWorktree: boolean;
+	baseSync?: GraphWorkflowBaseSync & { checksStale: boolean };
 	contributors: string[];
 	createdAt: number;
 	roundStartedAt?: number;
@@ -197,10 +200,15 @@ function summarizeRuntimeChecks(input: SettlementWorkflowInput): GetWfJsonSettle
 	let failed = 0;
 	let stale = 0;
 	const coveredRunCmds = new Set<string>();
+	const roundChecksStale = isWorkflowVerificationStaleAfterSync(input.wf);
 	for (const id of input.wf.nodeOrder) {
 		const n = Object.hasOwn(input.wf.nodes, id) ? input.wf.nodes[id] : undefined;
 		if (!n || n.kind !== "run" || !n.gateResults?.length) continue;
 		for (const r of n.gateResults) {
+			if (roundChecksStale) {
+				stale += 1;
+				continue;
+			}
 			coveredRunCmds.add(r.command.trim().replace(/\s+/g, " "));
 			if (r.ok) passed += 1;
 			else failed += 1;
@@ -348,6 +356,21 @@ export function serializeLiveWorkflowForJson(
 		round: wf.round,
 		reworkCount: wf.reworkCount,
 		hasWorktree: Boolean(wf.worktreeId),
+		...(wf.baseSync
+			? {
+					baseSync: {
+						branch: redactCommandSecrets(wf.baseSync.branch),
+						commit: redactCommandSecrets(wf.baseSync.commit),
+						at: wf.baseSync.at,
+						afterRound: wf.baseSync.afterRound,
+						...(wf.baseSync.conflictPending === true ? { conflictPending: true } : {}),
+						...(wf.baseSync.conflicting?.length
+							? { conflicting: wf.baseSync.conflicting.map((f) => redactCommandSecrets(f)) }
+							: {}),
+						checksStale: isWorkflowVerificationStaleAfterSync(wf),
+					},
+				}
+			: {}),
 		contributors: [...wf.contributors],
 		createdAt: wf.createdAt,
 		roundStartedAt: wf.roundStartedAt,

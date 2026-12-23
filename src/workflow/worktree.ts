@@ -1986,7 +1986,14 @@ export function worktreeChangeState(record: WorktreeRecord): WorktreeChangeState
 	if (status.stdout) return "dirty";
 	const head = git(record.path, ["rev-parse", "--verify", "HEAD"]);
 	if (!head.ok || !record.baseCommit) return "unknown";
-	return head.stdout.trim() === record.baseCommit ? "clean" : "dirty";
+	if (head.stdout.trim() === record.baseCommit) return "clean";
+	// After a fast-forward `worktree sync` on a worktree with zero own commits, HEAD moved past the creation-time
+	// `baseCommit` while remaining an ancestor of `refs/heads/<base>` (0 commits ahead of baseline).
+	if (record.base && probeRef(record.root, `refs/heads/${record.base}`) === "present") {
+		const ahead = git(record.path, ["rev-list", "--count", `refs/heads/${record.base}..HEAD`]);
+		if (ahead.ok && ahead.stdout.trim() === "0") return "clean";
+	}
+	return "dirty";
 }
 
 /** Whether the isolated checkout has commits or working-tree changes (fail-closed: unknown counts as changed). */
@@ -2002,9 +2009,55 @@ export function headCommitOf(dir: string): string | undefined {
 	return sha || undefined;
 }
 
+const CONFLICT_MARKER_MAX_BYTES = 4 * 1024 * 1024;
+const CONFLICT_START_RE = /^<{7}(?: |\r?$)/m;
+const CONFLICT_MID_RE = /^={7}\r?$/m;
+const CONFLICT_END_RE = /^>{7}(?: |\r?$)/m;
+
+/**
+ * Inspect whether a worktree currently sits in an in-progress merge (`MERGE_HEAD`) and whether any
+ * unmerged project file still contains unresolved Git conflict marker triads (`<<<<<<<` / `=======` / `>>>>>>>`).
+ */
+export function findUnresolvedMergeConflicts(worktreePath: string): {
+	pendingMerge: boolean;
+	unmergedFiles: string[];
+	unresolvedFiles: string[];
+} {
+	if (!worktreePath || !existsSync(worktreePath)) {
+		return { pendingMerge: false, unmergedFiles: [], unresolvedFiles: [] };
+	}
+	const pending = pendingState(worktreePath);
+	if (!pending || pending.kind !== "merge") {
+		return { pendingMerge: false, unmergedFiles: [], unresolvedFiles: [] };
+	}
+	const unresolvedFiles: string[] = [];
+	for (const file of pending.conflicting) {
+		const abs = join(worktreePath, file);
+		if (!existsSync(abs)) continue;
+		try {
+			const st = lstatSync(abs);
+			if (!st.isFile() || st.size > CONFLICT_MARKER_MAX_BYTES) continue;
+			const buf = readFileSync(abs);
+			// Skip binary files (NUL byte present).
+			if (buf.includes(0)) continue;
+			const text = buf.toString("utf8");
+			if (CONFLICT_START_RE.test(text) && CONFLICT_MID_RE.test(text) && CONFLICT_END_RE.test(text)) {
+				unresolvedFiles.push(file);
+			}
+		} catch {
+			// Fail-closed: if we cannot read an unmerged file, treat it as unresolved.
+			unresolvedFiles.push(file);
+		}
+	}
+	return { pendingMerge: true, unmergedFiles: pending.conflicting, unresolvedFiles };
+}
+
 /**
  * Create a local checkpoint commit on a pipeline-owned shared worktree (`steward/<wfId>`),
  * staging only `PROJECT_PATHS` (never `.pi/steward/` state directories).
+ *
+ * Also completes an in-progress sync merge (`MERGE_HEAD`) once the worker has resolved all
+ * conflict markers in the working tree (workers cannot run `git add`/`git commit` directly).
  *
  * Used when a write step calls `deliver` so downstream write steps validate their `writeScope`
  * incrementally from `step.worktreeStartCommit` while `finish_wf({ merge: true })` still squashes
@@ -2013,13 +2066,50 @@ export function headCommitOf(dir: string): string | undefined {
 export function checkpointWorktreeCommit(
 	worktreePath: string,
 	message: string,
-): { ok: true; committed: boolean; head?: string } | { ok: false; reason: string; reasonZh: string } {
+):
+	| { ok: true; committed: boolean; mergeCompleted?: boolean; head?: string }
+	| { ok: false; reason: string; reasonZh: string } {
 	if (!worktreePath || !existsSync(worktreePath)) {
 		return {
 			ok: false,
 			reason: `worktree directory does not exist: ${worktreePath}`,
 			reasonZh: `工作树目录不存在：${worktreePath}`,
 		};
+	}
+	const pending = pendingState(worktreePath);
+	if (pending?.kind === "merge") {
+		const check = findUnresolvedMergeConflicts(worktreePath);
+		if (check.unresolvedFiles.length > 0) {
+			const files = check.unresolvedFiles.join(", ");
+			return {
+				ok: false,
+				reason: `cannot complete pending sync merge: unresolved conflict markers remain in ${files}`,
+				reasonZh: `无法完成待决的同步合并：以下文件仍存在未解决的冲突标记：${files}`,
+			};
+		}
+		const added = git(worktreePath, ["add", "-A", "--", ...PROJECT_PATHS]);
+		if (!added.ok) {
+			return {
+				ok: false,
+				reason: `git add failed while completing merge: ${added.stderr}`,
+				reasonZh: `完成合并时 git add 失败：${added.stderr}`,
+			};
+		}
+		// Never commit Steward state directories into the merge commit even if something pre-staged them.
+		git(worktreePath, ["reset", "-q", "HEAD", "--", ...STATE_PATHSPECS]);
+		const committed = git(worktreePath, ["commit", "--no-edit"]);
+		if (!committed.ok) {
+			const cleanMsg = redactCommandSecrets(message).replace(/[\r\n]+/g, " ").trim() || "steward: complete sync merge";
+			const retry = git(worktreePath, ["commit", "-m", cleanMsg]);
+			if (!retry.ok) {
+				return {
+					ok: false,
+					reason: `merge completion commit failed: ${retry.stderr || retry.stdout || committed.stderr || committed.stdout}`,
+					reasonZh: `完成合并提交失败：${retry.stderr || retry.stdout || committed.stderr || committed.stdout}`,
+				};
+			}
+		}
+		return { ok: true, committed: true, mergeCompleted: true, head: headCommitOf(worktreePath) };
 	}
 	const status = git(worktreePath, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
 	if (!status.ok) {
@@ -2614,23 +2704,35 @@ export function mergeWorktree(
 
 /**
  * Merge the latest commits of the superior baseline branch into the current isolated/department worktree (`worktree sync`):
+ * - When `options.autoCheckpoint` is enabled, any dirty project files are first saved in a local checkpoint commit;
  * - When the superior branch is already an ancestor of the current branch, return `alreadyUpToDate: true` directly;
- * - On conflict do not abort; the scene is kept in `record.path` for the manager to resolve inside the department worktree.
+ * - On conflict, either abort cleanly (`options.abortOnConflict: true`) or keep conflict markers in `record.path`
+ *   for resolution (`conflictKept: true`).
  */
 export function syncWorktree(
 	record: WorktreeRecord,
-	options: { fromBranch?: string; allowDirty?: boolean } = {},
+	options: {
+		fromBranch?: string;
+		allowDirty?: boolean;
+		abortOnConflict?: boolean;
+		autoCheckpoint?: boolean;
+		checkpointMessage?: string;
+	} = {},
 ): {
 	ok: boolean;
 	alreadyUpToDate?: boolean;
 	commit?: string;
 	fromBranch?: string;
+	fromCommit?: string;
+	checkpointed?: boolean;
 	reason?: string;
 	/** The pre-migration Chinese original of `reason` (the model side takes only `reason`). */
 	reasonZh?: string;
 	conflicting?: string[];
-	/** `true` when `options.abortOnConflict` rolled back a conflicted merge attempt and left `targetDir` clean. */
+	/** `true` when `options.abortOnConflict` rolled back a conflicted merge attempt and left `record.path` clean. */
 	conflictAborted?: boolean;
+	/** `true` when conflict markers + `MERGE_HEAD` were kept in `record.path` for resolution. */
+	conflictKept?: boolean;
 } {
 	const fromBranch = (options.fromBranch ?? record.base).trim();
 	if (!fromBranch) {
@@ -2668,7 +2770,28 @@ export function syncWorktree(
 					: `无法确认上级基线分支（Git 查询失败）：${fromBranch}`,
 		};
 	}
-	if (!options.allowDirty) {
+	let checkpointed = false;
+	if (options.autoCheckpoint) {
+		const dirty = dirtyProjectFiles(record.path);
+		if (!dirty.ok) {
+			return {
+				ok: false,
+				fromBranch,
+				reason: "cannot read the current worktree status; sync aborted to avoid overwriting uncommitted changes.",
+				reasonZh: "读不到当前工作树状态，为避免覆盖未提交改动已中止 sync。",
+			};
+		}
+		if (dirty.files.length > 0) {
+			const cp = checkpointWorktreeCommit(
+				record.path,
+				options.checkpointMessage ?? `steward(${record.taskId}/pre-sync): checkpoint before sync`,
+			);
+			if (!cp.ok) {
+				return { ok: false, fromBranch, reason: cp.reason, reasonZh: cp.reasonZh };
+			}
+			checkpointed = cp.committed;
+		}
+	} else if (!options.allowDirty) {
 		const dirty = dirtyProjectFiles(record.path);
 		if (!dirty.ok) {
 			return {
@@ -2691,9 +2814,18 @@ export function syncWorktree(
 			};
 		}
 	}
+	const fromShaRes = git(record.root, ["rev-parse", "--short", `refs/heads/${fromBranch}`]);
+	const fromCommit = fromShaRes.ok && fromShaRes.stdout.trim() ? fromShaRes.stdout.trim() : undefined;
 	if (git(record.path, ["merge-base", "--is-ancestor", `refs/heads/${fromBranch}`, "HEAD"]).ok) {
 		const sha = git(record.path, ["rev-parse", "--short", "HEAD"]);
-		return { ok: true, alreadyUpToDate: true, fromBranch, commit: sha.stdout || undefined };
+		return {
+			ok: true,
+			alreadyUpToDate: true,
+			fromBranch,
+			...(fromCommit ? { fromCommit } : {}),
+			...(checkpointed ? { checkpointed: true } : {}),
+			commit: sha.stdout || undefined,
+		};
 	}
 	const synced = git(record.path, [
 		"merge",
@@ -2703,15 +2835,46 @@ export function syncWorktree(
 		`refs/heads/${fromBranch}`,
 	]);
 	if (synced.ok) {
+		try {
+			projectWorktreeNodeModules(record.root, record.path);
+		} catch {
+			// Best-effort dependency projection refresh; never fail a completed git sync.
+		}
 		const sha = git(record.path, ["rev-parse", "--short", "HEAD"]);
-		return { ok: true, alreadyUpToDate: false, fromBranch, commit: sha.stdout || undefined };
+		return {
+			ok: true,
+			alreadyUpToDate: false,
+			fromBranch,
+			...(fromCommit ? { fromCommit } : {}),
+			...(checkpointed ? { checkpointed: true } : {}),
+			commit: sha.stdout || undefined,
+		};
 	}
 	const after = pendingState(record.path);
 	if (after) {
 		const detail = (synced.stderr || synced.stdout || "sync failed").trim();
+		if (options.abortOnConflict === true) {
+			git(record.path, after.kind === "merge" ? ["merge", "--abort"] : ["reset", "--merge"]);
+			if (!pendingState(record.path)) {
+				const filesNote = after.conflicting.length > 0 ? ` (${after.conflicting.join(", ")})` : "";
+				return {
+					ok: false,
+					fromBranch,
+					...(fromCommit ? { fromCommit } : {}),
+					...(checkpointed ? { checkpointed: true } : {}),
+					conflictAborted: true,
+					conflicting: after.conflicting,
+					reason: `sync conflict against ${fromBranch}${filesNote}; rolled back cleanly so the worktree stays at its pre-sync state.\nraw output: ${detail}`,
+					reasonZh: `与基线 ${fromBranch} 同步发生冲突${filesNote}；已干净回滚，工作树保持同步前状态。\n原始信息：${detail}`,
+				};
+			}
+		}
 		return {
 			ok: false,
 			fromBranch,
+			...(fromCommit ? { fromCommit } : {}),
+			...(checkpointed ? { checkpointed: true } : {}),
+			conflictKept: true,
 			...pendingReasonPair(record.path, after, true, detail, undefined, {
 				en: "the current worktree",
 				zh: "当前工作树",
@@ -2719,7 +2882,51 @@ export function syncWorktree(
 			conflicting: after.conflicting,
 		};
 	}
-	return { ok: false, fromBranch, reason: (synced.stderr || synced.stdout || "sync failed").trim(), conflicting: [] };
+	return {
+		ok: false,
+		fromBranch,
+		...(fromCommit ? { fromCommit } : {}),
+		...(checkpointed ? { checkpointed: true } : {}),
+		reason: (synced.stderr || synced.stdout || "sync failed").trim(),
+		conflicting: [],
+	};
+}
+
+/**
+ * Cleanly abort an in-progress sync merge (`MERGE_HEAD`) inside a worktree and restore its pre-sync commit.
+ */
+export function abortWorktreeSync(record: WorktreeRecord): {
+	ok: boolean;
+	commit?: string;
+	fromBranch?: string;
+	reason?: string;
+	reasonZh?: string;
+} {
+	const fromBranch = record.base.trim() || undefined;
+	if (!existsSync(record.path)) {
+		return { ok: false, fromBranch, reason: `worktree is gone: ${record.path}`, reasonZh: `worktree 不见了：${record.path}` };
+	}
+	const pending = pendingState(record.path);
+	if (!pending || pending.kind !== "merge") {
+		return {
+			ok: false,
+			fromBranch,
+			reason: "no in-progress sync merge to abort in this worktree.",
+			reasonZh: "当前工作树没有进行中的同步合并可中止。",
+		};
+	}
+	const aborted = git(record.path, ["merge", "--abort"]);
+	if (!aborted.ok || pendingState(record.path)) {
+		const detail = (aborted.stderr || aborted.stdout || "git merge --abort failed").trim();
+		return {
+			ok: false,
+			fromBranch,
+			reason: `failed to abort pending merge: ${detail}`,
+			reasonZh: `中止待决合并失败：${detail}`,
+		};
+	}
+	const sha = git(record.path, ["rev-parse", "--short", "HEAD"]);
+	return { ok: true, fromBranch, commit: sha.stdout || undefined };
 }
 
 /**
@@ -3439,6 +3646,7 @@ export {
 	formatDeliverWorktreeDiff,
 	formatDeliverWorktreeDiffDetailed,
 	listChangedFiles,
+	listStepChangedFilesForWriteScope,
 	mergeStat,
 	normalizeWorktreeShowFiles,
 	normalizeWorktreeShowInclude,

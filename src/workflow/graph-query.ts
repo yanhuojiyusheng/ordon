@@ -23,7 +23,11 @@ import {
 	WF_NOT_FOUND_PREFIX,
 	type WorkflowEngineHooks,
 } from "./graph-engine.js";
-import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "./graph-model.js";
+import {
+	isWorkflowVerificationStaleAfterSync,
+	type GraphWorkflowHistoryRecord,
+	type GraphWorkflowRecord,
+} from "./graph-model.js";
 import { renderWorkflowSummaryLine } from "./graph-render.js";
 import { ownNode, ownWorkflow, readWorkflowHistory, readWorkflowLedger } from "./graph-store.js";
 import { bossVisibleMembers } from "./inject.js";
@@ -565,6 +569,20 @@ export function getWfTextForHost(
 			}
 			const wtLine = formatWorktreeSummaryLine(host, wf);
 			if (wtLine) lines.push(wtLine);
+			if (wf.baseSync) {
+				if (wf.baseSync.conflictPending) {
+					const files = wf.baseSync.conflicting?.length ? ` (${wf.baseSync.conflicting.join(", ")})` : "";
+					lines.push(
+						`Base sync: CONFLICT PENDING from ${wf.baseSync.branch}@${wf.baseSync.commit}${files} · prior round #${wf.baseSync.afterRound} checks stale`,
+					);
+				} else if (isWorkflowVerificationStaleAfterSync(wf)) {
+					lines.push(
+						`Base sync: synced from ${wf.baseSync.branch}@${wf.baseSync.commit} after round #${wf.baseSync.afterRound} (prior round checks stale)`,
+					);
+				} else {
+					lines.push(`Base sync: synced from ${wf.baseSync.branch}@${wf.baseSync.commit}`);
+				}
+			}
 			for (const id of wf.nodeOrder) {
 				const n = ownNode(wf, id)!;
 				if (n.kind === "run" && n.state === "running" && hooks.acceptanceRunner) {

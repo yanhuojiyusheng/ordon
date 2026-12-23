@@ -5,7 +5,8 @@ import { withBoardLock } from "../../team/team.js";
 import { actingSuperiorOfDepartment, departmentOf, isSameOrDirectChildDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../board-edit.js";
-import { workflowWorktreeOwnershipBlockReason } from "../graph-store.js";
+import { ownWorkflow, readWorkflowLedger, workflowWorktreeOwnershipBlockReason } from "../graph-store.js";
+import { computeActorReadScope } from "../wf-read-model.js";
 import { stripMessageZh, type MessageZh } from "../message-zh.js";
 import type { DeliverOutcome } from "../runtime-delivery.js";
 import {
@@ -635,21 +636,133 @@ export async function executeMemberWorktree(
 		};
 	}
 	if (event.action === "sync") {
-		const targetId = event.taskId?.trim();
-		const deptWt = targetId ? host.worktreeOf(targetId) : host.departmentWorktreeOf(dept);
-		if (!deptWt) {
+		const actorScope = computeActorReadScope(team, actor.name, "manager");
+		const wfLedger = readWorkflowLedger(host.paths);
+		const resolveSyncTarget = (
+			rawId: string,
+		): { ok: true; record: WorktreeRecord } | { ok: false; text: string } => {
+			const rec = host.worktreeOf(rawId);
+			if (!rec) return { ok: false, text: `worktree not found: ${rawId}` };
+			if (isDepartmentWorktree(rec)) {
+				if (rec.department === dept) return { ok: true, record: rec };
+				return {
+					ok: false,
+					text: `Refused: worktree sync can only sync your own department "${dept}" main branch or workflows you own.`,
+				};
+			}
+			if (isScratchWorktree(rec)) {
+				return {
+					ok: false,
+					text: `Refused: worktree sync only supports workflow (wf-*) and department (dept-*) worktrees, not scratch worktree ${rawId}.`,
+				};
+			}
+			const wf = ownWorkflow(wfLedger, rawId);
+			if (wf) {
+				if (actorScope.canOwnWorkflow(wf)) return { ok: true, record: rec };
+				return {
+					ok: false,
+					text: `Refused: workflow "${rawId}" belongs to ${wf.owner}${wf.ownerDepartment ? ` (${wf.ownerDepartment})` : ""}; you may only sync workflows owned by your department "${dept}".`,
+				};
+			}
+			const wtDept = host.resolveWorktreeDepartment(rec);
+			const taskRec = host.assignedTasks.get(rec.taskId);
+			if (
+				(wtDept && (wtDept === dept || actingSuperiorOfDepartment(team, wtDept) === actor.name)) ||
+				taskRec?.assigner === actor.name
+			) {
+				return { ok: true, record: rec };
+			}
 			return {
 				ok: false,
-				text: targetId
-					? `worktree not found: ${targetId}`
-					: `Department "${dept}" has no main branch yet, so there is nothing to sync (call worktree({ action: "init" }) first if you need to write code).`,
+				text: `Refused: worktree "${rawId}" is outside your department "${dept}" authority.`,
+			};
+		};
+
+		if (event.taskIds?.length) {
+			if (event.abort === true) {
+				return { ok: false, text: "Refused: worktree sync abort: true only accepts a single id (not batch ids)." };
+			}
+			if (event.onConflict === "keep") {
+				return {
+					ok: false,
+					text: 'Refused: batch worktree sync (ids) always rolls back conflicts cleanly; pass a single id to use onConflict: "keep".',
+				};
+			}
+			const results: Array<{
+				taskId: string;
+				ok: boolean;
+				alreadyUpToDate?: boolean;
+				conflictAborted?: boolean;
+				conflicting?: string[];
+				message: string;
+			}> = [];
+			for (const id of event.taskIds) {
+				const cleanId = id.trim();
+				if (!cleanId) continue;
+				const checked = resolveSyncTarget(cleanId);
+				if (!checked.ok) {
+					results.push({ taskId: cleanId, ok: false, message: checked.text });
+					continue;
+				}
+				const synced = host.syncWorktree(checked.record.taskId, { onConflict: "abort" });
+				results.push({
+					taskId: checked.record.taskId,
+					ok: synced.ok,
+					...(synced.alreadyUpToDate !== undefined ? { alreadyUpToDate: synced.alreadyUpToDate } : {}),
+					...(synced.conflictAborted ? { conflictAborted: true } : {}),
+					...(synced.conflicting?.length ? { conflicting: synced.conflicting } : {}),
+					message: synced.message,
+				});
+			}
+			const succeeded = results.filter((r) => r.ok).length;
+			const failed = results.length - succeeded;
+			const lines = [
+				`Batch worktree sync: ${succeeded}/${results.length} ok${failed > 0 ? `, ${failed} failed` : ""}`,
+				...results.map((r, idx) => {
+					const tag = r.ok ? (r.alreadyUpToDate ? "UP-TO-DATE" : "SYNCED") : r.conflictAborted ? "CONFLICT" : "FAILED";
+					return `- [${idx + 1}] ${tag} ${r.taskId} · ${r.message}`;
+				}),
+			];
+			return {
+				ok: failed === 0,
+				text: lines.join("\n"),
+				details: { ids: event.taskIds, succeeded, failed, results },
 			};
 		}
-		if (!isDepartmentWorktree(deptWt) || deptWt.department !== dept) {
-			return { ok: false, text: `Refused: worktree sync can only sync the main branch of your own department "${dept}".` };
+
+		const targetId = event.taskId?.trim();
+		let targetWt: WorktreeRecord | undefined;
+		if (targetId) {
+			const checked = resolveSyncTarget(targetId);
+			if (!checked.ok) return { ok: false, text: checked.text };
+			targetWt = checked.record;
+		} else {
+			targetWt = host.departmentWorktreeOf(dept);
+			if (!targetWt) {
+				return {
+					ok: false,
+					text: `Department "${dept}" has no main branch yet, so there is nothing to sync (call worktree({ action: "init" }) first if you need to write code).`,
+				};
+			}
 		}
-		const synced = host.syncWorktree(deptWt.taskId);
-		return { ok: synced.ok, text: synced.message };
+		const synced = host.syncWorktree(targetWt.taskId, {
+			...(event.onConflict ? { onConflict: event.onConflict } : {}),
+			...(event.abort === true ? { abort: true } : {}),
+		});
+		return {
+			ok: synced.ok,
+			text: synced.message,
+			details: {
+				taskId: targetWt.taskId,
+				...(synced.alreadyUpToDate !== undefined ? { alreadyUpToDate: synced.alreadyUpToDate } : {}),
+				...(synced.aborted ? { aborted: true } : {}),
+				...(synced.conflictAborted ? { conflictAborted: true } : {}),
+				...(synced.conflictKept ? { conflictKept: true } : {}),
+				...(synced.conflicting?.length ? { conflicting: synced.conflicting } : {}),
+				...(synced.fromBranch ? { fromBranch: synced.fromBranch } : {}),
+				...(synced.commit ? { commit: synced.commit } : {}),
+			},
+		};
 	}
 	if (event.action === "list") {
 		const own = host.worktreeList().filter((record) => {

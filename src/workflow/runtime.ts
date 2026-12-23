@@ -40,7 +40,7 @@ import type {
 	MemberGetWfParams,
 	MemberUpdateWfParams,
 } from "../tools/wf-schema.js";
-import { ownWorkflow, readWorkflowHistory, readWorkflowLedger } from "./graph-store.js";
+import { mutateWorkflowLedger, ownWorkflow, readWorkflowHistory, readWorkflowLedger } from "./graph-store.js";
 import {
 	activeWorkflowIdsForOwnerForHost,
 	createWfForHost,
@@ -59,6 +59,8 @@ import {
 	type WorkflowEngineHooks,
 } from "./graph-engine.js";
 import { getWfTextForHost } from "./graph-query.js";
+import { collectWorkflowVerificationIds } from "./settlement-summary.js";
+import { clearTaskVerification } from "./verification-store.js";
 import { drainPoolQueueForHost, handlePoolActionForHost, markTemporaryPoolAutoReleasePending, sweepTemporaryPoolsForHost, type PoolActionResult, type PoolSchedulerHooks } from "./tasks/pool-scheduler.js";
 import { createTaskForHost, type CreateTaskWorkflowMeta } from "./tasks/create-task.js";
 import type { ApprovalRecord } from "../team/hire.js";
@@ -4439,11 +4441,69 @@ export class StewardRuntime {
 		return this.worktrees.bindSharedWorktree(worktreeId, target, record);
 	}
 
-	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string } {
+	syncWorktree(
+		taskId: string,
+		options?: Parameters<WorktreeCoordinator["syncWorktree"]>[1],
+	): ReturnType<WorktreeCoordinator["syncWorktree"]> {
 		const record = this.worktrees.worktreeOf(taskId);
 		const result = this.worktrees.syncWorktree(taskId, options);
-		if (record?.path && ((result.ok && !result.alreadyUpToDate) || (!result.ok && Boolean(pendingGitState(record.path))))) {
-			this.bgTasks.markDirectoryMutated(record.path, `synced ${taskId}`);
+		const mutated = Boolean(
+			(result.ok && !result.alreadyUpToDate) ||
+				result.conflictKept ||
+				result.aborted ||
+				(!result.ok && record?.path && Boolean(pendingGitState(record.path))),
+		);
+		if (record?.path && mutated) {
+			this.bgTasks.markDirectoryMutated(record.path, result.aborted ? `aborted sync ${taskId}` : `synced ${taskId}`);
+		}
+		if ((!record || !isDepartmentWorktree(record)) && mutated) {
+			let verIdsToClear: string[] = [];
+			try {
+				mutateWorkflowLedger(this.paths, (ledger, markDirty) => {
+					const wf = ownWorkflow(ledger, taskId);
+					if (!wf) return;
+					const now = Date.now();
+					if (result.aborted) {
+						if (wf.baseSync?.conflictPending) {
+							delete wf.baseSync;
+							wf.updatedAt = now;
+							markDirty();
+						}
+						return;
+					}
+					verIdsToClear = collectWorkflowVerificationIds(wf);
+					const branch = result.fromBranch ?? record?.base ?? "HEAD";
+					const commit = result.fromCommit ?? result.commit ?? "HEAD";
+					if (result.conflictKept) {
+						wf.baseSync = {
+							branch,
+							commit,
+							at: now,
+							afterRound: wf.round,
+							conflictPending: true,
+							...(result.conflicting?.length ? { conflicting: [...result.conflicting] } : {}),
+						};
+						wf.updatedAt = now;
+						markDirty();
+					} else if (result.ok && !result.alreadyUpToDate) {
+						wf.baseSync = {
+							branch,
+							commit,
+							at: now,
+							afterRound: wf.round,
+						};
+						wf.updatedAt = now;
+						markDirty();
+					}
+				});
+			} catch (error) {
+				this.options.onWarning?.(
+					`Workflow ${taskId} baseSync metadata update skipped after sync: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			for (const vid of verIdsToClear) {
+				clearTaskVerification(this.paths, vid);
+			}
 		}
 		return result;
 	}

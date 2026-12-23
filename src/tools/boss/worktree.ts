@@ -1,17 +1,19 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { WorktreeFileCategory } from "../../rack/rack-protocol.js";
-import { workflowWorktreeOwnershipBlockReason } from "../../workflow/graph-store.js";
+import { activeManagerOfDepartment } from "../../team/department.js";
+import { ownWorkflow, readWorkflowLedger, workflowWorktreeOwnershipBlockReason } from "../../workflow/graph-store.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { isDepartmentWorktree } from "../../workflow/worktree.js";
 import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.js";
 
 const parameters = Type.Object({
-	action: Type.Enum(["list", "show", "merge", "drop", "prune"], {
+	action: Type.Enum(["list", "show", "merge", "sync", "drop", "prune"], {
 		description:
-			"list=active worktrees, show=diffs or integration conflict preview, merge=merge standing dept-* branch into base (use finish_wf for wf-*), drop=discard orphan/non-workflow worktree, prune=clean stale/merged",
+			"list=active worktrees, show=diffs or integration conflict preview, merge=merge standing dept-* branch into base (use finish_wf for wf-*), sync=pull latest base branch commits into idle wf-*/dept-* worktree, drop=discard orphan/non-workflow worktree, prune=clean stale/merged",
 	}),
-	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, or scratch-* (show/merge/drop)" })),
-	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop only)" })),
+	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, or scratch-* (show/merge/sync/drop)" })),
+	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/sync/drop only)" })),
 	...worktreeShowFields,
 	integration: Type.Optional(
 		Type.Boolean({
@@ -47,6 +49,22 @@ const parameters = Type.Object({
 			description: "merge (dept, implies keepWorktree): promote specific ancestor SHA",
 		}),
 	),
+	onConflict: Type.Optional(
+		Type.Enum(["abort", "keep"], {
+			description:
+				"sync (single id only): abort=roll back cleanly on conflict (default for wf-* and always used for batch ids), keep=leave conflict markers in worktree for a rework round to resolve (Host completes merge commit on deliver)",
+		}),
+	),
+	abort: Type.Optional(
+		Type.Boolean({
+			description: "sync (single id only): cleanly abort an in-progress sync merge (MERGE_HEAD) and restore the pre-sync state",
+		}),
+	),
+	overrideManager: Type.Optional(
+		Type.Boolean({
+			description: "sync: bypass the sitting-manager skip-level guard for a department's worktree (only if manager is unreachable)",
+		}),
+	),
 	force: Type.Optional(Type.Boolean({ description: "drop: force-discard unmerged changes (default false)" })),
 	includeSquashed: Type.Optional(
 		Type.Boolean({
@@ -68,9 +86,9 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Inspect worktrees/diffs or preview batch merge conflicts (list/show, show + integration=true), prune stale/merged branches, merge standing dept-* branches, or drop non-workflow/orphan worktrees (local-only, never git push). For wf-* pipelines use finish_wf.",
+			"Inspect worktrees/diffs or preview batch merge conflicts (list/show, show + integration=true), sync idle wf-*/dept-* worktrees with their latest base branch (sync), prune stale/merged branches, merge standing dept-* branches, or drop non-workflow/orphan worktrees (local-only, never git push). For settling/merging wf-* pipelines use finish_wf.",
 		promptSnippet:
-			"Inspect diffs / integration conflict preview (list/show), prune stale branches, merge standing dept-* branches, or drop non-workflow worktrees (use finish_wf for wf-*).",
+			"Inspect diffs / integration conflict preview (list/show), sync idle wf-*/dept-* worktrees against base (sync), prune stale branches, merge standing dept-* branches, or drop non-workflow worktrees (use finish_wf to settle wf-*).",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
@@ -121,6 +139,21 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 						{
 							type: "text",
 							text: 'Refused: strategy is only supported with action: "merge" or action: "show" with integration: true.',
+						},
+					],
+					details: { ok: false, action: params.action },
+					isError: true,
+				};
+			}
+			if (
+				params.action !== "sync" &&
+				(params.onConflict !== undefined || params.abort !== undefined || params.overrideManager !== undefined)
+			) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: 'Refused: onConflict, abort, and overrideManager are only supported with action: "sync".',
 						},
 					],
 					details: { ok: false, action: params.action },
@@ -419,6 +452,139 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				return {
 					content: [{ type: "text", text: result.message }],
 					details: { ok: result.ok, action: "merge", id: taskId, taskId },
+					isError: !result.ok,
+				};
+			}
+
+			if (params.action === "sync") {
+				if (params.abort === true && params.onConflict !== undefined) {
+					return {
+						content: [{ type: "text", text: "Refused: worktree sync cannot combine abort: true with onConflict." }],
+						details: { ok: false, action: "sync" },
+						isError: true,
+					};
+				}
+				const team = runtime.reload();
+				const wfLedger = readWorkflowLedger(runtime.paths);
+				const sittingManagerBlock = (targetId: string): string | undefined => {
+					if (params.overrideManager === true) return undefined;
+					const wt = runtime.worktreeOf(targetId);
+					const wf = ownWorkflow(wfLedger, targetId);
+					let deptName: string | undefined;
+					if (wt && isDepartmentWorktree(wt) && wt.department) {
+						deptName = wt.department;
+					} else if (wf && wf.owner !== "boss" && wf.ownerDepartment) {
+						deptName = wf.ownerDepartment;
+					}
+					if (!deptName) return undefined;
+					const sitting = activeManagerOfDepartment(team, deptName);
+					if (!sitting) return undefined;
+					return `Refused: "${targetId}" belongs to department "${deptName}" which has sitting manager ${sitting}. Let ${sitting} run worktree({ action: "sync", id: "${targetId}" }), or pass overrideManager: true only if ${sitting} is unreachable.`;
+				};
+
+				if (batchParam !== undefined) {
+					if (params.abort === true) {
+						return {
+							content: [{ type: "text", text: "Refused: worktree sync abort: true only accepts a single id (not batch ids)." }],
+							details: { ok: false, action: "sync" },
+							isError: true,
+						};
+					}
+					if (params.onConflict === "keep") {
+						return {
+							content: [
+								{
+									type: "text",
+									text: 'Refused: batch worktree sync (ids) always rolls back conflicts cleanly; pass a single id to use onConflict: "keep".',
+								},
+							],
+							details: { ok: false, action: "sync" },
+							isError: true,
+						};
+					}
+					const ids = dedupeWorktreeIds(batchParam);
+					if (ids.length === 0) {
+						return {
+							content: [{ type: "text", text: "worktree sync ids must contain at least one non-empty id." }],
+							details: { ok: false, action: "sync" },
+							isError: true,
+						};
+					}
+					const results: Array<{
+						taskId: string;
+						ok: boolean;
+						alreadyUpToDate?: boolean;
+						conflictAborted?: boolean;
+						conflicting?: string[];
+						message: string;
+					}> = [];
+					for (const id of ids) {
+						const blockedMgr = sittingManagerBlock(id);
+						if (blockedMgr) {
+							results.push({ taskId: id, ok: false, message: blockedMgr });
+							continue;
+						}
+						const res = runtime.syncWorktree(id, { onConflict: "abort" });
+						results.push({
+							taskId: id,
+							ok: res.ok,
+							...(res.alreadyUpToDate !== undefined ? { alreadyUpToDate: res.alreadyUpToDate } : {}),
+							...(res.conflictAborted ? { conflictAborted: true } : {}),
+							...(res.conflicting?.length ? { conflicting: res.conflicting } : {}),
+							message: res.message,
+						});
+					}
+					const succeeded = results.filter((r) => r.ok).length;
+					const failed = results.length - succeeded;
+					const lines = [
+						`Batch worktree sync: ${succeeded}/${results.length} ok${failed > 0 ? `, ${failed} failed` : ""}`,
+						...results.map((r, idx) => {
+							const tag = r.ok ? (r.alreadyUpToDate ? "UP-TO-DATE" : "SYNCED") : r.conflictAborted ? "CONFLICT" : "FAILED";
+							return `- [${idx + 1}] ${tag} ${r.taskId} · ${r.message}`;
+						}),
+					];
+					return {
+						content: [{ type: "text", text: lines.join("\n") }],
+						details: { ok: failed === 0, action: "sync", ids, taskIds: ids, succeeded, failed, results },
+						isError: failed > 0,
+					};
+				}
+
+				const taskId = singleParam?.trim();
+				if (!taskId) {
+					return {
+						content: [{ type: "text", text: 'worktree sync requires id or ids (use action: "list" to see them first).' }],
+						details: { ok: false, action: "sync" },
+						isError: true,
+					};
+				}
+				const blockedMgr = sittingManagerBlock(taskId);
+				if (blockedMgr) {
+					return {
+						content: [{ type: "text", text: blockedMgr }],
+						details: { ok: false, action: "sync", id: taskId, taskId },
+						isError: true,
+					};
+				}
+				const result = runtime.syncWorktree(taskId, {
+					...(params.onConflict ? { onConflict: params.onConflict } : {}),
+					...(params.abort === true ? { abort: true } : {}),
+				});
+				return {
+					content: [{ type: "text", text: result.message }],
+					details: {
+						ok: result.ok,
+						action: "sync",
+						id: taskId,
+						taskId,
+						...(result.alreadyUpToDate !== undefined ? { alreadyUpToDate: result.alreadyUpToDate } : {}),
+						...(result.aborted ? { aborted: true } : {}),
+						...(result.conflictAborted ? { conflictAborted: true } : {}),
+						...(result.conflictKept ? { conflictKept: true } : {}),
+						...(result.conflicting?.length ? { conflicting: result.conflicting } : {}),
+						...(result.fromBranch ? { fromBranch: result.fromBranch } : {}),
+						...(result.commit ? { commit: result.commit } : {}),
+					},
 					isError: !result.ok,
 				};
 			}

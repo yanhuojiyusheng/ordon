@@ -7,6 +7,7 @@ import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR } from "../project/pa
 import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../rack/rack-protocol.js";
 import { normalizeLiteralPath } from "./brief.js";
 import { clipText, redactCommandSecrets } from "./report.js";
+import { pendingState } from "./worktree-git-state.js";
 import {
 	currentBranch,
 	git,
@@ -1108,6 +1109,29 @@ export function listChangedFiles(dir: string, baseRef?: string): string[] {
 	const diff = git(dir, ["diff", "--name-only", "--no-renames", "-z", ...(baseRef ? [baseRef] : ["HEAD"]), "--", ...PROJECT_PATHS]);
 	if (diff.ok && diff.stdout) {
 		for (const file of splitNul(diff.stdout)) found.add(file);
+	}
+	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...PROJECT_PATHS]);
+	if (untracked.ok && untracked.stdout) {
+		for (const file of splitNul(untracked.stdout)) found.add(file);
+	}
+	return [...found].sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * List files modified by the current workflow step for `writeScope` validation.
+ *
+ * Normally delegates to `listChangedFiles(dir, baseRef)`. When the worktree holds an in-progress
+ * sync merge (`MERGE_HEAD`), `git diff <baseRef>` would blame every file cleanly brought in from
+ * the upstream baseline branch; instead report only unmerged conflict files, working-tree edits
+ * relative to the merge index, and newly created untracked files.
+ */
+export function listStepChangedFilesForWriteScope(dir: string, baseRef?: string): string[] {
+	const pending = pendingState(dir);
+	if (pending?.kind !== "merge") return listChangedFiles(dir, baseRef);
+	const found = new Set<string>(pending.conflicting);
+	const wtDiff = git(dir, ["diff", "--name-only", "--no-renames", "-z", "--", ...PROJECT_PATHS]);
+	if (wtDiff.ok && wtDiff.stdout) {
+		for (const file of splitNul(wtDiff.stdout)) found.add(file);
 	}
 	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...PROJECT_PATHS]);
 	if (untracked.ok && untracked.stdout) {
