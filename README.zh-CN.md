@@ -25,7 +25,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward attach                 # 挂上面板，不动当前任务
                                  # （attach 保留上沿的任务标题；空的 /steward 会清空当前任务，要换任务用 /steward <新任务>）
 /steward status                 # 按部门列出编号、代号、职位、状态和当前工具
-/steward view                   # 打开终端全屏团队可视化（boss 置顶、多级部门分栏、实时状态、消息箭头与 k 四页签任务/等待树面板，Esc/q 退出；h 打开快捷键帮助，窗口过矮时帮助浮层末行会提示还有多少行没显示）
+/steward view                   # 打开终端全屏团队可视化（boss 置顶、多级部门分栏、实时状态、消息箭头与 k 五页签任务/等待树面板及 w 键工作流图面板，Esc/q 退出；h 打开快捷键帮助，窗口过矮时帮助浮层末行会提示还有多少行没显示）
 /steward dept                   # 按树形列部门；dept new <部门> <部长> [--parent <父部门>] 建部/子部，dept move <部门|direct> <成员...> 调人，dept lead <部门> <部长> 补任，dept suspend <部门> [说明] 整部门暂离（模型侧 dept 工具另支持 dissolve 解散空壳部门；没有成员的部门执行 suspend 会直接解散，不可召回）
 /steward recall                 # 列可召回的暂离成员；recall <成员> 或 recall --dept <部门> 召回
 /steward hire w1:阿岩 --部门 研发部  # 手动招人（带空格的部门名用引号）；boss 也能用 hire 工具批量招（maxTeamSize 内直接入册）
@@ -102,7 +102,7 @@ boss 和所有成员在有在途工作流/成员任务、运行中的 `bg_task`�
 boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，采用**尾部锚定 + 跨轮原地冻结**（仅在编制/计划/黑板/目标/告警等慢变 scope 变化、压缩或切分支时删老块并在新尾部重锚），既不会每个请求都在历史中段留下一墙重复块，也最大程度保住 GPT/OpenAI 等隐式前缀缓存。
 
 - **boss**：统一采用 `[TEAM]` → `[BOARD]` → `[GOAL]`/`[TASKS]` → `[PLAN]` → `[NOW]` 排布：稳定编制 `[TEAM]`（一级直属与在任部长完整列出，在任部长麾下的二级普通员工折叠为 `worker×N · reviewer×M` 角色统计以收敛越级冲动，不含实时忙闲、工具名与在途工单）、`[BOARD]`（根看板 800 字内）、`[GOAL]`（未建根单时）或 `[TASKS]`（自身根任务精简游标）、`[PLAN]`（未完结步骤，零重锚），以及**事件驱动**的 `[NOW]`（仅在空团队、待批/拒批、缺根任务、团队暂停或成员卡死告警时按需出现，常态平稳期自动隐去）；实时忙闲、全量在途/待验收工单与成员 `k/N` 步骤进度按需由 `get_wf()` 拉取。
-- **成员**：采用同构的 `[CWD]` → `[TEAM]` → `[BOARD]` → `[NOTES]`/`[FACTS]` → `[TASKS]` → `[PLAN]` 排布：按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态）、分层 `[BOARD]`（叶子成员只看直属上级看板 800 字内并走强 `scope`；在任部长同时看到上级看板 800 字内走强 `scope` + 本部门 `.pi/steward/teams/<name>/boards/<dept>.md` 400 字内走 `lazyScope`，自改本部门看板零缓存穿透）、`[NOTES]` / `[FACTS]`、`[TASKS]`（无任务时显示「暂时无任务，可保持空闲（idle）。」）及 `[PLAN]`。
+- **成员**：采用同构的 `[CWD]` → `[TEAM]` → `[BOARD]` → `[NOTES]`/`[FACTS]` → `[TASKS]` → `[PLAN]` 排布：按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态）、分层 `[BOARD]`（叶子成员只看直属上级看板 800 字内并走强 `scope`；在任部长同时看到上级看板 800 字内走强 `scope` + 本部门 `.pi/steward/teams/<name>/boards/<dept>.md` 400 字内走 `lazyScope`，自改本部门看板零缓存穿透）、`[NOTES]` / `[FACTS]`、`[TASKS]`（无任务时显示 `No tasks for now; you may stay idle.`）及 `[PLAN]`。
 - **死守前缀缓存（`plan` 零重锚）**：日常调用 `plan` 更新步骤、后台成员瞬态切换工具（`tool_end` / `request_end`）、成员忙闲状态翻转及 boss 开停轮**均不触发重锚**；仅在压缩、恢复、重拉或任务新建/修订/结单本就重锚时，才顺带在 `[TASKS]` 下方附出未完结的 `[PLAN]` 段。成员吐字时聚焦日志随之刷新（16ms 节流）。
 
 ## 协作原语与回执怎么回来

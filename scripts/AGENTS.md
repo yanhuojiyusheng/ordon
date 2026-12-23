@@ -10,7 +10,7 @@ Owns pi-steward's automated quality gates: parallel unit tests, source-document-
 - [sync-version.mjs](sync-version.mjs): keeps `README.md` and `README.zh-CN.md` status versions synchronized with `package.json` (single source of truth); wired into `package.json`'s `version` lifecycle hook (`pnpm version patch|minor|major`) and exposed standalone as `pnpm version:show` (`--show`) and `pnpm version:sync` (supports `--check` and `--root <dir>`).
 - [analyze-tokens.mjs](analyze-tokens.mjs): offline parser for `token-trace.jsonl` or `--sessions` session logs, reporting cost, model, tool and cache-miss attribution.
 - Real-subprocess Node probes: `bili-probe.mjs`, `generation-probe.mjs`, `inject-probe.mjs`, `insert-probe.mjs`, `reply-probe.mjs`, `role-probe.mjs`, `terminal-probe.mjs` (commands under `probe:*` in `package.json`).
-- Python tmux end-to-end suite: `probe_screen.py`, `probe-switch.py`, `probe-flicker.py`, `e2e-tui.py` (supports `--selfcheck` offline self-test; `--lang zh|en` pins the run directory's project-level `config.json` to that UI language, default `zh`, while the real default is en, so every criterion that depends on TUI-visible copy is written as an en/zh bilingual enumeration).
+- Python tmux end-to-end suite: `probe_screen.py`, `probe-switch.py`, `probe-flicker.py`, `e2e-tui.py` (supports `--selfcheck` offline self-test; `--lang zh|en` pins the run directory's project-level `config.json` to that UI language, default `en` (matching the real default; `--lang zh` switches to the Chinese assertions), so every criterion that depends on TUI-visible copy is written as an en/zh bilingual enumeration).
 
 ## Development rules and hard constraints
 
