@@ -806,6 +806,7 @@ export type RackEvent =
 			oldText?: string;
 			newText?: string;
 			department?: string;
+			wfId?: string;
 	  }
 	/** A manager adjusting its own department and direct sub-departments within its own authority (seated members only: create/move/lead/dissolve). */
 	| {

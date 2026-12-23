@@ -206,6 +206,8 @@ export interface UnifiedTaskRecord {
 	lastReworkText?: string;
  /* Number of rework rounds triggered via rework_task (0/omitted for the initial run; 1+ for rework rounds). */
 	reworkCount?: number;
+ /* Workflow/task-scoped shared board (<= 2,000 chars, M13 redacted; used for Boss root workflows and auto-cleaned when finish_wf removes the task). */
+	board?: string;
  /* Task-scoped handover notes (newest-first, bounded to MAX_NOTES_CHARS; preserved across rework and auto-cleaned when finish_task removes the task). */
 	notes?: string[];
 	reportedDone?: boolean;
@@ -598,6 +600,11 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 		const cleanVerdict = sanitizeReviewVerdict(legacyRecord.reviewVerdict);
 		if (cleanVerdict) legacyRecord.reviewVerdict = cleanVerdict;
 		else delete legacyRecord.reviewVerdict;
+		if (typeof legacyRecord.board === "string" && legacyRecord.board.trim().length > 0) {
+			legacyRecord.board = legacyRecord.board;
+		} else {
+			delete legacyRecord.board;
+		}
 		if (Array.isArray(legacyRecord.notes)) {
 			const cleanNotes = legacyRecord.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
 			if (cleanNotes.length > 0) legacyRecord.notes = cleanNotes;
@@ -1186,6 +1193,11 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					if (parsed !== undefined) rec[field] = parsed;
 					else delete rec[field];
 				}
+				if (typeof entry.board === "string" && entry.board.trim().length > 0) {
+					rec.board = entry.board;
+				} else {
+					delete rec.board;
+				}
 				if (Array.isArray(entry.notes)) {
 					const cleanNotes = entry.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
 					if (cleanNotes.length > 0) rec.notes = cleanNotes;
@@ -1665,6 +1677,10 @@ function redactTaskRecordForDisk(rec: UnifiedTaskRecord): UnifiedTaskRecord {
 	if (rec.brief) {
 		const brief = redactTaskBriefText(rec.brief);
 		if (brief !== rec.brief) writable().brief = brief;
+	}
+	if (typeof rec.board === "string") {
+		const redactedBoard = redactCommandSecrets(rec.board);
+		if (redactedBoard !== rec.board) writable().board = redactedBoard;
 	}
 	const originalNotes = rec.notes;
 	if (originalNotes) {

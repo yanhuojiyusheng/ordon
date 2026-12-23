@@ -21,6 +21,7 @@ import type {
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
 import type { BgTaskActionResult } from "./bg-tasks.js";
+import type { BoardMutationInput, BoardWriteMode } from "./board-edit.js";
 import type { DismissedFinding, TaskBrief, TaskPatchInput } from "./brief.js";
 import type { CapacityBgTaskView } from "./capacity.js";
 import type { TaskPlanSnapshot } from "./task-plan.js";
@@ -71,6 +72,14 @@ export type MemberIdentity = Pick<Member, "name" | "generation">;
 /** Task ledger row; `mergeCleanupIncomplete` is a runtime-visible marker persisted on the open row when a landed merge could not remove its leftover worktree record. */
 export type AssignedTaskRecord = UnifiedTaskRecord & { mergeCleanupIncomplete?: boolean };
 export type { TaskRunSnapshot };
+
+export type WorkflowBoardReadResult =
+	| { ok: true; wfId: string; content: string }
+	| { ok: false; message: string };
+
+export type WorkflowBoardWriteResult =
+	| { ok: true; wfId: string; mode: BoardWriteMode; length: number; content: string }
+	| { ok: false; message: string };
 
 export type FinishTaskResult =
 	| { ok: true; taskId: string; target: string; codename: string; outcome: "done" | "cancelled"; reportPath?: string; cascadedTaskIds?: string[]; message: string }
@@ -547,6 +556,8 @@ export interface RuntimeHost {
 	): ReturnType<WorktreeCoordinator["syncWorktree"]>;
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;
+	readWorkflowBoard(wfId: string, actor?: string): WorkflowBoardReadResult;
+	mutateWorkflowBoard(wfId: string, mutation: BoardMutationInput, actor?: string): WorkflowBoardWriteResult;
 	inspectWorktree(taskId: string, options?: WorktreeShowOptions): { ok: boolean; message: string; messageZh?: string; diff?: string };
 	previewWorktreeIntegration(
 		ids: readonly string[],

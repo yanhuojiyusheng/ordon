@@ -281,6 +281,20 @@ function executeMemberBoard(
 			text: `Refused: department ${JSON.stringify(rawDepartment)} is blank after trimming; pass a department name, or omit department to read/write your own department board`,
 		};
 	}
+	const rawWfId = event.wfId;
+	const targetWfId = rawWfId?.trim();
+	if (rawWfId !== undefined && rawWfId !== "" && !targetWfId) {
+		return {
+			ok: false,
+			text: `Refused: wfId ${JSON.stringify(rawWfId)} is blank after trimming; pass a live workflow id, or omit wfId to read/write your own department board`,
+		};
+	}
+	if (trimmedDept && targetWfId) {
+		return {
+			ok: false,
+			text: "Refused: department and wfId are mutually exclusive; pass department to read a direct sub-department board, or wfId to read/write a workflow-scoped board.",
+		};
+	}
 	const targetDept = trimmedDept || departmentOf(sender);
 	const isWrite = hasBoardWriteArgs(event);
 	if (trimmedDept && isWrite) {
@@ -297,6 +311,26 @@ function executeMemberBoard(
 	});
 	if (!verdict.ok) {
 		return { ok: false, text: verdict.reason ?? "board refused" };
+	}
+	if (targetWfId) {
+		if (isWrite) {
+			const res = host.mutateWorkflowBoard(targetWfId, event, actor.name);
+			if (!res.ok) return { ok: false, text: res.message };
+			return {
+				ok: true,
+				text: `Updated workflow board (${res.wfId}) ${formatBoardWriteNote(res.length)}; active members in this workflow were notified.`,
+				details: { wfId: res.wfId, mode: res.mode, length: res.length },
+			};
+		}
+		const res = host.readWorkflowBoard(targetWfId, actor.name);
+		if (!res.ok) return { ok: false, text: res.message };
+		return {
+			ok: true,
+			text: res.content.trim()
+				? `Workflow board (${res.wfId}):\n${res.content}`
+				: `(workflow ${res.wfId} board is empty)`,
+			details: { wfId: res.wfId, length: res.content.length },
+		};
 	}
 	if (isWrite) {
 		// Read, mutate and write under one cross-process board lock so interleaved prepends/edits never overwrite each other.

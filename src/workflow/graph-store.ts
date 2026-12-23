@@ -174,6 +174,11 @@ function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 		edges,
 		edgeStates,
 	};
+	if (typeof wf.board === "string" && wf.board.trim().length > 0) {
+		out.board = redactCommandSecrets(wf.board);
+	} else {
+		delete out.board;
+	}
 	if (redactedNotes) out.notes = redactedNotes;
 	else delete out.notes;
 	let cleanRoutes: Record<string, string> | undefined;

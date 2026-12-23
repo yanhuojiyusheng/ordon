@@ -804,6 +804,9 @@ function formatDiskWorkflowDetail(
 	if (wf.roundsHistory?.length) {
 		lines.push(`Previous rounds: ${wf.roundsHistory.map((r) => `#${r.round} (${r.status})`).join(" -> ")}`);
 	}
+	if (typeof wf.board === "string" && wf.board.trim()) {
+		lines.push("", "[WORKFLOW BOARD]", wf.board.trim());
+	}
 	if (wf.notes && typeof wf.notes === "object") {
 		const noteBlocks: string[] = [];
 		for (const [targetName, entries] of Object.entries(wf.notes)) {

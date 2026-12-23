@@ -34,7 +34,71 @@ export function createBoardTool(
 					isError: true,
 				};
 			}
+			const rawWfId = params.wfId;
+			const targetWfId = rawWfId?.trim();
+			if (rawWfId !== undefined && rawWfId !== "" && !targetWfId) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Refused: wfId ${JSON.stringify(rawWfId)} is blank after trimming; pass a live workflow id, or omit wfId to read/write the persistent root board`,
+						},
+					],
+					details: { ok: false, wfId: rawWfId },
+					isError: true,
+				};
+			}
+			if (targetDept && targetWfId) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Refused: department and wfId are mutually exclusive; pass department to read a department board, or wfId to read/write a workflow-scoped board",
+						},
+					],
+					details: { ok: false, department: targetDept, wfId: targetWfId },
+					isError: true,
+				};
+			}
 			const isWrite = hasBoardWriteArgs(params);
+			if (targetWfId) {
+				if (!isWrite) {
+					const res = runtime.readWorkflowBoard(targetWfId, "boss");
+					if (!res.ok) {
+						return {
+							content: [{ type: "text", text: res.message }],
+							details: { ok: false, wfId: targetWfId },
+							isError: true,
+						};
+					}
+					return {
+						content: [
+							{
+								type: "text",
+								text: res.content.trim() ? res.content : `(workflow ${res.wfId} board is empty)`,
+							},
+						],
+						details: { ok: true, wfId: res.wfId, length: res.content.length },
+					};
+				}
+				const res = runtime.mutateWorkflowBoard(targetWfId, params, "boss");
+				if (!res.ok) {
+					return {
+						content: [{ type: "text", text: res.message }],
+						details: { ok: false, wfId: targetWfId },
+						isError: true,
+					};
+				}
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Updated workflow board (${res.wfId}) ${formatBoardWriteNote(res.length)}`,
+						},
+					],
+					details: { ok: true, wfId: res.wfId, mode: res.mode, length: res.length },
+				};
+			}
 			if (targetDept && isWrite) {
 				// The read-only department selector and write arguments are mutually exclusive.
 				return {

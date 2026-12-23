@@ -731,6 +731,9 @@ export function getWfTextForHost(
 			if (wf.roundsHistory?.length) {
 				lines.push(`Previous rounds: ${wf.roundsHistory.map((r) => `#${r.round} (${r.status})`).join(" -> ")}`);
 			}
+			if (wf.board?.trim()) {
+				lines.push("", "[WORKFLOW BOARD]", wf.board.trim());
+			}
 			if (wf.notes) {
 				const noteBlocks: string[] = [];
 				for (const [memberName, entries] of Object.entries(wf.notes)) {

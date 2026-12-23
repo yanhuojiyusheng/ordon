@@ -185,13 +185,24 @@ const sharedBoardWriteFields = {
 	newText: Type.Optional(Type.String({ description: 'Replacement for oldText ("" deletes)' })),
 };
 
+const sharedBoardWfIdField = {
+	wfId: Type.Optional(
+		Type.String({
+			description:
+				"Workflow-scoped board id (wf-*): visible to active members in that workflow's lineage and auto-cleared when finish_wf settles it (mutually exclusive with department)",
+		}),
+	),
+};
+
 export const bossBoardParametersSchema = Type.Object({
 	...sharedBoardWriteFields,
+	...sharedBoardWfIdField,
 	department: Type.Optional(Type.String({ description: "Read-only view of a direct department board" })),
 });
 
 export const memberBoardParametersSchema = Type.Object({
 	...sharedBoardWriteFields,
+	...sharedBoardWfIdField,
 	department: Type.Optional(Type.String({ description: "Read-only view of a direct sub-department board" })),
 });
 
@@ -208,8 +219,8 @@ export function boardToolDocs(scope: ToolScope, department?: string): { descript
 			: "your department board";
 	const readChildTarget = scope === "boss" ? "a direct department board" : "a direct sub-department board";
 	return {
-		description: `Read/write ${boardLabel} (cap ${BOARD_WRITE_MAX_CHARS} chars; first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]). Keep only concise active goals, contracts, and boundaries. Omit write args to read.`,
-		promptSnippet: `Read/write ${snippetTarget} (<= ${BOARD_WRITE_MAX_CHARS} chars) or read ${readChildTarget}.`,
+		description: `Read/write ${boardLabel} (persistent) or a workflow-scoped board via wfId (auto-cleared on finish_wf; cap ${BOARD_WRITE_MAX_CHARS} chars; first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]). Omit write args to read.`,
+		promptSnippet: `Read/write ${snippetTarget} or a workflow-scoped board via wfId (<= ${BOARD_WRITE_MAX_CHARS} chars), or read ${readChildTarget}.`,
 	};
 }
 

@@ -28,6 +28,18 @@ export function createMemberBoardTool(
 					`department ${JSON.stringify(rawDepartment)} is blank after trimming; pass a department name, or omit department to read/write your own department board`,
 				);
 			}
+			const rawWfId = params.wfId;
+			const targetWfId = rawWfId?.trim();
+			if (rawWfId !== undefined && rawWfId !== "" && !targetWfId) {
+				return refused(
+					`wfId ${JSON.stringify(rawWfId)} is blank after trimming; pass a live workflow id, or omit wfId to read/write your own department board`,
+				);
+			}
+			if (targetDept && targetWfId) {
+				return refused(
+					"department and wfId are mutually exclusive; pass department to read a direct sub-department board, or wfId to read/write a workflow-scoped board.",
+				);
+			}
 			const isWrite = hasBoardWriteArgs(params);
 			if (targetDept && isWrite) {
 				return refused(
@@ -38,7 +50,7 @@ export function createMemberBoardTool(
 			if (!shape.ok) return refused(shape.message);
 			const requestId = nextRequestId("board");
 			const actionLabel = isWrite ? "write" : "read";
-			const scopeLabel = targetDept || department || "this department";
+			const scopeLabel = targetWfId || targetDept || department || "this department";
 			return dispatchMemberRequest(
 				{
 					kind: "board",
@@ -49,6 +61,7 @@ export function createMemberBoardTool(
 					...(params.oldText !== undefined ? { oldText: params.oldText } : {}),
 					...(params.newText !== undefined ? { newText: params.newText } : {}),
 					...(targetDept ? { department: targetDept } : {}),
+					...(targetWfId ? { wfId: targetWfId } : {}),
 				},
 				emit,
 				callHost,

@@ -1,7 +1,7 @@
 import type { StewardPaths } from "../project/paths.js";
 import type { HireRequest } from "../team/approval.js";
 import type { MemberStatus, Team } from "../team/types.js";
-import { buildStewardState, type InjectInput, type MemberTaskEntry, type StewardState, type StatePaths } from "./inject.js";
+import { buildStewardState, type InjectInput, type MemberTaskEntry, type StewardState, type StatePaths, type WorkflowBoardEntry } from "./inject.js";
 
 /**
  * Assembles the front-desk Boss's task title, self-edit counters, stall reminders and the `[STEWARD ACTIVE]` state block.
@@ -49,6 +49,7 @@ export class PlanState {
 		/** Layout of the current team's state directory: truncation pointers derive from it (named teams live under `teams/<name>/`). */
 		paths?: StatePaths;
 		board: string;
+		workflowBoards?: readonly WorkflowBoardEntry[];
 		bossTasks: MemberTaskEntry[];
 		/** The ledger cannot be read right now: mark the task section explicitly; never treat it as idle/zero tasks. */
 		tasksReadFault?: boolean;
@@ -71,6 +72,7 @@ export class PlanState {
 			statuses: input.statuses,
 			...(input.paths ? { paths: input.paths } : {}),
 			board: input.board,
+			...(input.workflowBoards?.length ? { workflowBoards: input.workflowBoards } : {}),
 			bossTasks: input.bossTasks,
 			...(input.tasksReadFault ? { tasksReadFault: true } : {}),
 			...(input.ledgerLoadedOnce ? { ledgerLoadedOnce: true } : {}),

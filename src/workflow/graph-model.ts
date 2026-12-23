@@ -206,6 +206,8 @@ export interface GraphWorkflowRecord {
 	worktreeId?: string;
 	/** Most recent baseline sync metadata for this workflow's worktree (objective provenance; marks prior-round checks stale). */
 	baseSync?: GraphWorkflowBaseSync;
+	/** Workflow-scoped shared board (<= 2,000 chars, M13 redacted; survives inner loops and rework rounds, auto-cleaned on archive). */
+	board?: string;
 	/** Workflow-scoped handover notes keyed by target member name (newest-first, M13 redacted; survives inner loops and rework rounds, auto-cleaned on archive). */
 	notes?: Record<string, string[]>;
 	/** Pool rework-affinity routing table (`"<pool>"` and `"<pool>:<nodeId>"` -> last claiming member name; survives inner fail-loops and rework rounds, auto-cleaned on archive). */
@@ -1562,6 +1564,13 @@ export function sanitizeStoredWorkflow(
 	const contributors = Array.isArray(rec.contributors)
 		? [...new Set(rec.contributors.filter((c): c is string => typeof c === "string" && c.trim().length > 0))]
 		: [];
+	let board: string | undefined;
+	if (rec.board !== undefined) {
+		if (typeof rec.board !== "string") {
+			return { ok: false, reason: `workflow "${wfKey}" has invalid board` };
+		}
+		if (rec.board.trim().length > 0) board = rec.board;
+	}
 	let notes: Record<string, string[]> | undefined;
 	if (rec.notes !== undefined) {
 		if (!storedIsPlainObject(rec.notes)) {
@@ -1641,6 +1650,7 @@ export function sanitizeStoredWorkflow(
 			reworkCount,
 			...(typeof rec.worktreeId === "string" && rec.worktreeId.trim() ? { worktreeId: rec.worktreeId.trim() } : {}),
 			...(baseSync ? { baseSync } : {}),
+			...(board ? { board } : {}),
 			...(notes ? { notes } : {}),
 			...(poolRoutes ? { poolRoutes } : {}),
 			contributors,

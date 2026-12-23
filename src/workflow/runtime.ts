@@ -27,7 +27,7 @@ import {
 import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RackEvent, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
-import { actingSuperiorOfDepartment, activeManagerOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, directReportsOf, membersOf, migrateDirect, parentOf, permanentDirectSpan, vacancies } from "../team/department.js";
+import { actingSuperiorOfDepartment, activeManagerOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, directReportsOf, isSameOrDirectChildDepartment, membersOf, migrateDirect, parentOf, permanentDirectSpan, vacancies } from "../team/department.js";
 import { locate } from "../team/authz.js";
 import type { PoolToolParams } from "../tools/pool-schema.js";
 import type {
@@ -94,11 +94,12 @@ import {
 } from "./bg-tasks.js";
 import { formatVerificationBlock, isTrustworthyVerificationCommand } from "./verification.js";
 import { readAllTaskVerifications, readTaskVerification, recordTaskVerification } from "./verification-store.js";
+import { applyBoardMutation, type BoardMutationInput } from "./board-edit.js";
 import { deriveTaskTitle, resolveTaskGoal, type DismissedFinding, type TaskBrief, type TaskPatchInput, type WriteScopeEntry } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, SteerBatcher, type FollowUpPruneResult, type QueuedFollowUp } from "./followup-batch.js";
-import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
+import { buildMemberState, type MemberTaskEntry, type StewardState, type WorkflowBoardEntry } from "./inject.js";
 import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import { appendTokenTrace, readTokenTrace, type TokenTraceRecord } from "./token-trace.js";
 import { PlanState } from "./plan-state.js";
@@ -651,6 +652,8 @@ export class StewardRuntime {
 			syncWorktree: (taskId, options) => rt.syncWorktree(taskId, options),
 			readDepartmentBoard: (department) => rt.readDepartmentBoard(department),
 			writeDepartmentBoard: (department, content) => rt.writeDepartmentBoard(department, content),
+			readWorkflowBoard: (wfId, actor) => rt.readWorkflowBoard(wfId, actor),
+			mutateWorkflowBoard: (wfId, mutation, actor) => rt.mutateWorkflowBoard(wfId, mutation, actor),
 			inspectWorktree: (taskId, options) => rt.inspectWorktree(taskId, options),
 			previewWorktreeIntegration: (ids, options) => rt.previewWorktreeIntegration(ids, options),
 			createIntegrationSnapshot: (ids, options) => rt.createIntegrationSnapshot(ids, options),
@@ -4191,12 +4194,36 @@ export class StewardRuntime {
 			return parentTitle ? { parentTitle } : {};
 		};
 		const wfLedger = readWorkflowLedger(this.paths);
-		const tasks: MemberTaskEntry[] = this.assignedTasksOf(name)
+		const visibleRows = this.assignedTasksOf(name)
 			// A rehired generation must not see the predecessor's unclosed rows in its own `[TASKS]` block (they stay in the ledger and the
 			// superior can still accept the earlier deliverable by task id); legacy rows without a generation stay visible.
 			// Tasks still waiting on upstream dependencies (`waitingDependency === true`) are hidden from the target until activated.
-			.filter((rec) => rec.waitingDependency !== true && (rec.generation === undefined || rec.generation === member.generation))
-			.map((rec) => {
+			.filter((rec) => rec.waitingDependency !== true && (rec.generation === undefined || rec.generation === member.generation));
+		const workflowBoards: WorkflowBoardEntry[] = [];
+		if (member.role !== "explorer") {
+			const seenBoardIds = new Set<string>();
+			const addWorkflowBoard = (candidateId: string | undefined): void => {
+				const id = candidateId?.trim();
+				if (!id || seenBoardIds.has(id)) return;
+				const wfEntry = ownWorkflow(wfLedger, id);
+				const content = wfEntry?.board?.trim() || this.assignedTasks.get(id)?.board?.trim() || "";
+				if (!content) return;
+				seenBoardIds.add(id);
+				workflowBoards.push({ wfId: id, content });
+			};
+			const orderedActionable = [
+				...visibleRows.filter((r) => r.state === "active"),
+				...visibleRows.filter((r) => r.state === "queued"),
+			];
+			for (const rec of orderedActionable) {
+				if (rec.independent === true) continue;
+				addWorkflowBoard(rec.workflowId);
+				addWorkflowBoard(rec.parentTaskId);
+				addWorkflowBoard(rec.rootTaskId);
+				if (!rec.workflowId) addWorkflowBoard(rec.taskId);
+			}
+		}
+		const tasks: MemberTaskEntry[] = visibleRows.map((rec) => {
 			const parentMeta = resolveParentSummary(rec.parentTaskId);
 			const wf = rec.workflowId ? ownWorkflow(wfLedger, rec.workflowId) : undefined;
 			const wfNotes = wf?.notes && Object.hasOwn(wf.notes, name) ? wf.notes[name] : undefined;
@@ -4229,6 +4256,7 @@ export class StewardRuntime {
 			board,
 			boardPath,
 			...(parentBoard !== undefined ? { parentBoard, parentBoardLabel, parentBoardPath } : {}),
+			...(workflowBoards.length > 0 ? { workflowBoards } : {}),
 			notes,
 			facts: factsText,
 			tasks,
@@ -5609,7 +5637,8 @@ export class StewardRuntime {
 			list.push(rec.taskId);
 			pendingReview.set(rec.target, list);
 		}
-		const bossTasks: MemberTaskEntry[] = this.assignedTasksOf("boss").map((rec) => ({
+		const bossRecords = this.assignedTasksOf("boss");
+		const bossTasks: MemberTaskEntry[] = bossRecords.map((rec) => ({
 			taskId: rec.taskId,
 			assigner: rec.assigner,
 			assignerLabel: rec.assignerLabel,
@@ -5620,12 +5649,16 @@ export class StewardRuntime {
 			...(rec.taskFile ? { taskFile: rec.taskFile } : {}),
 			...(rec.plan ? { plan: rec.plan } : {}),
 		}));
+		const bossWorkflowBoards: WorkflowBoardEntry[] = bossRecords
+			.filter((rec) => Boolean(rec.board?.trim()))
+			.map((rec) => ({ wfId: rec.taskId, content: rec.board!.trim() }));
 		return this.planState.buildState({
 			spanConfig: this.config,
 			team: this.team,
 			statuses: this.tracker.all(),
 			paths: this.paths,
 			board: this.readBoard(),
+			...(bossWorkflowBoards.length > 0 ? { workflowBoards: bossWorkflowBoards } : {}),
 			bossTasks,
 			tasksReadFault,
 			ledgerLoadedOnce,
@@ -5701,6 +5734,191 @@ export class StewardRuntime {
 		}
 		this.options.onChange?.();
 		return path;
+	}
+
+	private actorParticipatesInWorkflow(actor: string, wfId: string): boolean {
+		for (const rec of this.assignedTasks.values()) {
+			if (rec.target !== actor || (rec.state !== "active" && rec.state !== "queued")) continue;
+			if (
+				rec.taskId === wfId ||
+				rec.workflowId === wfId ||
+				rec.parentTaskId === wfId ||
+				rec.rootTaskId === wfId
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private canManageWorkflowScope(actor: string, owner: string, ownerDepartment: string): boolean {
+		if (actor === "boss") return true;
+		if (owner === actor) return true;
+		const actorMember = this.team.members[actor];
+		const actorDept = (actorMember?.department ?? "").trim();
+		const wfDept = ownerDepartment.trim();
+		if (!actorDept || !wfDept) return false;
+		return (
+			wfDept === actorDept ||
+			isSameOrDirectChildDepartment(this.team, wfDept, actorDept) ||
+			actingSuperiorOfDepartment(this.team, wfDept) === actor
+		);
+	}
+
+	private syncWorkflowBoardMembers(wfId: string): void {
+		const affected = new Set<string>();
+		for (const rec of this.assignedTasks.values()) {
+			if (!rec.target || rec.target === "boss") continue;
+			if (rec.state !== "active" && rec.state !== "queued") continue;
+			if (
+				rec.taskId === wfId ||
+				rec.workflowId === wfId ||
+				rec.parentTaskId === wfId ||
+				rec.rootTaskId === wfId
+			) {
+				if (this.team.members[rec.target]) affected.add(rec.target);
+			}
+		}
+		for (const memberName of affected) {
+			void this.syncMemberContext(memberName, false).catch(() => {});
+		}
+	}
+
+	readWorkflowBoard(wfId: string, actor = "boss"): import("./runtime-types.js").WorkflowBoardReadResult {
+		const cleanId = wfId.trim();
+		if (!cleanId) return { ok: false, message: "Refused: wfId cannot be empty." };
+		this.reload();
+		this.tasks.reloadAssignedTasks();
+		const wfLedger = readWorkflowLedger(this.paths);
+		const directWf = ownWorkflow(wfLedger, cleanId);
+		if (directWf) {
+			const allowed =
+				this.canManageWorkflowScope(actor, directWf.owner, directWf.ownerDepartment) ||
+				this.actorParticipatesInWorkflow(actor, cleanId);
+			if (!allowed) {
+				return { ok: false, message: `Refused: workflow ${cleanId} is outside your department's scope.` };
+			}
+			return { ok: true, wfId: cleanId, content: directWf.board ?? "" };
+		}
+		const rec = this.assignedTasks.get(cleanId);
+		if (rec) {
+			if (rec.workflowId && ownWorkflow(wfLedger, rec.workflowId)) {
+				return this.readWorkflowBoard(rec.workflowId, actor);
+			}
+			const allowed =
+				actor === "boss" ||
+				rec.assigner === actor ||
+				rec.target === actor ||
+				this.actorParticipatesInWorkflow(actor, cleanId);
+			if (!allowed) {
+				return { ok: false, message: `Refused: workflow ${cleanId} is outside your scope.` };
+			}
+			return { ok: true, wfId: cleanId, content: rec.board ?? "" };
+		}
+		return {
+			ok: false,
+			message: `Workflow ${cleanId} not found or already finished (omit wfId to access the persistent board).`,
+		};
+	}
+
+	mutateWorkflowBoard(
+		wfId: string,
+		mutation: BoardMutationInput,
+		actor = "boss",
+	): import("./runtime-types.js").WorkflowBoardWriteResult {
+		const cleanId = wfId.trim();
+		if (!cleanId) return { ok: false, message: "Refused: wfId cannot be empty." };
+		this.reload();
+		this.tasks.reloadAssignedTasks();
+		const wfLedger = readWorkflowLedger(this.paths);
+		const directWf = ownWorkflow(wfLedger, cleanId);
+		const stepRec = !directWf ? this.assignedTasks.get(cleanId) : undefined;
+		const resolvedWfId =
+			directWf?.id ??
+			(stepRec?.workflowId && ownWorkflow(wfLedger, stepRec.workflowId) ? stepRec.workflowId : undefined);
+
+		if (resolvedWfId) {
+			let outcome: import("./runtime-types.js").WorkflowBoardWriteResult = {
+				ok: false,
+				message: `Workflow ${resolvedWfId} not found or already finished (omit wfId to access the persistent board).`,
+			};
+			mutateWorkflowLedger(this.paths, (ledger, markDirty) => {
+				const wf = ownWorkflow(ledger, resolvedWfId);
+				if (!wf) return;
+				if (!this.canManageWorkflowScope(actor, wf.owner, wf.ownerDepartment)) {
+					outcome = {
+						ok: false,
+						message: `Refused: workflow ${resolvedWfId} is outside your department's scope.`,
+					};
+					return;
+				}
+				const applied = applyBoardMutation(wf.board ?? "", mutation);
+				if (!applied.ok) {
+					outcome = { ok: false, message: applied.message };
+					return;
+				}
+				if (applied.next.trim().length > 0) wf.board = applied.next;
+				else delete wf.board;
+				wf.updatedAt = Date.now();
+				markDirty();
+				outcome = {
+					ok: true,
+					wfId: resolvedWfId,
+					mode: applied.mode,
+					length: applied.next.length,
+					content: applied.next,
+				};
+			});
+			if (outcome.ok) {
+				this.syncWorkflowBoardMembers(resolvedWfId);
+				this.options.onChange?.();
+			}
+			return outcome;
+		}
+
+		if (stepRec) {
+			let outcome: import("./runtime-types.js").WorkflowBoardWriteResult = {
+				ok: false,
+				message: `Workflow ${cleanId} not found or already finished (omit wfId to access the persistent board).`,
+			};
+			this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				const live = tasks.get(cleanId);
+				if (!live) return;
+				const allowed = actor === "boss" || live.assigner === actor || (live.target === actor && live.target !== "boss");
+				if (!allowed) {
+					outcome = {
+						ok: false,
+						message: `Refused: workflow ${cleanId} is outside your authority to edit.`,
+					};
+					return;
+				}
+				const applied = applyBoardMutation(live.board ?? "", mutation);
+				if (!applied.ok) {
+					outcome = { ok: false, message: applied.message };
+					return;
+				}
+				if (applied.next.trim().length > 0) live.board = applied.next;
+				else delete live.board;
+				markDirty();
+				outcome = {
+					ok: true,
+					wfId: cleanId,
+					mode: applied.mode,
+					length: applied.next.length,
+					content: applied.next,
+				};
+			});
+			if (outcome.ok) {
+				this.syncWorkflowBoardMembers(cleanId);
+				this.options.onChange?.();
+			}
+			return outcome;
+		}
+
+		return {
+			ok: false,
+			message: `Workflow ${cleanId} not found or already finished (omit wfId to access the persistent board).`,
+		};
 	}
 
 	pendingTaskSummaries(): Map<string, { target: string; text: string; assigner?: string }> {

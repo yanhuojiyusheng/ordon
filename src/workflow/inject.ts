@@ -45,6 +45,12 @@ import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-p
  */
 export type StatePaths = Pick<StewardPaths, "root" | "projectRoot" | "board" | "members"> & Partial<Pick<StewardPaths, "boards">>;
 
+/** One active workflow-scoped board entry (auto-cleared when its workflow settles). */
+export interface WorkflowBoardEntry {
+	wfId: string;
+	content: string;
+}
+
 /* Team snapshot shown in the block. */
 export interface InjectInput {
 	spanConfig?: Pick<StewardConfig, "directSpanRemindThreshold" | "maxDepartmentDepth"> | undefined;
@@ -62,6 +68,8 @@ export interface InjectInput {
 	 */
 	paths?: StatePaths;
 	board?: string;
+	/** Active Boss root workflow board(s), rendered ahead of the persistent root board within the shared `[BOARD]` budget. */
+	workflowBoards?: readonly WorkflowBoardEntry[];
  /* Whether boss personally edited files in the previous round (used only for report counting, never in the injected block). */
 	selfEdit?: { tool: string; path?: string };
  /* Root tasks still open under boss itself (`target === "boss"`). */
@@ -192,6 +200,8 @@ export interface MemberInjectInput {
 	parentBoardLabel?: string;
  /* File path of the superior's board (for reading the full content on demand when truncated). */
 	parentBoardPath?: string;
+	/** Active workflow-scoped board(s) inherited from this member's active/queued task lineage (workflow-first within shared `[BOARD]` budget). */
+	workflowBoards?: readonly WorkflowBoardEntry[];
 	notes?: string;
 	facts?: string;
 	tasks: readonly MemberTaskEntry[];
@@ -526,13 +536,14 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		if (spanHint) lines.push(spanHint);
 	}
 
-	const board = (input.board ?? "").trim();
-	if (board) {
-		const cut = truncateLines(board, BOARD_MAX_CHARS);
-		const hint = cut.truncated
-			? `\n… [truncated, ${cut.totalChars} chars total; full content: board() or read ${boardHintPath(input.paths)}]`
-			: "";
-		lines.push(`[BOARD]\n${sanitizeSectionPayload(cut.text)}${hint}`);
+	const bossBoard = composeLayeredBoard(input.workflowBoards, (input.board ?? "").trim(), {
+		maxChars: BOARD_MAX_CHARS,
+		persistentLabel: "Team board",
+		persistentHint: `board() or read ${boardHintPath(input.paths)}`,
+		wfHintTool: "board",
+	});
+	if (bossBoard.rendered) {
+		lines.push(`[BOARD]\n${bossBoard.rendered}`);
 	}
 
 	if (taskText && bossTasks.length === 0) {
@@ -568,7 +579,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		input.paused ? "paused" : "active",
 		input.finished ? "finished" : "open",
 		rosterSig,
-		renderedSignature(board, BOARD_MAX_CHARS),
+		renderedSignature(bossBoard.raw, BOARD_MAX_CHARS),
   // [GOAL]'s truncation hint only points at `get_wf()` without character counts: a pure length change is invisible in the block.
 		bossTasks.length === 0 ? visibleBodySignature(taskText, GOAL_MAX_CHARS) : "",
 		bossTasks.map((t) => `${t.taskId}:${t.state}:${renderedTaskSignature(t, bossSlots)}`).join(","),
@@ -590,6 +601,61 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
  * and re-anchor - even though not a byte in the block changed (not even the "N characters total" hint), wasting a prefix cache for nothing.
  * The truncated visible text plus the total count in the truncation hint are "what can be seen in the block", so the fingerprint follows only those two.
  */
+function composeLayeredBoard(
+	workflowBoards: readonly WorkflowBoardEntry[] | undefined,
+	persistentBoard: string,
+	options: {
+		maxChars: number;
+		persistentLabel: string;
+		persistentHint: string;
+		wfHintTool: "board" | "get_wf";
+		/** Prefix applied to the single persistent-only case (e.g. sitting manager's `"Superior board (root board):\n"`). */
+		persistentOnlyPrefix?: string;
+	},
+): { raw: string; rendered: string | undefined } {
+	const seen = new Set<string>();
+	const wbs: WorkflowBoardEntry[] = [];
+	for (const entry of workflowBoards ?? []) {
+		const id = entry.wfId.trim();
+		const content = entry.content.trim();
+		if (!id || !content || seen.has(id)) continue;
+		seen.add(id);
+		wbs.push({ wfId: id, content });
+	}
+	const persistent = persistentBoard.trim();
+	if (wbs.length === 0) {
+		if (!persistent) return { raw: "", rendered: undefined };
+		const cut = truncateLines(persistent, options.maxChars);
+		const hint = cut.truncated
+			? `\n… [truncated, ${cut.totalChars} chars total; full content: ${options.persistentHint}]`
+			: "";
+		const prefix = options.persistentOnlyPrefix ?? "";
+		return {
+			raw: persistent,
+			rendered: `${prefix}${sanitizeSectionPayload(cut.text)}${hint}`,
+		};
+	}
+	const parts = wbs.map((wb) => `Workflow board (${wb.wfId}):\n${wb.content}`);
+	if (persistent) {
+		parts.push(`${options.persistentLabel}:\n${persistent}`);
+	}
+	const combined = parts.join("\n\n");
+	const cut = truncateLines(combined, options.maxChars);
+	let hint = "";
+	if (cut.truncated) {
+		const wfPointer =
+			wbs.length === 1
+				? `${options.wfHintTool}({ wfId: "${wbs[0]!.wfId}" })`
+				: `${options.wfHintTool}({ wfId })`;
+		const pointer = persistent ? `${wfPointer} / ${options.persistentHint}` : wfPointer;
+		hint = `\n… [truncated, ${cut.totalChars} chars total; full content: ${pointer}]`;
+	}
+	return {
+		raw: combined,
+		rendered: `${sanitizeSectionPayload(cut.text)}${hint}`,
+	};
+}
+
 function renderedSignature(text: string, maxChars: number): string {
 	const cut = truncateLines(text, maxChars);
 	return cut.truncated ? `${shortHash(cut.text)}#${cut.totalChars}` : shortHash(cut.text);
@@ -966,21 +1032,27 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	if (spanHint) teamLines.push(spanHint);
 	lines.push(`[TEAM]\n${teamLines.join("\n")}`);
 
-	// Explorer stays strictly clean-room: withhold both [BOARD] (working notes/rework logs) and [FACTS] (other members' conclusions)
+	// Explorer stays strictly clean-room: withhold both [BOARD] (working notes/rework logs, including workflow boards) and [FACTS] (other members' conclusions)
 	// so every investigation and independent acceptance pass starts with zero inherited verdicts.
 	const board = isExplorer ? "" : (input.board ?? "").trim();
 	const superiorBoard = isExplorer ? "" : isHead ? (input.parentBoard ?? "").trim() : "";
+	const workflowBoards = isExplorer ? undefined : input.workflowBoards;
 	const ownBoardHint = input.boardPath ?? boardHintPath(input.paths);
+	let strongBoardRaw = "";
 	if (isHead) {
 		const boardParts: string[] = [];
-		if (superiorBoard) {
-			const parentLabel = input.parentBoardLabel || "superior board";
-			const parentHint = input.parentBoardPath ?? boardHintPath(input.paths);
-			const cut = truncateLines(superiorBoard, BOARD_MAX_CHARS);
-			const hint = cut.truncated
-				? `\n… [truncated, ${cut.totalChars} chars total; full content: read ${parentHint}]`
-				: "";
-			boardParts.push(`Superior board (${parentLabel}):\n${sanitizeSectionPayload(cut.text)}${hint}`);
+		const parentLabel = input.parentBoardLabel || "superior board";
+		const parentHint = input.parentBoardPath ?? boardHintPath(input.paths);
+		const superiorComposed = composeLayeredBoard(workflowBoards, superiorBoard, {
+			maxChars: BOARD_MAX_CHARS,
+			persistentLabel: `Superior board (${parentLabel})`,
+			persistentHint: `read ${parentHint}`,
+			wfHintTool: "board",
+			persistentOnlyPrefix: `Superior board (${parentLabel}):\n`,
+		});
+		strongBoardRaw = superiorComposed.raw;
+		if (superiorComposed.rendered) {
+			boardParts.push(superiorComposed.rendered);
 		}
 		if (board) {
 			const cut = truncateLines(board, MANAGER_OWN_BOARD_MAX_CHARS);
@@ -992,12 +1064,17 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		if (boardParts.length > 0) {
 			lines.push(`[BOARD]\n${boardParts.join("\n\n")}`);
 		}
-	} else if (board) {
-		const cut = truncateLines(board, BOARD_MAX_CHARS);
-		const hint = cut.truncated
-			? `\n… [truncated, ${cut.totalChars} chars total; full content: read ${ownBoardHint}]`
-			: "";
-		lines.push(`[BOARD]\n${sanitizeSectionPayload(cut.text)}${hint}`);
+	} else {
+		const leafComposed = composeLayeredBoard(workflowBoards, board, {
+			maxChars: BOARD_MAX_CHARS,
+			persistentLabel: dept ? `Department board (${dept})` : "Team board",
+			persistentHint: `read ${ownBoardHint}`,
+			wfHintTool: "get_wf",
+		});
+		strongBoardRaw = leafComposed.raw;
+		if (leafComposed.rendered) {
+			lines.push(`[BOARD]\n${leafComposed.rendered}`);
+		}
 	}
 
 	const projectNotes = (input.notes ?? "").trim();
@@ -1074,9 +1151,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	const slots = taskRenderSlots(tasks);
 	const actionableTasks = tasks.filter((t) => t.state === "active" || t.state === "queued");
 	const reviewTasks = tasks.filter((t) => t.state === "pending_review");
-	const strongBoardSig = isHead
-		? renderedSignature(superiorBoard, BOARD_MAX_CHARS)
-		: renderedSignature(board, BOARD_MAX_CHARS);
+	const strongBoardSig = renderedSignature(strongBoardRaw, BOARD_MAX_CHARS);
 	const lazyOwnBoardSig = isHead ? renderedSignature(board, MANAGER_OWN_BOARD_MAX_CHARS) : "";
 	// Project [NOTES]'s truncation hint only points at the file without a count: a pure length change must not drift.
 	// With task notes present the block renders the truncated `combinedNotes` (task sections first), so the project-notes part
