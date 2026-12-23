@@ -397,7 +397,99 @@ With tasks pending and an empty roster, pending/rejected approvals, no root task
 
 One project directory holds one `.pi/steward/`; two bosses never share state. Multiple teams are supported side by side: every team is isolated under `.pi/steward/teams/<name>/` (the unnamed default team under `.pi/steward/teams/default/`, each keeping its own `team.json`, sessions, task ledger, worktrees and the `metrics.jsonl`, `token-trace.jsonl`, `timeline.jsonl`, `task-history.jsonl` under `logs/`; lock directories are isolated under `.pi/steward-locks/teams/<name>/`). Config supports three-layer inheritance (global `~/.pi/steward/config.json` → project `.pi/steward/config.json` → team `teams/<name>/config.json`). Only the user can switch teams, via `/steward team` or the `PI_STEWARD_TEAM=<name>` environment variable (several terminals may each bind a different team, switching away automatically `pause`s the previous team's running tasks and switching back can `resume`), fully transparent to the boss; `/steward clear` only cleans temporary files under `.pi/steward/tmp/`, while emptying a given or the current team uses `/steward team clear [name] [--force]` (never deleting project-level config, other teams' data or logs; only `--force`/`-f` are treated as flags, so a team literally named `force` is still targeted by name).
 
-Outcomes of the two review rounds and their verification live in the [review/closure table](docs/REVIEW-RESOLUTION.md). `pnpm check:docs` validates the numbering and assertion references.
+## Reference (Auto-Synced from Source)
+
+<!-- AUTO-GENERATED:REFERENCE:START -->
+> Auto-generated directly from live source exports (version `v0.8.6` · Node `>=22.19.0` · defaults `maxTeamSize=30` · `rackSize=6`). After changing tool schemas, subcommands, or config defaults, run `pnpm docs:sync`; `pnpm check` verifies exact parity.
+
+### Live Tool Signatures & Enums (Source-Derived)
+
+| Tool | Roles | Exposure | Key Enums |
+| --- | --- | --- | --- |
+| `wait({ targets?, events?, idleTimeoutMs?, mode? })` | all | `model-only` | `events`: `delivery` \| `progress` \| `blocker` \| `stalled` \| `bg_complete` \| `bg_failed` \| `talk` \| `approval`; `mode`: `any` \| `all` |
+| `pause({ reason? })` | boss | `model-only` | — |
+| `resume()` | boss | `model-only` | — |
+| `hire({ departments?, pools?, members? })` | boss, manager | `model-only` | — |
+| `fire({ names })` | boss, manager | `model-only` | — |
+| `dept({ action, name?, department?, manager?, members?, temporary?, parent? })` | boss, manager | `model-only` | `action`: `create` \| `move` \| `lead` \| `dissolve` |
+| `pool({ action, name?, role?, members?, temporary?, releaseMembers? })` | boss, manager | `model-only` | `action`: `create` \| `add` \| `remove` \| `dissolve` \| `list`; `role`: `worker` \| `reviewer` \| `explorer` |
+| `note({ target, text, wfId?, mode? })` | boss, manager | `model-only` | `mode`: `prepend` \| `replace` |
+| `board({ content?, prepend?, oldText?, newText?, wfId?, department? })` | boss, manager | `model-only` | — |
+| `create_wf({ wfId?, name?, parentWfId?, nodes?, edges?, output?, preview?, target?, goal?, title?, files?, writeScope?, readOnly?, context?, isolate?, contextMode?, independent?, overrideManager? })` | boss, manager | `model-only` | `contextMode`: `continue` \| `fresh` \| `distilled` |
+| `update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context?, overrideManager? })` | boss, manager | `model-only` | — |
+| `get_wf({ wfId?, wfIds?, section?, member?, module?, format?, include? })` | all | `model + codemode` | `section`: `all` \| `assigned` \| `changes` \| `plan` \| `ready` \| `decisions` \| `profiles` \| `capabilities`; `format`: `text` \| `json` \| `definition`; `include`: `deliverables` \| `diff` \| `integration` |
+| `finish_wf({ wfId?, items?, outcome?, summary?, merge?, strategy?, message? })` | boss, manager | `model-only` | `outcome`: `done` \| `cancelled`; `strategy`: `squash` \| `no-ff` |
+| `plan({ note?, wfId?, steps?, advance?, taskId? })` | all | `model-only` | — |
+| `talk({ target, text, wfId?, overrideManager? })` | all | `model-only` | — |
+| `worktree({ action, id?, ids?, detail?, files?, include?, offset?, limit?, integration?, strategy?, units?, message?, keepWorktree?, commit?, onConflict?, abort?, overrideManager?, force?, includeSquashed?, allTeams?, dryRun?, tag?, from? })` | boss, manager, worker | `model-only` | `action`: `list` \| `show` \| `snapshot` \| `merge` \| `sync` \| `drop` \| `prune` \| `init` \| `create`; `detail`: `summary` \| `full`; `include`: `source` \| `tests` \| `config` \| `docs` \| `other`; `strategy`: `squash` \| `no-ff` \| `linear`; `onConflict`: `abort` \| `keep` |
+| `bg_task({ action?, command?, id?, label?, wfId?, snapshotId?, timeoutSeconds?, tailLines? })` | boss, manager | `model-only` | `action`: `start` \| `list` \| `status` \| `cancel` |
+| `deliver({ taskId?, summary, verdict?, rootCause?, reworkResponse?, changes?, verification?, risks?, approach? })` | members | `model-only` | `verdict`: `pass` \| `fail` |
+| `report({ text, taskId?, kind, to?, severity?, reason? })` | members | `model-only` | `kind`: `progress` \| `blocker`; `to`: `up` \| `boss`; `severity`: `normal` \| `critical` |
+
+### Role Tool Matrix (`ROLE_TOOLS`)
+
+| Role | Registered Tools |
+| --- | --- |
+| `boss` | `wait`, `pause`, `resume`, `hire`, `fire`, `dept`, `pool`, `note`, `board`, `create_wf`, `update_wf`, `get_wf`, `finish_wf`, `plan`, `talk`, `worktree`, `bg_task` |
+| `manager` | `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `codemode`, `board`, `hire`, `fire`, `dept`, `pool`, `create_wf`, `update_wf`, `finish_wf`, `get_wf`, `plan`, `worktree`, `bg_task`, `talk`, `note`, `deliver`, `report`, `wait` |
+| `worker` | `read`, `write`, `edit`, `grep`, `find`, `bash`, `ls`, `codemode`, `get_wf`, `plan`, `worktree`, `talk`, `deliver`, `report`, `wait` |
+| `reviewer` | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` |
+| `explorer` | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` |
+
+### `/steward` Subcommand Index (`command-help.ts`)
+
+| Subcommand | Group | Summary |
+| --- | --- | --- |
+| `/steward start` | Session & modes | Enter steward mode, optionally handing a task to boss right away |
+| `/steward attach` | Session & modes | Re-attach the steward panel while keeping the current task title |
+| `/steward exit` | Session & modes | Leave the steward panel (background tasks keep running) |
+| `/steward init` | Session & modes | Generate a customizable boss persona template for the current team |
+| `/steward switch` | Session & modes | Switch who you talk to directly (boss or a given member) |
+| `/steward settings` | Session & modes | Interactively edit steward config in the session window with instant hot reload (alias setting) |
+| `/steward help` | Session & modes | Show the full /steward command overview or the help of a given subcommand |
+| `/steward status` | Team & departments | Show the current roster, states and pending hire approvals |
+| `/steward hire` | Team & departments | Hire members into the roster in batch |
+| `/steward fire` | Team & departments | Suspend or fire the given members (recallable within 30 minutes) |
+| `/steward dept` | Team & departments | Manage multi-level department trees (list, create, move members, appoint leads, suspend a department) |
+| `/steward recall` | Team & departments | Show the recall list, or recall suspended members / a whole department |
+| `/steward pause` | Tasks & control | Pause all working members and persist their breakpoints (idle members stay put) |
+| `/steward resume` | Tasks & control | Resume paused members and their in-flight tasks |
+| `/steward stop` | Tasks & control | Force-stop the current task of the given members or everyone |
+| `/steward compact` | Tasks & control | Manually compact the session context of the given members or everyone |
+| `/steward delivery` | Tasks & control | Show or switch how member receipts are delivered to boss |
+| `/steward view` | Insights & isolation | Open the full-screen team overview in the terminal |
+| `/steward plan` | Insights & isolation | Show the three-state execution plans of boss and each member |
+| `/steward profile` | Insights & isolation | View or reset objective per-member capability and completion profiles |
+| `/steward cost` | Insights & isolation | Open the cost & team-efficiency window or print a plain-text report |
+| `/steward worktree` | Insights & isolation | Inspect, merge or clean up isolated worktrees of parallel writing tasks |
+| `/steward logs` | Insights & isolation | Show or clear the user-level global crash log |
+| `/steward bg` | Insights & isolation | Inspect running and recent background commands and their live output |
+| `/steward team` | Teams & cleanup | Manage multiple independent teams (list, create, switch, clear, delete — transparent to boss) |
+| `/steward clear` | Teams & cleanup | Clear the project temp directory .pi/steward/tmp/ (pure temp-file cleanup, no team data touched) |
+
+### Configuration Defaults (`DEFAULT_CONFIG`)
+
+| Config Key | Default |
+| --- | --- |
+| `language` | `"en"` |
+| `rackSize` | `6` |
+| `maxTeamSize` | `30` |
+| `maxDepartmentDepth` | `2` |
+| `directSpanRemindThreshold` | `9` |
+| `hireApprovalMinSize` | `10` |
+| `growthApprovalThreshold` | `0.3` |
+| `absoluteApprovalThreshold` | `9` |
+| `stallTimeoutMs` | `120000` |
+| `taskTimeoutMs` | `900000` |
+| `maxTaskDurationMs` | `0` |
+| `waitTimeoutMs` | `3600000` |
+| `notifyCoalesceMs` | `3000` |
+| `bossDelivery` | `"auto"` |
+| `codemode` | `true` |
+| `readonlySandbox` | `true` |
+| `cloneInlineTokenLimit` | `50000` |
+| `memberCompaction` | `{"bili":true,"triggerRatio":0.7}` |
+<!-- AUTO-GENERATED:REFERENCE:END -->
 
 ## Develop
 
@@ -409,6 +501,7 @@ pnpm typecheck         # tsc --noEmit && tsc -p tsconfig.test.json --noEmit
 pnpm lint              # Biome over the TypeScript and JavaScript in src/, test/ and scripts/
 pnpm unit              # the whole Vitest suite (= vitest run --configLoader native; pass test files or -t <keyword>, details via PI_UNIT_VERBOSE=1; alias: pnpm test, watch mode: pnpm test:watch)
 pnpm check:docs        # doc assertions (pass `-- --verbose` or `-- -v` for every passing detail)
+pnpm docs:sync         # refresh auto-generated tool/role/subcommand/config reference blocks in README.md and README.zh-CN.md from live source exports
 pnpm check:strip-types # verify rack.ts and its direct .ts value-import chain load under node --experimental-strip-types
 pnpm analyze:tokens    # analyse .pi/steward/teams/<name>/logs/token-trace.jsonl (accepts `-- --cwd / --team / --file / --sessions / --top / --json`)
 pnpm probe:roles       # spawn a real rack subprocess and verify tool declarations for all four roles plus reviewer report escalation (needs model credentials)

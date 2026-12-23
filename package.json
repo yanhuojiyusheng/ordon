@@ -34,6 +34,7 @@
 		"probe:insert": "node scripts/insert-probe.mjs",
 		"probe:generation": "node scripts/generation-probe.mjs",
 		"check:docs": "node scripts/check-docs.mjs",
+		"docs:sync": "node scripts/sync-docs.mjs",
 		"probe:reply": "node scripts/reply-probe.mjs",
 		"probe:terminal": "node scripts/terminal-probe.mjs",
 		"test": "vitest run --configLoader native",

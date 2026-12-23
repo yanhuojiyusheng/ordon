@@ -675,6 +675,27 @@ export function isSubcommandHelpRequest(sub: string, rest: readonly string[]): b
 	return rest.some(isFlag);
 }
 
+export interface PrimarySubcommandSummary {
+	name: StewardSubcommand;
+	group: HelpGroup;
+	groupLabel: string;
+	summary: string;
+}
+
+/** Structured list of primary `/steward` subcommands (excluding aliases) in canonical display order for docs sync & help. */
+export function listPrimarySubcommands(lang: StewardLanguage = "en"): PrimarySubcommandSummary[] {
+	const out: PrimarySubcommandSummary[] = [];
+	for (const group of GROUP_ORDER) {
+		const groupLabel = pickLang(lang, GROUP_LABELS[group]);
+		for (const name of SUBCOMMAND_LIST) {
+			const entry: CommandHelpEntry = HELP_ENTRIES[name];
+			if (entry.group !== group || entry.aliasOf) continue;
+			out.push({ name, group, groupLabel, summary: pickLang(lang, entry.summary) });
+		}
+	}
+	return out;
+}
+
 /** Renders the full `/steward -h` command overview (`lang` defaults to `en`, same rule as `DEFAULT_CONFIG.language`). */
 export function formatAllCommandsHelp(lang: StewardLanguage = "en"): string {
 	const lines: string[] = [pickLang(lang, SHELL_TEXT.overviewTitle), ""];

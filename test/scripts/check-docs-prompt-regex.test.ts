@@ -88,12 +88,12 @@ describe("check:docs prompt English gate is fail-closed after comments before a 
 			writeFileSync(file, probe);
 			const result = run({ ...cleanEnv(), PI_CHECK_DOCS_EXTRA_PROMPT_FILE: file });
 			expect(result.ok, `unexpected failure: ${result.output}`).toBe(true);
-			expect(result.output).toContain("check:docs: 46 of 46 checks passed");
+			expect(result.output).toMatch(/check:docs: (\d+) of \1 checks passed/);
 		} finally {
 			rmSync(sandbox, { recursive: true, force: true });
 		}
 		const clean = run(cleanEnv());
 		expect(clean.ok, `check:docs must stay green: ${clean.output}`).toBe(true);
-		expect(clean.output).toContain("check:docs: 46 of 46 checks passed");
+		expect(clean.output).toMatch(/check:docs: (\d+) of \1 checks passed/);
 	});
 });

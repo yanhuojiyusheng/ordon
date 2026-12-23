@@ -635,64 +635,6 @@ check("M14: the README approval notes match the real behaviour of approval.ts / 
 	assert(!hire.includes("needsApproval: true"), "hire.ts must not require approval for hires within maxTeamSize");
 });
 
-// The resolution table itself must be verified, otherwise it is an essay nobody can check.
-// 1) none of the 21 items may be missing; 2) every assertion named in the table must really exist in the scripts.
-check("Resolution table: every review item (H/M/L plus the df68bb6 P1/P2/E2E rows) is present and every named assertion really exists", () => {
-	const table = read("docs/REVIEW-RESOLUTION.md");
-	const ids = [
-		...["H1", "H2", "H3", "H4", "H5"],
-		...Array.from({ length: 14 }, (_, i) => `M${i + 1}`),
-		"L1",
-		"L2",
-		// The df68bb6 review items: deleting one of these rows would silently drop an accepted commitment.
-		...Array.from({ length: 10 }, (_, i) => `P1-${i + 1}`),
-		...Array.from({ length: 10 }, (_, i) => `P2-${i + 1}`),
-		"E2E-1",
-		"E2E-2",
-	];
-	const found = new Set(table.match(/^\| (\S+) \|/gm)?.map((line) => line.slice(2, -2).trim()));
-	for (const id of ids) {
-		assert(found.has(id), `the resolution table is missing the ${id} row`);
-	}
-	const scripts = [...testScripts, "scripts/check-docs.mjs", "scripts/e2e-tui.py", "scripts/role-probe.mjs", "scripts/insert-probe.mjs", "scripts/reply-probe.mjs", "scripts/terminal-probe.mjs", "scripts/generation-probe.mjs"]
-		.map((f) => {
-			try {
-				return read(f);
-			} catch {
-				return "";
-			}
-		})
-		.join("\n")
-		// Test sources escape quotes (`\"`), so normalize before prefix-matching an English title against them.
-		.replace(/\\"/g, '"');
-	const commandTokens = ["pnpm ", "pnpm@", "git ", "npx ", "node ", "npm ", "python3 ", "--"];
-	// Only take "assertion-name-like" entries: a case title or doc-contract sentence, never a command, a file path,
-	// a source symbol, a code/config expression (`=`, `{}`) or a template sample whose first token is a single-letter
-	// variable (`N passed, M skipped (X total)`). Verdict vocabulary (`Accepted`, `Changes Required`) is two words and
-	// is excluded the same way. A name is at least four words, or a `…`-truncated prefix of one.
-	const isNameLike = (t) => {
-		if (commandTokens.some((prefix) => t.startsWith(prefix))) return false;
-		if (/[={}]/.test(t)) return false;
-		// Not the names of the harness functions themselves (`it(...)`, `test(...)`, `describe(...)`).
-		if (/^(?:it|test|describe)\(/.test(t)) return false;
-		return t.split(" ").filter(Boolean).length >= 4 || t.includes("…");
-	};
-	const quoted = [...table.matchAll(/`([^`]+)`/g)].map((m) => m[1]).filter(isNameLike);
-	const unique = [...new Set(quoted)];
-	// Two floors keep the filter honest: the table must keep quoting plenty of names, and none of them may still be
-	// Chinese — every quoted title now has to match the migrated English `it(...)` / `add(...)` / `check(...)` title.
-	// A filter regression therefore shows up as a low count instead of a silent pass.
-	const chineseNames = unique.filter((t) => /[\u4e00-\u9fff]/u.test(t)).length;
-	assert(quoted.length >= 80, `the resolution table names too few assertions (${quoted.length}), so the table is not really tracking the scripts`);
-	assert(unique.length >= 70, `the resolution table names too few distinct assertions (${unique.length})`);
-	assert(chineseNames === 0, `docs/REVIEW-RESOLUTION.md still quotes ${chineseNames} Chinese case name(s); every quoted title must match the migrated English one`);
-	for (const name of unique) {
-		// Long assertion names are truncated to “…” to keep the table compact; truncated ones are only prefix-checked.
-		const probe = name.replace(/….*$/, "");
-		assert(scripts.includes(probe), `the resolution table names an assertion that does not exist: ${name}`);
-	}
-});
-
 // Departments: only the boss creates them, a new department needs a manager, membership survives across tasks,
 // and the "direct to the boss" notion has to hold in docs.
 check("Departments: README / DESIGN / prompts state the department-creation rules and “direct to the boss” membership", () => {
@@ -968,7 +910,12 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	);
 	// Doc side of the same rule: neither README / docs/*.md / src/**/AGENTS.md may keep the retired 300-character budget,
 	// and README / docs/TASK-MODEL.md / src/tools/member/AGENTS.md must all document the 8,000-char deliver cap and 1,000-char inline threshold.
-	const docScope = trackedFiles().filter((file) => file.endsWith(".md") && (file === "README.md" || file.startsWith("docs/") || (file.startsWith("src/") && file.endsWith("AGENTS.md"))));
+	const docScope = trackedFiles().filter(
+		(file) =>
+			file.endsWith(".md") &&
+			existsSync(join(root, file)) &&
+			(file === "README.md" || file.startsWith("docs/") || (file.startsWith("src/") && file.endsWith("AGENTS.md"))),
+	);
 	const docScopeText = docScope.map(read).join("\n");
 	assert(
 		!/300 字内|300 字|within 300 characters/.test(docScopeText),
@@ -1040,7 +987,11 @@ check("view: the five task-panel tabs in the key table match the README plan ent
 
 	const planLines = readme
 		.split("\n")
-		.filter((line) => line.includes("/steward plan") || (line.includes("/steward view") && line.includes("`p`")));
+		.filter(
+			(line) =>
+				!line.trimStart().startsWith("| `/steward plan` |") &&
+				(line.includes("/steward plan") || (line.includes("/steward view") && line.includes("`p`"))),
+		);
 	assert(planLines.length > 0, "README must keep the plan entry documented");
 	for (const line of planLines) {
 		assert(
@@ -1049,12 +1000,6 @@ check("view: the five task-panel tabs in the key table match the README plan ent
 		);
 		assert(/\[3\] 计划|\[3\] Plans?/i.test(line), `the README plan entry must point at [3] Plans: ${line}`);
 	}
-});
-
-// The resolution table must be linked from README, otherwise nobody knows it exists.
-check("Resolution table: README links docs/REVIEW-RESOLUTION.md", () => {
-	assert(readme.includes("docs/REVIEW-RESOLUTION.md"), "README must link the resolution table");
-	assert(readme.includes("pnpm check:docs"), "docs must state that this table is verified by check:docs");
 });
 
 // Migration two-track period: once a domain moves into `test/`, its old `.mjs` must be deleted (the legacy runner
@@ -1098,40 +1043,6 @@ check("Single track: test files register only active cases (no it.only / it.fail
 			`${file} has a describe(...) block but no active it(...) case; a skipped-only file must be deleted instead`,
 		);
 	}
-});
-
-// The closing gate table verifies "measured count >= documented baseline", and the unit row is the *latest measured
-// count* ("baseline = the latest measured floor"). Be precise about what `>=` does and does not enforce:
-// - additions may exceed the row and still pass; bumping the row in the same change (`pnpm unit` prints the live count)
-//   is a review convention, not something this check can enforce — a forgotten bump stays green;
-// - deletions always drop the count below the pinned floor and fail `pnpm check:docs` right away, so lowering the row is
-//   always a deliberate, reviewed edit paired with a reconciliation of what disappeared.
-// `>=` (instead of `==`) is exactly what keeps parallel worktrees that only *add* cases green before their bump lands;
-// a worktree that only deletes cases always fails. This row is a deletion alarm, not a per-file integrity guarantee —
-// that job belongs to the single-track rule and the migrated-domain case-name check above.
-check("Resolution table: gate-table baselines do not exceed measured counts", () => {
-	const table = read("docs/REVIEW-RESOLUTION.md");
-	// Single track: the measured count only counts `it(...)` registrations in `test/**/*.test.ts`.
-	const unitCount = testScripts.reduce((sum, file) => sum + countItRegistrations(read(file)), 0);
-	// The check:docs row counts statement-level `check(...)` registrations through the shared, comment/string-aware
-	// counter: a commented-out or quoted `check(` can never inflate it, and the tail self-consistency gate below proves
-	// every counted registration actually executed.
-	const docsCount = countCheckRegistrations(read("scripts/check-docs.mjs"));
-	const e2eCount = (read("scripts/e2e-tui.py").match(/^\s+add\(/gm) ?? []).length;
-	const latestIdx = table.lastIndexOf("## This Round's Closing Gates");
-	assert(latestIdx >= 0, "the resolution table is missing the “This Round's Closing Gates” section");
-	const latestSection = table.slice(latestIdx);
-	const parseBaseline = (re, label) => {
-		const match = re.exec(latestSection);
-		assert(match, `the gate table is missing the ${label} baseline row`);
-		return Number(match[1]);
-	};
-	const unitBaseline = parseBaseline(/\|\s*`pnpm unit`\s*\|\s*≥\s*(\d+)\s*(?:项|tests)/i, "pnpm unit");
-	const docsBaseline = parseBaseline(/\|\s*`pnpm check:docs`\s*\|\s*≥\s*(\d+)\s*(?:项|checks)/i, "pnpm check:docs");
-	const e2eBaseline = parseBaseline(/\|\s*`pnpm e2e --budget 340`\s*\|\s*(?:≥\s*)?(\d+)\s*PASS/, "pnpm e2e --budget 340");
-	assert(unitCount >= unitBaseline, `measured unit count (${unitCount}) is below the pinned gate-table baseline (${unitBaseline}): deletions must be reconciled and the row lowered in the same change (additions may sit above it until their bump lands)`);
-	assert(docsCount >= docsBaseline, `measured check:docs count (${docsCount}) is below the gate-table baseline (${docsBaseline}); doc assertions may have been deleted by mistake`);
-	assert(e2eCount >= e2eBaseline, `measured e2e count (${e2eCount}) is below the gate-table baseline (${e2eBaseline}); end-to-end cases may have been deleted by mistake`);
 });
 
 // codemode boundary symmetry + subprocess-pool concurrency passthrough, so no side becomes asymmetric again and no

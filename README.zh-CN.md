@@ -397,7 +397,99 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 
 一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。支持多团队并行维护：所有团队统一隔离在 `.pi/steward/teams/<name>/`（未取名的默认团队在 `.pi/steward/teams/default/`，各自独立保存 `team.json`、会话、任务账本、worktree 及 `logs/` 下的 `metrics.jsonl`、`token-trace.jsonl`、`timeline.jsonl`、`task-history.jsonl`；锁目录统一隔离在 `.pi/steward-locks/teams/<name>/`）。配置支持三层继承（全局 `~/.pi/steward/config.json` → 项目 `.pi/steward/config.json` → 团队专属 `teams/<name>/config.json`）。只有用户可通过 `/steward team` 或环境变量 `PI_STEWARD_TEAM=<name>` 切换团队（多终端可各自绑定不同团队，切走时自动 `pause` 原团队运行中任务、切回可 `resume`），对 boss 完全透明；`/steward clear` 仅清理 `.pi/steward/tmp/` 临时文件，清空指定或当前团队状态请使用 `/steward team clear [名称] [--force]`（绝不误删项目级配置或其他团队数据与日志）。
 
-两轮审查的处理结果及对应验证见 [结案表](docs/REVIEW-RESOLUTION.md)。`pnpm check:docs` 校验编号和断言引用。
+## 参考手册（源码自动同步）
+
+<!-- AUTO-GENERATED:REFERENCE:START -->
+> 本节由源码实时导出自动生成（版本 `v0.8.6` · Node `>=22.19.0` · 默认 `maxTeamSize=30` · `rackSize=6`）。修改工具 Schema、子命令或默认配置后运行 `pnpm docs:sync` 同步，`pnpm check` 自动校验一致性。
+
+### 实时工具签名与枚举（源码导出）
+
+| 工具 | 适用角色 | 暴露方式 | 关键枚举 |
+| --- | --- | --- | --- |
+| `wait({ targets?, events?, idleTimeoutMs?, mode? })` | 全员 | `model-only` | `events`: `delivery` \| `progress` \| `blocker` \| `stalled` \| `bg_complete` \| `bg_failed` \| `talk` \| `approval`; `mode`: `any` \| `all` |
+| `pause({ reason? })` | boss | `model-only` | — |
+| `resume()` | boss | `model-only` | — |
+| `hire({ departments?, pools?, members? })` | boss, manager | `model-only` | — |
+| `fire({ names })` | boss, manager | `model-only` | — |
+| `dept({ action, name?, department?, manager?, members?, temporary?, parent? })` | boss, manager | `model-only` | `action`: `create` \| `move` \| `lead` \| `dissolve` |
+| `pool({ action, name?, role?, members?, temporary?, releaseMembers? })` | boss, manager | `model-only` | `action`: `create` \| `add` \| `remove` \| `dissolve` \| `list`; `role`: `worker` \| `reviewer` \| `explorer` |
+| `note({ target, text, wfId?, mode? })` | boss, manager | `model-only` | `mode`: `prepend` \| `replace` |
+| `board({ content?, prepend?, oldText?, newText?, wfId?, department? })` | boss, manager | `model-only` | — |
+| `create_wf({ wfId?, name?, parentWfId?, nodes?, edges?, output?, preview?, target?, goal?, title?, files?, writeScope?, readOnly?, context?, isolate?, contextMode?, independent?, overrideManager? })` | boss, manager | `model-only` | `contextMode`: `continue` \| `fresh` \| `distilled` |
+| `update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context?, overrideManager? })` | boss, manager | `model-only` | — |
+| `get_wf({ wfId?, wfIds?, section?, member?, module?, format?, include? })` | 全员 | `model + codemode` | `section`: `all` \| `assigned` \| `changes` \| `plan` \| `ready` \| `decisions` \| `profiles` \| `capabilities`; `format`: `text` \| `json` \| `definition`; `include`: `deliverables` \| `diff` \| `integration` |
+| `finish_wf({ wfId?, items?, outcome?, summary?, merge?, strategy?, message? })` | boss, manager | `model-only` | `outcome`: `done` \| `cancelled`; `strategy`: `squash` \| `no-ff` |
+| `plan({ note?, wfId?, steps?, advance?, taskId? })` | 全员 | `model-only` | — |
+| `talk({ target, text, wfId?, overrideManager? })` | 全员 | `model-only` | — |
+| `worktree({ action, id?, ids?, detail?, files?, include?, offset?, limit?, integration?, strategy?, units?, message?, keepWorktree?, commit?, onConflict?, abort?, overrideManager?, force?, includeSquashed?, allTeams?, dryRun?, tag?, from? })` | boss, manager, worker | `model-only` | `action`: `list` \| `show` \| `snapshot` \| `merge` \| `sync` \| `drop` \| `prune` \| `init` \| `create`; `detail`: `summary` \| `full`; `include`: `source` \| `tests` \| `config` \| `docs` \| `other`; `strategy`: `squash` \| `no-ff` \| `linear`; `onConflict`: `abort` \| `keep` |
+| `bg_task({ action?, command?, id?, label?, wfId?, snapshotId?, timeoutSeconds?, tailLines? })` | boss, manager | `model-only` | `action`: `start` \| `list` \| `status` \| `cancel` |
+| `deliver({ taskId?, summary, verdict?, rootCause?, reworkResponse?, changes?, verification?, risks?, approach? })` | 全部成员 | `model-only` | `verdict`: `pass` \| `fail` |
+| `report({ text, taskId?, kind, to?, severity?, reason? })` | 全部成员 | `model-only` | `kind`: `progress` \| `blocker`; `to`: `up` \| `boss`; `severity`: `normal` \| `critical` |
+
+### 角色工具矩阵（`ROLE_TOOLS`）
+
+| 角色 | 注册工具 |
+| --- | --- |
+| `boss` | `wait`, `pause`, `resume`, `hire`, `fire`, `dept`, `pool`, `note`, `board`, `create_wf`, `update_wf`, `get_wf`, `finish_wf`, `plan`, `talk`, `worktree`, `bg_task` |
+| `manager` | `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `codemode`, `board`, `hire`, `fire`, `dept`, `pool`, `create_wf`, `update_wf`, `finish_wf`, `get_wf`, `plan`, `worktree`, `bg_task`, `talk`, `note`, `deliver`, `report`, `wait` |
+| `worker` | `read`, `write`, `edit`, `grep`, `find`, `bash`, `ls`, `codemode`, `get_wf`, `plan`, `worktree`, `talk`, `deliver`, `report`, `wait` |
+| `reviewer` | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` |
+| `explorer` | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` |
+
+### `/steward` 子命令总览（`command-help.ts`）
+
+| 子命令 | 分组 | 说明 |
+| --- | --- | --- |
+| `/steward start` | 模式与会话 | 进入 steward 模式，可选同时给 boss 下达任务 |
+| `/steward attach` | 模式与会话 | 挂上 steward 面板并保留当前任务标题 |
+| `/steward exit` | 模式与会话 | 退出 steward 面板（后台任务继续运行） |
+| `/steward init` | 模式与会话 | 在当前团队生成可自定义的 boss 人设模板 |
+| `/steward switch` | 模式与会话 | 切换当前直接对话对象（boss 或指定成员） |
+| `/steward settings` | 模式与会话 | 在会话窗口交互式修改 steward 配置并立即热生效（别名 setting） |
+| `/steward help` | 模式与会话 | 查看全部 /steward 命令总览或指定子命令帮助 |
+| `/steward status` | 团队与部门 | 查看当前团队花名册、状态与待处理雇佣审批 |
+| `/steward hire` | 团队与部门 | 手动批量雇佣成员入册 |
+| `/steward fire` | 团队与部门 | 暂离/解雇指定成员（30 分钟内可召回） |
+| `/steward dept` | 团队与部门 | 管理多级树形部门（列表、建部/子部门、调人、补任部长、整部门暂离） |
+| `/steward recall` | 团队与部门 | 查看待召回名单，或召回暂离成员/整部门 |
+| `/steward pause` | 任务与控制 | 暂停全部工作中的成员并保存断点（空闲成员不动） |
+| `/steward resume` | 任务与控制 | 恢复已暂停的成员与在途任务 |
+| `/steward stop` | 任务与控制 | 强制停止指定成员或全员当前任务 |
+| `/steward compact` | 任务与控制 | 手动压缩指定成员或全员的会话上下文 |
+| `/steward delivery` | 任务与控制 | 查看或切换下级回执送达 boss 的策略 |
+| `/steward view` | 观测与隔离 | 打开终端全屏团队全景视图 |
+| `/steward plan` | 观测与隔离 | 查看 boss 与各成员的三态执行计划 |
+| `/steward profile` | 观测与隔离 | 查看或重置成员客观履历（熟悉模块、完成与返工记录） |
+| `/steward cost` | 观测与隔离 | 打开成本与效能分析窗口或输出纯文本报表 |
+| `/steward worktree` | 观测与隔离 | 查看、验收合并或清理并行写任务的隔离 worktree |
+| `/steward logs` | 观测与隔离 | 查看或清空用户级全局崩溃日志 |
+| `/steward bg` | 观测与隔离 | 查看运行中及近期的后台任务与实时命令输出 |
+| `/steward team` | 多团队与清理 | 管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明） |
+| `/steward clear` | 多团队与清理 | 清空项目临时目录 .pi/steward/tmp/（纯粹临时文件清理，不动任何团队数据） |
+
+### 默认配置表（`DEFAULT_CONFIG`）
+
+| 配置项 | 默认值 |
+| --- | --- |
+| `language` | `"en"` |
+| `rackSize` | `6` |
+| `maxTeamSize` | `30` |
+| `maxDepartmentDepth` | `2` |
+| `directSpanRemindThreshold` | `9` |
+| `hireApprovalMinSize` | `10` |
+| `growthApprovalThreshold` | `0.3` |
+| `absoluteApprovalThreshold` | `9` |
+| `stallTimeoutMs` | `120000` |
+| `taskTimeoutMs` | `900000` |
+| `maxTaskDurationMs` | `0` |
+| `waitTimeoutMs` | `3600000` |
+| `notifyCoalesceMs` | `3000` |
+| `bossDelivery` | `"auto"` |
+| `codemode` | `true` |
+| `readonlySandbox` | `true` |
+| `cloneInlineTokenLimit` | `50000` |
+| `memberCompaction` | `{"bili":true,"triggerRatio":0.7}` |
+<!-- AUTO-GENERATED:REFERENCE:END -->
 
 ## 开发
 
@@ -409,6 +501,7 @@ pnpm typecheck         # tsc --noEmit && tsc -p tsconfig.test.json --noEmit
 pnpm lint              # Biome 检查 src/、test/ 和 scripts/ 中的 TypeScript 和 JavaScript
 pnpm unit              # 整套 Vitest 单测（= vitest run --configLoader native；可传测试文件或 -t <关键字> 筛选，明细看 PI_UNIT_VERBOSE=1；别名 pnpm test，监听模式 pnpm test:watch）
 pnpm check:docs        # 文档断言（透传 `-- --verbose` 或 `-- -v` 展开全部通过明细）
+pnpm docs:sync         # 从源码实时导出自动刷新 README.md 与 README.zh-CN.md 中的工具/角色/子命令/配置参考区块
 pnpm check:strip-types # 校验 rack.ts 及其直接 .ts 值导入链可在 node --experimental-strip-types 下直跑
 pnpm analyze:tokens    # 分析 .pi/steward/teams/<name>/logs/token-trace.jsonl（支持 `-- --cwd / --team / --file / --sessions / --top / --json`）
 pnpm probe:roles       # 真起 rack 子进程，校验四个角色的工具集声明与 reviewer 越级 report 上报（需模型凭证）
