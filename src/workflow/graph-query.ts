@@ -49,25 +49,29 @@ import {
 } from "./wf-read-model.js";
 import {
 	buildWfChangeSnapshot,
-	buildWfChangesJsonPayload,
 	diffWfChangeSnapshots,
 	formatWfChangesText,
 } from "./wf-changes.js";
 import {
+	executeBatchWfJsonQuery,
+	executeBatchWfTextQuery,
+	executeSingleWfJsonQuery,
+	executeWfChangesJsonQuery,
+	executeWfDefinitionQuery,
+	normalizeRequestedWfIds,
+	renderArchivedWorkflowDetailText,
+	validateWfIdSelection,
+} from "./wf-query-core.js";
+import {
 	buildCapabilitiesSnapshot,
 	formatCapabilitiesText,
-	serializeArchivedWorkflowDefinition,
-	serializeArchivedWorkflowForJson,
 	serializeIntegrationPreviewForJson,
-	serializeLiveWorkflowDefinition,
 	serializeLiveWorkflowForJson,
 	relOutputPath as projectRelativePath,
-	WF_DEFINITION_REFUSED_PREFIX,
 	type GetWfJsonCapabilities,
 	type GetWfJsonDepartment,
 	type GetWfJsonIntegrationPreview,
 	type GetWfJsonMember,
-	type GetWfJsonMissingWorkflow,
 	type GetWfJsonPool,
 	type GetWfJsonSnapshot,
 	type GetWfJsonTask,
@@ -254,52 +258,6 @@ function buildHostArchivedLookup(
 		}
 		return byId.get(id);
 	};
-}
-
-function renderArchivedWorkflowSummaryLine(hist: GraphWorkflowHistoryRecord): string {
-	const namePart = hist.name ? ` "${hist.name}"` : "";
-	const doneCount = hist.nodeSummary.filter((n) => n.state === "done").length;
-	return `[WF ${hist.id}${namePart}] ${hist.status} (archived) · round #${hist.round} · ${doneCount}/${hist.nodeSummary.length} done`;
-}
-
-function renderArchivedWorkflowDetailText(
-	hist: GraphWorkflowHistoryRecord,
-	membersRoot: string,
-	includeDeliverables: boolean,
-): string {
-	const lines = [
-		`[WF ${hist.id}${hist.name ? ` · ${hist.name}` : ""}] ${hist.status} (archived)`,
-		`Owner: ${hist.owner} · Round: #${hist.round} (${hist.reworkCount} rework)${hist.contributors.length ? ` · Writers: ${hist.contributors.join(", ")}` : ""}`,
-	];
-	if (hist.reason) lines.push(`Reason: ${hist.reason}`);
-	for (const n of hist.nodeSummary) {
-		lines.push(
-			`  - ${n.id} (${n.state}${n.verdict ? ` · ${n.verdict}` : ""}${n.assignedMember ? ` · ${n.assignedMember}` : ""})${n.outputSummary ? `: ${n.outputSummary}` : ""}`,
-		);
-	}
-	if (includeDeliverables) {
-		const delivBlocks: string[] = [];
-		for (const n of hist.nodeSummary) {
-			if (!n.outputPath) continue;
-			const body = readContainedDeliverableBody(membersRoot, n.outputPath);
-			if (body) delivBlocks.push(`--- [${hist.id}/${n.id}] ---\n${body}`);
-		}
-		if (delivBlocks.length > 0) lines.push("", "[DELIVERABLES]", ...delivBlocks);
-	}
-	return lines.join("\n");
-}
-
-function normalizeRequestedWfIds(raw: readonly string[] | undefined): string[] | undefined {
-	if (raw === undefined) return undefined;
-	const seen = new Set<string>();
-	const out: string[] = [];
-	for (const id of raw) {
-		const clean = String(id ?? "").trim();
-		if (!clean || seen.has(clean)) continue;
-		seen.add(clean);
-		out.push(clean);
-	}
-	return out;
 }
 
 function attachHostIntegrationPreview(
@@ -630,12 +588,8 @@ function getWfJsonForHost(
 	};
 	const wfId = params.wfId?.trim() || undefined;
 	const wfIds = normalizeRequestedWfIds(params.wfIds);
-	if (wfId && wfIds !== undefined) {
-		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf cannot combine wfId and wfIds; pick one.`;
-	}
-	if (wfIds !== undefined && wfIds.length === 0) {
-		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf wfIds must contain at least one non-empty workflow id.`;
-	}
+	const invalidSelection = validateWfIdSelection(wfId, wfIds);
+	if (invalidSelection) return invalidSelection;
 	const includeDeliverables = Boolean(params.include?.includes("deliverables"));
 	const includeDiff = Boolean(params.include?.includes("diff"));
 	const includeIntegration = Boolean(params.include?.includes("integration"));
@@ -644,123 +598,45 @@ function getWfJsonForHost(
 
 	// 0) Ordered batch lookup (`wfIds` passed)
 	if (wfIds) {
-		const liveWfs: GraphWorkflowRecord[] = [];
-		const workflows: GetWfJsonWorkflow[] = [];
-		const missing: GetWfJsonMissingWorkflow[] = [];
-		for (const id of wfIds) {
-			const resolved = resolveVisibleWorkflow({
-				id,
-				actorScope,
-				findLive: (targetId) => ownWorkflow(ledger, targetId),
-				findArchived,
-			});
-			if (resolved.kind === "live") {
-				const wf = resolved.workflow;
-				liveWfs.push(wf);
-				workflows.push(
-					serializeLiveWorkflowForJson(wf, {
-						now,
-						projectRoot: host.paths.projectRoot,
-						membersRoot: host.paths.members,
-						includeOutput: true,
-						...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
-						includeNotesFor: { actor, isOwner: actorScope.canOwnWorkflow(wf) },
-						...(wf.status === "awaiting_settlement" || includeDiff
-							? { settlementInput: buildSettlementWorkflowInput(host, wf) }
-							: {}),
-					}),
-				);
-			} else if (resolved.kind === "archived") {
-				workflows.push(
-					serializeArchivedWorkflowForJson(resolved.workflow, {
-						now,
-						projectRoot: host.paths.projectRoot,
-						membersRoot: host.paths.members,
-						includeOutput: true,
-						...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
-					}),
-				);
-			} else if (resolved.kind === "out_of_scope") {
-				if (includeIntegration) {
-					return `${WF_NOT_FOUND_PREFIX} "${id}" (outside your visibility scope).`;
-				}
-				missing.push({ id, code: "OUT_OF_SCOPE" });
-			} else {
-				if (includeIntegration) {
-					return `${WF_NOT_FOUND_PREFIX} "${id}".`;
-				}
-				missing.push({ id, code: "NOT_FOUND" });
-			}
-		}
-		const integrationPreview = includeIntegration
-			? attachHostIntegrationPreview(host, actor, ownerDept, liveWfs, workflows)
-			: undefined;
-		const snapshot: GetWfJsonSnapshot = {
-			schemaVersion: 1,
+		return executeBatchWfJsonQuery({
+			wfIds,
 			scope,
-			section: "batch",
-			generatedAt: now,
-			workflows,
-			...(missing.length > 0 ? { missing } : {}),
-			...(integrationPreview ? { integration: integrationPreview.json } : {}),
-		};
-		return JSON.stringify(snapshot);
+			actorScope,
+			now,
+			projectRoot: host.paths.projectRoot,
+			membersRoot: host.paths.members,
+			includeDeliverables,
+			includeDiff,
+			includeIntegration,
+			notFoundPrefix: WF_NOT_FOUND_PREFIX,
+			findLive: (targetId) => ownWorkflow(ledger, targetId),
+			findArchived,
+			buildSettlementInput: (wf) => buildSettlementWorkflowInput(host, wf),
+			attachIntegrationPreview: (liveWfs, serialized) =>
+				attachHostIntegrationPreview(host, actor, ownerDept, liveWfs, serialized),
+		});
 	}
 
 	// 1) Single-ID lookup (`wfId` passed)
 	if (wfId) {
-		const resolved = resolveVisibleWorkflow({
-			id: wfId,
+		const single = executeSingleWfJsonQuery({
+			wfId,
+			scope,
 			actorScope,
+			now,
+			projectRoot: host.paths.projectRoot,
+			membersRoot: host.paths.members,
+			includeDeliverables,
+			includeDiff,
+			includeIntegration,
+			notFoundPrefix: WF_NOT_FOUND_PREFIX,
 			findLive: (targetId) => ownWorkflow(ledger, targetId),
 			findArchived,
+			buildSettlementInput: (wf) => buildSettlementWorkflowInput(host, wf),
+			attachIntegrationPreview: (liveWfs, serialized) =>
+				attachHostIntegrationPreview(host, actor, ownerDept, liveWfs, serialized),
 		});
-		if (resolved.kind === "live") {
-			const wf = resolved.workflow;
-			const isOwner = actorScope.canOwnWorkflow(wf);
-			const serializedWf = serializeLiveWorkflowForJson(wf, {
-				now,
-				projectRoot: host.paths.projectRoot,
-				membersRoot: host.paths.members,
-				includeOutput: true,
-				...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
-				includeNotesFor: { actor, isOwner },
-				...(wf.status === "awaiting_settlement" || includeDiff
-					? { settlementInput: buildSettlementWorkflowInput(host, wf) }
-					: {}),
-			});
-			const integrationPreview = includeIntegration
-				? attachHostIntegrationPreview(host, actor, ownerDept, [wf], [serializedWf])
-				: undefined;
-			const snapshot: GetWfJsonSnapshot = {
-				schemaVersion: 1,
-				scope,
-				section: "single",
-				generatedAt: now,
-				workflow: serializedWf,
-				...(integrationPreview ? { integration: integrationPreview.json } : {}),
-			};
-			return JSON.stringify(snapshot);
-		}
-		if (resolved.kind === "archived") {
-			const snapshot: GetWfJsonSnapshot = {
-				schemaVersion: 1,
-				scope,
-				section: "single",
-				generatedAt: now,
-				workflow: serializeArchivedWorkflowForJson(resolved.workflow, {
-					now,
-					projectRoot: host.paths.projectRoot,
-					membersRoot: host.paths.members,
-					includeOutput: true,
-					...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
-				}),
-			};
-			return JSON.stringify(snapshot);
-		}
-		if (resolved.kind === "out_of_scope") {
-			return `${WF_NOT_FOUND_PREFIX} "${wfId}" (outside your visibility scope).`;
-		}
+		if (single.handled) return single.text;
 		const liveTask = host.assignedTasks.get(wfId);
 		if (liveTask && (isBoss || liveTask.target === actor || liveTask.assigner === actor)) {
 			const snapshot: GetWfJsonSnapshot = {
@@ -840,31 +716,31 @@ function getWfJsonForHost(
 	}
 
 	if (section === "changes") {
-		const lightSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
-			team,
-			ledger,
-			actorScope,
+		return executeWfChangesJsonQuery({
+			scope,
 			now,
-			includeSettlementDetails: false,
+			getPrev: () => host.wfChangesTracker?.get(actor),
+			setCurr: (curr) => {
+				host.wfChangesTracker?.set(actor, curr);
+			},
+			buildLightOverview: () =>
+				buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
+					team,
+					ledger,
+					actorScope,
+					now,
+					includeSettlementDetails: false,
+				}),
+			buildFullOverview: () =>
+				buildHostOverviewJsonSnapshot(host, hooks, actor, isBoss ? "assigned" : "all", {
+					team,
+					ledger,
+					actorScope,
+					now,
+					includeSettlementDetails: true,
+				}),
+			lookupArchivedStatuses: (removedWfIds) => buildArchivedWorkflowStatusMap(host, removedWfIds),
 		});
-		const currChange = buildWfChangeSnapshot(lightSnap);
-		const prev = host.wfChangesTracker?.get(actor);
-		host.wfChangesTracker?.set(actor, currChange);
-		if (!prev) {
-			const fullSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, isBoss ? "assigned" : "all", {
-				team,
-				ledger,
-				actorScope,
-				now,
-				includeSettlementDetails: true,
-			});
-			return JSON.stringify(
-				buildWfChangesJsonPayload({ scope, now, baselineReset: true, fullSnapshot: fullSnap }),
-			);
-		}
-		const removedWfIds = Object.keys(prev.workflows).filter((id) => !Object.hasOwn(currChange.workflows, id));
-		const diff = diffWfChangeSnapshots(prev, currChange, buildArchivedWorkflowStatusMap(host, removedWfIds));
-		return JSON.stringify(buildWfChangesJsonPayload({ scope, now, baselineReset: false, diff }));
 	}
 
 	const snapshot = buildHostOverviewJsonSnapshot(host, hooks, actor, section, {
@@ -890,37 +766,17 @@ function getWfDefinitionForHost(
 	actor: string,
 	params: BossGetWfParams | MemberGetWfParams,
 ): string {
-	const wfId = params.wfId?.trim() || undefined;
-	if (!wfId) {
-		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf with format="definition" requires wfId.`;
-	}
 	const team = host.reload();
 	const actorMember = actor === "boss" ? undefined : team.members[actor];
 	const actorScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : actorMember?.role);
-
 	const ledger = readWorkflowLedger(host.paths);
-	const wf = ownWorkflow(ledger, wfId);
-	if (wf) {
-		if (!actorScope.canOwnWorkflow(wf)) {
-			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
-		}
-		return JSON.stringify(serializeLiveWorkflowDefinition(wf));
-	}
-	const history = readWorkflowHistory(host.paths);
-	let archived: GraphWorkflowHistoryRecord | undefined;
-	for (let i = history.length - 1; i >= 0; i--) {
-		if (history[i]?.id === wfId) {
-			archived = history[i];
-			break;
-		}
-	}
-	if (archived) {
-		if (!actorScope.canOwnWorkflow(archived)) {
-			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
-		}
-		return JSON.stringify(serializeArchivedWorkflowDefinition(archived));
-	}
-	return `${WF_NOT_FOUND_PREFIX} "${wfId}".`;
+	return executeWfDefinitionQuery({
+		wfId: params.wfId,
+		actorScope,
+		notFoundPrefix: WF_NOT_FOUND_PREFIX,
+		findLive: (targetId) => ownWorkflow(ledger, targetId),
+		findArchived: buildHostArchivedLookup(host),
+	});
 }
 
 /** Unified `get_wf`: inspect one workflow/task or view live workflows + triage/plan/profile sections. */
@@ -941,72 +797,25 @@ export function getWfTextForHost(
 	const actorScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : team.members[actor]?.role);
 	const wfId = params.wfId?.trim() || undefined;
 	const wfIds = normalizeRequestedWfIds(params.wfIds);
-	if (wfId && wfIds !== undefined) {
-		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf cannot combine wfId and wfIds; pick one.`;
-	}
-	if (wfIds !== undefined && wfIds.length === 0) {
-		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf wfIds must contain at least one non-empty workflow id.`;
-	}
+	const invalidSelection = validateWfIdSelection(wfId, wfIds);
+	if (invalidSelection) return invalidSelection;
 	const includeIntegration = Boolean(params.include?.includes("integration"));
 	const includeDeliverables = Boolean(params.include?.includes("deliverables"));
 	const ledger = readWorkflowLedger(host.paths);
 	const findArchived = buildHostArchivedLookup(host);
 
 	if (wfIds) {
-		const liveWfs: GraphWorkflowRecord[] = [];
-		const sections: string[] = [];
-		const delivBlocks: string[] = [];
-		const missing: GetWfJsonMissingWorkflow[] = [];
-		for (const id of wfIds) {
-			const resolved = resolveVisibleWorkflow({
-				id,
-				actorScope,
-				findLive: (targetId) => ownWorkflow(ledger, targetId),
-				findArchived,
-			});
-			if (resolved.kind === "live") {
-				const wf = resolved.workflow;
-				liveWfs.push(wf);
-				sections.push(renderWorkflowSummaryLine(wf));
-				if (includeDeliverables) {
-					for (const nodeId of wf.nodeOrder) {
-						const n = ownNode(wf, nodeId);
-						if (!n?.outputPath) continue;
-						const body = readContainedDeliverableBody(host.paths.members, n.outputPath);
-						if (body) delivBlocks.push(`--- [${wf.id}/${nodeId}] ---\n${body}`);
-					}
-				}
-			} else if (resolved.kind === "archived") {
-				const hist = resolved.workflow;
-				sections.push(renderArchivedWorkflowSummaryLine(hist));
-				if (includeDeliverables) {
-					for (const n of hist.nodeSummary) {
-						if (!n.outputPath) continue;
-						const body = readContainedDeliverableBody(host.paths.members, n.outputPath);
-						if (body) delivBlocks.push(`--- [${hist.id}/${n.id}] ---\n${body}`);
-					}
-				}
-			} else if (resolved.kind === "out_of_scope") {
-				if (includeIntegration) {
-					return `${WF_NOT_FOUND_PREFIX} "${id}" (outside your visibility scope).`;
-				}
-				missing.push({ id, code: "OUT_OF_SCOPE" });
-			} else {
-				if (includeIntegration) {
-					return `${WF_NOT_FOUND_PREFIX} "${id}".`;
-				}
-				missing.push({ id, code: "NOT_FOUND" });
-			}
-		}
-		if (includeIntegration) {
-			const preview = attachHostIntegrationPreview(host, actor, actorScope.ownerDept, liveWfs);
-			if (preview) sections.push("", preview.text);
-		}
-		if (delivBlocks.length > 0) sections.push("", "[DELIVERABLES]", ...delivBlocks);
-		if (missing.length > 0) {
-			sections.push("", "[MISSING]", ...missing.map((m) => `- ${m.id}  [${m.code}]`));
-		}
-		return sections.join("\n").trim();
+		return executeBatchWfTextQuery({
+			wfIds,
+			actorScope,
+			membersRoot: host.paths.members,
+			includeDeliverables,
+			includeIntegration,
+			notFoundPrefix: WF_NOT_FOUND_PREFIX,
+			findLive: (targetId) => ownWorkflow(ledger, targetId),
+			findArchived,
+			attachIntegrationPreview: (liveWfs) => attachHostIntegrationPreview(host, actor, actorScope.ownerDept, liveWfs),
+		});
 	}
 
 	if (wfId) {

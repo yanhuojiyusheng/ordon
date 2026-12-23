@@ -625,3 +625,290 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 	const finInh = await rt.finishWf("newmgr", { wfId: "wf-inh0001", outcome: "cancelled" });
 	expect(finInh.ok, finInh.message).toBe(true);
 });
+
+it("maintains exact Host <-> Rack parity across changes, capabilities, wfIds, deliverables, archived workflows, and integration", () => {
+	const dir = freshGitRepo("host-rack-6surfaces");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "M1", role: "manager", department: "eng" },
+		{ name: "w1", codename: "W1", role: "worker", department: "eng" },
+		{ name: "r1", codename: "R1", role: "reviewer", department: "eng" },
+		{ name: "m2", codename: "M2", role: "manager", department: "ops" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-host-rack-6surfaces",
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+
+	// Initialize eng department worktree (ops intentionally has NO department worktree yet)
+	const engDeptInit = rt.ensureDepartmentWorktree("eng", { owner: "m1", assigner: "boss" });
+	expect(engDeptInit.ok).toBe(true);
+	const engDeptWt = engDeptInit.ok ? engDeptInit.record! : undefined;
+
+	// Create 2 clean worktrees under eng + 1 out-of-scope Boss worktree
+	const wt1 = createWorktree({ root: dir, taskId: "wf-p1", owner: "w1", department: "eng", assigner: "m1", baseDir: engDeptWt!.path });
+	writeFileSync(join(wt1.path, "p1.ts"), "export const p1 = 1;\n", "utf8");
+	gitIn(wt1.path, "add", "p1.ts");
+	gitIn(wt1.path, "commit", "-m", "p1");
+
+	const wt2 = createWorktree({ root: dir, taskId: "wf-p2", owner: "w1", department: "eng", assigner: "m1", baseDir: engDeptWt!.path });
+	writeFileSync(join(wt2.path, "p2.ts"), "export const p2 = 2;\n", "utf8");
+	gitIn(wt2.path, "add", "p2.ts");
+	gitIn(wt2.path, "commit", "-m", "p2");
+
+	const wtBoss = createWorktree({ root: dir, taskId: "wf-boss-hidden", owner: "m2" });
+	writeFileSync(join(wtBoss.path, "boss.ts"), "export const boss = true;\n", "utf8");
+	gitIn(wtBoss.path, "add", "boss.ts");
+	gitIn(wtBoss.path, "commit", "-m", "boss");
+
+	// Immutable deliverables on disk for live `wf-p1` and archived `wf-arch-ro`
+	const delivDir = join(paths.members, "w1", "deliverables");
+	mkdirSync(delivDir, { recursive: true });
+	const liveDelivPath = join(delivDir, "t-p1.v1.md");
+	writeFileSync(liveDelivPath, "# Deliverable: t-p1 (v1)\n\n## Summary\nImplemented p1.\n\n## Risks\n- Check p1 edge case\n", "utf8");
+	const archDelivPath = join(delivDir, "t-arch-ro.v1.md");
+	writeFileSync(archDelivPath, "# Deliverable: t-arch-ro (v1)\n\n## Summary\nArchived audit complete.\n\n## Risks\n- Follow up on legacy flag\n", "utf8");
+
+	const now = Date.now();
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows["wf-p1"] = {
+			...makeWf({ id: "wf-p1", name: "Part 1", owner: "m1", ownerDepartment: "eng", status: "awaiting_settlement", worktreeId: "wf-p1" }, liveDelivPath),
+			nodes: {
+				step: {
+					id: "step",
+					kind: "agent",
+					target: "w1",
+					assignedMember: "w1",
+					taskId: "t-p1",
+					goal: "Build p1",
+					state: "done",
+					pipe: "summary",
+					activations: 1,
+					outputSummary: "Implemented p1.",
+					outputPath: liveDelivPath,
+					risksCount: 1,
+					deliverableBrief: { summary: "Implemented p1.", risks: ["Check p1 edge case"] },
+					updatedAt: now,
+				},
+			},
+		};
+		ledger.workflows["wf-p2"] = makeWf({
+			id: "wf-p2",
+			name: "Part 2",
+			owner: "m1",
+			ownerDepartment: "eng",
+			status: "running",
+			worktreeId: "wf-p2",
+		});
+		ledger.workflows["wf-boss-hidden"] = makeWf({
+			id: "wf-boss-hidden",
+			name: "Boss Secret",
+			owner: "boss",
+			ownerDepartment: "",
+			status: "awaiting_settlement",
+			worktreeId: "wf-boss-hidden",
+		});
+		markDirty();
+	});
+
+	appendWorkflowHistory(paths, {
+		version: 3,
+		id: "wf-arch-ro",
+		name: "Archived Recon",
+		owner: "m1",
+		ownerDepartment: "eng",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["r1"],
+		status: "completed",
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: now - 5_000,
+		finishedAt: now - 1_000,
+		nodeSummary: [
+			{
+				id: "audit",
+				kind: "agent",
+				state: "done",
+				assignedMember: "r1",
+				taskId: "t-arch-ro",
+				activations: 1,
+				outputSummary: "Archived audit complete.",
+				outputPath: archDelivPath,
+				risksCount: 1,
+				deliverableBrief: { summary: "Archived audit complete.", risks: ["Follow up on legacy flag"] },
+			},
+		],
+		topology: {
+			entryNodes: ["audit"],
+			outputNodes: ["audit"],
+			nodes: { audit: { target: "r1", readOnly: true } },
+			edges: [],
+		},
+	});
+
+	const stripTiming = <T,>(value: T): T =>
+		JSON.parse(
+			JSON.stringify(value, (key, val) => (key === "generatedAt" || key === "idleMs" ? 0 : val)),
+		) as T;
+
+	// 1) `capabilities` parity (Manager with dept worktree, Manager without dept worktree, Reviewer)
+	for (const [actor, role] of [
+		["m1", "manager"],
+		["m2", "manager"],
+		["r1", "reviewer"],
+	] as const) {
+		const hostCap = JSON.parse(rt.getWfText(actor, { section: "capabilities", format: "json" })) as GetWfJsonSnapshot;
+		const rackCap = JSON.parse(
+			readMemberTasksFromDisk(paths.root, actor, role, undefined, 1, "capabilities", undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+		expect(stripTiming(rackCap), `capabilities JSON parity for ${actor}`).toEqual(stripTiming(hostCap));
+		expect(rackCap.capabilities?.paused).toBe(false);
+		const hostCapText = rt.getWfText(actor, { section: "capabilities" });
+		const rackCapText = readMemberTasksFromDisk(paths.root, actor, role, undefined, 1, "capabilities");
+		expect(rackCapText, `capabilities text parity for ${actor}`).toBe(hostCapText);
+	}
+
+	// 2) `wfIds` + `deliverables` + `archived workflow` + partial `missing` parity (JSON & Text)
+	const batchIds = ["wf-arch-ro", "wf-p1", "wf-boss-hidden", "wf-does-not-exist"];
+	const hostBatchJson = JSON.parse(
+		rt.getWfText("m1", { wfIds: batchIds, format: "json", include: ["deliverables", "diff"] }),
+	) as GetWfJsonSnapshot;
+	const rackBatchJson = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "all", undefined, undefined, "json", ["deliverables", "diff"], batchIds),
+	) as GetWfJsonSnapshot;
+	expect(stripTiming(rackBatchJson)).toEqual(stripTiming(hostBatchJson));
+	expect(hostBatchJson.workflows?.map((w) => w.id)).toEqual(["wf-arch-ro", "wf-p1"]);
+	expect(hostBatchJson.workflows?.[0]?.archived).toBe(true);
+	expect(hostBatchJson.workflows?.[0]?.output?.risks).toEqual(["Follow up on legacy flag"]);
+	expect(hostBatchJson.workflows?.[0]?.output?.body).toContain("Archived audit complete.");
+	expect(hostBatchJson.workflows?.[1]?.output?.body).toContain("Implemented p1.");
+	expect(hostBatchJson.missing).toEqual([
+		{ id: "wf-boss-hidden", code: "OUT_OF_SCOPE" },
+		{ id: "wf-does-not-exist", code: "NOT_FOUND" },
+	]);
+
+	const hostBatchText = rt.getWfText("m1", { wfIds: batchIds, include: ["deliverables"] });
+	const rackBatchText = readMemberTasksFromDisk(
+		paths.root,
+		"m1",
+		"manager",
+		undefined,
+		1,
+		"all",
+		undefined,
+		undefined,
+		"text",
+		["deliverables"],
+		batchIds,
+	);
+	expect(rackBatchText).toBe(hostBatchText);
+
+	// 3) `archived workflow` single-ID parity (JSON + Text + deliverables + definition)
+	const hostArchJson = JSON.parse(
+		rt.getWfText("m1", { wfId: "wf-arch-ro", format: "json", include: ["deliverables"] }),
+	) as GetWfJsonSnapshot;
+	const rackArchJson = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-arch-ro", 1, "all", undefined, undefined, "json", ["deliverables"]),
+	) as GetWfJsonSnapshot;
+	expect(stripTiming(rackArchJson)).toEqual(stripTiming(hostArchJson));
+
+	const hostArchText = rt.getWfText("m1", { wfId: "wf-arch-ro", include: ["deliverables"] });
+	const rackArchText = readMemberTasksFromDisk(
+		paths.root,
+		"m1",
+		"manager",
+		"wf-arch-ro",
+		1,
+		"all",
+		undefined,
+		undefined,
+		"text",
+		["deliverables"],
+	);
+	expect(rackArchText).toBe(hostArchText);
+
+	const hostArchDef = rt.getWfText("m1", { wfId: "wf-arch-ro", format: "definition" });
+	const rackArchDef = readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-arch-ro", 1, "all", undefined, undefined, "definition");
+	expect(rackArchDef).toBe(hostArchDef);
+
+	// 4) `integration` parity on `wfIds` (valid live + archived subset, plus strict fail-closed on out-of-scope)
+	const intIds = ["wf-arch-ro", "wf-p2", "wf-p1"];
+	const hostIntJson = JSON.parse(
+		rt.getWfText("m1", { wfIds: intIds, format: "json", include: ["diff", "integration"] }),
+	) as GetWfJsonSnapshot;
+	const rackIntJson = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "all", undefined, undefined, "json", ["diff", "integration"], intIds),
+	) as GetWfJsonSnapshot;
+	expect(stripTiming(rackIntJson)).toEqual(stripTiming(hostIntJson));
+	expect(hostIntJson.integration?.verdict).toBe("clean");
+	expect(hostIntJson.integration?.sequence).toEqual(["wf-p2", "wf-p1"]);
+
+	const hostIntDenied = rt.getWfText("m1", { wfIds: ["wf-p1", "wf-boss-hidden"], format: "json", include: ["integration"] });
+	const rackIntDenied = readMemberTasksFromDisk(
+		paths.root,
+		"m1",
+		"manager",
+		undefined,
+		1,
+		"all",
+		undefined,
+		undefined,
+		"json",
+		["integration"],
+		["wf-p1", "wf-boss-hidden"],
+	);
+	expect(rackIntDenied).toBe(hostIntDenied);
+
+	// 5) `changes` parity (first call initializes baseline; mutate wf-p2 -> archived completed -> identical delta!)
+	const hostCh1 = JSON.parse(rt.getWfText("m1", { section: "changes", format: "json" })) as Record<string, unknown>;
+	const rackCh1 = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "changes", undefined, undefined, "json"),
+	) as Record<string, unknown>;
+	expect(hostCh1.baselineReset).toBe(true);
+	expect(rackCh1.baselineReset).toBe(true);
+
+	// No-op delta parity
+	const hostChNoop = JSON.parse(rt.getWfText("m1", { section: "changes", format: "json" })) as Record<string, unknown>;
+	const rackChNoop = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "changes", undefined, undefined, "json"),
+	) as Record<string, unknown>;
+	expect({ ...rackChNoop, generatedAt: 0 }).toEqual({ ...hostChNoop, generatedAt: 0 });
+	expect(hostChNoop.hasChanges).toBe(false);
+
+	// Archive wf-p2 as completed -> delta parity
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		delete ledger.workflows["wf-p2"];
+		markDirty();
+	});
+	appendWorkflowHistory(paths, {
+		version: 3,
+		id: "wf-p2",
+		name: "Part 2",
+		owner: "m1",
+		ownerDepartment: "eng",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["w1"],
+		status: "completed",
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: now - 1_000,
+		finishedAt: now,
+		nodeSummary: [{ id: "step", kind: "agent", state: "done", activations: 1 }],
+	});
+
+	const hostChDelta = JSON.parse(rt.getWfText("m1", { section: "changes", format: "json" })) as Record<string, unknown>;
+	const rackChDelta = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "changes", undefined, undefined, "json"),
+	) as Record<string, unknown>;
+	expect({ ...rackChDelta, generatedAt: 0 }).toEqual({ ...hostChDelta, generatedAt: 0 });
+	expect(hostChDelta.hasChanges).toBe(true);
+});

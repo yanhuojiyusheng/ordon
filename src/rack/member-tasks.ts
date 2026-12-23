@@ -44,18 +44,13 @@ import {
 import {
 	buildCapabilitiesSnapshot,
 	formatCapabilitiesText,
-	serializeArchivedWorkflowDefinition,
-	serializeArchivedWorkflowForJson,
 	serializeIntegrationPreviewForJson,
-	serializeLiveWorkflowDefinition,
 	serializeLiveWorkflowForJson,
 	relOutputPath as projectRelativePath,
-	WF_DEFINITION_REFUSED_PREFIX,
 	type GetWfJsonCapabilities,
 	type GetWfJsonDepartment,
 	type GetWfJsonIntegrationPreview,
 	type GetWfJsonMember,
-	type GetWfJsonMissingWorkflow,
 	type GetWfJsonPool,
 	type GetWfJsonSnapshot,
 	type GetWfJsonTask,
@@ -66,11 +61,20 @@ import { previewWorktreeIntegration } from "../workflow/worktree-integration-pre
 import type { GetWfIncludeItem } from "../tools/wf-schema.ts";
 import {
 	buildWfChangeSnapshot,
-	buildWfChangesJsonPayload,
 	diffWfChangeSnapshots,
 	formatWfChangesText,
 	WfChangesTracker,
 } from "../workflow/wf-changes.ts";
+import {
+	executeBatchWfJsonQuery,
+	executeBatchWfTextQuery,
+	executeSingleWfJsonQuery,
+	executeWfChangesJsonQuery,
+	executeWfDefinitionQuery,
+	normalizeRequestedWfIds,
+	renderArchivedWorkflowDetailText,
+	validateWfIdSelection,
+} from "../workflow/wf-query-core.ts";
 import { computeIntegrationDrift } from "../workflow/integration-drift.ts";
 import { computeWorktreeContentFingerprint } from "../workflow/worktree-fingerprint.ts";
 import { fastWorktreeConflictMarker, PROJECT_PATHS } from "../workflow/worktree-git-state.ts";
@@ -2420,125 +2424,46 @@ function formatDiskWfJsonSnapshot(input: {
 	// Ordered batch lookup (`wfIds` passed)
 	if (wfIds && wfIds.length > 0) {
 		const liveById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
-		const findArchived = buildDiskArchivedLookup(stewardRoot);
-		const liveWfs: GraphWorkflowRecord[] = [];
-		const workflows: GetWfJsonWorkflow[] = [];
-		const missing: GetWfJsonMissingWorkflow[] = [];
-		for (const id of wfIds) {
-			const resolved = resolveVisibleWorkflow({
-				id,
-				actorScope,
-				findLive: (targetId) => liveById.get(targetId),
-				findArchived,
-			});
-			if (resolved.kind === "live") {
-				const wf = resolved.workflow;
-				liveWfs.push(wf);
-				workflows.push(
-					serializeLiveWorkflowForJson(wf, {
-						now,
-						...(projectRoot ? { projectRoot } : {}),
-						membersRoot,
-						includeOutput: true,
-						...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
-						includeNotesFor: { actor: memberName, isOwner: actorScope.canOwnWorkflow(wf) },
-						...(wf.status === "awaiting_settlement" || includeDiff
-							? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks) }
-							: {}),
-					}),
-				);
-			} else if (resolved.kind === "archived") {
-				workflows.push(
-					serializeArchivedWorkflowForJson(resolved.workflow, {
-						now,
-						...(projectRoot ? { projectRoot } : {}),
-						membersRoot,
-						includeOutput: true,
-						...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
-					}),
-				);
-			} else if (resolved.kind === "out_of_scope") {
-				if (includeIntegration) {
-					return `Workflow not found: "${id}" (outside your visibility scope).`;
-				}
-				missing.push({ id, code: "OUT_OF_SCOPE" });
-			} else {
-				if (includeIntegration) {
-					return `Workflow not found: "${id}".`;
-				}
-				missing.push({ id, code: "NOT_FOUND" });
-			}
-		}
-		const integrationPreview = includeIntegration
-			? attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, liveWfs, workflows)
-			: undefined;
-		const snapshot: GetWfJsonSnapshot = {
-			schemaVersion: 1,
+		return executeBatchWfJsonQuery({
+			wfIds,
 			scope,
-			section: "batch",
-			generatedAt: now,
-			workflows,
-			...(missing.length > 0 ? { missing } : {}),
-			...(integrationPreview ? { integration: integrationPreview.json } : {}),
-		};
-		return JSON.stringify(snapshot);
+			actorScope,
+			now,
+			...(projectRoot ? { projectRoot } : {}),
+			membersRoot,
+			includeDeliverables: Boolean(includeDeliverables),
+			includeDiff: Boolean(includeDiff),
+			includeIntegration: Boolean(includeIntegration),
+			notFoundPrefix: "Workflow not found:",
+			findLive: (targetId) => liveById.get(targetId),
+			findArchived: buildDiskArchivedLookup(stewardRoot),
+			buildSettlementInput: (wf) => buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks),
+			attachIntegrationPreview: (liveWfs, serialized) =>
+				attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, liveWfs, serialized),
+		});
 	}
 
 	// Single-ID lookup
 	if (taskId) {
 		const liveById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
-		const resolved = resolveVisibleWorkflow({
-			id: taskId,
+		const single = executeSingleWfJsonQuery({
+			wfId: taskId,
+			scope,
 			actorScope,
+			now,
+			...(projectRoot ? { projectRoot } : {}),
+			membersRoot,
+			includeDeliverables: Boolean(includeDeliverables),
+			includeDiff: Boolean(includeDiff),
+			includeIntegration: Boolean(includeIntegration),
+			notFoundPrefix: "Workflow not found:",
 			findLive: (targetId) => liveById.get(targetId),
 			findArchived: (targetId) => readDiskArchivedWorkflow(stewardRoot, targetId),
+			buildSettlementInput: (wf) => buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks),
+			attachIntegrationPreview: (liveWfs, serialized) =>
+				attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, liveWfs, serialized),
 		});
-		if (resolved.kind === "live") {
-			const matchedWf = resolved.workflow;
-			const isOwner = actorScope.canOwnWorkflow(matchedWf);
-			const serializedWf = serializeLiveWorkflowForJson(matchedWf, {
-				now,
-				...(projectRoot ? { projectRoot } : {}),
-				membersRoot,
-				includeOutput: true,
-				...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
-				includeNotesFor: { actor: memberName, isOwner },
-				...(matchedWf.status === "awaiting_settlement" || includeDiff
-					? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, matchedWf, diskTeam, allTasks) }
-					: {}),
-			});
-			const integrationPreview = includeIntegration
-				? attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, [matchedWf], [serializedWf])
-				: undefined;
-			const snapshot: GetWfJsonSnapshot = {
-				schemaVersion: 1,
-				scope,
-				section: "single",
-				generatedAt: now,
-				workflow: serializedWf,
-				...(integrationPreview ? { integration: integrationPreview.json } : {}),
-			};
-			return JSON.stringify(snapshot);
-		}
-		if (resolved.kind === "archived") {
-			const snapshot: GetWfJsonSnapshot = {
-				schemaVersion: 1,
-				scope,
-				section: "single",
-				generatedAt: now,
-				workflow: serializeArchivedWorkflowForJson(resolved.workflow, {
-					now,
-					...(projectRoot ? { projectRoot } : {}),
-					membersRoot,
-					includeOutput: true,
-					...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
-				}),
-			};
-			return JSON.stringify(snapshot);
-		}
-		if (resolved.kind === "out_of_scope") {
-			return `Workflow not found: "${taskId}" (outside your visibility scope).`;
-		}
+		if (single.handled) return single.text;
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
 		if (found) {
 			const snapshot: GetWfJsonSnapshot = {
@@ -2557,7 +2482,7 @@ function formatDiskWfJsonSnapshot(input: {
 		const rawMembers = diskTeam.members ?? {};
 		const dept = (rawMembers[memberName]?.department ?? "").trim();
 		const pauseState = parsePauseStateJson(readRegularFileSync(join(stewardRoot, PAUSE_STATE_FILE)), rawMembers);
-		const paused = Boolean(pauseState);
+		const paused = pauseState.teamPaused;
 		const readOnlyTask = own.some((r) => r.state === "active" && r.readOnly === true && r.waitingDependency !== true);
 		const deliveredFrozen = own.find((r) => r.state === "pending_review" || (r.reportedDone === true && r.state !== "active" && r.state !== "queued"));
 		const deptWt = role === "manager" && dept ? readDiskWorktreeIndexEntry(stewardRoot, `dept-${dept}`) : undefined;
@@ -2584,49 +2509,49 @@ function formatDiskWfJsonSnapshot(input: {
 
 	const key = diskWfChangesKey(stewardRoot, memberName);
 	if (section === "changes") {
-		const lightSnap = buildDiskOverviewJsonSnapshot({
-			stewardRoot,
-			diskTeam,
-			actorScope,
-			memberName,
-			role,
-			section: "all",
-			allTasks,
-			own,
-			delegated,
-			allWorkflows,
-			ownedWorkflows,
-			visibleWorkflows,
+		return executeWfChangesJsonQuery({
+			scope,
 			now,
-			includeSettlementDetails: false,
+			getPrev: () => diskWfChangesTracker.get(key),
+			setCurr: (curr) => {
+				diskWfChangesTracker.set(key, curr);
+			},
+			buildLightOverview: () =>
+				buildDiskOverviewJsonSnapshot({
+					stewardRoot,
+					diskTeam,
+					actorScope,
+					memberName,
+					role,
+					section: "all",
+					allTasks,
+					own,
+					delegated,
+					allWorkflows,
+					ownedWorkflows,
+					visibleWorkflows,
+					now,
+					includeSettlementDetails: false,
+				}),
+			buildFullOverview: () =>
+				buildDiskOverviewJsonSnapshot({
+					stewardRoot,
+					diskTeam,
+					actorScope,
+					memberName,
+					role,
+					section: "all",
+					allTasks,
+					own,
+					delegated,
+					allWorkflows,
+					ownedWorkflows,
+					visibleWorkflows,
+					now,
+					includeSettlementDetails: true,
+				}),
+			lookupArchivedStatuses: (removedWfIds) => buildDiskArchivedWorkflowStatusMap(stewardRoot, removedWfIds),
 		});
-		const currChange = buildWfChangeSnapshot(lightSnap);
-		const prev = diskWfChangesTracker.get(key);
-		diskWfChangesTracker.set(key, currChange);
-		if (!prev) {
-			const fullSnap = buildDiskOverviewJsonSnapshot({
-				stewardRoot,
-				diskTeam,
-				actorScope,
-				memberName,
-				role,
-				section: "all",
-				allTasks,
-				own,
-				delegated,
-				allWorkflows,
-				ownedWorkflows,
-				visibleWorkflows,
-				now,
-				includeSettlementDetails: true,
-			});
-			return JSON.stringify(
-				buildWfChangesJsonPayload({ scope, now, baselineReset: true, fullSnapshot: fullSnap }),
-			);
-		}
-		const removedWfIds = Object.keys(prev.workflows).filter((id) => !Object.hasOwn(currChange.workflows, id));
-		const diff = diffWfChangeSnapshots(prev, currChange, buildDiskArchivedWorkflowStatusMap(stewardRoot, removedWfIds));
-		return JSON.stringify(buildWfChangesJsonPayload({ scope, now, baselineReset: false, diff }));
 	}
 
 	const snapshot = buildDiskOverviewJsonSnapshot({
@@ -2682,54 +2607,8 @@ function buildDiskArchivedLookup(
 	};
 }
 
-function renderDiskArchivedWorkflowSummaryLine(hist: GraphWorkflowHistoryRecord): string {
-	const namePart = hist.name ? ` "${hist.name}"` : "";
-	const doneCount = hist.nodeSummary.filter((n) => n.state === "done").length;
-	return `[WF ${hist.id}${namePart}] ${hist.status} (archived) · round #${hist.round} · ${doneCount}/${hist.nodeSummary.length} done`;
-}
-
-function renderDiskArchivedWorkflowDetailText(
-	hist: GraphWorkflowHistoryRecord,
-	membersRoot: string,
-	includeDeliverables: boolean,
-): string {
-	const lines = [
-		`[WF ${hist.id}${hist.name ? ` · ${hist.name}` : ""}] ${hist.status} (archived)`,
-		`Owner: ${hist.owner} · Round: #${hist.round} (${hist.reworkCount} rework)${hist.contributors.length ? ` · Writers: ${hist.contributors.join(", ")}` : ""}`,
-	];
-	if (hist.reason) lines.push(`Reason: ${hist.reason}`);
-	for (const n of hist.nodeSummary) {
-		lines.push(
-			`  - ${n.id} (${n.state}${n.verdict ? ` · ${n.verdict}` : ""}${n.assignedMember ? ` · ${n.assignedMember}` : ""})${n.outputSummary ? `: ${n.outputSummary}` : ""}`,
-		);
-	}
-	if (includeDeliverables) {
-		const delivBlocks: string[] = [];
-		for (const n of hist.nodeSummary) {
-			if (!n.outputPath) continue;
-			const body = readContainedDeliverableBody(membersRoot, n.outputPath);
-			if (body) delivBlocks.push(`--- [${hist.id}/${n.id}] ---\n${body}`);
-		}
-		if (delivBlocks.length > 0) lines.push("", "[DELIVERABLES]", ...delivBlocks);
-	}
-	return lines.join("\n");
-}
-
 function readDiskArchivedWorkflow(stewardRoot: string, wfId: string): GraphWorkflowHistoryRecord | undefined {
-	const text = readRegularFileSync(join(stewardRoot, WORKFLOW_HISTORY_REL));
-	if (!text) return undefined;
-	let matched: GraphWorkflowHistoryRecord | undefined;
-	for (const line of text.split(/\r?\n/)) {
-		const trimmed = line.trim();
-		if (!trimmed) continue;
-		try {
-			const parsed = JSON.parse(trimmed) as GraphWorkflowHistoryRecord;
-			if (parsed && parsed.id === wfId) matched = parsed;
-		} catch {
-			// Skip malformed lines.
-		}
-	}
-	return matched;
+	return buildDiskArchivedLookup(stewardRoot)(wfId);
 }
 
 function formatDiskWfDefinitionSnapshot(input: {
@@ -2739,26 +2618,14 @@ function formatDiskWfDefinitionSnapshot(input: {
 	allWorkflows: readonly GraphWorkflowRecord[];
 }): string {
 	const { stewardRoot, actorScope, taskId, allWorkflows } = input;
-	const wfId = taskId?.trim() || undefined;
-	if (!wfId) {
-		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf with format="definition" requires wfId.`;
-	}
-
-	const live = allWorkflows.find((wf) => wf.id === wfId);
-	if (live) {
-		if (!actorScope.canOwnWorkflow(live)) {
-			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
-		}
-		return JSON.stringify(serializeLiveWorkflowDefinition(live));
-	}
-	const archived = readDiskArchivedWorkflow(stewardRoot, wfId);
-	if (archived) {
-		if (!actorScope.canOwnWorkflow(archived)) {
-			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
-		}
-		return JSON.stringify(serializeArchivedWorkflowDefinition(archived));
-	}
-	return `Workflow not found: "${wfId}".`;
+	const liveById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
+	return executeWfDefinitionQuery({
+		wfId: taskId,
+		actorScope,
+		notFoundPrefix: "Workflow not found:",
+		findLive: (targetId) => liveById.get(targetId),
+		findArchived: (targetId) => readDiskArchivedWorkflow(stewardRoot, targetId),
+	});
 }
 
 export function readMemberTasksFromDisk(
@@ -2776,13 +2643,9 @@ export function readMemberTasksFromDisk(
 	liveRegistry?: LiveToolRegistrySnapshot,
 	codemodeEnabled?: boolean,
 ): string {
-	const wfIds = wfIdsRaw ? [...new Set(wfIdsRaw.map((id) => String(id ?? "").trim()).filter(Boolean))] : undefined;
-	if (taskId?.trim() && wfIds !== undefined) {
-		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf cannot combine wfId and wfIds; pick one.`;
-	}
-	if (wfIds !== undefined && wfIds.length === 0) {
-		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf wfIds must contain at least one non-empty workflow id.`;
-	}
+	const wfIds = normalizeRequestedWfIds(wfIdsRaw);
+	const invalidSelection = validateWfIdSelection(taskId?.trim() || undefined, wfIds);
+	if (invalidSelection) return invalidSelection;
 	if (format === "definition") {
 		const diskTeam = readDiskTeamJson(stewardRoot);
 		const actorScope = computeActorReadScope(diskTeam, memberName, role);
@@ -2879,62 +2742,20 @@ export function readMemberTasksFromDisk(
 
 	if (wfIds) {
 		const liveById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
-		const findArchived = buildDiskArchivedLookup(stewardRoot);
-		const membersRoot = join(stewardRoot, "members");
-		const liveWfs: GraphWorkflowRecord[] = [];
-		const lines: string[] = [];
-		const delivBlocks: string[] = [];
-		const missing: GetWfJsonMissingWorkflow[] = [];
-		for (const id of wfIds) {
-			const resolved = resolveVisibleWorkflow({
-				id,
+		return withDiagnostics(
+			executeBatchWfTextQuery({
+				wfIds,
 				actorScope,
+				membersRoot: join(stewardRoot, "members"),
+				includeDeliverables,
+				includeIntegration,
+				notFoundPrefix: "Workflow not found:",
 				findLive: (targetId) => liveById.get(targetId),
-				findArchived,
-			});
-			if (resolved.kind === "live") {
-				const wf = resolved.workflow;
-				liveWfs.push(wf);
-				lines.push(renderWorkflowSummaryLine(wf));
-				if (includeDeliverables) {
-					for (const nodeId of wf.nodeOrder) {
-						const n = wf.nodes[nodeId];
-						if (!n?.outputPath) continue;
-						const body = readContainedDeliverableBody(membersRoot, n.outputPath);
-						if (body) delivBlocks.push(`--- [${wf.id}/${nodeId}] ---\n${body}`);
-					}
-				}
-			} else if (resolved.kind === "archived") {
-				const hist = resolved.workflow;
-				lines.push(renderDiskArchivedWorkflowSummaryLine(hist));
-				if (includeDeliverables) {
-					for (const n of hist.nodeSummary) {
-						if (!n.outputPath) continue;
-						const body = readContainedDeliverableBody(membersRoot, n.outputPath);
-						if (body) delivBlocks.push(`--- [${hist.id}/${n.id}] ---\n${body}`);
-					}
-				}
-			} else if (resolved.kind === "out_of_scope") {
-				if (includeIntegration) {
-					return withDiagnostics(`Workflow not found: "${id}" (outside your visibility scope).`);
-				}
-				missing.push({ id, code: "OUT_OF_SCOPE" });
-			} else {
-				if (includeIntegration) {
-					return withDiagnostics(`Workflow not found: "${id}".`);
-				}
-				missing.push({ id, code: "NOT_FOUND" });
-			}
-		}
-		if (includeIntegration) {
-			const preview = attachDiskIntegrationPreview(stewardRoot, projectRoot, actorScope.ownerDept, liveWfs);
-			if (preview) lines.push("", preview.text);
-		}
-		if (delivBlocks.length > 0) lines.push("", "[DELIVERABLES]", ...delivBlocks);
-		if (missing.length > 0) {
-			lines.push("", "[MISSING]", ...missing.map((m) => `- ${m.id}  [${m.code}]`));
-		}
-		return withDiagnostics(lines.join("\n").trim());
+				findArchived: buildDiskArchivedLookup(stewardRoot),
+				attachIntegrationPreview: (liveWfs) =>
+					attachDiskIntegrationPreview(stewardRoot, projectRoot, actorScope.ownerDept, liveWfs),
+			}),
+		);
 	}
 
 	if (taskId) {
@@ -2957,7 +2778,7 @@ export function readMemberTasksFromDisk(
 		}
 		if (resolved.kind === "archived") {
 			return withDiagnostics(
-				renderDiskArchivedWorkflowDetailText(resolved.workflow, join(stewardRoot, "members"), includeDeliverables),
+				renderArchivedWorkflowDetailText(resolved.workflow, join(stewardRoot, "members"), includeDeliverables),
 			);
 		}
 		if (resolved.kind === "out_of_scope") {
@@ -3148,7 +2969,7 @@ export function readMemberTasksFromDisk(
 		const rawMembers = diskTeam.members ?? {};
 		const dept = (rawMembers[memberName]?.department ?? "").trim();
 		const pauseState = parsePauseStateJson(readRegularFileSync(join(stewardRoot, PAUSE_STATE_FILE)), rawMembers);
-		const paused = Boolean(pauseState);
+		const paused = pauseState.teamPaused;
 		const readOnlyTask = own.some((r) => r.state === "active" && r.readOnly === true && r.waitingDependency !== true);
 		const deliveredFrozen = own.find((r) => r.state === "pending_review" || (r.reportedDone === true && r.state !== "active" && r.state !== "queued"));
 		const deptWt = role === "manager" && dept ? readDiskWorktreeIndexEntry(stewardRoot, `dept-${dept}`) : undefined;
