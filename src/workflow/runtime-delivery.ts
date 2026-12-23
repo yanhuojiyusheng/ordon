@@ -35,6 +35,7 @@ import {
 	mergeFollowUpTexts,
 	pruneQueuedNotification,
 	type NotificationGuard,
+	type NotificationWorkflowStateView,
 	type QueuedFollowUp,
 } from "./followup-batch.js";
 import {
@@ -322,9 +323,27 @@ export class DeliveryController {
 	}
 
 	/**
-	 * Unified pre-send staleness filter: reloads the live task ledger (failing open if `tasks.json` is corrupt/unreadable),
-	 * evicts notifications whose task state has moved on (closed, reworked, or superseded), and settles their persisted buffer
-	 * & durable receipt markers so they never resurrect on restart.
+	 * Load a live workflow state map from `workflows.json` for pre-send staleness validation.
+	 * Fails open (`undefined`) when the ledger is temporarily unreadable/corrupt so messages are never dropped blindly.
+	 */
+	private loadLiveWorkflowValidationMap(): Map<string, NotificationWorkflowStateView> | undefined {
+		try {
+			const ledger = readWorkflowLedger(this.host.paths);
+			const map = new Map<string, NotificationWorkflowStateView>();
+			for (const [id, wf] of Object.entries(ledger.workflows)) {
+				if (!Object.hasOwn(ledger.workflows, id) || !wf) continue;
+				map.set(id, { status: wf.status, round: wf.round, activitySeq: wf.activitySeq });
+			}
+			return map;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Unified pre-send staleness filter: reloads the live task & workflow ledgers (failing open if unreadable/corrupt),
+	 * evicts notifications whose task or workflow state has moved on (closed, settled, cancelled, reworked, or superseded),
+	 * and settles their persisted buffer & durable receipt markers so they never resurrect on restart.
 	 */
 	private filterLiveNotifications(
 		owner: string,
@@ -337,7 +356,11 @@ export class DeliveryController {
 		}
 		const live: QueuedFollowUp[] = [];
 		const dropped: QueuedFollowUp[] = [];
-		const validationOpts = { acknowledgedBgTasks: this.host.acknowledgedBgTasks };
+		const workflows = this.loadLiveWorkflowValidationMap();
+		const validationOpts = {
+			acknowledgedBgTasks: this.host.acknowledgedBgTasks,
+			...(workflows ? { workflows } : {}),
+		};
 		for (const item of items) {
 			const res = pruneQueuedNotification(item, this.host.assignedTasks, stripCapacityFooter, validationOpts);
 			if (res.keep) live.push(res.keep);
@@ -349,7 +372,7 @@ export class DeliveryController {
 		return { live, dropped };
 	}
 
-	/** Filter collected wait-barrier receipts against the live ledger and settle durable markers for dropped stale entries. */
+	/** Filter collected wait-barrier receipts against the live task & workflow ledgers and settle durable markers for dropped stale entries. */
 	private filterLiveBarrierReceipts(
 		owner: string,
 		collected: readonly BufferedReceipt[],
@@ -361,7 +384,11 @@ export class DeliveryController {
 		}
 		const live: BufferedReceipt[] = [];
 		const dropped: BufferedReceipt[] = [];
-		const validationOpts = { acknowledgedBgTasks: this.host.acknowledgedBgTasks };
+		const workflows = this.loadLiveWorkflowValidationMap();
+		const validationOpts = {
+			acknowledgedBgTasks: this.host.acknowledgedBgTasks,
+			...(workflows ? { workflows } : {}),
+		};
 		for (const item of collected) {
 			if (isNotificationStillValid(item.guard, this.host.assignedTasks, validationOpts)) {
 				live.push(item);
@@ -384,18 +411,22 @@ export class DeliveryController {
 	}
 
 	/**
-	 * Eagerly evict stale queued/buffered notifications referencing `taskId` across all in-memory queues (`replayedBoss`,
-	 * `steerBatcher`, `followUpBatcher`, and `waitBarriers`) right after a lifecycle transition (`finish_task`, `rework_task`,
-	 * `deliver`, or turn-end settlement), settling their persisted buffers and receipt markers.
+	 * Eagerly evict stale queued/buffered notifications referencing `taskId` (or `wfId`) across all in-memory queues
+	 * (`replayedBoss`, `steerBatcher`, `followUpBatcher`, and `waitBarriers`) right after a lifecycle transition
+	 * (`finish_wf`, `create_wf` rework, `deliver`, or turn-end settlement), settling their persisted buffers and receipt markers.
 	 */
 	evictStaleNotificationsForTask(taskId: string): number {
 		if (!taskId) return 0;
 		this.host.reloadAssignedTasks();
 		if (this.host.taskStore.readFault !== undefined) return 0;
 		const liveTasks = this.host.assignedTasks;
-		const validationOpts = { acknowledgedBgTasks: this.host.acknowledgedBgTasks };
+		const workflows = this.loadLiveWorkflowValidationMap();
+		const validationOpts = {
+			acknowledgedBgTasks: this.host.acknowledgedBgTasks,
+			...(workflows ? { workflows } : {}),
+		};
 		const referencesTask = (guard: NotificationGuard | undefined): boolean =>
-			Boolean(guard && guard.taskId === taskId);
+			Boolean(guard && (guard.taskId === taskId || guard.workflowId === taskId));
 		const pruneEntry = (item: QueuedFollowUp) => {
 			if (item.mergedItems && item.mergedItems.length > 0) {
 				if (!item.mergedItems.some((part) => referencesTask(part.guard))) {
@@ -1414,9 +1445,11 @@ export class DeliveryController {
 					? "talk"
 					: liveItem.guard?.category === "progress"
 						? "progress"
-						: liveItem.guard?.category === "deliver"
+						: liveItem.guard?.category === "deliver" ||
+								liveItem.guard?.category === "workflow_ready" ||
+								liveItem.guard?.category === "workflow_terminal"
 							? "delivery"
-							: liveItem.guard?.category === "blocker"
+							: liveItem.guard?.category === "blocker" || liveItem.guard?.category === "workflow_blocked"
 								? "blocker"
 								: undefined;
 			const intercepted = this.host.waitBarriers.intercept(owner, {

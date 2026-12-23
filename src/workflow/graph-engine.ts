@@ -101,6 +101,7 @@ import { clearPendingWorktreeMergeMarker, readTaskHistory, readTaskHistoryAll, t
 import { collectWriteScopeOverlapWarningsForHost, resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { recordWorkflowPoolRoute } from "./tasks/pool-scheduler.js";
 import { clearTaskVerification } from "./verification-store.js";
+import type { NotificationGuard } from "./wait-barrier.js";
 import { computeActorReadScope } from "./wf-read-model.js";
 import { checkpointSharedWorktreeForStep } from "./worktree-coordinator.js";
 import {
@@ -1304,6 +1305,23 @@ function resolveWorkflowNotificationRecipient(
 	return "boss";
 }
 
+function workflowNotificationGuard(wf: GraphWorkflowRecord): NotificationGuard {
+	const category =
+		wf.status === "awaiting_settlement"
+			? "workflow_ready"
+			: wf.status === "blocked"
+				? "workflow_blocked"
+				: "workflow_terminal";
+	return {
+		category,
+		taskId: wf.id,
+		workflowId: wf.id,
+		workflowRound: wf.round,
+		workflowActivitySeq: wf.activitySeq,
+		emittedAt: Date.now(),
+	};
+}
+
 function notifyWorkflowOwner(
 	host: RuntimeHost,
 	hooks: Pick<WorkflowEngineHooks, "announceToBoss" | "deliverReceipt">,
@@ -1311,12 +1329,14 @@ function notifyWorkflowOwner(
 	text: string,
 	options: { urgent: boolean; eventType: "delivery" | "blocker" },
 ): void {
+	const guard = workflowNotificationGuard(wf);
 	if (wf.owner === "boss") {
 		hooks.announceToBoss(text, options.urgent, {
 			taskId: wf.id,
 			settlesTask: true,
 			deferrable: !options.urgent,
 			eventType: options.eventType,
+			guard,
 		});
 		return;
 	}
@@ -1327,6 +1347,7 @@ function notifyWorkflowOwner(
 			settlesTask: true,
 			deferrable: !options.urgent,
 			eventType: options.eventType,
+			guard,
 		});
 		return;
 	}
@@ -1337,6 +1358,7 @@ function notifyWorkflowOwner(
 		settlesTask: true,
 		deferrable: !options.urgent,
 		eventType: options.eventType,
+		guard,
 	});
 }
 
@@ -2183,7 +2205,7 @@ async function executeEffects(
 					`The workflow stays awaiting_settlement with its worktree record; retry finish_wf({ wfId: "${cancelled.id}", outcome: "cancelled" }) after the blocking condition clears.`,
 				].join("\n");
 				if (options.inline) inlineNotes.push(card);
-				else notifyWorkflowOwner(host, hooks, cancelled, card, { urgent: false, eventType: "delivery" });
+				else notifyWorkflowOwner(host, hooks, { ...cancelled, status: "awaiting_settlement" }, card, { urgent: false, eventType: "delivery" });
 				hooks.onChange();
 				return { notes: inlineNotes, warnings, parallelNotes, dispatchedCount };
 			}

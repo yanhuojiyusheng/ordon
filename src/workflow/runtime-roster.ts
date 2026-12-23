@@ -88,7 +88,12 @@ import {
 	type TemporaryReleaseResult,
 } from "./roster/temporary-release.js";
 import type { HireInput, HireResult, RuntimeHost } from "./runtime-types.js";
-import { isNotificationStillValid, type QueuedFollowUp } from "./followup-batch.js";
+import {
+	isNotificationStillValid,
+	type NotificationWorkflowStateView,
+	type QueuedFollowUp,
+} from "./followup-batch.js";
+import { readWorkflowLedger } from "./graph-store.js";
 import type { UnifiedTaskRecord } from "./task-store.js";
 
 export type { StoppedAssigned, StoppedTargetIdentity };
@@ -1841,7 +1846,22 @@ export class RosterController {
 					if (this.host.pausedTarget(manager.name)) break;
 					if (item.guard) {
 						this.host.reloadAssignedTasks();
-						if (this.host.taskStore.readFault === undefined && !isNotificationStillValid(item.guard, this.host.assignedTasks)) {
+						let liveWorkflows: Map<string, NotificationWorkflowStateView> | undefined;
+						try {
+							const wfLedger = readWorkflowLedger(this.host.paths);
+							liveWorkflows = new Map<string, NotificationWorkflowStateView>();
+							for (const [wfId, wf] of Object.entries(wfLedger.workflows)) {
+								if (!Object.hasOwn(wfLedger.workflows, wfId) || !wf) continue;
+								liveWorkflows.set(wfId, { status: wf.status, round: wf.round, activitySeq: wf.activitySeq });
+							}
+						} catch {
+							// Fail-open when workflows.json is temporarily unreadable: never drop handover items blindly.
+						}
+						const valid = isNotificationStillValid(item.guard, this.host.assignedTasks, {
+							acknowledgedBgTasks: this.host.acknowledgedBgTasks,
+							...(liveWorkflows ? { workflows: liveWorkflows } : {}),
+						});
+						if (this.host.taskStore.readFault === undefined && !valid) {
 							if (!acknowledgeHandover(this.host.paths, department, item.id)) break;
 							const markers = this.handoverReceiptMarkers(item);
 							if (markers.length > 0) this.host.settleReceiptMarkers?.(markers);

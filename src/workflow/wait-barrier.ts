@@ -109,12 +109,16 @@ export type NotificationCategory =
 	| "stall"
 	| "tail_alert"
 	| "bg_complete"
+	| "workflow_ready"
+	| "workflow_blocked"
+	| "workflow_terminal"
 	| "talk"
 	| "system";
 
 /**
  * Lightweight state-validation metadata attached to queued/buffered notifications so stale reminders
- * (e.g. "task A awaits acceptance" after task A was already closed or reworked) are evicted before injection.
+ * (e.g. "task A awaits acceptance" or "[WF DONE] wf-A" after wf-A was already settled, cancelled, or reworked)
+ * are evicted before injection.
  */
 export interface NotificationGuard {
 	category: NotificationCategory;
@@ -122,6 +126,12 @@ export interface NotificationGuard {
 	taskRevision?: number;
 	deliverableVersion?: number;
 	reworkCount?: number;
+	/** Workflow subject id (`wf-*`) for workflow-level notifications. */
+	workflowId?: string;
+	/** 1-based workflow round captured when the notification was emitted. */
+	workflowRound?: number;
+	/** Monotonic workflow activity sequence captured when the notification was emitted. */
+	workflowActivitySeq?: number;
 	emittedAt: number;
 }
 

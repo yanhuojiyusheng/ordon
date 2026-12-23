@@ -61,9 +61,20 @@ export interface NotificationTaskStateView {
 	reworkCount?: number;
 }
 
+export interface NotificationWorkflowStateView {
+	status: "running" | "awaiting_settlement" | "blocked" | "completed" | "cancelled";
+	round: number;
+	activitySeq?: number;
+}
+
 export interface NotificationValidationOptions {
 	/** Terminal `bg_task` ids already inspected/cancelled by their owner, whose queued completion notices should be dropped. */
 	acknowledgedBgTasks?: ReadonlySet<string>;
+	/**
+	 * Live active workflows from `workflows.json` keyed by `wfId`. When omitted (e.g. unreadable ledger or legacy
+	 * callers), workflow guards fail open so notifications are never silently dropped without authoritative state.
+	 */
+	workflows?: ReadonlyMap<string, NotificationWorkflowStateView>;
 	/**
 	 * Narrow eviction to one guard category: notifications of every other category stay valid regardless of the task map, so
 	 * evicting one notification kind never drops live sibling messages in the same batch.
@@ -72,9 +83,11 @@ export interface NotificationValidationOptions {
 }
 
 /**
- * Pure validity predicate checked right before injecting a buffered notification (and during eager task-transition eviction).
+ * Pure validity predicate checked right before injecting a buffered notification (and during eager task/workflow transition eviction).
  *
- * - Untagged items (`guard === undefined`), `"talk"`, and `"system"` notices are always kept.
+ * - Untagged items (`guard === undefined`), `"talk"`, `"system"`, and `"workflow_terminal"` (already-archived read-only/cancelled) notices are always kept.
+ * - `"workflow_ready"` is valid only while the live workflow still exists in `"awaiting_settlement"` on the same `workflowRound`.
+ * - `"workflow_blocked"` is valid only while the live workflow still exists in `"blocked"` on the same `workflowRound`.
  * - `"bg_complete"` is dropped once its `bg-*` id has already been inspected (`status`) or cancelled by the owner.
  * - `"deliver"` is valid only while the task still exists in `pending_review` on the same deliverable version & rework round.
  * - `"progress"`, `"blocker"`, and `"stall"` are valid only while the task still exists in `"active"`/`"queued"` (`reportedDone !== true`)
@@ -87,8 +100,17 @@ export function isNotificationStillValid(
 	options?: NotificationValidationOptions,
 ): boolean {
 	if (!guard) return true;
-	if (guard.category === "talk" || guard.category === "system") return true;
+	if (guard.category === "talk" || guard.category === "system" || guard.category === "workflow_terminal") return true;
 	if (options?.onlyDropCategory && guard.category !== options.onlyDropCategory) return true;
+	if (guard.category === "workflow_ready" || guard.category === "workflow_blocked") {
+		const wfId = guard.workflowId ?? guard.taskId;
+		if (!wfId || !options?.workflows) return true;
+		const liveWf = options.workflows.get(wfId);
+		const expectedStatus = guard.category === "workflow_ready" ? "awaiting_settlement" : "blocked";
+		if (!liveWf || liveWf.status !== expectedStatus) return false;
+		if (guard.workflowRound !== undefined && liveWf.round !== guard.workflowRound) return false;
+		return true;
+	}
 	if (!guard.taskId) return true;
 	if (guard.category === "bg_complete") {
 		return !options?.acknowledgedBgTasks?.has(guard.taskId);
