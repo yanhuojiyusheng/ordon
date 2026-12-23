@@ -281,9 +281,9 @@ export const bossGetWfParametersSchema = Type.Object({
 		}),
 	),
 	section: Type.Optional(
-		Type.Enum(["all", "plan", "assigned", "ready", "decisions", "profiles"], {
+		Type.Enum(["all", "assigned", "changes", "plan", "ready", "decisions", "profiles"], {
 			description:
-				"Without wfId: assigned (default), ready/decisions (batch settlement dossiers: diff, runtime vs reported checks, eval, drift & overlaps), plan, profiles, or all",
+				"Without wfId: assigned (default), changes (incremental diff since last overview/changes check; initializes baseline on first call), ready/decisions (batch settlement dossiers: diff, runtime vs reported checks, eval, drift & overlaps), plan, profiles, or all",
 		}),
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
@@ -299,9 +299,9 @@ export const bossGetWfParametersSchema = Type.Object({
 export const memberGetWfParametersSchema = Type.Object({
 	wfId: Type.Optional(Type.String({ description: "Inspect one owned workflow, step assignment, or direct parent" })),
 	section: Type.Optional(
-		Type.Enum(["all", "ready", "decisions", "profiles"], {
+		Type.Enum(["all", "changes", "ready", "decisions", "profiles"], {
 			description:
-				"Without wfId: all (default), ready/decisions (managers: batch settlement dossiers), or profiles",
+				"Without wfId: all (default), changes (incremental diff since last all/changes check; initializes baseline on first call), ready/decisions (managers: batch settlement dossiers), or profiles",
 		}),
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),

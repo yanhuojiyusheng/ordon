@@ -182,6 +182,7 @@ import {
 	readDiskTaskLedger,
 	readDiskWorkflows,
 	readMemberTasksFromDisk,
+	resetDiskMemberWfChangesBaseline,
 } from "./member-tasks.ts";
 import {
 	BILI_TOOL_NAMES,
@@ -684,6 +685,7 @@ function createMemberContextExtension(
 		// new assignments/settlements/notes/board edits re-anchor via reanchor or a scope change, while compaction or branch switches still clear it.
 		pi.on("session_compact", (event, ctx) => {
 			memberLive.clear(name);
+			resetDiskMemberWfChangesBaseline(undefined, name);
 			planReminder.onCompacted();
 			const payload = trace.onCompaction(event?.compactionEntry, {
 				sessionId: ctx?.sessionManager?.getSessionId?.() ?? sessions.get(name)?.session.sessionId,
@@ -692,6 +694,7 @@ function createMemberContextExtension(
 		});
 		pi.on("session_tree", (event, ctx) => {
 			memberLive.clear(name);
+			resetDiskMemberWfChangesBaseline(undefined, name);
 			planReminder.reset();
 			const payload = trace.onBranchSummary(event?.summaryEntry, {
 				sessionId: ctx?.sessionManager?.getSessionId?.() ?? sessions.get(name)?.session.sessionId,

@@ -79,6 +79,7 @@ export const STRIP_TYPES_MODULES = [
 	"src/workflow/task-plan.ts",
 	"src/workflow/verification.ts",
 	"src/workflow/wait-barrier.ts",
+	"src/workflow/wf-changes.ts",
 	"src/workflow/wf-read-model.ts",
 	"src/workflow/wf-snapshot.ts",
 	"src/workflow/worktree-fingerprint.ts",

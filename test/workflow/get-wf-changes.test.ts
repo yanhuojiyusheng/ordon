@@ -1,0 +1,288 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { readMemberTasksFromDisk, resetDiskMemberWfChangesBaseline } from "../../src/rack/member-tasks.ts";
+import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
+import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
+import { mutateWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { TaskStore } from "../../src/workflow/task-store.ts";
+import type { GetWfChangesJsonSnapshot } from "../../src/workflow/wf-changes.ts";
+import * as wt from "../../src/workflow/worktree.ts";
+import { contentText, freshRepo, TOOL_CTX, trackRuntime } from "./_worktree-fixture.ts";
+
+function setupTeamRuntime(dir: string) {
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Alice", role: "worker", department: "" },
+		{ name: "w2", codename: "Bob", role: "worker", department: "" },
+		{ name: "m1", codename: "Lead", role: "manager", department: "eng" },
+		{ name: "w3", codename: "Carol", role: "worker", department: "eng" },
+	]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+	trackRuntime(runtime);
+	return { runtime, paths };
+}
+
+function makeWf(
+	overrides: Partial<GraphWorkflowRecord> & Pick<GraphWorkflowRecord, "id" | "owner" | "ownerDepartment">,
+): GraphWorkflowRecord {
+	const now = Date.now();
+	const workState = overrides.status === "awaiting_settlement" ? "done" : "running";
+	return {
+		version: 3,
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		entryNodes: ["work"],
+		outputNodes: ["work"],
+		isSingleShortcut: true,
+		status: "running",
+		nodes: {
+			work: {
+				id: "work",
+				kind: "agent",
+				target: "w1",
+				assignedMember: "w1",
+				pipe: "summary",
+				state: workState,
+				activations: 1,
+				updatedAt: now,
+			},
+		},
+		nodeOrder: ["work"],
+		edges: [],
+		edgeStates: {},
+		edgeSeq: 0,
+		activitySeq: 1,
+		createdAt: now - 10_000,
+		roundStartedAt: now - 10_000,
+		updatedAt: now,
+		...overrides,
+	};
+}
+
+describe("get_wf({ section: 'changes' }) incremental queries", () => {
+	it("initializes baseline on first changes call, reports No changes when idle, and does not swallow unseen changes via ready/single reads", async () => {
+		const dir = freshRepo("get-wf-changes-boss-text");
+		const { runtime } = setupTeamRuntime(dir);
+		const bossGetWf = createGetWfTool(() => runtime);
+
+		mutateWorkflowLedger(runtime.paths, (ledger, markDirty) => {
+			ledger.workflows["wf-steady"] = makeWf({ id: "wf-steady", owner: "boss", ownerDepartment: "", name: "Steady work" });
+			ledger.workflows["wf-active"] = makeWf({ id: "wf-active", owner: "boss", ownerDepartment: "", name: "Active work" });
+			markDirty();
+		});
+
+		// 1) First call with no baseline -> initializes baseline & returns compact overview.
+		const first = await bossGetWf.execute("g1", { section: "changes" }, undefined, undefined, TOOL_CTX);
+		expect(first.isError).toBeFalsy();
+		const firstText = contentText(first);
+		expect(firstText).toContain("[CHANGES] Baseline initialized");
+		expect(firstText).toContain("wf-steady");
+		expect(firstText).toContain("wf-active");
+
+		// 2) Immediate second call -> zero changes (clock ticking must not cause fake diffs).
+		await new Promise((r) => setTimeout(r, 15));
+		const noop = await bossGetWf.execute("g2", { section: "changes" }, undefined, undefined, TOOL_CTX);
+		expect(contentText(noop)).toBe("[CHANGES] No changes since last check.");
+
+		// 3) State changes: wf-active transitions to blocked; meanwhile Boss reads ready & single wfId.
+		mutateWorkflowLedger(runtime.paths, (ledger, markDirty) => {
+			const wf = ledger.workflows["wf-active"]!;
+			wf.status = "blocked";
+			wf.nodes.work!.state = "blocked";
+			wf.nodes.work!.blockReason = "gate failed";
+			markDirty();
+		});
+		// Sub-views (ready / wfId) must NOT consume the changes baseline!
+		await bossGetWf.execute("g3", { section: "ready" }, undefined, undefined, TOOL_CTX);
+		await bossGetWf.execute("g4", { wfId: "wf-active" }, undefined, undefined, TOOL_CTX);
+
+		// 4) Next changes call still observes wf-active's transition, and omits untouched wf-steady!
+		const delta = await bossGetWf.execute("g5", { section: "changes" }, undefined, undefined, TOOL_CTX);
+		const deltaText = contentText(delta);
+		expect(deltaText).toContain("[CHANGES]");
+		expect(deltaText).toContain("wf-active");
+		expect(deltaText).toContain("running → blocked");
+		expect(deltaText).toContain("gate failed");
+		expect(deltaText).not.toContain("wf-steady");
+
+		// 5) Calling assigned refreshes the baseline so subsequent changes is empty again.
+		mutateWorkflowLedger(runtime.paths, (ledger, markDirty) => {
+			ledger.workflows["wf-new"] = makeWf({ id: "wf-new", owner: "boss", ownerDepartment: "", name: "Brand new" });
+			markDirty();
+		});
+		await bossGetWf.execute("g6", { section: "assigned" }, undefined, undefined, TOOL_CTX);
+		const afterAssigned = await bossGetWf.execute("g7", { section: "changes" }, undefined, undefined, TOOL_CTX);
+		expect(contentText(afterAssigned)).toBe("[CHANGES] No changes since last check.");
+	});
+
+	it("tracks workflow transitions, archived outcomes (completed/cancelled), member allocation changes, JSON format, and compaction reset", async () => {
+		const dir = freshRepo("get-wf-changes-boss-json");
+		const { runtime } = setupTeamRuntime(dir);
+		const bossGetWf = createGetWfTool(() => runtime);
+
+		const wtDone = wt.createWorktree({ root: dir, taskId: "wf-done", assigner: "boss" });
+		writeFileSync(join(wtDone.path, "done.txt"), "done\n", "utf8");
+		const wtCancel = wt.createWorktree({ root: dir, taskId: "wf-cancel", assigner: "boss" });
+		writeFileSync(join(wtCancel.path, "cancel.txt"), "cancel\n", "utf8");
+
+		mutateWorkflowLedger(runtime.paths, (ledger, markDirty) => {
+			ledger.workflows["wf-done"] = makeWf({
+				id: "wf-done",
+				owner: "boss",
+				ownerDepartment: "",
+				worktreeId: "wf-done",
+				status: "awaiting_settlement",
+				contributors: ["w1"],
+			});
+			ledger.workflows["wf-cancel"] = makeWf({
+				id: "wf-cancel",
+				owner: "boss",
+				ownerDepartment: "",
+				worktreeId: "wf-cancel",
+				status: "awaiting_settlement",
+				contributors: ["w2"],
+			});
+			ledger.workflows["wf-move"] = makeWf({
+				id: "wf-move",
+				owner: "boss",
+				ownerDepartment: "",
+				status: "running",
+			});
+			markDirty();
+		});
+
+		// First JSON changes call returns baselineReset: true + full snapshot.
+		const initRes = await bossGetWf.execute("j1", { section: "changes", format: "json" }, undefined, undefined, TOOL_CTX);
+		const initJson = JSON.parse(contentText(initRes)) as GetWfChangesJsonSnapshot;
+		expect(initJson.baselineReset).toBe(true);
+		expect(initJson.hasChanges).toBe(false);
+		expect(initJson.snapshot?.workflows?.length).toBe(3);
+
+		// Settle wf-done (completed), cancel wf-cancel (cancelled), advance wf-move to awaiting_settlement, assign a task to w1.
+		const finished = await runtime.finishWf("boss", {
+			items: [
+				{ wfId: "wf-done", outcome: "done", merge: true },
+				{ wfId: "wf-cancel", outcome: "cancelled", summary: "dropped" },
+			],
+		});
+		expect(finished.ok, finished.message).toBe(true);
+		mutateWorkflowLedger(runtime.paths, (ledger, markDirty) => {
+			const wf = ledger.workflows["wf-move"]!;
+			wf.status = "awaiting_settlement";
+			wf.nodes.work!.state = "done";
+			markDirty();
+		});
+		const store = new TaskStore(runtime.paths);
+		store.mutate((tasks, markDirty) => {
+			tasks.set("t-direct-1", {
+				taskId: "t-direct-1",
+				target: "w1",
+				generation: 1,
+				assigner: "boss",
+				assignerLabel: "boss",
+				reportPath: join(runtime.paths.members, "w1", "t-direct-1.md"),
+				state: "active",
+				text: "Direct task for Alice",
+				createdAt: Date.now(),
+			});
+			markDirty();
+		});
+
+		// Second JSON changes call reports exact diff + archived outcomes + member allocation shift!
+		const diffRes = await bossGetWf.execute("j2", { section: "changes", format: "json" }, undefined, undefined, TOOL_CTX);
+		const diffJson = JSON.parse(contentText(diffRes)) as GetWfChangesJsonSnapshot;
+		expect(diffJson.baselineReset).toBe(false);
+		expect(diffJson.hasChanges).toBe(true);
+		expect(diffJson.changed?.workflows.map((w) => w.id)).toEqual(["wf-move"]);
+		expect(diffJson.changed?.workflows[0]?.changes).toContain("running → awaiting_settlement");
+		expect(diffJson.removed?.workflows).toEqual([
+			{ id: "wf-cancel", previousStatus: "awaiting_settlement", archivedStatus: "cancelled" },
+			{ id: "wf-done", previousStatus: "awaiting_settlement", archivedStatus: "completed" },
+		]);
+		expect(diffJson.changed?.members.some((m) => m.id === "w1")).toBe(true);
+
+		// Third call with no changes -> hasChanges: false.
+		const emptyRes = await bossGetWf.execute("j3", { section: "changes", format: "json" }, undefined, undefined, TOOL_CTX);
+		const emptyJson = JSON.parse(contentText(emptyRes)) as GetWfChangesJsonSnapshot;
+		expect(emptyJson.baselineReset).toBe(false);
+		expect(emptyJson.hasChanges).toBe(false);
+
+		// Compaction reset (`resetFooterDelta("boss")`) resets the baseline cleanly.
+		runtime.resetFooterDelta("boss");
+		const afterCompactRes = await bossGetWf.execute("j4", { section: "changes", format: "json" }, undefined, undefined, TOOL_CTX);
+		const afterCompact = JSON.parse(contentText(afterCompactRes)) as GetWfChangesJsonSnapshot;
+		expect(afterCompact.baselineReset).toBe(true);
+		expect(afterCompact.snapshot).toBeDefined();
+	});
+
+	it("supports Rack-side manager incremental get_wf({ section: 'changes' }) scoped to own department with compaction reset", () => {
+		const dir = freshRepo("get-wf-changes-manager-rack");
+		const { runtime, paths } = setupTeamRuntime(dir);
+		resetDiskMemberWfChangesBaseline();
+
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			// Boss workflow outside eng scope
+			ledger.workflows["wf-boss-only"] = makeWf({ id: "wf-boss-only", owner: "boss", ownerDepartment: "" });
+			// Manager m1's department workflow
+			ledger.workflows["wf-eng-1"] = makeWf({
+				id: "wf-eng-1",
+				owner: "m1",
+				ownerDepartment: "eng",
+				nodes: {
+					work: {
+						id: "work",
+						kind: "agent",
+						target: "w3",
+						assignedMember: "w3",
+						pipe: "summary",
+						state: "running",
+						activations: 1,
+						updatedAt: Date.now(),
+					},
+				},
+			});
+			markDirty();
+		});
+
+		// 1) Initial changes call for manager m1 establishes baseline (and hides Boss's wf-boss-only).
+		const initText = readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "changes");
+		expect(initText).toContain("[CHANGES] Baseline initialized");
+		expect(initText).toContain("wf-eng-1");
+		expect(initText).not.toContain("wf-boss-only");
+
+		// 2) No changes -> compact 1-liner.
+		const noopText = readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "changes");
+		expect(noopText).toBe("[CHANGES] No changes since last check.");
+
+		// 3) Boss's workflow changes (invisible to m1), while eng's wf-eng-1 advances to awaiting_settlement.
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-boss-only"]!.status = "awaiting_settlement";
+			ledger.workflows["wf-eng-1"]!.status = "awaiting_settlement";
+			ledger.workflows["wf-eng-1"]!.nodes.work!.state = "done";
+			markDirty();
+		});
+		const deltaText = readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "changes");
+		expect(deltaText).toContain("wf-eng-1");
+		expect(deltaText).toContain("running → awaiting_settlement");
+		expect(deltaText).not.toContain("wf-boss-only");
+
+		// 4) Rack compaction reset clears m1's baseline cleanly.
+		resetDiskMemberWfChangesBaseline(undefined, "m1");
+		const afterResetJson = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "changes", undefined, undefined, "json"),
+		) as GetWfChangesJsonSnapshot;
+		expect(afterResetJson.baselineReset).toBe(true);
+		expect(afterResetJson.snapshot?.workflows?.map((w) => w.id)).toEqual(["wf-eng-1"]);
+
+		// Keep runtime referenced so cleanup hook tracks it.
+		expect(runtime.paths.root).toBe(paths.root);
+	});
+});

@@ -61,6 +61,7 @@ import {
 import { getWfTextForHost } from "./graph-query.js";
 import { collectWorkflowVerificationIds } from "./settlement-summary.js";
 import { clearTaskVerification } from "./verification-store.js";
+import { WfChangesTracker } from "./wf-changes.js";
 import { drainPoolQueueForHost, handlePoolActionForHost, markTemporaryPoolAutoReleasePending, sweepTemporaryPoolsForHost, type PoolActionResult, type PoolSchedulerHooks } from "./tasks/pool-scheduler.js";
 import { createTaskForHost, type CreateTaskWorkflowMeta } from "./tasks/create-task.js";
 import type { ApprovalRecord } from "../team/hire.js";
@@ -358,6 +359,7 @@ export class StewardRuntime {
 	private readonly wakingWaiters = new Set<string>();
 	private readonly followUpBatcher = new FollowUpBatcher();
 	private readonly steerBatcher = new SteerBatcher();
+	private readonly wfChangesTracker = new WfChangesTracker();
 	private readonly usageTracker = new TaskUsageTracker();
 	/**
 	 *  * Boss follow-ups carried back by reload and not yet delivered.
@@ -521,6 +523,7 @@ export class StewardRuntime {
 			get waitBarriers() { return rt.waitBarriers; },
 			get followUpBatcher() { return rt.followUpBatcher; },
 			get steerBatcher() { return rt.steerBatcher; },
+			get wfChangesTracker() { return rt.wfChangesTracker; },
 			get usageTracker() { return rt.usageTracker; },
 			get options() { return rt.options; },
 			get pending() { return rt.pending; },
@@ -3179,9 +3182,10 @@ export class StewardRuntime {
 		return this.delivery.formatCapacityFooter(owner, options);
 	}
 
-	/** Reset incremental outbound `[Capacity]` / `[READY Δ]` / `[Hint]` delta state after compaction or session-tree switch. */
+	/** Reset incremental outbound `[Capacity]` / `[READY Δ]` / `[Hint]` delta state and `get_wf({ section: "changes" })` baselines after compaction or session-tree switch. */
 	resetFooterDelta(owner?: string): void {
 		this.delivery.resetFooterDelta(owner);
+		this.wfChangesTracker.reset(owner);
 	}
 
 	formatReadyQueue(owner = "boss"): string | undefined {

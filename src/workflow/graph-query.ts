@@ -42,6 +42,12 @@ import { readTaskVerification } from "./verification-store.js";
 import { formatVerificationBlock } from "./verification.js";
 import { classifyWorkflowStepRow, computeActorReadScope, synthesizeMemberExecution } from "./wf-read-model.js";
 import {
+	buildWfChangeSnapshot,
+	buildWfChangesJsonPayload,
+	diffWfChangeSnapshots,
+	formatWfChangesText,
+} from "./wf-changes.js";
+import {
 	serializeArchivedWorkflowDefinition,
 	serializeArchivedWorkflowForJson,
 	serializeLiveWorkflowDefinition,
@@ -154,132 +160,41 @@ function serializeTaskRecordForJson(
 	};
 }
 
-/** Structured scoped JSON snapshot for `get_wf({ format: "json" })` (Boss and host-side queries). */
-function getWfJsonForHost(
+function buildArchivedWorkflowStatusMap(
+	host: RuntimeHost,
+	removedIds: readonly string[],
+): Map<string, "completed" | "cancelled"> | undefined {
+	if (removedIds.length === 0) return undefined;
+	const wanted = new Set(removedIds);
+	const out = new Map<string, "completed" | "cancelled">();
+	for (const rec of readWorkflowHistory(host.paths)) {
+		if (wanted.has(rec.id)) out.set(rec.id, rec.status);
+	}
+	return out;
+}
+
+function buildHostOverviewJsonSnapshot(
 	host: RuntimeHost,
 	hooks: Pick<WorkflowEngineHooks, "getTaskText"> & Partial<Pick<WorkflowEngineHooks, "acceptanceRunner">>,
 	actor: string,
-	params: BossGetWfParams | MemberGetWfParams,
-): string {
-	const team = host.reload();
-	host.reloadAssignedTasks();
-	if (host.taskStore.readFault !== undefined) {
-		return hooks.getTaskText({ section: "assigned" });
-	}
-	const now = Date.now();
-	const actorMember = actor === "boss" ? undefined : team.members[actor];
+	section: string,
+	options: {
+		team: ReturnType<RuntimeHost["reload"]>;
+		ledger: ReturnType<typeof readWorkflowLedger>;
+		actorScope: ReturnType<typeof computeActorReadScope>;
+		now: number;
+		includeSettlementDetails: boolean;
+	},
+): GetWfJsonSnapshot {
+	const { team, ledger, actorScope, now, includeSettlementDetails } = options;
 	const isBoss = actor === "boss";
-	const actorScope = computeActorReadScope(team, actor, isBoss ? "boss" : actorMember?.role);
+	const actorMember = isBoss ? undefined : team.members[actor];
 	const ownerDept = actorScope.ownerDept;
 	const scope = {
 		actor,
 		role: isBoss ? "boss" : (actorMember?.role ?? "member"),
 		department: ownerDept,
 	};
-	const wfId = params.wfId?.trim() || undefined;
-	const ledger = readWorkflowLedger(host.paths);
-
-	// 1) Single-ID lookup (`wfId` passed)
-	if (wfId) {
-		const wf = ownWorkflow(ledger, wfId);
-		if (wf) {
-			const isOwner = actorScope.canOwnWorkflow(wf);
-			if (!actorScope.canViewWorkflow(wf)) {
-				return `${WF_NOT_FOUND_PREFIX} "${wfId}" (outside your visibility scope).`;
-			}
-			const snapshot: GetWfJsonSnapshot = {
-				schemaVersion: 1,
-				scope,
-				section: "single",
-				generatedAt: now,
-				workflow: serializeLiveWorkflowForJson(wf, {
-					now,
-					projectRoot: host.paths.projectRoot,
-					includeNotesFor: { actor, isOwner },
-					...(wf.status === "awaiting_settlement" ? { settlementInput: buildSettlementWorkflowInput(host, wf) } : {}),
-				}),
-			};
-			return JSON.stringify(snapshot);
-		}
-		const archived = readWorkflowHistory(host.paths).find((h) => h.id === wfId);
-		if (archived && actorScope.canOwnWorkflow(archived)) {
-			const snapshot: GetWfJsonSnapshot = {
-				schemaVersion: 1,
-				scope,
-				section: "single",
-				generatedAt: now,
-				workflow: serializeArchivedWorkflowForJson(archived, {
-					now,
-					projectRoot: host.paths.projectRoot,
-				}),
-			};
-			return JSON.stringify(snapshot);
-		}
-		const liveTask = host.assignedTasks.get(wfId);
-		if (liveTask && (isBoss || liveTask.target === actor || liveTask.assigner === actor)) {
-			const snapshot: GetWfJsonSnapshot = {
-				schemaVersion: 1,
-				scope,
-				section: "single",
-				generatedAt: now,
-				task: serializeTaskRecordForJson(liveTask, host.paths.projectRoot),
-			};
-			return JSON.stringify(snapshot);
-		}
-		return `${WF_NOT_FOUND_PREFIX} "${wfId}".`;
-	}
-
-	const section = params.section ?? (isBoss ? "assigned" : "all");
-	if (section === "profiles" || params.member?.trim() || params.module?.trim()) {
-		// Delegate profile errors/filtering verbatim for now (keep error prefixes intact).
-		const profileText = hooks.getTaskText({ section: "profiles", member: params.member, module: params.module });
-		if (profileText.startsWith("Member profile") || profileText.startsWith("Task ledger")) return profileText;
-		return JSON.stringify({
-			schemaVersion: 1,
-			scope,
-			section: "profiles",
-			generatedAt: now,
-			profilesText: redactCommandSecrets(profileText),
-		});
-	}
-
-	if (section === "plan") {
-		const rootRec = [...host.assignedTasks.values()].find((r) => r.target === "boss" && r.state === "active");
-		const visibleMemberNames = new Set(
-			isBoss
-				? bossVisibleMembers(team).direct.map((m) => m.name)
-				: Object.values(team.members)
-						.filter((m) => (m.department ?? "").trim() === ownerDept)
-						.map((m) => m.name),
-		);
-		const memberPlans = [...host.assignedTasks.values()]
-			.filter((r) => r.target !== "boss" && r.state === "active" && r.plan && visibleMemberNames.has(r.target))
-			.map((r) => ({
-				member: r.target,
-				taskId: r.taskId,
-				...(r.title ? { title: redactCommandSecrets(r.title) } : {}),
-				steps: r.plan!.steps.map((s) => ({ title: redactCommandSecrets(s.title), status: s.status })),
-			}));
-		const snapshot: GetWfJsonSnapshot = {
-			schemaVersion: 1,
-			scope,
-			section: "plan",
-			generatedAt: now,
-			plan: {
-				...(rootRec?.plan
-					? {
-							root: {
-								taskId: rootRec.taskId,
-								...(rootRec.title ? { title: redactCommandSecrets(rootRec.title) } : {}),
-								steps: rootRec.plan.steps.map((s) => ({ title: redactCommandSecrets(s.title), status: s.status })),
-							},
-						}
-					: {}),
-				members: memberPlans,
-			},
-		};
-		return JSON.stringify(snapshot);
-	}
 
 	// Build authoritative Allocation map (identical to `[ORG]` and `[TEAM STATUS]`).
 	const allocatedTaskByMember = new Map<string, string>();
@@ -316,7 +231,9 @@ function getWfJsonForHost(
 		serializeLiveWorkflowForJson(wf, {
 			now,
 			projectRoot: host.paths.projectRoot,
-			...(wf.status === "awaiting_settlement" ? { settlementInput: buildSettlementWorkflowInput(host, wf) } : {}),
+			...(includeSettlementDetails && wf.status === "awaiting_settlement"
+				? { settlementInput: buildSettlementWorkflowInput(host, wf) }
+				: {}),
 		}),
 	);
 
@@ -471,7 +388,7 @@ function getWfJsonForHost(
 	}
 
 	const gateSnap = hooks.acceptanceRunner?.gateQueueSnapshot();
-	const snapshot: GetWfJsonSnapshot = {
+	return {
 		schemaVersion: 1,
 		scope,
 		section,
@@ -492,6 +409,173 @@ function getWfJsonForHost(
 				}
 			: {}),
 	};
+}
+
+/** Structured scoped JSON snapshot for `get_wf({ format: "json" })` (Boss and host-side queries). */
+function getWfJsonForHost(
+	host: RuntimeHost,
+	hooks: Pick<WorkflowEngineHooks, "getTaskText"> & Partial<Pick<WorkflowEngineHooks, "acceptanceRunner">>,
+	actor: string,
+	params: BossGetWfParams | MemberGetWfParams,
+): string {
+	const team = host.reload();
+	host.reloadAssignedTasks();
+	if (host.taskStore.readFault !== undefined) {
+		return hooks.getTaskText({ section: "assigned" });
+	}
+	const now = Date.now();
+	const actorMember = actor === "boss" ? undefined : team.members[actor];
+	const isBoss = actor === "boss";
+	const actorScope = computeActorReadScope(team, actor, isBoss ? "boss" : actorMember?.role);
+	const ownerDept = actorScope.ownerDept;
+	const scope = {
+		actor,
+		role: isBoss ? "boss" : (actorMember?.role ?? "member"),
+		department: ownerDept,
+	};
+	const wfId = params.wfId?.trim() || undefined;
+	const ledger = readWorkflowLedger(host.paths);
+
+	// 1) Single-ID lookup (`wfId` passed)
+	if (wfId) {
+		const wf = ownWorkflow(ledger, wfId);
+		if (wf) {
+			const isOwner = actorScope.canOwnWorkflow(wf);
+			if (!actorScope.canViewWorkflow(wf)) {
+				return `${WF_NOT_FOUND_PREFIX} "${wfId}" (outside your visibility scope).`;
+			}
+			const snapshot: GetWfJsonSnapshot = {
+				schemaVersion: 1,
+				scope,
+				section: "single",
+				generatedAt: now,
+				workflow: serializeLiveWorkflowForJson(wf, {
+					now,
+					projectRoot: host.paths.projectRoot,
+					includeNotesFor: { actor, isOwner },
+					...(wf.status === "awaiting_settlement" ? { settlementInput: buildSettlementWorkflowInput(host, wf) } : {}),
+				}),
+			};
+			return JSON.stringify(snapshot);
+		}
+		const archived = readWorkflowHistory(host.paths).find((h) => h.id === wfId);
+		if (archived && actorScope.canOwnWorkflow(archived)) {
+			const snapshot: GetWfJsonSnapshot = {
+				schemaVersion: 1,
+				scope,
+				section: "single",
+				generatedAt: now,
+				workflow: serializeArchivedWorkflowForJson(archived, {
+					now,
+					projectRoot: host.paths.projectRoot,
+				}),
+			};
+			return JSON.stringify(snapshot);
+		}
+		const liveTask = host.assignedTasks.get(wfId);
+		if (liveTask && (isBoss || liveTask.target === actor || liveTask.assigner === actor)) {
+			const snapshot: GetWfJsonSnapshot = {
+				schemaVersion: 1,
+				scope,
+				section: "single",
+				generatedAt: now,
+				task: serializeTaskRecordForJson(liveTask, host.paths.projectRoot),
+			};
+			return JSON.stringify(snapshot);
+		}
+		return `${WF_NOT_FOUND_PREFIX} "${wfId}".`;
+	}
+
+	const section = params.section ?? (isBoss ? "assigned" : "all");
+	if (section === "profiles" || params.member?.trim() || params.module?.trim()) {
+		// Delegate profile errors/filtering verbatim for now (keep error prefixes intact).
+		const profileText = hooks.getTaskText({ section: "profiles", member: params.member, module: params.module });
+		if (profileText.startsWith("Member profile") || profileText.startsWith("Task ledger")) return profileText;
+		return JSON.stringify({
+			schemaVersion: 1,
+			scope,
+			section: "profiles",
+			generatedAt: now,
+			profilesText: redactCommandSecrets(profileText),
+		});
+	}
+
+	if (section === "plan") {
+		const rootRec = [...host.assignedTasks.values()].find((r) => r.target === "boss" && r.state === "active");
+		const visibleMemberNames = new Set(
+			isBoss
+				? bossVisibleMembers(team).direct.map((m) => m.name)
+				: Object.values(team.members)
+						.filter((m) => (m.department ?? "").trim() === ownerDept)
+						.map((m) => m.name),
+		);
+		const memberPlans = [...host.assignedTasks.values()]
+			.filter((r) => r.target !== "boss" && r.state === "active" && r.plan && visibleMemberNames.has(r.target))
+			.map((r) => ({
+				member: r.target,
+				taskId: r.taskId,
+				...(r.title ? { title: redactCommandSecrets(r.title) } : {}),
+				steps: r.plan!.steps.map((s) => ({ title: redactCommandSecrets(s.title), status: s.status })),
+			}));
+		const snapshot: GetWfJsonSnapshot = {
+			schemaVersion: 1,
+			scope,
+			section: "plan",
+			generatedAt: now,
+			plan: {
+				...(rootRec?.plan
+					? {
+							root: {
+								taskId: rootRec.taskId,
+								...(rootRec.title ? { title: redactCommandSecrets(rootRec.title) } : {}),
+								steps: rootRec.plan.steps.map((s) => ({ title: redactCommandSecrets(s.title), status: s.status })),
+							},
+						}
+					: {}),
+				members: memberPlans,
+			},
+		};
+		return JSON.stringify(snapshot);
+	}
+
+	if (section === "changes") {
+		const lightSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
+			team,
+			ledger,
+			actorScope,
+			now,
+			includeSettlementDetails: false,
+		});
+		const currChange = buildWfChangeSnapshot(lightSnap);
+		const prev = host.wfChangesTracker?.get(actor);
+		host.wfChangesTracker?.set(actor, currChange);
+		if (!prev) {
+			const fullSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, isBoss ? "assigned" : "all", {
+				team,
+				ledger,
+				actorScope,
+				now,
+				includeSettlementDetails: true,
+			});
+			return JSON.stringify(
+				buildWfChangesJsonPayload({ scope, now, baselineReset: true, fullSnapshot: fullSnap }),
+			);
+		}
+		const removedWfIds = Object.keys(prev.workflows).filter((id) => !Object.hasOwn(currChange.workflows, id));
+		const diff = diffWfChangeSnapshots(prev, currChange, buildArchivedWorkflowStatusMap(host, removedWfIds));
+		return JSON.stringify(buildWfChangesJsonPayload({ scope, now, baselineReset: false, diff }));
+	}
+
+	const snapshot = buildHostOverviewJsonSnapshot(host, hooks, actor, section, {
+		team,
+		ledger,
+		actorScope,
+		now,
+		includeSettlementDetails: true,
+	});
+	if (section === "assigned" || section === "all") {
+		host.wfChangesTracker?.set(actor, buildWfChangeSnapshot(snapshot));
+	}
 	return JSON.stringify(snapshot);
 }
 
@@ -707,16 +791,51 @@ export function getWfTextForHost(
 		return blocks.length > 0 ? `${header}\n${blocks.join("\n\n")}${capTail}` : `${header}${capTail}`;
 	}
 
-	const isCompactOverview = section !== "all";
+	let baselineResetBanner = "";
+	if (section === "changes") {
+		if (host.taskStore.readFault !== undefined) {
+			return hooks.getTaskText({ section: "assigned" });
+		}
+		const now = Date.now();
+		const lightSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
+			team,
+			ledger,
+			actorScope,
+			now,
+			includeSettlementDetails: false,
+		});
+		const currChange = buildWfChangeSnapshot(lightSnap);
+		const prev = host.wfChangesTracker?.get(actor);
+		host.wfChangesTracker?.set(actor, currChange);
+		if (prev) {
+			const removedWfIds = Object.keys(prev.workflows).filter((id) => !Object.hasOwn(currChange.workflows, id));
+			const diff = diffWfChangeSnapshots(prev, currChange, buildArchivedWorkflowStatusMap(host, removedWfIds));
+			return formatWfChangesText(diff);
+		}
+		baselineResetBanner = "[CHANGES] Baseline initialized — showing current snapshot.\n\n";
+	}
+
+	const overviewSection = section === "changes" ? undefined : section;
+	const isCompactOverview = overviewSection !== "all";
 	const visibleWfIds = isCompactOverview && visibleWfs.length > 0 ? new Set(visibleWfs.map((w) => w.id)) : undefined;
 	const baseView = hooks.getTaskText({
-		...(section ? { section } : {}),
+		...(overviewSection ? { section: overviewSection } : {}),
 		compactOverview: isCompactOverview,
 		...(visibleWfIds ? { excludeWorkflowIds: visibleWfIds } : {}),
 	});
 	// Fail-closed on corrupt task ledger: never prepend `[ORG]` (which would mask `isError` prefix checks and show misleading idle counts).
 	if (host.taskStore.readFault !== undefined || baseView.startsWith("Task ledger ")) {
 		return baseView;
+	}
+	if (section !== "changes" && host.wfChangesTracker) {
+		const lightSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
+			team,
+			ledger,
+			actorScope,
+			now: Date.now(),
+			includeSettlementDetails: false,
+		});
+		host.wfChangesTracker.set(actor, buildWfChangeSnapshot(lightSnap));
 	}
 	const actorMember = actor === "boss" ? undefined : team.members[actor];
 	const deptReports =
@@ -751,5 +870,6 @@ export function getWfTextForHost(
 		gateSnap && gateSnap.queuedCount > 0
 			? `[GATE QUEUE] ${gateSnap.runningCount}/${gateSnap.maxConcurrency} running · ${gateSnap.queuedCount} queued${gateSnap.throttled ? " (host load high)" : ""}`
 			: "";
-	return [orgOverview, wfSection, gateLine, baseView].filter(Boolean).join("\n\n");
+	const rendered = [orgOverview, wfSection, gateLine, baseView].filter(Boolean).join("\n\n");
+	return baselineResetBanner ? `${baselineResetBanner}${rendered}` : rendered;
 }

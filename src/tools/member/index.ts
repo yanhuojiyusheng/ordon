@@ -27,7 +27,7 @@ export function createMemberTools(
 	startWait: (request: WaitRequest) => WaitStartOutcome | undefined | void,
 	readTasks: (
 		taskId?: string,
-		section?: "all" | "ready" | "decisions" | "profiles",
+		section?: "all" | "changes" | "ready" | "decisions" | "profiles",
 		filter?: { member?: string; module?: string },
 		format?: "text" | "json" | "definition",
 	) => string = () => "No unfinished tasks.",

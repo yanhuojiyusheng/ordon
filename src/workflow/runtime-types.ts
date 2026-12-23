@@ -33,6 +33,7 @@ import type { PlanState } from "./plan-state.js";
 import type { SnapshotMemory } from "./report.js";
 import type { StatusTracker } from "./status.js";
 import type { PendingTask, StoredTask } from "./task-journal.js";
+import type { WfChangesTracker } from "./wf-changes.js";
 import type { TaskRunSnapshot, TaskStore, TaskStoreMutateOptions, TaskStoreMutation, UnifiedTaskRecord } from "./task-store.js";
 import type { BufferedReceipt, NotificationGuard, WaitBarrierManager, WaitEventType } from "./wait-barrier.js";
 import type { WorktreeMergeStrategy, WorktreeRecord, WorktreeShowOptions } from "./worktree.js";
@@ -367,6 +368,8 @@ export interface RuntimeHost {
 	readonly stopped: boolean;
 	readonly closing: boolean;
 	readonly isPaused: boolean;
+	/** Per-actor latest `get_wf` semantic baseline tracker powering `get_wf({ section: "changes" })`. */
+	readonly wfChangesTracker?: WfChangesTracker;
 
 	reload(): Team;
 	save(): void;
