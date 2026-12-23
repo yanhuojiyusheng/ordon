@@ -231,6 +231,90 @@ it("member-dir layout: a legitimate directory that merely ends in a retired name
 	);
 });
 
+it("member-dir layout: a legacy `<codename>-<name>` directory ending in an earlier-retired name stays pinned with its history", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-retired-legacy-dir-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const ownDir = join(paths.members, "Ada-check-lin");
+	mkdirSync(join(ownDir, "deliverables"), { recursive: true });
+	writeFileSync(join(ownDir, "session.jsonl"), '{"type":"session","id":"ada"}\n', "utf8");
+	writeFileSync(join(ownDir, "notes.md"), "# ada notes\n", "utf8");
+	writeFileSync(join(ownDir, "deliverables", "t-old.v1.md"), "# Ada deliverable\n", "utf8");
+	// Original pre-4-part reproduction: `lin` was tombstoned BEFORE `check-lin` (codename `Ada`) was hired, yet
+	// `Ada-check-lin` is this member's own legacy `<codename>-<name>` directory, not a retired identity's folder.
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [],
+			members: { "check-lin": { name: "check-lin", codename: "Ada", role: "worker", department: "", generation: 1, hiredAt: "2025-02-01T00:00:00.000Z", sessionFile: "members/Ada-check-lin/session.jsonl" } },
+			retired: { lin: 1 },
+			tombstones: { lin: Date.parse("2025-01-01T00:00:00.000Z") },
+		})}\n`,
+		"utf8",
+	);
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	const member = team.members["check-lin"]!;
+	expect(member.sessionFile, "the member's own legacy codename+name directory must stay pinned").toBe(
+		join(ownDir, "session.jsonl"),
+	);
+	expect(warnings.join("\n"), "no retired-identity refusal is recorded").not.toContain("retired identity");
+	expect(notesFile(paths, "check-lin", 1, member.sessionFile)).toBe(join(ownDir, "notes.md"));
+	expect(statusFile(paths, "check-lin", 1, member.sessionFile)).toBe(join(ownDir, "status.json"));
+	expect(memberDeliverableFile(paths, "check-lin", "t-old", 1, 1, member.sessionFile)).toBe(
+		join(ownDir, "deliverables", "t-old.v1.md"),
+	);
+	expect(readFileSync(join(ownDir, "notes.md"), "utf8"), "the old notes stay untouched").toContain("# ada notes");
+
+	// The same legacy layout's `--g<N>` collision fallback is also the member's own generated directory.
+	const fallbackRecorded = join(paths.members, "Ada-check-lin--g1", "session.jsonl");
+	const fallbackWarnings: string[] = [];
+	expect(
+		memberSessionFile(paths, team, "check-lin", 1, fallbackRecorded, fallbackWarnings, "Ada", { department: "", role: "worker" }),
+	).toBe(fallbackRecorded);
+	expect(fallbackWarnings.join("\n"), "no retired-identity refusal is recorded for the legacy fallback").not.toContain(
+		"retired identity",
+	);
+});
+
+it("member-dir layout: a current 4-segment directory ending in an earlier-retired name stays pinned with its history", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-retired-own-dir-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const ownDir = join(paths.members, "worker-Ada-check-lin");
+	mkdirSync(join(ownDir, "deliverables"), { recursive: true });
+	writeFileSync(join(ownDir, "session.jsonl"), '{"type":"session","id":"ada"}\n', "utf8");
+	writeFileSync(join(ownDir, "notes.md"), "# ada notes\n", "utf8");
+	writeFileSync(join(ownDir, "deliverables", "t-old.v1.md"), "# Ada deliverable\n", "utf8");
+	// `lin` was tombstoned BEFORE `Ada-check-lin` was hired, but `worker-Ada-check-lin` is the new member's own
+	// generated directory: the trailing `-lin` comes from its own name, not from a retired identity's folder.
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [],
+			members: { "Ada-check-lin": { name: "Ada-check-lin", codename: "Ada-check-lin", role: "worker", department: "", generation: 1, hiredAt: "2025-02-01T00:00:00.000Z", sessionFile: "members/worker-Ada-check-lin/session.jsonl" } },
+			retired: { lin: 1 },
+			tombstones: { lin: Date.parse("2025-01-01T00:00:00.000Z") },
+		})}\n`,
+		"utf8",
+	);
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	const member = team.members["Ada-check-lin"]!;
+	expect(member.sessionFile, "the member's own generated directory must stay pinned").toBe(
+		join(ownDir, "session.jsonl"),
+	);
+	expect(warnings.join("\n"), "no retired-identity refusal is recorded").not.toContain("retired identity");
+	expect(notesFile(paths, "Ada-check-lin", 1, member.sessionFile)).toBe(join(ownDir, "notes.md"));
+	expect(statusFile(paths, "Ada-check-lin", 1, member.sessionFile)).toBe(join(ownDir, "status.json"));
+	expect(memberDeliverableFile(paths, "Ada-check-lin", "t-old", 1, 1, member.sessionFile)).toBe(
+		join(ownDir, "deliverables", "t-old.v1.md"),
+	);
+	expect(readFileSync(join(ownDir, "notes.md"), "utf8"), "the old notes stay untouched").toContain("# ada notes");
+});
+
 it("member-dir layout: an over-long `<codename>-<name>` directory is capped, and a recorded pre-cap directory still anchors status/notes/deliverables", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-layout-long-name-"));
 	tmpDirs.push(dir);

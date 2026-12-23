@@ -1042,19 +1042,70 @@ function retiredDirSuffixCollision(owners: SessionOwners, ownName: string, dirNa
 	return retiredStemOwner(owners, ownName, dirName) !== undefined;
 }
 
+function matchesGeneratedMemberDir(
+	build: (suffix: string) => string,
+	generation: number,
+	dirName: string,
+): boolean {
+	if (dirName === build(generation > 1 ? `-g${generation}` : "")) return true;
+	const fallback = build(`--g${generation}`);
+	if (dirName === fallback) return true;
+	const counter = new RegExp(`--g${generation}-(\\d+)$`).exec(dirName);
+	return counter !== null && build(`--g${generation}-${counter[1]}`) === dirName;
+}
+
+/**
+ * Whether `dirName` is a directory this member's own identity generates: the current
+ * `<department>-<role>-<codename>-<name>` layout, or the legacy pre-4-part `<codename>-<name>` layout.
+ * A member whose own name ends in a retired name (`check-lin` as `Ada-check-lin` after `lin` retired) produces the
+ * same trailing stem from its own identity, so matching the retired stem alone does not prove a retired identity ever
+ * owned that folder. The legacy layout counts only when the member carries an explicit `<codename>` distinct from its
+ * `<name>` after deduplication; a name-only directory (`B-C-a`, no surviving codename segment) is still left to the
+ * retired identity it spells.
+ */
+function isOwnGeneratedMemberDirName(
+	ownName: string,
+	generation: number,
+	codename: string | undefined,
+	meta: MemberDirMeta | undefined,
+	dirName: string,
+): boolean {
+	const { safeName, safeDept, safeRole, safeCodename } = memberDirParts(ownName, codename, meta);
+	if (matchesGeneratedMemberDir((suffix) => buildMemberDirName(safeName, safeDept, safeRole, safeCodename, suffix), generation, dirName)) {
+		return true;
+	}
+	const legacy = memberDirParts(ownName, codename, undefined);
+	if (!legacy.safeCodename) return false;
+	return matchesGeneratedMemberDir(
+		(suffix) => buildMemberDirName(legacy.safeName, "", "", legacy.safeCodename, suffix),
+		generation,
+		dirName,
+	);
+}
+
 /**
  * Whether a recorded directory can only belong to a retired identity. A matching sweep of retired stems is not enough:
  * a legitimate member whose own name merely ends with a retired name (e.g. `check-lin` after `lin` retired) keeps its
- * directory. Only an explicit roster record — the identity was tombstoned *before* this member was hired — proves the
- * directory predates the member, and only then is it left to the retired identity.
+ * directory, and so does a member whose own generated directory (current 4-segment or legacy `<codename>-<name>`) merely
+ * ends that way (`Ada-check-lin`); only a recorded directory the member does not generate itself, plus the explicit
+ * roster record that the retired identity was tombstoned *before* this member was hired, proves the directory predates
+ * the member.
  */
-function retiredDirOwnedBeforeHire(owners: SessionOwners, ownName: string, dirName: string): boolean {
+function retiredDirOwnedBeforeHire(
+	owners: SessionOwners,
+	ownName: string,
+	dirName: string,
+	generation: number,
+	codename: string | undefined,
+	meta: MemberDirMeta | undefined,
+): boolean {
 	const hiredAt = Date.parse(owners.members[ownName]?.hiredAt ?? "");
 	if (!Number.isFinite(hiredAt)) return false;
 	const retiredName = retiredStemOwner(owners, ownName, dirName);
 	if (!retiredName) return false;
 	const firedAt = owners.tombstones?.[retiredName];
-	return typeof firedAt === "number" && firedAt < hiredAt;
+	if (typeof firedAt !== "number" || firedAt >= hiredAt) return false;
+	return !isOwnGeneratedMemberDirName(ownName, generation, codename, meta, dirName);
 }
 
 /** Extract the recorded per-member folder name when `sessionFile` already points at `members/<dir>/session.jsonl`. */
@@ -1336,7 +1387,7 @@ export function memberSessionFile(
 	} else if (recorded) {
 		const resolvedRecorded = resolve(paths.root, recorded);
 		const recordedDir = basename(dirname(resolvedRecorded));
-		if (retiredDirOwnedBeforeHire(owners, name, recordedDir)) {
+		if (retiredDirOwnedBeforeHire(owners, name, recordedDir, generation, effectiveCodename, effectiveMeta)) {
 			// A roster written before the retirement check existed may already point a new member at a retired identity's
 			// directory (the same string only by coincidence): the tombstone proves the directory predates this member, so
 			// their old session and deliverables stay where they are instead of silently becoming this member's history.
