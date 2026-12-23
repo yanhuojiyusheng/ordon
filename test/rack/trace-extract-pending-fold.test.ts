@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { SessionTraceTracker, classifyTriggerFromMessages, type TurnTracePayload } from "../../src/rack/trace-extract.ts";
+import { INBOUND_TRIGGER_CASES } from "../helpers/inbound-trigger-cases.ts";
 
 /** A "clean ordinary turn": no bili tool, no ACP marker, steady tokens, so it can only be marked dirty by postFoldTurn. */
 function plainTurn(tracker: SessionTraceTracker, now: number): TurnTracePayload {
@@ -75,5 +76,13 @@ it("rack/trace-extract trigger anchors: both the legacy Chinese and the new Engl
 	];
 	for (const item of cases) {
 		expect(trigger(item.input).kind, `${item.label} should be recognized as ${item.kind}`).toBe(item.kind);
+	}
+});
+
+it("rack/trace-extract trigger anchors: every runtime wake head matches the shared live/offline classification table", () => {
+	for (const item of INBOUND_TRIGGER_CASES) {
+		const trigger = classifyTriggerFromMessages([{ role: "user", content: item.text }]);
+		expect(trigger.kind, `${item.label} kind`).toBe(item.kind);
+		expect(trigger.from, `${item.label} from`).toBe(item.from);
 	}
 });

@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { classifyTriggerFromMessages } from "../../src/rack/trace-extract.ts";
+import { INBOUND_TRIGGER_CASES } from "../helpers/inbound-trigger-cases.ts";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const script = join(root, "scripts/analyze-tokens.mjs");
@@ -207,5 +209,21 @@ describe("analyze-tokens offline trigger attribution", () => {
 			},
 		);
 		expect(summary.byTrigger).toEqual([expect.objectContaining({ triggerKey: "receipt:system", turns: 4 })]);
+	});
+
+	it("classifies every runtime wake head exactly like the live trace extractor", () => {
+		const liveCounts = new Map<string, number>();
+		for (const item of INBOUND_TRIGGER_CASES) {
+			const live = classifyTriggerFromMessages([{ role: "user", content: item.text }]);
+			const liveKey = live.from ? `${live.kind}:${live.from}` : live.kind;
+			expect(liveKey, `${item.label} live classification`).toBe(item.from ? `${item.kind}:${item.from}` : item.kind);
+			liveCounts.set(liveKey, (liveCounts.get(liveKey) ?? 0) + 1);
+		}
+		const summary = scanSummary(
+			{ lead1: { codename: "Leah", role: "boss" } },
+			{ "Leah-lead1": INBOUND_TRIGGER_CASES.flatMap((item) => userTurn(item.text)) },
+		);
+		const offlineCounts = new Map(summary.byTrigger.map((entry) => [entry.triggerKey, entry.turns]));
+		expect(Object.fromEntries(offlineCounts)).toEqual(Object.fromEntries(liveCounts));
 	});
 });

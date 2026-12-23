@@ -438,32 +438,26 @@ function startsWithTaskAssignPrefix(text: string): boolean {
 	return TASK_ASSIGN_PREFIXES.some((prefix) => text.startsWith(prefix));
 }
 
+/** Runtime-generated system wake heads (`wait-barrier.ts`, `runtime.ts`, `settlement.ts`, `bg-tasks.ts`, `graph-engine.ts`, roster/task notices). */
+const SYSTEM_WAKE_PREFIXES = [
+	"[steward ",
+	"[steward] ",
+	"[BG TASK COMPLETE]",
+	"[BG TASK FAILED]",
+	"[BG TASK TIMED OUT]",
+	"[WF DONE]",
+	"[WF COMPLETED]",
+	"[WF CANCELLED]",
+	"[WF CANCEL INCOMPLETE]",
+	"[WF BLOCKED]",
+	"[STALLED]",
+	"[ACCEPT]",
+	"[ACCEPT BLOCKED]",
+];
+
 function classifyInboundText(text: string): TokenTraceTrigger {
 	const trimmed = text.trimStart();
 	if (!trimmed) return { kind: "unknown" };
-
-	if (trimmed.startsWith("[steward 批量回执") || trimmed.startsWith("[steward batch receipt")) {
-		return { kind: "receipt", from: "system" };
-	}
-	if (
-		trimmed.startsWith("[Capacity]") ||
-		trimmed.startsWith("[Tail-alert]") ||
-		((trimmed.startsWith("[READY]") || trimmed.startsWith("[READY Δ]")) && trimmed.includes("\n[Tail-alert]"))
-	) {
-		return { kind: "receipt", from: "tail_alert" };
-	}
-	if (
-		trimmed.startsWith("[steward 等待到期") ||
-		trimmed.startsWith("[steward] 等待到期") ||
-		trimmed.startsWith("[steward wait timeout") ||
-		trimmed.startsWith("[steward] Wait timeout")
-	) {
-		return { kind: "wait_timeout", from: "system" };
-	}
-	// Prefer the machine prefix `[steward-handover <id>]`, then fall back to the legacy Chinese and English receipt heads.
-	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[补任交接") || trimmed.startsWith("[Handover")) {
-		return { kind: "handover", from: "system" };
-	}
 
 	const talkMatch = /^\[talk from ([^\]\n]+)\]/.exec(trimmed);
 	if (talkMatch?.[1]) {
@@ -475,6 +469,8 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 		return { kind: "report", from: reportMatch[1].trim() };
 	}
 
+	// Explicit sender envelopes win over raw system-head heuristics, so a real user message (`[from user]`)
+	// keeps its user source even when the body quotes a `[steward …]` / `[WF …]` wake head.
 	const fromMatch = /^\[from ([^\]\n]+)\]\s*\n?([\s\S]*)$/.exec(trimmed);
 	if (fromMatch?.[1]) {
 		const sender = fromMatch[1].trim();
@@ -494,6 +490,29 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 			return { kind: "receipt", from: sender };
 		}
 		return { kind: "user", from: sender };
+	}
+
+	if (
+		trimmed.startsWith("[steward 等待到期") ||
+		trimmed.startsWith("[steward] 等待到期") ||
+		trimmed.startsWith("[steward wait timeout") ||
+		trimmed.startsWith("[steward] Wait timeout")
+	) {
+		return { kind: "wait_timeout", from: "system" };
+	}
+	if (
+		trimmed.startsWith("[Capacity]") ||
+		trimmed.startsWith("[Tail-alert]") ||
+		((trimmed.startsWith("[READY]") || trimmed.startsWith("[READY Δ]")) && trimmed.includes("\n[Tail-alert]"))
+	) {
+		return { kind: "receipt", from: "tail_alert" };
+	}
+	// Prefer the machine prefix `[steward-handover <id>]`, then fall back to the legacy Chinese and English receipt heads.
+	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[补任交接") || trimmed.startsWith("[Handover")) {
+		return { kind: "handover", from: "system" };
+	}
+	if (SYSTEM_WAKE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) {
+		return { kind: "receipt", from: "system" };
 	}
 
 	if (trimmed.startsWith("[TASK ") || startsWithTaskAssignPrefix(trimmed)) {

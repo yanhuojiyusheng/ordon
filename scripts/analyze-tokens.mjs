@@ -274,44 +274,33 @@ function extractAction(message) {
 	return { ...(stopReason ? { stopReason } : {}), textChars, thinkingChars, toolCalls };
 }
 
+/** Runtime-generated system wake heads (`wait-barrier.ts`, `runtime.ts`, `settlement.ts`, `bg-tasks.ts`, `graph-engine.ts`, roster/task notices). */
+const SYSTEM_WAKE_PREFIXES = [
+	"[steward ",
+	"[steward] ",
+	"[BG TASK COMPLETE]",
+	"[BG TASK FAILED]",
+	"[BG TASK TIMED OUT]",
+	"[WF DONE]",
+	"[WF COMPLETED]",
+	"[WF CANCELLED]",
+	"[WF CANCEL INCOMPLETE]",
+	"[WF BLOCKED]",
+	"[STALLED]",
+	"[ACCEPT]",
+	"[ACCEPT BLOCKED]",
+];
+
 function classifyInboundText(text) {
 	const trimmed = text.trimStart();
 	if (!trimmed) return { kind: "unknown" };
 	// English heads are matched first; the legacy Chinese heads below stay so historical traces still classify.
-	if (trimmed.startsWith("[steward batch receipt") || trimmed.startsWith("[steward 批量回执")) {
-		return { kind: "receipt", from: "system" };
-	}
-	// Runtime-generated wake heads (`wait-barrier.ts`, `runtime.ts`, `settlement.ts`) are system receipts, not user input.
-	if (
-		trimmed.startsWith("[steward wait wake]") ||
-		trimmed.startsWith("[steward WAIT OVER]") ||
-		trimmed.startsWith("[steward DEADLOCK WARNING]") ||
-		trimmed.startsWith("[steward] Task ")
-	) {
-		return { kind: "receipt", from: "system" };
-	}
-	if (
-		trimmed.startsWith("[Capacity]") ||
-		trimmed.startsWith("[Tail-alert]") ||
-		((trimmed.startsWith("[READY]") || trimmed.startsWith("[READY Δ]")) && trimmed.includes("\n[Tail-alert]"))
-	) {
-		return { kind: "receipt", from: "tail_alert" };
-	}
-	if (
-		trimmed.startsWith("[steward wait timeout") ||
-		trimmed.startsWith("[steward] Wait timeout") ||
-		trimmed.startsWith("[steward 等待到期") ||
-		trimmed.startsWith("[steward] 等待到期")
-	) {
-		return { kind: "wait_timeout", from: "system" };
-	}
-	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[Handover") || trimmed.startsWith("[补任交接")) {
-		return { kind: "handover", from: "system" };
-	}
 	const talkMatch = /^\[talk from ([^\]\n]+)\]/.exec(trimmed);
 	if (talkMatch?.[1]) return { kind: "talk", from: talkMatch[1].trim() };
 	const reportMatch = /^\[(?:deliver(?:\s+v\d+)?|report\/done|progress|reply) from ([^\]\n]+)\]/.exec(trimmed);
 	if (reportMatch?.[1]) return { kind: "report", from: reportMatch[1].trim() };
+	// Explicit sender envelopes win over raw system-head heuristics, so a real user message (`[from user]`)
+	// keeps its user source even when the body quotes a `[steward …]` / `[WF …]` wake head.
 	const fromMatch = /^\[from ([^\]\n]+)\]\s*\n?([\s\S]*)$/.exec(trimmed);
 	if (fromMatch?.[1]) {
 		const sender = fromMatch[1].trim();
@@ -334,6 +323,27 @@ function classifyInboundText(text) {
 		}
 		if (sender === "steward" || sender === "system") return { kind: "receipt", from: sender };
 		return { kind: "user", from: sender };
+	}
+	if (
+		trimmed.startsWith("[steward wait timeout") ||
+		trimmed.startsWith("[steward] Wait timeout") ||
+		trimmed.startsWith("[steward 等待到期") ||
+		trimmed.startsWith("[steward] 等待到期")
+	) {
+		return { kind: "wait_timeout", from: "system" };
+	}
+	if (
+		trimmed.startsWith("[Capacity]") ||
+		trimmed.startsWith("[Tail-alert]") ||
+		((trimmed.startsWith("[READY]") || trimmed.startsWith("[READY Δ]")) && trimmed.includes("\n[Tail-alert]"))
+	) {
+		return { kind: "receipt", from: "tail_alert" };
+	}
+	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[Handover") || trimmed.startsWith("[补任交接")) {
+		return { kind: "handover", from: "system" };
+	}
+	if (SYSTEM_WAKE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) {
+		return { kind: "receipt", from: "system" };
 	}
 	if (
 		trimmed.startsWith("[TASK ") ||
