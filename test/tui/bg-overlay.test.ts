@@ -445,4 +445,44 @@ describe("BgTaskManager team-wide read APIs and /steward bg command", () => {
 			mgr.cancel("boss", runningId, "test cleanup");
 		}
 	});
+
+	it("readOutputLines follows the rolling in-memory tail after the 2 MiB log cap while running and after settlement", async () => {
+		const { dir, paths } = freshProject("bg-overlay-log-cap-");
+		let completed: string | undefined;
+		const mgr = new BgTaskManager(paths, (ev) => {
+			completed = ev.task.id;
+		});
+		const total = 2400;
+		const lastLinePrefix = `ROW-${String(total - 1).padStart(4, "0")}-`;
+		const command = `node -e "for (let i = 0; i < ${total}; i++) console.log('ROW-' + String(i).padStart(4, '0') + '-' + 'x'.repeat(1000)); setTimeout(() => {}, 3000)"`;
+		const started = mgr.start({ owner: "boss", command, dir, dirLabel: "root" });
+		expect(started.ok, started.text).toBe(true);
+		const id = started.task!.id;
+		try {
+			// Running: once the log cap trips, output must still advance to the newest rows.
+			const runningDeadline = Date.now() + 10_000;
+			let runningOut = mgr.readOutputLines(id, 100);
+			while (Date.now() < runningDeadline) {
+				runningOut = mgr.readOutputLines(id, 100);
+				if (runningOut.lines.some((line) => line.startsWith(lastLinePrefix))) break;
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			expect(mgr.status("boss", id).task?.status).toBe("running");
+			expect(mgr.status("boss", id).task?.logTruncated).toBe(true);
+			expect(runningOut.lines.some((line) => line.startsWith(lastLinePrefix))).toBe(true);
+			expect(runningOut.truncated).toBe(true);
+
+			// Settled: the final rolling tail stays visible after the process exits.
+			const settleDeadline = Date.now() + 10_000;
+			while (completed !== id && Date.now() < settleDeadline) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			expect(completed).toBe(id);
+			const settledOut = mgr.readOutputLines(id, 100);
+			expect(settledOut.lines.some((line) => line.startsWith(lastLinePrefix))).toBe(true);
+			expect(settledOut.truncated).toBe(true);
+		} finally {
+			mgr.cancelAll("test cleanup");
+		}
+	});
 });

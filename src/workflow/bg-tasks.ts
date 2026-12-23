@@ -1281,7 +1281,8 @@ export class BgTaskManager {
 
 	/**
 	 * Read redacted, ANSI-stripped output lines for any background task (for user-facing live inspection).
-	 * Combines the persisted log tail (up to 256 KiB) with any in-flight partial stdout/stderr lines while running.
+	 * Uses the persisted log tail (up to 256 KiB) until the 2 MiB log cap is hit, then prefers the rolling in-memory
+	 * tail so the newest output stays visible; running tasks also append any in-flight partial stdout/stderr lines.
 	 */
 	readOutputLines(
 		idRaw: string,
@@ -1293,7 +1294,11 @@ export class BgTaskManager {
 		const limit = Math.max(1, Math.min(10_000, Math.floor(maxLines)));
 		let rawLines: string[] = [];
 		let fileTruncated = false;
-		if (task.logFile && existsSync(task.logFile)) {
+		const memoryTail = (): string[] => task.tailLines.map((line) => redactCommandSecrets(stripAnsi(line)));
+		if (task.logTruncated && task.tailLines.length > 0) {
+			// The on-disk log stops recording at the 2 MiB cap; the rolling in-memory tail still holds the newest lines.
+			rawLines = memoryTail();
+		} else if (task.logFile && existsSync(task.logFile)) {
 			const tailRead = readRegularFileTailSync(task.logFile, 256 * 1024);
 			if (tailRead) {
 				fileTruncated = tailRead.truncated;
@@ -1306,7 +1311,7 @@ export class BgTaskManager {
 				rawLines = stripBgLogFraming(safe, task.startedAt);
 			}
 		} else {
-			rawLines = task.tailLines.slice();
+			rawLines = memoryTail();
 		}
 		if (task.status === "running") {
 			const pushPartial = (raw: string): void => {
