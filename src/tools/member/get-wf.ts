@@ -12,6 +12,7 @@ export function createMemberGetWfTool(
 		section?: "all" | "changes" | "ready" | "decisions" | "profiles",
 		filter?: { member?: string; module?: string },
 		format?: "text" | "json" | "definition",
+		include?: readonly ("deliverables")[],
 	) => string,
 ): ToolDefinition<typeof memberGetWfParametersSchema> {
 	const docs = getWfToolDocs("member");
@@ -32,7 +33,7 @@ export function createMemberGetWfTool(
 						}
 					: undefined;
 			const effectiveFormat = params.format ?? "text";
-			const text = readWorkflows(wfId, params.section, filter, effectiveFormat);
+			const text = readWorkflows(wfId, params.section, filter, effectiveFormat, params.include);
 			const missing =
 				(Boolean(wfId) && (text.startsWith("Workflow not found:") || text.startsWith(MEMBER_TASK_NOT_FOUND_PREFIX))) ||
 				text.startsWith(PROFILE_NOT_FOUND_PREFIX) ||

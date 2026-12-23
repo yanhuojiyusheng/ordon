@@ -30,6 +30,7 @@ export function createMemberTools(
 		section?: "all" | "changes" | "ready" | "decisions" | "profiles",
 		filter?: { member?: string; module?: string },
 		format?: "text" | "json" | "definition",
+		include?: readonly ("deliverables")[],
 	) => string = () => "No unfinished tasks.",
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 	parentDepartment?: string,

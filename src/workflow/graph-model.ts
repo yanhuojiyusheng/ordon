@@ -21,6 +21,7 @@
 import type { ContextMode } from "../rack/rack-protocol.ts";
 import type { AcceptanceCheckResult, AcceptanceIntegrationMode } from "./acceptance.ts";
 import { parseWriteScopeShorthand, type WriteScopeEntry } from "./brief.ts";
+import { sanitizeDeliverableDecisionBrief, type DeliverableDecisionBrief } from "./deliverable.ts";
 import { containsGitPushCommand } from "./git-push-guard.ts";
 
 export const FORBIDDEN_OWNER_ENDPOINT = "owner";
@@ -145,6 +146,8 @@ export interface GraphNodeRecord {
 	selfVerifySummary?: string;
 	/** Count of non-empty risks / remainingIssues reported by the member in `deliver`. */
 	risksCount?: number;
+	/** Bounded, M13-redacted structured deliverable brief captured at `deliver` time (for on-demand `get_wf` extraction). */
+	deliverableBrief?: DeliverableDecisionBrief;
 	blockReason?: string;
 	/** Edge id that triggered the current loop activation (for piping feedback). */
 	enteredVia?: string;
@@ -1432,6 +1435,8 @@ function sanitizeStoredNode(
 	if (typeof n.risksCount === "number" && Number.isFinite(n.risksCount) && n.risksCount > 0) {
 		node.risksCount = Math.floor(n.risksCount);
 	}
+	const deliverableBrief = sanitizeDeliverableDecisionBrief(n.deliverableBrief);
+	if (deliverableBrief) node.deliverableBrief = deliverableBrief;
 	if (n.verdict === "pass" || n.verdict === "fail") node.verdict = n.verdict;
 	const gateResults = sanitizeStoredGateResults(n.gateResults);
 	if (gateResults) node.gateResults = gateResults;

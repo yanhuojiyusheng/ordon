@@ -100,6 +100,7 @@ import type {
 import { clearPendingWorktreeMergeMarker, readTaskHistory, readTaskHistoryAll, type TaskHistoryRecord } from "./task-history.js";
 import { collectWriteScopeOverlapWarningsForHost, resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { recordWorkflowPoolRoute } from "./tasks/pool-scheduler.js";
+import { sanitizeDeliverableDecisionBrief, type DeliverableDecisionBrief } from "./deliverable.js";
 import { clearTaskVerification } from "./verification-store.js";
 import type { NotificationGuard } from "./wait-barrier.js";
 import { computeActorReadScope } from "./wf-read-model.js";
@@ -238,6 +239,7 @@ export interface WorkflowDeliveryInput {
 	explicitVerdict?: DeliverableVerdict;
 	selfVerifySummary?: string;
 	risksCount?: number;
+	deliverableBrief?: DeliverableDecisionBrief;
 }
 
 export interface WorkflowDeliveryOutcome {
@@ -2450,6 +2452,9 @@ export function onWorkflowTaskDeliveredForHost(
 		} else {
 			delete node.risksCount;
 		}
+		const safeBrief = input.deliverableBrief ? sanitizeDeliverableDecisionBrief(input.deliverableBrief) : undefined;
+		if (safeBrief) node.deliverableBrief = safeBrief;
+		else delete node.deliverableBrief;
 		node.evaluatedVersion = input.deliverableVersion;
 		node.updatedAt = ctx.now;
 		if (!node.readOnly && !wf.contributors.includes(input.sender.name)) {

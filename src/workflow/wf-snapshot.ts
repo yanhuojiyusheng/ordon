@@ -10,6 +10,12 @@
 import { isAbsolute, relative } from "node:path";
 import type { WriteScopeEntry } from "./brief.ts";
 import {
+	readContainedDeliverableBody,
+	sanitizeDeliverableDecisionBrief,
+	type DeliverableDecisionBrief,
+	type DeliverableVerificationItem,
+} from "./deliverable.ts";
+import {
 	isWorkflowVerificationStaleAfterSync,
 	nodeRequiresExplicitVerdict,
 	type GraphEdge,
@@ -47,8 +53,27 @@ export interface GetWfJsonNode {
 	outputSummary?: string;
 	outputPath?: string;
 	risksCount?: number;
+	/** Bounded structured deliverable brief (populated in ready/decisions/single JSON views or when include=["deliverables"]). */
+	deliverable?: DeliverableDecisionBrief;
+	/** Full persisted deliverable Markdown body (populated only when include=["deliverables"]). */
+	deliverableBody?: string;
 	activations: number;
 	updatedAt: number;
+}
+
+export interface GetWfJsonOutput {
+	summary?: string;
+	verdict?: "pass" | "fail";
+	rootCause?: string;
+	changes?: string;
+	verification?: DeliverableVerificationItem[];
+	verificationSummary?: string;
+	risks?: string[];
+	noKnownRisks?: boolean;
+	remainingIssues?: string[];
+	path?: string;
+	/** Full persisted deliverable Markdown body (populated only when include=["deliverables"]). */
+	body?: string;
 }
 
 export interface GetWfJsonSettlement {
@@ -83,6 +108,8 @@ export interface GetWfJsonWorkflow {
 	nodes: GetWfJsonNode[];
 	reason?: string;
 	notes?: Record<string, string[]>;
+	/** Aggregated structured deliverable output (populated in ready/decisions/single JSON views or when include=["deliverables"]). */
+	output?: GetWfJsonOutput;
 	settlement?: GetWfJsonSettlement;
 }
 
@@ -259,15 +286,99 @@ function summarizeEvaluation(wf: GraphWorkflowRecord): GetWfJsonSettlement["eval
 	return undefined;
 }
 
+function buildWorkflowJsonOutput(
+	wf: GraphWorkflowRecord,
+	options: {
+		projectRoot?: string;
+		membersRoot?: string;
+		includeDeliverableBodies?: boolean;
+	},
+): GetWfJsonOutput | undefined {
+	const outputNodes = wf.outputNodes
+		.map((id) => (Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined))
+		.filter((n): n is GraphNodeRecord => Boolean(n && n.state !== "skipped" && n.state !== "waiting"));
+	const candidates =
+		outputNodes.length > 0
+			? outputNodes
+			: wf.nodeOrder
+					.map((id) => (Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined))
+					.filter((n): n is GraphNodeRecord =>
+						Boolean(n && (n.deliverableBrief || n.outputSummary || n.outputPath)),
+					);
+	const primary =
+		[...candidates].reverse().find((n) => n.kind === "agent" && (n.deliverableBrief || n.outputSummary || n.outputPath)) ??
+		candidates[candidates.length - 1];
+
+	const primaryBrief = primary?.deliverableBrief ? sanitizeDeliverableDecisionBrief(primary.deliverableBrief) : undefined;
+	const risksSet = new Set<string>();
+	const remainingSet = new Set<string>();
+	let sawNoKnownRisks = false;
+	let fallbackBrief: DeliverableDecisionBrief | undefined;
+	for (const id of wf.nodeOrder) {
+		const n = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
+		if (!n || n.kind !== "agent" || n.state === "skipped") continue;
+		const brief = n.deliverableBrief ? sanitizeDeliverableDecisionBrief(n.deliverableBrief) : undefined;
+		if (!brief) continue;
+		fallbackBrief = brief;
+		for (const item of brief.risks ?? []) risksSet.add(item);
+		for (const item of brief.remainingIssues ?? []) remainingSet.add(item);
+		if (brief.noKnownRisks) sawNoKnownRisks = true;
+	}
+	const chosenBrief = primaryBrief ?? fallbackBrief;
+	const summary = chosenBrief?.summary ?? redactShort(primary?.outputSummary, 240);
+	const verdict = chosenBrief?.verdict ?? primary?.verdict;
+	const path = relOutputPath(primary?.outputPath, options.projectRoot);
+	const body =
+		options.includeDeliverableBodies && options.membersRoot
+			? readContainedDeliverableBody(options.membersRoot, primary?.outputPath)
+			: undefined;
+	const risks = [...risksSet];
+	const remainingIssues = [...remainingSet];
+	const noKnownRisks = risks.length === 0 && remainingIssues.length === 0 && sawNoKnownRisks ? true : undefined;
+
+	if (
+		!summary &&
+		!verdict &&
+		!chosenBrief?.rootCause &&
+		!chosenBrief?.changes &&
+		!chosenBrief?.verification?.length &&
+		!chosenBrief?.verificationSummary &&
+		risks.length === 0 &&
+		remainingIssues.length === 0 &&
+		!noKnownRisks &&
+		!path &&
+		!body
+	) {
+		return undefined;
+	}
+	return {
+		...(summary ? { summary } : {}),
+		...(verdict ? { verdict } : {}),
+		...(chosenBrief?.rootCause ? { rootCause: chosenBrief.rootCause } : {}),
+		...(chosenBrief?.changes ? { changes: chosenBrief.changes } : {}),
+		...(chosenBrief?.verification?.length ? { verification: chosenBrief.verification } : {}),
+		...(chosenBrief?.verificationSummary ? { verificationSummary: chosenBrief.verificationSummary } : {}),
+		...(risks.length > 0 ? { risks } : {}),
+		...(noKnownRisks ? { noKnownRisks: true } : {}),
+		...(remainingIssues.length > 0 ? { remainingIssues } : {}),
+		...(path ? { path } : {}),
+		...(body ? { body } : {}),
+	};
+}
+
 export function serializeLiveWorkflowForJson(
 	wf: GraphWorkflowRecord,
 	options: {
 		now: number;
 		projectRoot?: string;
+		membersRoot?: string;
+		includeOutput?: boolean;
+		includeDeliverableBodies?: boolean;
 		includeNotesFor?: { actor: string; isOwner: boolean };
 		settlementInput?: SettlementWorkflowInput;
 	},
 ): GetWfJsonWorkflow {
+	const includeStructured = options.includeOutput === true || options.includeDeliverableBodies === true;
 	const nodes: GetWfJsonNode[] = [];
 	for (const id of wf.nodeOrder) {
 		const n: GraphNodeRecord | undefined = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
@@ -275,6 +386,12 @@ export function serializeLiveWorkflowForJson(
 		const outSummary = redactShort(n.outputSummary, 240);
 		const blockReason = redactShort(n.blockReason, 240);
 		const outPath = relOutputPath(n.outputPath, options.projectRoot);
+		const deliverable =
+			includeStructured && n.deliverableBrief ? sanitizeDeliverableDecisionBrief(n.deliverableBrief) : undefined;
+		const deliverableBody =
+			options.includeDeliverableBodies && options.membersRoot
+				? readContainedDeliverableBody(options.membersRoot, n.outputPath)
+				: undefined;
 		nodes.push({
 			id: n.id,
 			kind: n.kind,
@@ -288,6 +405,8 @@ export function serializeLiveWorkflowForJson(
 			...(outSummary ? { outputSummary: outSummary } : {}),
 			...(outPath ? { outputPath: outPath } : {}),
 			...(typeof n.risksCount === "number" && n.risksCount > 0 ? { risksCount: n.risksCount } : {}),
+			...(deliverable ? { deliverable } : {}),
+			...(deliverableBody ? { deliverableBody } : {}),
 			activations: n.activations,
 			updatedAt: n.updatedAt,
 		});
@@ -345,6 +464,14 @@ export function serializeLiveWorkflowForJson(
 		};
 	}
 
+	const output = includeStructured
+		? buildWorkflowJsonOutput(wf, {
+				projectRoot: options.projectRoot,
+				membersRoot: options.membersRoot,
+				includeDeliverableBodies: options.includeDeliverableBodies,
+			})
+		: undefined;
+
 	const name = redactShort(wf.name, 80);
 	return {
 		id: wf.id,
@@ -380,6 +507,7 @@ export function serializeLiveWorkflowForJson(
 		outputNodes: [...wf.outputNodes],
 		nodes,
 		...(notes ? { notes } : {}),
+		...(output ? { output } : {}),
 		...(settlement ? { settlement } : {}),
 	};
 }

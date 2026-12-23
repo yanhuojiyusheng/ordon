@@ -2031,7 +2031,7 @@ async function openMemberSession(
 			}
 			return undefined;
 		},
-		(taskId, section, filter, format) =>
+		(taskId, section, filter, format, include) =>
 			readMemberTasksFromDisk(
 				stewardRoot,
 				name,
@@ -2045,6 +2045,7 @@ async function openMemberSession(
 					return model?.contextWindow;
 				},
 				format,
+				include,
 			),
 		listOwnOpenTasks,
 		parentDepartment,

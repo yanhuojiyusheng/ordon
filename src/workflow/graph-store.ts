@@ -13,6 +13,7 @@ import { pickLang, type StewardLanguage } from "../i18n/index.js";
 import { withStateLock, type NotPromise } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
+import { sanitizeDeliverableDecisionBrief } from "./deliverable.js";
 import { readRegularFileDetailedSync, readRegularFileSync } from "./safe-read-file.js";
 import {
 	GRAPH_EDGE_OUTCOMES,
@@ -71,6 +72,7 @@ export class WorkflowLedgerCorruptError extends Error {
 }
 
 function redactNode(node: GraphNodeRecord): GraphNodeRecord {
+	const safeBrief = node.deliverableBrief ? sanitizeDeliverableDecisionBrief(node.deliverableBrief) : undefined;
 	return {
 		...node,
 		...(node.goal ? { goal: redactCommandSecrets(node.goal) } : {}),
@@ -79,6 +81,7 @@ function redactNode(node: GraphNodeRecord): GraphNodeRecord {
 		...(node.run ? { run: node.run.map((c) => redactCommandSecrets(c)) } : {}),
 		...(node.outputSummary ? { outputSummary: redactCommandSecrets(node.outputSummary) } : {}),
 		...(node.selfVerifySummary ? { selfVerifySummary: redactCommandSecrets(node.selfVerifySummary) } : {}),
+		...(safeBrief ? { deliverableBrief: safeBrief } : {}),
 		...(node.blockReason ? { blockReason: redactCommandSecrets(node.blockReason) } : {}),
 		...(node.gateResults
 			? {

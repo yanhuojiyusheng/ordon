@@ -410,9 +410,9 @@ export function extractDeliverableDecisionBrief(raw: DeliverableInput): Delivera
 		...(item.detail ? { detail: oneLine(item.detail, 80) } : {}),
 	}));
 	const verificationSummary = !verification && fields.verification ? oneLine(fields.verification, 180) : undefined;
-	const risks = splitCompactBulletLines(fields.risks, 4, 140);
+	const risks = splitCompactBulletLines(fields.risks, 8, 200);
 	const noKnownRisks = !risks && fields.noKnownRisks ? true : undefined;
-	const remainingIssues = splitCompactBulletLines(fields.remainingIssues, 4, 140);
+	const remainingIssues = splitCompactBulletLines(fields.remainingIssues, 8, 200);
 	return {
 		summary,
 		...(fields.verdict ? { verdict: fields.verdict } : {}),
@@ -420,6 +420,42 @@ export function extractDeliverableDecisionBrief(raw: DeliverableInput): Delivera
 		...(changes ? { changes } : {}),
 		...(verification?.length ? { verification } : {}),
 		...(verificationSummary ? { verificationSummary } : {}),
+		...(risks?.length ? { risks } : {}),
+		...(noKnownRisks ? { noKnownRisks: true } : {}),
+		...(remainingIssues?.length ? { remainingIssues } : {}),
+	};
+}
+
+/** Validate, bound, and M13-redact a stored or caller-supplied `DeliverableDecisionBrief`. */
+export function sanitizeDeliverableDecisionBrief(raw: unknown): DeliverableDecisionBrief | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const rec = raw as Partial<DeliverableDecisionBrief>;
+	const summary = cleanOptionalField(rec.summary);
+	if (!summary) return undefined;
+	const verdict = normalizeDeliverableVerdict(rec.verdict);
+	const rootCause = cleanOptionalField(rec.rootCause);
+	const changes = cleanOptionalField(rec.changes);
+	const verification = cleanVerificationItems(rec.verification)?.slice(0, 6);
+	const verificationSummary = !verification ? cleanOptionalField(rec.verificationSummary) : undefined;
+	const cleanList = (value: unknown): string[] | undefined => {
+		if (!Array.isArray(value)) return undefined;
+		const items = value
+			.map((entry) => cleanOptionalField(entry))
+			.filter((entry): entry is string => Boolean(entry))
+			.slice(0, 8)
+			.map((entry) => oneLine(entry, 200));
+		return items.length > 0 ? items : undefined;
+	};
+	const risks = cleanList(rec.risks);
+	const remainingIssues = cleanList(rec.remainingIssues);
+	const noKnownRisks = !risks && rec.noKnownRisks === true ? true : undefined;
+	return {
+		summary: oneLine(summary, 240),
+		...(verdict ? { verdict } : {}),
+		...(rootCause ? { rootCause: oneLine(rootCause, 220) } : {}),
+		...(changes ? { changes: oneLine(changes, 220) } : {}),
+		...(verification?.length ? { verification } : {}),
+		...(verificationSummary ? { verificationSummary: oneLine(verificationSummary, 180) } : {}),
 		...(risks?.length ? { risks } : {}),
 		...(noKnownRisks ? { noKnownRisks: true } : {}),
 		...(remainingIssues?.length ? { remainingIssues } : {}),
@@ -538,6 +574,29 @@ export function readDeliverableDocumentBody(filePath: string, maxChars = 4_000):
 	const safe = redactCommandSecrets(raw).trim();
 	if (!safe) return undefined;
 	return safe.length <= maxChars ? safe : `${clipText(safe, maxChars)}\n(full text: the committed deliverable file)`;
+}
+
+/**
+ * Safely read a persisted deliverable file only when it is a regular non-symlink file whose real path stays
+ * strictly inside `membersRoot`. Used by opt-in `get_wf({ include: ["deliverables"] })` on both Host and Rack.
+ */
+export function readContainedDeliverableBody(
+	membersRoot: string,
+	filePath: string | undefined,
+	maxChars = DELIVERABLE_MAX_CHARS + 1_500,
+): string | undefined {
+	const cleanPath = filePath?.trim();
+	if (!cleanPath || !membersRoot) return undefined;
+	try {
+		const st = lstatSync(cleanPath);
+		if (st.isSymbolicLink() || !st.isFile()) return undefined;
+		const resolvedFile = realpathSync(cleanPath);
+		const resolvedRoot = realpathSync(membersRoot);
+		if (!resolvedFile.startsWith(`${resolvedRoot}${sep}`)) return undefined;
+		return readDeliverableDocumentBody(resolvedFile, maxChars);
+	} catch {
+		return undefined;
+	}
 }
 
 /** Escape regex metacharacters in a taskId when matching `<taskId>.v<N>.md`. */

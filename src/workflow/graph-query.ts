@@ -14,6 +14,7 @@ import type { BossGetWfParams, MemberGetWfParams } from "../tools/wf-schema.js";
 import { computeIntegrationDrift, computeWorktreeContentFingerprint } from "./acceptance-runner.js";
 import { deriveTaskTitle } from "./brief.js";
 import { formatOrgOverviewTree } from "./capacity.js";
+import { readContainedDeliverableBody } from "./deliverable.js";
 import { formatDepartmentOutputsForReady } from "./dept-delivery-units.js";
 import {
 	formatWorktreeSummaryLine,
@@ -184,9 +185,19 @@ function buildHostOverviewJsonSnapshot(
 		actorScope: ReturnType<typeof computeActorReadScope>;
 		now: number;
 		includeSettlementDetails: boolean;
+		includeOutput?: boolean;
+		includeDeliverableBodies?: boolean;
 	},
 ): GetWfJsonSnapshot {
-	const { team, ledger, actorScope, now, includeSettlementDetails } = options;
+	const {
+		team,
+		ledger,
+		actorScope,
+		now,
+		includeSettlementDetails,
+		includeOutput,
+		includeDeliverableBodies,
+	} = options;
 	const isBoss = actor === "boss";
 	const actorMember = isBoss ? undefined : team.members[actor];
 	const ownerDept = actorScope.ownerDept;
@@ -231,6 +242,9 @@ function buildHostOverviewJsonSnapshot(
 		serializeLiveWorkflowForJson(wf, {
 			now,
 			projectRoot: host.paths.projectRoot,
+			membersRoot: host.paths.members,
+			...(includeOutput ? { includeOutput: true } : {}),
+			...(includeDeliverableBodies ? { includeDeliverableBodies: true } : {}),
 			...(includeSettlementDetails && wf.status === "awaiting_settlement"
 				? { settlementInput: buildSettlementWorkflowInput(host, wf) }
 				: {}),
@@ -434,6 +448,7 @@ function getWfJsonForHost(
 		department: ownerDept,
 	};
 	const wfId = params.wfId?.trim() || undefined;
+	const includeDeliverables = Boolean(params.include?.includes("deliverables"));
 	const ledger = readWorkflowLedger(host.paths);
 
 	// 1) Single-ID lookup (`wfId` passed)
@@ -452,6 +467,9 @@ function getWfJsonForHost(
 				workflow: serializeLiveWorkflowForJson(wf, {
 					now,
 					projectRoot: host.paths.projectRoot,
+					membersRoot: host.paths.members,
+					includeOutput: true,
+					...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
 					includeNotesFor: { actor, isOwner },
 					...(wf.status === "awaiting_settlement" ? { settlementInput: buildSettlementWorkflowInput(host, wf) } : {}),
 				}),
@@ -572,6 +590,8 @@ function getWfJsonForHost(
 		actorScope,
 		now,
 		includeSettlementDetails: true,
+		includeOutput: includeDeliverables || section === "ready" || section === "decisions",
+		includeDeliverableBodies: includeDeliverables,
 	});
 	if (section === "assigned" || section === "all") {
 		host.wfChangesTracker?.set(actor, buildWfChangeSnapshot(snapshot));
@@ -688,6 +708,25 @@ export function getWfTextForHost(
 					? `BLOCKED: ${n.blockReason}`
 					: (n.outputSummary ?? "");
 				lines.push(`  [${id}] ${detail}${relPath}`);
+				const nodeRisks = [
+					...(n.deliverableBrief?.risks ?? []),
+					...(n.deliverableBrief?.remainingIssues ?? []),
+				];
+				if (nodeRisks.length > 0) {
+					for (const risk of nodeRisks) lines.push(`    - risk: ${risk}`);
+				}
+			}
+			if (params.include?.includes("deliverables")) {
+				const delivBlocks: string[] = [];
+				for (const id of wf.nodeOrder) {
+					const n = ownNode(wf, id);
+					if (!n?.outputPath) continue;
+					const body = readContainedDeliverableBody(host.paths.members, n.outputPath);
+					if (body) delivBlocks.push(`--- [${id}] ---\n${body}`);
+				}
+				if (delivBlocks.length > 0) {
+					lines.push("", "[DELIVERABLES]", ...delivBlocks);
+				}
 			}
 			if (wf.roundsHistory?.length) {
 				lines.push(`Previous rounds: ${wf.roundsHistory.map((r) => `#${r.round} (${r.status})`).join(" -> ")}`);
@@ -786,6 +825,20 @@ export function getWfTextForHost(
 		}
 		if (running.length > 0) {
 			wfLines.push(`IN PROGRESS (${running.length}): ${running.map((w) => w.id).join(", ")}`);
+		}
+		if (params.include?.includes("deliverables")) {
+			const delivBlocks: string[] = [];
+			for (const wf of [...awaiting, ...blocked]) {
+				for (const id of wf.nodeOrder) {
+					const n = ownNode(wf, id);
+					if (!n?.outputPath) continue;
+					const body = readContainedDeliverableBody(host.paths.members, n.outputPath);
+					if (body) delivBlocks.push(`--- [${wf.id}/${id}] ---\n${body}`);
+				}
+			}
+			if (delivBlocks.length > 0) {
+				wfLines.push("", "[DELIVERABLES]", ...delivBlocks);
+			}
 		}
 		const blocks = [taskQueue, wfLines.join("\n"), deptOutputsBlock].filter(Boolean);
 		return blocks.length > 0 ? `${header}\n${blocks.join("\n\n")}${capTail}` : `${header}${capTail}`;

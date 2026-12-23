@@ -83,7 +83,7 @@ export function compactOneLineSummary(raw: string | undefined, maxChars: number)
 function summarizeSelfReportFromBrief(
 	brief: DeliverableDecisionBrief | undefined,
 	fallbackVerification?: string,
-): { selfVerifySummary?: string; risksCount?: number } {
+): { selfVerifySummary?: string; risksCount?: number; deliverableBrief?: DeliverableDecisionBrief } {
 	let selfVerifySummary: string | undefined;
 	if (brief?.verification?.length) {
 		const parts = brief.verification.slice(0, 3).map((item) => {
@@ -100,12 +100,13 @@ function summarizeSelfReportFromBrief(
 	return {
 		...(selfVerifySummary ? { selfVerifySummary } : {}),
 		...(risksCount > 0 ? { risksCount } : {}),
+		...(brief ? { deliverableBrief: brief } : {}),
 	};
 }
 
 function summarizeDeliverableSelfReport(
 	fields: DeliverableFields | undefined,
-): { selfVerifySummary?: string; risksCount?: number } {
+): { selfVerifySummary?: string; risksCount?: number; deliverableBrief?: DeliverableDecisionBrief } {
 	if (!fields) return {};
 	return summarizeSelfReportFromBrief(extractDeliverableDecisionBrief(fields), fields.verification);
 }
@@ -113,11 +114,11 @@ function summarizeDeliverableSelfReport(
 /**
  * Same self-report for a task row recovered after a crash: there are no in-memory deliverable fields left,
  * so it is rebuilt from the decision brief persisted on the row at deliver time, keeping the workflow node's
- * `selfVerifySummary` / `risksCount` identical to the live delivery path.
+ * `selfVerifySummary` / `risksCount` / `deliverableBrief` identical to the live delivery path.
  */
 export function summarizeStoredDeliverableSelfReport(
 	rec: Pick<AssignedTaskRecord, "deliverableDecision" | "deliverableVerifySummary">,
-): { selfVerifySummary?: string; risksCount?: number } {
+): { selfVerifySummary?: string; risksCount?: number; deliverableBrief?: DeliverableDecisionBrief } {
 	return summarizeSelfReportFromBrief(rec.deliverableDecision, rec.deliverableVerifySummary);
 }
 

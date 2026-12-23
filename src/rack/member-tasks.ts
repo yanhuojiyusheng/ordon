@@ -13,6 +13,7 @@ import { dirname, join, resolve } from "node:path";
 import { PAUSE_STATE_FILE, WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, verificationFileRel, worktreeIndexFileRel } from "../project/state-paths.ts";
 import { actingVacantDeptsOfActor, isSameOrDescendantDepartmentLike } from "../team/dept-tree.ts";
 import { deriveTaskTitle, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
+import { readContainedDeliverableBody } from "../workflow/deliverable.ts";
 import { formatDepartmentOutputsForReady, inspectDepartmentDeliveryUnits, parseNumstatZ, runGit, type DepartmentDeliveryReport } from "../workflow/dept-unit-inspect.ts";
 import { sanitizeStoredWorkflow, type GraphWorkflowHistoryRecord, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
 import { renderWorkflowGraph, renderWorkflowSummaryLine } from "../workflow/graph-render.ts";
@@ -767,6 +768,7 @@ function formatDiskWorkflowDetail(
 	memberName: string,
 	isOwner: boolean,
 	stewardRoot: string,
+	includeDeliverables = false,
 ): string {
 	const lines: string[] = [renderWorkflowGraph(wf)];
 	const projectRoot = projectRootFromStewardRoot(stewardRoot);
@@ -780,6 +782,24 @@ function formatDiskWorkflowDetail(
 		if (!n || (!n.outputSummary && !n.outputPath && !n.blockReason)) continue;
 		const relPath = projectRelativePath(n.outputPath, projectRoot) ?? "";
 		lines.push(`  [${id}] ${n.blockReason ? `BLOCKED: ${n.blockReason}` : n.outputSummary ?? ""}${relPath ? ` (${relPath})` : ""}`);
+		const nodeRisks = [
+			...(n.deliverableBrief?.risks ?? []),
+			...(n.deliverableBrief?.remainingIssues ?? []),
+		];
+		for (const risk of nodeRisks) lines.push(`    - risk: ${risk}`);
+	}
+	if (includeDeliverables) {
+		const membersRoot = join(stewardRoot, "members");
+		const delivBlocks: string[] = [];
+		for (const id of wf.nodeOrder) {
+			const n = wf.nodes[id];
+			if (!n?.outputPath) continue;
+			const body = readContainedDeliverableBody(membersRoot, n.outputPath);
+			if (body) delivBlocks.push(`--- [${id}] ---\n${body}`);
+		}
+		if (delivBlocks.length > 0) {
+			lines.push("", "[DELIVERABLES]", ...delivBlocks);
+		}
 	}
 	if (wf.roundsHistory?.length) {
 		lines.push(`Previous rounds: ${wf.roundsHistory.map((r) => `#${r.round} (${r.status})`).join(" -> ")}`);
@@ -2042,6 +2062,8 @@ function buildDiskOverviewJsonSnapshot(input: {
 	visibleWorkflows: readonly GraphWorkflowRecord[];
 	now: number;
 	includeSettlementDetails: boolean;
+	includeOutput?: boolean;
+	includeDeliverableBodies?: boolean;
 }): GetWfJsonSnapshot {
 	const {
 		stewardRoot,
@@ -2058,8 +2080,11 @@ function buildDiskOverviewJsonSnapshot(input: {
 		visibleWorkflows,
 		now,
 		includeSettlementDetails,
+		includeOutput,
+		includeDeliverableBodies,
 	} = input;
 	const projectRoot = projectRootFromStewardRoot(stewardRoot);
+	const membersRoot = join(stewardRoot, "members");
 	const rawMembers = diskTeam.members ?? {};
 	const selfMeta = rawMembers[memberName];
 	const myDept = actorScope.ownerDept;
@@ -2111,6 +2136,9 @@ function buildDiskOverviewJsonSnapshot(input: {
 		serializeLiveWorkflowForJson(wf, {
 			now,
 			...(projectRoot ? { projectRoot } : {}),
+			membersRoot,
+			...(includeOutput ? { includeOutput: true } : {}),
+			...(includeDeliverableBodies ? { includeDeliverableBodies: true } : {}),
 			...(includeSettlementDetails && wf.status === "awaiting_settlement"
 				? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks) }
 				: {}),
@@ -2277,6 +2305,7 @@ function formatDiskWfJsonSnapshot(input: {
 	allWorkflows: readonly GraphWorkflowRecord[];
 	ownedWorkflows: readonly GraphWorkflowRecord[];
 	visibleWorkflows: readonly GraphWorkflowRecord[];
+	includeDeliverables?: boolean;
 }): string {
 	const {
 		stewardRoot,
@@ -2292,9 +2321,11 @@ function formatDiskWfJsonSnapshot(input: {
 		allWorkflows,
 		ownedWorkflows,
 		visibleWorkflows,
+		includeDeliverables,
 	} = input;
 	const now = Date.now();
 	const projectRoot = projectRootFromStewardRoot(stewardRoot);
+	const membersRoot = join(stewardRoot, "members");
 	const myDept = actorScope.ownerDept;
 	const scope = { actor: memberName, role, department: myDept };
 
@@ -2311,6 +2342,9 @@ function formatDiskWfJsonSnapshot(input: {
 				workflow: serializeLiveWorkflowForJson(matchedWf, {
 					now,
 					...(projectRoot ? { projectRoot } : {}),
+					membersRoot,
+					includeOutput: true,
+					...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
 					includeNotesFor: { actor: memberName, isOwner },
 					...(matchedWf.status === "awaiting_settlement"
 						? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, matchedWf, diskTeam, allTasks) }
@@ -2409,6 +2443,8 @@ function formatDiskWfJsonSnapshot(input: {
 		visibleWorkflows,
 		now,
 		includeSettlementDetails: true,
+		includeOutput: Boolean(includeDeliverables) || section === "ready" || section === "decisions",
+		includeDeliverableBodies: Boolean(includeDeliverables),
 	});
 	if (section === "all") {
 		diskWfChangesTracker.set(key, buildWfChangeSnapshot(snapshot));
@@ -2472,6 +2508,7 @@ export function readMemberTasksFromDisk(
 	filter?: { member?: string; module?: string },
 	resolveContextWindow?: (provider: string, modelId: string) => number | undefined,
 	format?: "text" | "json" | "definition",
+	include?: readonly ("deliverables")[],
 ): string {
 	if (format === "definition") {
 		const diskTeam = readDiskTeamJson(stewardRoot);
@@ -2540,6 +2577,7 @@ export function readMemberTasksFromDisk(
 	const ownedWorkflows = allWorkflows.filter((wf) => actorScope.canOwnWorkflow(wf));
 	const visibleWorkflows = allWorkflows.filter((wf) => actorScope.canViewWorkflow(wf));
 
+	const includeDeliverables = Boolean(include?.includes("deliverables"));
 	if (format === "json") {
 		return formatDiskWfJsonSnapshot({
 			stewardRoot,
@@ -2555,6 +2593,7 @@ export function readMemberTasksFromDisk(
 			allWorkflows,
 			ownedWorkflows,
 			visibleWorkflows,
+			includeDeliverables,
 		});
 	}
 
@@ -2562,7 +2601,7 @@ export function readMemberTasksFromDisk(
 		const matchedWf = visibleWorkflows.find((wf) => wf.id === taskId);
 		if (matchedWf) {
 			const isOwner = actorScope.canOwnWorkflow(matchedWf);
-			return withDiagnostics(formatDiskWorkflowDetail(matchedWf, memberName, isOwner, stewardRoot));
+			return withDiagnostics(formatDiskWorkflowDetail(matchedWf, memberName, isOwner, stewardRoot, includeDeliverables));
 		}
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
 		if (found) {
@@ -2715,15 +2754,34 @@ export function readMemberTasksFromDisk(
 		return withDiagnostics(`${MEMBER_TASK_NOT_FOUND_PREFIX}${taskId}`);
 	}
 
+	const appendDiskDeliverablesIfIncluded = (text: string): string => {
+		if (!includeDeliverables) return text;
+		const membersRoot = join(stewardRoot, "members");
+		const delivBlocks: string[] = [];
+		for (const wf of ownedWorkflows) {
+			if (wf.status !== "awaiting_settlement" && wf.status !== "blocked") continue;
+			for (const id of wf.nodeOrder) {
+				const n = wf.nodes[id];
+				if (!n?.outputPath) continue;
+				const body = readContainedDeliverableBody(membersRoot, n.outputPath);
+				if (body) delivBlocks.push(`--- [${wf.id}/${id}] ---\n${body}`);
+			}
+		}
+		return delivBlocks.length > 0 ? `${text}\n\n[DELIVERABLES]\n${delivBlocks.join("\n")}` : text;
+	};
 	if (section === "ready") {
 		const wfReady = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[READY]", stewardRoot, diskTeam, all);
 		const deptOutputsBlock = formatDepartmentOutputsForReady(collectDiskSubDeptDeliveryReports(stewardRoot, actorScope));
-		return withDiagnostics(mergeDiskWorkflowQueue("[READY]", wfReady, formatDiskReadyQueue(stewardRoot, delegated), deptOutputsBlock));
+		return withDiagnostics(
+			appendDiskDeliverablesIfIncluded(mergeDiskWorkflowQueue("[READY]", wfReady, formatDiskReadyQueue(stewardRoot, delegated), deptOutputsBlock)),
+		);
 	}
 	if (section === "decisions") {
 		const wfDec = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[DECISIONS]", stewardRoot, diskTeam, all);
 		const deptOutputsBlock = formatDepartmentOutputsForReady(collectDiskSubDeptDeliveryReports(stewardRoot, actorScope));
-		return withDiagnostics(mergeDiskWorkflowQueue("[DECISIONS]", wfDec, formatDiskDecisionsQueue(stewardRoot, delegated), deptOutputsBlock));
+		return withDiagnostics(
+			appendDiskDeliverablesIfIncluded(mergeDiskWorkflowQueue("[DECISIONS]", wfDec, formatDiskDecisionsQueue(stewardRoot, delegated), deptOutputsBlock)),
+		);
 	}
 
 	const changesKey = diskWfChangesKey(stewardRoot, memberName);

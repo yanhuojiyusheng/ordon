@@ -294,6 +294,12 @@ export const bossGetWfParametersSchema = Type.Object({
 				'Output format: "text" (default, string), "json" (structured scoped snapshot; resolves directly to an object in codemode), or "definition" (owner-only static create_wf definition for wfId; resolves to an object in codemode)',
 		}),
 	),
+	include: Type.Optional(
+		Type.Array(Type.Enum(["deliverables"]), {
+			description:
+				'Opt-in extra detail: ["deliverables"] attaches persisted deliverable Markdown bodies (and structured deliverable fields across all sections) without separate file reads',
+		}),
+	),
 });
 
 export const memberGetWfParametersSchema = Type.Object({
@@ -310,6 +316,12 @@ export const memberGetWfParametersSchema = Type.Object({
 		Type.Enum(["text", "json", "definition"], {
 			description:
 				'Output format: "text" (default, string), "json" (structured scoped snapshot; resolves directly to an object in codemode), or "definition" (owner-only static create_wf definition for wfId; resolves to an object in codemode)',
+		}),
+	),
+	include: Type.Optional(
+		Type.Array(Type.Enum(["deliverables"]), {
+			description:
+				'Opt-in extra detail: ["deliverables"] attaches persisted deliverable Markdown bodies (and structured deliverable fields across all sections) without separate file reads',
 		}),
 	),
 });
