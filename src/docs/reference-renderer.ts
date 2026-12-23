@@ -1,10 +1,12 @@
 /**
  * Code-driven bilingual reference block renderer for `README.md` (en) and `README.zh-CN.md` (zh).
  *
- * Single source of truth: every tool name, exposure boundary, parameter list, enum set, role tool matrix,
- * `/steward` subcommand summary, and default config entry is introspected directly from live TypeScript
- * exports (`registerBossTools`, `createMemberTools`, `ROLE_TOOLS`, `listPrimarySubcommands`, `DEFAULT_CONFIG`).
- * Verified on every `pnpm check` by `test/docs/doc-sync.test.ts` and refreshed via `pnpm docs:sync`.
+ * Single source of truth: every `/steward` subcommand, role tool matrix, live Boss & Member tool
+ * signature/exposure/enum/snippet, and `DEFAULT_CONFIG` entry is introspected directly from live
+ * TypeScript exports (`listPrimarySubcommands`, `ROLE_TOOLS`, `registerBossTools`, `createMemberTools`,
+ * `DEFAULT_CONFIG`). Each section renders in place inside its natural README heading — zero duplicate
+ * hand-written tables. Verified on every `pnpm check` by `test/docs/doc-sync.test.ts` and refreshed via
+ * `pnpm docs:sync`.
  */
 
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -15,8 +17,17 @@ import { DEFAULT_CONFIG } from "../team/types.js";
 import { registerBossTools } from "../tools/boss/index.js";
 import { createMemberTools } from "../tools/member/index.js";
 
-export const AUTO_REFERENCE_START = "<!-- AUTO-GENERATED:REFERENCE:START -->";
-export const AUTO_REFERENCE_END = "<!-- AUTO-GENERATED:REFERENCE:END -->";
+export type AutoDocBlockKind = "COMMANDS" | "ROLES" | "TOOLS" | "CONFIG";
+
+export const AUTO_DOC_BLOCKS: readonly AutoDocBlockKind[] = ["COMMANDS", "ROLES", "TOOLS", "CONFIG"];
+
+export function autoBlockStart(kind: AutoDocBlockKind): string {
+	return `<!-- AUTO-GENERATED:${kind}:START -->`;
+}
+
+export function autoBlockEnd(kind: AutoDocBlockKind): string {
+	return `<!-- AUTO-GENERATED:${kind}:END -->`;
+}
 
 export interface LiveToolParamSpec {
 	name: string;
@@ -29,6 +40,7 @@ export interface LiveToolSpec {
 	scopes: Array<"boss" | "manager" | "worker" | "reviewer" | "explorer">;
 	exposure: "model-only" | "model + codemode";
 	params: LiveToolParamSpec[];
+	snippet: string;
 }
 
 interface JsonSchemaLike {
@@ -157,6 +169,7 @@ export function collectLiveToolSpecs(): LiveToolSpec[] {
 		for (const def of byRole[role]) {
 			const exposure: LiveToolSpec["exposure"] = def.exposure === "model-only" ? "model-only" : "model + codemode";
 			const params = extractParamsFromSchema(def.parameters);
+			const snippet = (def.promptSnippet ?? def.description ?? "").replace(/\s+/g, " ").trim();
 			const existing = map.get(def.name);
 			if (!existing) {
 				map.set(def.name, {
@@ -164,6 +177,7 @@ export function collectLiveToolSpecs(): LiveToolSpec[] {
 					scopes: [role],
 					exposure,
 					params,
+					snippet,
 				});
 			} else {
 				if (!existing.scopes.includes(role)) existing.scopes.push(role);
@@ -173,6 +187,31 @@ export function collectLiveToolSpecs(): LiveToolSpec[] {
 	}
 	return [...map.values()];
 }
+
+const ROLE_RESPONSIBILITY: Readonly<
+	Record<"boss" | "manager" | "worker" | "reviewer" | "explorer", { en: string; zh: string }>
+> = {
+	boss: {
+		en: "Global gatekeeping: read-only investigation, root workflow, forming the team, delegating by default to direct staff (personally only tiny edits & global checks), settling and merging linearly",
+		zh: "全局把关：只读调研、自建根工作流、组建团队、默认委派直属梯队（仅极简改动与全局验证亲自执行）、验收结算与线性合入",
+	},
+	manager: {
+		en: "Department lead: maintains its board, creates the department main branch on demand (`worktree init`; root writes are hard-blocked beforehand), runs async `bg_task` checks, dispatches/settles direct reports & sub-managers, and reports upward",
+		zh: "部门小 boss：维护本部门看板、按需建部门主分支（未入部门 worktree 前硬拦直写 git 根仓）、用 `bg_task` 跑部门检查，向直属与子部长派活验收并向上汇报",
+	},
+	worker: {
+		en: "Executes work; inside a department may `talk` only to colleagues & its manager (never boss), may create/drop disposable scratch worktrees under its own `members/<dir>/worktrees/`, and delivers versioned outputs via `deliver`",
+		zh: "执行开发；部门内仅可 `talk` 同事与部长（禁 `talk` boss），可在自身 `members/<dir>/worktrees/` 下建/删临时 scratch 工作树，并用 `deliver` 提交版本化成果",
+	},
+	reviewer: {
+		en: "Read-only + runs tests (**no write permission**); submits review verdicts via `deliver` and may escalate via `report({ to: \"boss\" })` at any time",
+		zh: "只读 + 跑测试（**无写权限**）；用 `deliver` 提交审查结论，可随时 `report({ to: \"boss\" })` 越级上报",
+	},
+	explorer: {
+		en: "Zero-bias read-only verifier & investigator (**no `write`/`edit`, no `bili`**); serial single-task context with clean-room `independent: true` acceptance & in-cache structural distillation (≤5,000 chars) on auto-close",
+		zh: "无偏见只读盲验员与专项探针（禁 `write`/`edit`、禁 `bili`）；串行单任务纯净上下文，支持 `independent: true` 洁净室验收，交卷自动结单并蒸馏纯结构地图（≤5000 字）",
+	},
+};
 
 function formatScopeLabel(scopes: LiveToolSpec["scopes"], lang: StewardLanguage): string {
 	const set = new Set(scopes);
@@ -205,81 +244,120 @@ function formatConfigValue(value: unknown): string {
 	return `\`${JSON.stringify(value)}\``;
 }
 
-/** Render the complete auto-generated reference Markdown section for `README.md` (`en`) or `README.zh-CN.md` (`zh`). */
-export function renderReadmeReference(
+/** Render one targeted auto-synced block (`COMMANDS` | `ROLES` | `TOOLS` | `CONFIG`) for `README.md` or `README.zh-CN.md`. */
+export function renderAutoDocBlock(
+	kind: AutoDocBlockKind,
 	lang: StewardLanguage,
 	pkg: { version: string; nodeEngine: string },
 ): string {
 	const isZh = lang === "zh";
-	const tools = collectLiveToolSpecs();
-	const subcommands = listPrimarySubcommands(lang);
-	const bossToolNames = tools.filter((t) => t.scopes.includes("boss")).map((t) => t.name);
+	const start = autoBlockStart(kind);
+	const end = autoBlockEnd(kind);
 
+	if (kind === "COMMANDS") {
+		const subcommands = listPrimarySubcommands(lang);
+		const lines: string[] = [
+			start,
+			isZh
+				? "> 以下子命令清单由 `src/extension/command-help.ts` 自动同步（`pnpm docs:sync`）。"
+				: "> Auto-synced from `src/extension/command-help.ts` (`pnpm docs:sync`).",
+			"",
+			isZh ? "| 子命令 | 分组 | 说明 |" : "| Subcommand | Group | Summary |",
+			"| --- | --- | --- |",
+		];
+		for (const cmd of subcommands) {
+			lines.push(`| \`/steward ${cmd.name}\` | ${escapePipe(cmd.groupLabel)} | ${escapePipe(cmd.summary)} |`);
+		}
+		lines.push(end);
+		return lines.join("\n");
+	}
+
+	if (kind === "ROLES") {
+		const tools = collectLiveToolSpecs();
+		const bossToolNames = [...tools.filter((t) => t.scopes.includes("boss")).map((t) => t.name), "codemode"];
+		const lines: string[] = [
+			start,
+			isZh
+				? "> 以下角色工具矩阵由 `registerBossTools` 与 `src/rack/rack-protocol.ts` 的 `ROLE_TOOLS` 自动同步（`pnpm docs:sync`）。"
+				: "> Auto-synced from `registerBossTools` and `ROLE_TOOLS` in `src/rack/rack-protocol.ts` (`pnpm docs:sync`).",
+			"",
+			isZh ? "| 角色 | 工具集 | 职责 |" : "| Role | Tool set | Responsibility |",
+			"| --- | --- | --- |",
+			`| **boss** | ${bossToolNames.map((n) => `\`${n}\``).join(", ")} | ${escapePipe(ROLE_RESPONSIBILITY.boss[lang])} |`,
+		];
+		for (const role of ["manager", "worker", "reviewer", "explorer"] as const) {
+			lines.push(
+				`| **${role}** | ${ROLE_TOOLS[role].map((n) => `\`${n}\``).join(", ")} | ${escapePipe(ROLE_RESPONSIBILITY[role][lang])} |`,
+			);
+		}
+		lines.push(end);
+		return lines.join("\n");
+	}
+
+	if (kind === "TOOLS") {
+		const tools = collectLiveToolSpecs();
+		const lines: string[] = [
+			start,
+			isZh
+				? "> 以下工具签名、角色范围、暴露方式与参数枚举由 `registerBossTools` / `createMemberTools` 的实时 TypeBox Schema 自动同步（`pnpm docs:sync`）。"
+				: "> Auto-synced directly from live TypeBox schemas in `registerBossTools` and `createMemberTools` (`pnpm docs:sync`).",
+			"",
+			isZh
+				? "| 工具签名 | 适用角色 | 暴露方式 | 关键枚举 | 作用 |"
+				: "| Tool Signature | Roles | Exposure | Key Enums | Summary |",
+			"| --- | --- | --- | --- | --- |",
+		];
+		for (const tool of tools) {
+			const sig = `\`${tool.name}${formatParamSignature(tool.params)}\``;
+			lines.push(
+				`| ${escapePipe(sig)} | ${escapePipe(formatScopeLabel(tool.scopes, lang))} | \`${tool.exposure}\` | ${formatKeyEnums(tool.params)} | ${escapePipe(tool.snippet)} |`,
+			);
+		}
+		lines.push(end);
+		return lines.join("\n");
+	}
+
+	// CONFIG
 	const lines: string[] = [
-		AUTO_REFERENCE_START,
+		start,
 		isZh
-			? `> 本节由源码实时导出自动生成（版本 \`v${pkg.version}\` · Node \`${pkg.nodeEngine}\` · 默认 \`maxTeamSize=${DEFAULT_CONFIG.maxTeamSize}\` · \`rackSize=${DEFAULT_CONFIG.rackSize}\`）。修改工具 Schema、子命令或默认配置后运行 \`pnpm docs:sync\` 同步，\`pnpm check\` 自动校验一致性。`
-			: `> Auto-generated directly from live source exports (version \`v${pkg.version}\` · Node \`${pkg.nodeEngine}\` · defaults \`maxTeamSize=${DEFAULT_CONFIG.maxTeamSize}\` · \`rackSize=${DEFAULT_CONFIG.rackSize}\`). After changing tool schemas, subcommands, or config defaults, run \`pnpm docs:sync\`; \`pnpm check\` verifies exact parity.`,
-		"",
-		isZh ? "### 实时工具签名与枚举（源码导出）" : "### Live Tool Signatures & Enums (Source-Derived)",
-		"",
-		isZh
-			? "| 工具 | 适用角色 | 暴露方式 | 关键枚举 |"
-			: "| Tool | Roles | Exposure | Key Enums |",
-		"| --- | --- | --- | --- |",
-	];
-
-	for (const tool of tools) {
-		const sig = `\`${tool.name}${formatParamSignature(tool.params)}\``;
-		lines.push(
-			`| ${escapePipe(sig)} | ${escapePipe(formatScopeLabel(tool.scopes, lang))} | \`${tool.exposure}\` | ${formatKeyEnums(tool.params)} |`,
-		);
-	}
-
-	lines.push(
-		"",
-		isZh ? "### 角色工具矩阵（`ROLE_TOOLS`）" : "### Role Tool Matrix (`ROLE_TOOLS`)",
-		"",
-		isZh ? "| 角色 | 注册工具 |" : "| Role | Registered Tools |",
-		"| --- | --- |",
-		`| \`boss\` | ${bossToolNames.map((n) => `\`${n}\``).join(", ")} |`,
-	);
-	for (const role of ["manager", "worker", "reviewer", "explorer"] as const) {
-		lines.push(`| \`${role}\` | ${ROLE_TOOLS[role].map((n) => `\`${n}\``).join(", ")} |`);
-	}
-
-	lines.push(
-		"",
-		isZh ? "### `/steward` 子命令总览（`command-help.ts`）" : "### `/steward` Subcommand Index (`command-help.ts`)",
-		"",
-		isZh ? "| 子命令 | 分组 | 说明 |" : "| Subcommand | Group | Summary |",
-		"| --- | --- | --- |",
-	);
-	for (const cmd of subcommands) {
-		lines.push(`| \`/steward ${cmd.name}\` | ${escapePipe(cmd.groupLabel)} | ${escapePipe(cmd.summary)} |`);
-	}
-
-	lines.push(
-		"",
-		isZh ? "### 默认配置表（`DEFAULT_CONFIG`）" : "### Configuration Defaults (`DEFAULT_CONFIG`)",
+			? `> 由 \`src/team/types.ts\` 的 \`DEFAULT_CONFIG\` 与 \`package.json\` 自动同步（版本 \`v${pkg.version}\` · Node \`${pkg.nodeEngine}\`，运行 \`pnpm docs:sync\` 刷新）。`
+			: `> Auto-synced from \`DEFAULT_CONFIG\` in \`src/team/types.ts\` and \`package.json\` (version \`v${pkg.version}\` · Node \`${pkg.nodeEngine}\`; refresh with \`pnpm docs:sync\`).`,
 		"",
 		isZh ? "| 配置项 | 默认值 |" : "| Config Key | Default |",
 		"| --- | --- |",
-	);
+	];
 	for (const [key, val] of Object.entries(DEFAULT_CONFIG)) {
 		lines.push(`| \`${key}\` | ${escapePipe(formatConfigValue(val))} |`);
 	}
-
-	lines.push(AUTO_REFERENCE_END);
+	lines.push(end);
 	return lines.join("\n");
 }
 
-/** Replace the `AUTO-GENERATED:REFERENCE` marker block inside a Markdown document (returns `undefined` if markers are missing). */
-export function replaceAutoReferenceBlock(markdown: string, renderedBlock: string): string | undefined {
-	const startIdx = markdown.indexOf(AUTO_REFERENCE_START);
-	const endIdx = markdown.indexOf(AUTO_REFERENCE_END);
+/** Replace one named auto-generated block inside a Markdown document (returns `undefined` if markers are missing). */
+export function replaceAutoDocBlock(markdown: string, kind: AutoDocBlockKind, renderedBlock: string): string | undefined {
+	const startMarker = autoBlockStart(kind);
+	const endMarker = autoBlockEnd(kind);
+	const startIdx = markdown.indexOf(startMarker);
+	const endIdx = markdown.indexOf(endMarker);
 	if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) return undefined;
 	const before = markdown.slice(0, startIdx);
-	const after = markdown.slice(endIdx + AUTO_REFERENCE_END.length);
+	const after = markdown.slice(endIdx + endMarker.length);
 	return `${before}${renderedBlock}${after}`;
+}
+
+/** Replace all four auto-generated blocks (`COMMANDS`, `ROLES`, `TOOLS`, `CONFIG`) in one pass. */
+export function syncAllAutoDocBlocks(
+	markdown: string,
+	lang: StewardLanguage,
+	pkg: { version: string; nodeEngine: string },
+): { ok: true; text: string } | { ok: false; missingKind: AutoDocBlockKind } {
+	let current = markdown;
+	for (const kind of AUTO_DOC_BLOCKS) {
+		const rendered = renderAutoDocBlock(kind, lang, pkg);
+		const next = replaceAutoDocBlock(current, kind, rendered);
+		if (next === undefined) return { ok: false, missingKind: kind };
+		current = next;
+	}
+	return { ok: true, text: current };
 }

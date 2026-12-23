@@ -34,7 +34,7 @@ pi-steward is a pi extension for multi-role, hierarchical AI team collaboration.
 
 - [src/](src/AGENTS.md): extension source (`src/index.ts` is the Pi loading entry).
 - [scripts/](scripts/AGENTS.md): parallel unit-test engine, doc-contract checks, token analysis scripts, real-subprocess probes, and tmux end-to-end tests.
-- `README.md` / `README.zh-CN.md` and `docs/`: bilingual user manuals (with `pnpm docs:sync` auto-generated live tool/role/subcommand/config reference blocks verified by `test/docs/doc-sync.test.ts`), architecture (`DESIGN.md`), primitives and the cache-preserving model (`TASK-MODEL.md`), and view design (`VIEW.md`).
+- `README.md` / `README.zh-CN.md` and `docs/DESIGN.md`: bilingual user manuals (with in-place `pnpm docs:sync` auto-generated command/role/tool/config tables verified by `test/docs/doc-sync.test.ts`) and the single contributor architecture & invariants doc (`docs/DESIGN.md`).
 - `.pi/steward/`: the user project's runtime directory (the project-shared `config.json` and `active-team` live at its root, each team's state is isolated under `teams/<name>/`, the default team is `teams/default/`, and cross-process locks live under `.pi/steward-locks/teams/<name>/`).
 
 ## AGENTS.md writing conventions

@@ -21,39 +21,47 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 ```bash
 /steward 修复 README 里的错字   # 首词未命中子命令时，整串作为新任务
 /steward start                  # 只进模式，不给任务
-/steward init                   # 生成 .pi/steward/teams/<name>/agents/boss.md（可改）
-/steward attach                 # 挂上面板，不动当前任务
-                                 # （attach 保留上沿的任务标题；空的 /steward 会清空当前任务，要换任务用 /steward <新任务>）
-/steward status                 # 按部门列出编号、代号、职位、状态和当前工具
-/steward view                   # 打开终端全屏团队可视化（boss 置顶、多级部门分栏、实时状态、消息箭头与 k 五页签任务/等待树面板及 w 键工作流图面板，Esc/q 退出；h 打开快捷键帮助，窗口过矮时帮助浮层末行会提示还有多少行没显示）
-/steward dept                   # 按树形列部门；dept new <部门> <部长> [--parent <父部门>] 建部/子部，dept move <部门|direct> <成员...> 调人，dept lead <部门> <部长> 补任，dept suspend <部门> [说明] 整部门暂离（模型侧 dept 工具另支持 dissolve 解散空壳部门；没有成员的部门执行 suspend 会直接解散，不可召回）
-/steward recall                 # 列可召回的暂离成员；recall <成员> 或 recall --dept <部门> 召回
-/steward hire w1:阿岩 --部门 研发部  # 手动招人（带空格的部门名用引号）；boss 也能用 hire 工具批量招（maxTeamSize 内直接入册）
-/steward fire w1                # 暂离（开除）：停活归档，30 分钟内可 recall 恢复原会话；逾期离职，同名再招是新人（代次+1）
-/steward pause [原因]           # 暂停全部工作中的成员并保存任务、账本与 worktree 状态，空闲成员保持 idle
-/steward resume                 # 恢复暂停的工作：清除旧状态块并重新注入最新状态块唤醒原工作成员，idle 保持 idle
-/steward stop w1                # 按成员名或代号停止在跑和排队的任务
-/steward stop all               # 停止所有成员的任务，保留成员与会话
-/steward compact w1 [说明]      # 压缩单个空闲成员（或 all）会话上下文并重置共享快照去重缓存
-/steward cost                   # 打开全屏 6 页签成本分析窗口（1 总览/2 效能/3 成员/4 目标树/5 诊断/6 流水；支持 Tab/1-6 切页、Enter 看详情、/steward cost goals --plain 输出目标树纯文本）
-/steward bg                     # 打开半屏分栏面板查看后台实时输出；/steward bg --plain 打印任务列表
-/steward bg bg-1 100            # 纯文本打印 bg-1 的最后 100 行输出
-/steward delivery auto|steer|queue  # 成员回执投递方式：auto（默认，正常完工排队 / 失败阻塞插队）、steer、queue
-                                 # 参数写错只提示当前值与用法，不会把半截词写进配置
-/steward clear                  # 纯粹清理项目临时目录 .pi/steward/tmp/（不碰任何团队数据；后台也会按 24h TTL / 200 MiB 上限自动清扫并跳过持有活跃 Steward 锁的条目）
-/steward wipe [团队名] [--force] # 同 /steward team clear（旧名字，保留兼容）
-/steward reset [团队名] [--force] # 同 /steward team clear（旧名字，保留兼容）
-/steward switch 1               # 按名单上的编号切换，也认代号或内部 name
-/steward switch                 # 查看当前对象及完整编号名单
-/steward switch boss            # 切回老板
-/steward plan                   # 打开视图「[3] 计划」页签查看 Boss 与各成员的三态步骤树（加 --plain 或非交互终端按界面语言输出纯文本，仅本地化生成的结构标签、不改写用户正文中的目标/备注/步骤，模型侧 get_wf 保持英文；print/JSON 模式正文写 stderr，stdout 只留宿主事件流）
-/steward profile [成员|--module <模块>|reset <成员|all>]  # 查看或重置成员客观履历（熟悉模块、首次验收通过率、平均返工、检查首过率、中位耗时与 Token、审查员检出/采纳统计与最近工作；`--module` 必须带值，空值 `--module=` 会提示用法而不是列出全员；模型侧通过 get_wf({ section: "profiles" }) 只读查看，清除/重置仅限 CLI 且保留 task-history.jsonl）
-/steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> [--squash|--no-ff] [-m <标题>] / drop <taskId|--all> [--force] / prune（drop 默认拒绝未验收交付，--force 强制丢弃）
-/steward team [list|create|use|clear|delete]  # 多团队管理（各团队状态、worktree 与 logs/ 完全独立；team clear 清空指定/当前团队，仅用户可操作，对 boss 完全透明）
-/steward logs [行数|clear]      # 查看（或清空）全局崩溃和运行告警日志 ~/.pi/steward/logs/crash.log（默认最近 60 行）
-/steward help [子命令]          # 查看全部专属命令总览或指定子命令用法（也支持 /steward -h、/steward <子命令> -h）
-/steward exit                   # 退出模式（boss 空闲时按一次 esc 也能退；boss 忙时第一下只中断本轮，再按退出）
+/steward switch 1               # 按名单编号切换直连对象（也认代号或内部 name）
+/steward help [子命令]          # 查看全部专属命令总览或指定子命令用法（也支持 /steward -h）
 ```
+
+<!-- AUTO-GENERATED:COMMANDS:START -->
+> 以下子命令清单由 `src/extension/command-help.ts` 自动同步（`pnpm docs:sync`）。
+
+| 子命令 | 分组 | 说明 |
+| --- | --- | --- |
+| `/steward start` | 模式与会话 | 进入 steward 模式，可选同时给 boss 下达任务 |
+| `/steward attach` | 模式与会话 | 挂上 steward 面板并保留当前任务标题 |
+| `/steward exit` | 模式与会话 | 退出 steward 面板（后台任务继续运行） |
+| `/steward init` | 模式与会话 | 在当前团队生成可自定义的 boss 人设模板 |
+| `/steward switch` | 模式与会话 | 切换当前直接对话对象（boss 或指定成员） |
+| `/steward settings` | 模式与会话 | 在会话窗口交互式修改 steward 配置并立即热生效（别名 setting） |
+| `/steward help` | 模式与会话 | 查看全部 /steward 命令总览或指定子命令帮助 |
+| `/steward status` | 团队与部门 | 查看当前团队花名册、状态与待处理雇佣审批 |
+| `/steward hire` | 团队与部门 | 手动批量雇佣成员入册 |
+| `/steward fire` | 团队与部门 | 暂离/解雇指定成员（30 分钟内可召回） |
+| `/steward dept` | 团队与部门 | 管理多级树形部门（列表、建部/子部门、调人、补任部长、整部门暂离） |
+| `/steward recall` | 团队与部门 | 查看待召回名单，或召回暂离成员/整部门 |
+| `/steward pause` | 任务与控制 | 暂停全部工作中的成员并保存断点（空闲成员不动） |
+| `/steward resume` | 任务与控制 | 恢复已暂停的成员与在途任务 |
+| `/steward stop` | 任务与控制 | 强制停止指定成员或全员当前任务 |
+| `/steward compact` | 任务与控制 | 手动压缩指定成员或全员的会话上下文 |
+| `/steward delivery` | 任务与控制 | 查看或切换下级回执送达 boss 的策略 |
+| `/steward view` | 观测与隔离 | 打开终端全屏团队全景视图 |
+| `/steward plan` | 观测与隔离 | 查看 boss 与各成员的三态执行计划 |
+| `/steward profile` | 观测与隔离 | 查看或重置成员客观履历（熟悉模块、完成与返工记录） |
+| `/steward cost` | 观测与隔离 | 打开成本与效能分析窗口或输出纯文本报表 |
+| `/steward worktree` | 观测与隔离 | 查看、验收合并或清理并行写任务的隔离 worktree |
+| `/steward logs` | 观测与隔离 | 查看或清空用户级全局崩溃日志 |
+| `/steward bg` | 观测与隔离 | 查看运行中及近期的后台任务与实时命令输出 |
+| `/steward team` | 多团队与清理 | 管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明） |
+| `/steward clear` | 多团队与清理 | 清空项目临时目录 .pi/steward/tmp/（纯粹临时文件清理，不动任何团队数据） |
+<!-- AUTO-GENERATED:COMMANDS:END -->
+
+常用 CLI 说明：
+- `/steward attach` 重新挂上面板且保留当前任务标题（不清空任务；空 `/steward` 才清空）。
+- `/steward delivery auto|steer|queue`：参数写错只提示当前值与用法，不会把半截词写进配置。
+- `/steward plan` 打开视图 `[3] 计划` 页签（加 `--plain` 或非交互终端输出本地化纯文本）；`/steward bg` 打开半屏分栏后台任务输出查看器（`/steward bg --plain` 输出纯文本）；`/steward dept suspend <部门>` 整部门暂离（CLI 无 `dissolve` 子命令，无成员部门直接永久解散且不可召回）；`/steward wipe` / `/steward reset` 为 `/steward team clear` 兼容别名。
 
 进入模式后所有输入都直接给 boss。退出后 boss 仍然在线、后台活继续跑完，报告照写。
 
@@ -107,7 +115,7 @@ boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，
 
 ## 协作原语与回执怎么回来
 
-任务派发、修订、返工、结单、纯沟通与向上汇报拆为正交原语（详见 [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md)）；同时成员侧所有管理、看板与工作树工具均通过 `rack ↔ host` 同步请求-响应 RPC（`member_rpc`）在当轮 `tool_result` 直接拿到真实执行结果，无需额外异步消息唤醒：
+任务派发、修订、返工、结单、纯沟通与向上汇报拆为正交原语（详见 [`docs/DESIGN.md`](docs/DESIGN.md)）；同时成员侧所有管理、看板与工作树工具均通过 `rack ↔ host` 同步请求-响应 RPC（`member_rpc`）在当轮 `tool_result` 直接拿到真实执行结果，无需额外异步消息唤醒：
 
 - **`create_wf`（统一派发与返工轮）**：boss 默认只向直属人员（无部门直属成员 + 一级在任 `manager`）派活——部门有在任部长时工具层默认硬拦越级直派（仅部长空缺自动放行，或紧急止损显式传 `overrideManager: true`）；部长可派本部门直属成员、直属子部门部长或同父级兄弟部长（直属与普通成员无此工具）。新工作流写入对方状态块 `[TASKS]`，并在对话流发送极简触发消息 `[from <发送者>]\nNew task <taskId> (details in the latest [TASKS] state block below)`。两种互斥扁平形态：单节点快捷 `{ target, goal, ... }`（`target: "boss"` 立根目标）或图编排 `{ nodes, edges?, output? }`（非连通节点/子图各自裂变为独立并行工作流，相连 Agent 节点 + 0-Token `run` 检查节点共享同一 `wt/<wfId>` 工作树）。对 `awaiting_settlement` 或 `blocked` 工作流传 `wfId` 可在原工作树启动第 `N+1` 轮返工（新 goal/context 承载返工要求）。非写角色（部长 / 审查）支持多条工作流并行激活，消除跨部门 AB-BA 死锁。
 - **`update_wf`（在途契约修订）**：boss 与部长可就地修订未返回工作流的根契约或运行中节点目标（`update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context?, overrideManager? })`）；修改 `writeScope` 会实时同步至运行中的成员会话。仍在等待依赖或排队在池等待队列中的任务尚无归属成员会话：修订只改写账本契约（不会向 `pool:<名称>` 伪目标做实时同步、唤醒或可视化消息），待任务被激活或认领时自动生效。已返回工作流拒绝原地修订，会引导改用 `create_wf({ wfId, ... })` 启动第 `N+1` 轮返工。
@@ -180,13 +188,17 @@ worktree({ action: "list" | "show" | "merge" | "drop" | "prune", id?, ids?, deta
 
 ## 角色（工具集是硬限制，不靠 prompt 自律）
 
+<!-- AUTO-GENERATED:ROLES:START -->
+> 以下角色工具矩阵由 `registerBossTools` 与 `src/rack/rack-protocol.ts` 的 `ROLE_TOOLS` 自动同步（`pnpm docs:sync`）。
+
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| **boss** | 前台会话，全套工具（含 `plan`, `hire`, `fire`, `dept`, `pool`, `create_wf`, `update_wf`, `finish_wf`, `get_wf`, `talk`, `worktree`, `bg_task`, `board`, `note`, `pause`, `resume`, `wait`, `codemode`） | 全局把关：只读调研、自建根工作流、组建团队、默认委派直属梯队（仅极简改动与全局验证亲自执行）、验收结算、线性合入并交付 |
-| **manager（部长）** | **基础**：`read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `codemode`<br>**管理**：`board`, `hire`, `fire`, `dept`, `pool`, `create_wf`, `update_wf`, `finish_wf`, `get_wf`, `plan`, `worktree`, `bg_task`, `talk`, `note`, `deliver`, `report`, `wait` | 部门小 boss：维护本部门看板、按需建部门主分支并在部门 worktree 内执行微调/解冲突与本部门 `worktree merge`/`sync`（未入部门 worktree 硬拦直写 git 根仓）、通过 `bg_task` 后台异步跑部门验证，向直属下属与子部长派活验收并向上级汇报 |
-| **worker** | **基础**：`read`, `write`, `edit`, `grep`, `find`, `bash`, `ls`, `codemode`<br>**协作**：`get_wf`, `plan`, `worktree`, `talk`, `deliver`, `report`, `wait` | 干活；部门内仅可 `talk` 同事与部长（禁止 `talk` boss），可通过 `worktree` 在自身 `members/<dir>/worktrees/` 下创建/丢弃一次性实验 scratch 工作树（禁在 bash 跑裸 `git worktree`，禁删上级所属任务工作树），并用 `deliver` 提交版本化成果 |
-| **reviewer** | **基础**：`read`, `grep`, `find`, `ls`, `bash`, `codemode`<br>**协作**：`get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` | 只读 + 跑测试，**没有写权限**；用 `deliver` 提交审查结论，可随时 `report({ to: "boss" })` 越级 |
-| **explorer** | **基础**：`read`, `grep`, `find`, `ls`, `bash`, `codemode`<br>**协作**：`get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` | 无偏见只读盲验员与专项探针（禁 `write`/`edit`、禁 `bili`）；适合 `independent: true` 洁净室里程碑/合流后盲验、未知根因排查与冷启动摸底（知情契约审查、返修复核与按规审计分片由 `reviewer` 负责；**常驻 `explorer` 每部门/层级最多 1 名**串行复用，并发盲验波峰通过 `temporary: true` 的 `explorer` 池扩容）。<br>串行单任务纯净上下文（隐藏排队单），`deliver`（上限 8000 字）自动结单，随后蒸馏**纯项目结构地图（≤5000 字，严禁保留结论/裁决）**并切新根分支清空上下文；若重置被跳过，会在下个新任务前自愈补做，续跑与返工保留原上下文 |
+| **boss** | `wait`, `pause`, `resume`, `hire`, `fire`, `dept`, `pool`, `note`, `board`, `create_wf`, `update_wf`, `get_wf`, `finish_wf`, `plan`, `talk`, `worktree`, `bg_task`, `codemode` | 全局把关：只读调研、自建根工作流、组建团队、默认委派直属梯队（仅极简改动与全局验证亲自执行）、验收结算与线性合入 |
+| **manager** | `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `codemode`, `board`, `hire`, `fire`, `dept`, `pool`, `create_wf`, `update_wf`, `finish_wf`, `get_wf`, `plan`, `worktree`, `bg_task`, `talk`, `note`, `deliver`, `report`, `wait` | 部门小 boss：维护本部门看板、按需建部门主分支（未入部门 worktree 前硬拦直写 git 根仓）、用 `bg_task` 跑部门检查，向直属与子部长派活验收并向上汇报 |
+| **worker** | `read`, `write`, `edit`, `grep`, `find`, `bash`, `ls`, `codemode`, `get_wf`, `plan`, `worktree`, `talk`, `deliver`, `report`, `wait` | 执行开发；部门内仅可 `talk` 同事与部长（禁 `talk` boss），可在自身 `members/<dir>/worktrees/` 下建/删临时 scratch 工作树，并用 `deliver` 提交版本化成果 |
+| **reviewer** | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` | 只读 + 跑测试（**无写权限**）；用 `deliver` 提交审查结论，可随时 `report({ to: "boss" })` 越级上报 |
+| **explorer** | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` | 无偏见只读盲验员与专项探针（禁 `write`/`edit`、禁 `bili`）；串行单任务纯净上下文，支持 `independent: true` 洁净室验收，交卷自动结单并蒸馏纯结构地图（≤5000 字） |
+<!-- AUTO-GENERATED:ROLES:END -->
 
 ### 四个正交维度（`Role × Context × Lifecycle × Access`）
 
@@ -298,33 +310,44 @@ fire({ names: ["w1", "w2"] })
   同一份会话文件（接着上次的记忆）。单独召回时原部门已解散的话，人回「直属 boss」。
 - 整部门召回时部长一并回来；部长在那 30 分钟里已被彻底注销的，`/steward dept lead <部门> <成员>` 补任。
 
-## boss 用的工具
+## 模型工具
 
-| 工具 | 作用 |
-| --- | --- |
-| `plan({ note?, wfId?, steps })` | 全员共用的 2～8 步三态个人执行清单（传 `[]` 清空，持有多条活跃工作流时 boss 传 `wfId`、成员传 `taskId`；琐碎或 1～2 步任务严禁调用，零弹窗、零重锚保缓存、返回零 Token 常量回执 `"Plan updated"`） |
-| `hire({ departments?, pools?, members? })` | 唯一招人入口，支持批量招募常驻或 `temporary: true` 临时成员、部门/子部门（可顺带 `existingMembers` 划归在岗老员工）与同质 `worker`/`reviewer`/`explorer` 人员池；在 `maxTeamSize`（默认 30）硬上限内直接免审入册，超过整批拒绝；严禁透传 `model`/`thinkingLevel`。临时成员/临时部门/临时池不计入常驻 `[span reminder]`；单个临时成员在自身任务完成后自动释放，临时部门禁止招入或调入非临时成员，在部长任务完成后整组自动解散（保留交付物、归档与任务历史） |
-| `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/teams/<name>/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
-| `dept({ action, ... })` | 组织架构调整：`create` 建部门/子部门（可同步划归现有成员）、`move` 调动已有成员归属（支持调回直属 boss）、`lead` 换任/补任部长、`dissolve` 安全解散无成员/无子部门/无待交接积压/无未合入工作树的空壳部门（模型侧；CLI 的 `/steward dept suspend` 是整部门暂离，对无成员部门则直接永久解散且不可召回）；自动重绑角色、刷新 `[STEWARD ACTIVE]` 并静默通知受影响成员 |
-| `pool({ action, name?, role?, members?, temporary?, releaseMembers? })` | 管理在岗成员的同质无主管叶子能力池（`role: "worker" \| "reviewer" \| "explorer"`，`action: "create" \| "add" \| "remove" \| "dissolve" \| "list"`；新招成员并建池/扩池统一走 `hire({ pools })`）：向 `target: "<pool>"` 派单或编排工作流节点时提供持久化 FIFO 等待队列、空闲成员自动认领与原认领人返工亲和；`temporary: true` 临时池在池内任务与工作树全部收口后自动释放成员（boss 与在任部长同构可用） |
-| `create_wf({ target?, goal?, ..., nodes?, edges?, output?, wfId?, name?, parentWfId?, preview?, overrideManager? })` | 统一立项、干跑预览、编排与返工原语，提供两种互斥扁平形态（落盘 `.pi/steward/teams/<name>/workflows.json`）：（1）单节点快捷 `{ target, goal, title?, files?, writeScope?, readOnly?, context?, isolate?, contextMode?, independent? }`（`target: "boss"` 立根目标，或指向直属成员、在任部长、`pool`）；（2）图编排空间 `{ nodes, edges?, output? }`（禁 `"owner"`/`"boss"` 节点），`nodes` 中每个非连通节点/子图自动裂变为独立并行工作流（各自 `wfId` 与按需 `wt/<wfId>`），相连 Agent 节点 + 0-Token `{ run: [...] }` 检查（支持 `integration`）+ `fail -> fix` 环路（`max=1..5`、可选 `pipe: "summary" \| "full" \| "none"`、切片 `"audit#F1 -> fix"` 与跨流 `"<wfId> -> join"`）共享同一 `wt/<wfId>`、自动打 checkpoint commit 且中间跳数 0 上级唤醒；传 `preview: true` 执行零副作用干跑编译预览，独立展示 `Worktree` / `Access` / `Settlement`、拓扑层级（忽略环路回边）、边/环路/输出及 `[Potential write overlap]` 重叠告警；对 `awaiting_settlement` 或 `blocked` 工作流传 `wfId` 在原工作树启动第 `N+1` 轮返工（boss 越级默认硬拦，仅紧急止损传 `overrideManager: true`；boss 与在任部长同构可用） |
-| `update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context?, overrideManager? })` | 就地修订未返回工作流的根契约或运行中节点目标（`title`、`goal`、`files`、`writeScope`、`context`；修改 `writeScope` 实时同步至成员会话，而等待依赖或排队在池等待队列中的任务只改写账本契约、激活/认领时生效）；已返回工作流拒绝原地修订（改用 `create_wf({ wfId, ... })` 启动返工）；boss 侧受 `checkBossDirectCommandGate` 越级门禁约束（`overrideManager` 仅用于主管不可达或紧急止损） |
-| `get_wf({ wfId?, section?, member?, module?, format? })` | 拉取实时组织概览与在途/归档工作流状态（Boss 默认 `section: "assigned"`、成员默认 `"all"`）：在 Tier-2 视图顶部输出分层折叠的 `[ORG]` 概览树（直属成员、池、部门、部门就绪产出及待结算/阻塞工作流计数）和 `[TEAM STATUS]`，并将 **Allocation**（分配态：`assigned` / `available`）与 **Execution**（执行态：`idle` / `starting` / `running` / `stuck` / `dead`）严格分离；传 `section: "ready"` 或 `"decisions"` 拉取完整可行动队列（`AWAITING SETTLEMENT` 结算档案含 diff/验证/评估/漂移 + `BLOCKED` + `IN PROGRESS` + `[DEPARTMENT OUTPUTS]` + `[Capacity]`），传 `section: "plan"` / `"all"` 查活跃步骤树，传 `section: "profiles"`（或 `member` / `module`）查成员客观能力画像，或传 `wfId` 查单条在途/归档工作流完整拓扑、历史轮次、`[WORKFLOW NOTES]` 与带实时指纹校验的 `[Verification]` 详情；传 `format: "json"` 获取结构化作用域快照（在 `codemode` 中直接返回已解析对象），传 `format: "definition"`（归属人 + `wfId`）获取可回放的静态 `create_wf` 定义（归档记录如实标出 `missingFields` 与 M13 `containsRedactedValues`） |
-| `finish_wf({ wfId?, items?, outcome?, summary?, merge?, strategy?, message? })` | 正式验收合并或取消单条（`wfId`）或批量（`items: [{ wfId, outcome?, summary?, merge?, strategy?, message? }]`）工作流，或在子流全部结算后关闭 Boss 根工作流（`merge: true` 原子合入 `wt/<wfId>`——根主分支默认 `squash`、部门主分支默认 `no-ff`，批量合入按单条冲突安全回滚隔离；`outcome: "cancelled"` 停止运行步骤并丢弃 `wt/<wfId>`；纯只读工作流自动归档免调 `finish_wf`；结算后自动归档、触发下游跨流边、释放 `temporary` 成员/池并清理工作流便签与验证文件） |
-| `talk({ target, text, wfId?, overrideManager? })` | 向直属人员发送纯沟通纠偏或验收前事实核实（限 400 字内，不动工单状态、不触发返工；禁催进度、禁贴代码/日志、禁礼貌回执） |
-| `worktree({ action, id?, ids?, detail?, integration?, files?, include?, offset?, limit?, strategy?, units?, message?, keepWorktree?, commit?, force? })` | 查看（`list`/`show`，带 `SOURCE`/`TESTS`/`CONFIG`/`DOCS`/`OTHER` 分组摘要、`files`/`include` 过滤、`offset`/`limit` 行分页、批量 `ids`，以及基于 `git merge-tree --write-tree` 的零副作用 `integration: true` 合入冲突预览——同时支持整分支 `squash`/`no-ff` 与部门 `strategy: "linear"` / `units` 线性重放预览，并分别报告 `Result: CLEAN \| CONFLICT \| UNKNOWN` 与 `Target:`/`Source:` 工作区前提）、常驻部门主分支 `dept-*` 本地合并（`merge` 单 `id`；根主分支默认 `squash` 为单条线性提交，嵌套部门主分支默认 `no-ff` 且拒绝 `squash`；`strategy: "linear"` 支持可选 `units: [...]` 按序线性重放已提交交付单元并在预检无冲突后原子落盘，对未提交脏工作区 Fail-Closed 拒绝并在存在暂留单元或被忽略交付物时自动保留工作树；支持 `message`/`keepWorktree`/`commit`，不主动 push）、丢弃非工作流/孤立目录（`drop`，支持批量 `ids`）或安全清理失效目录与已合入孤儿分支（`prune`）。处于活跃/未结算状态的 `wf-*` 管线会被硬拦截并重定向到 `finish_wf` |
-| `bg_task({ action?, command?, id?, label?, wfId?, timeoutSeconds?, tailLines? })` | 后台异步运行长耗时构建/类型检查/测试命令（`start` 默认 / `list` / `status` / `cancel`，单人最多并发 2 个、禁 `git push`；传 `wfId` 定位管线/部门 worktree 并将 `[Verification]` 指纹绑定到 `wfId`），记录验证分支与提交 SHA、识别中途合入污染与 HEAD 漂移、提取通用检查摘要、M13 脱敏日志落盘 `.pi/steward/teams/<name>/logs/bg-tasks/` 并在完成后自动唤醒 `wait()`（boss 与部长可用） |
-| `note({ target, text, wfId?, mode? })` | 往 `members/<dir>/notes.md` 头插带署名编号的交接笔记（上限 4000 字；传 `wfId` 挂在 `workflows.json` 的工作流级便签上，跨环路/跨返工轮次存活并在 `finish_wf` 自动清理） |
-| `board({ content?, department? })` | 读写根看板 `.pi/steward/teams/<name>/board.md`（分层同步直属与一级部门）；传 `department` 可只读查看直属部门看板（部长侧同步持有 `board` 维护本部门看板） |
-| `wait({ targets?, events?, idleTimeoutMs?, mode? })` | 结束本轮；仅当无匹配的在途工作流、成员任务、运行中 `bg_task`、待审批事项或待回复消息时拒绝；默认 `mode: "any"` 等待任一有意义事件（交付、工作流检查点/阻塞/收敛、阻塞上报、后台任务完成/失败、审批结果、用户消息、`idleTimeoutMs` 无活动停滞告警或可配置兜底超时并附实时进度）；`mode: "all"` 汇聚指定 `targets`（按前缀混排 `wf-*` 与 `bg-*`，或省略汇聚本级全部在途项）后一次唤醒；`events` 过滤唤醒并无损缓冲未匹配常规更新。所有成员也可调用 |
-| `pause({ reason? })` | 暂停全部正在工作的成员，保存当前任务、账本与 worktree 状态；空闲（idle）成员保持 idle |
-| `resume()` | 恢复暂停的工作：清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 状态块唤醒原工作成员；空闲（idle）成员保持 idle |
+<!-- AUTO-GENERATED:TOOLS:START -->
+> 以下工具签名、角色范围、暴露方式与参数枚举由 `registerBossTools` / `createMemberTools` 的实时 TypeBox Schema 自动同步（`pnpm docs:sync`）。
 
-成员侧另有 `deliver({ taskId?, summary, verdict?, rootCause?, reworkResponse?, changes?, verification?, risks?, approach? })` 与 `report({ text, kind, taskId?, to?, severity?, reason? })`（以及全员可用的 `get_wf({ wfId?, section?, member?, module? })`）：`deliver` 提交版本化成果（`v1` / 返工 `v2+`），原子写入 `members/<dir>/deliverables/<taskId>.v<N>.md`（渲染正文上限 8000 字；`summary` 必填、`v2+` 必填 `reworkResponse`、其余字段可留空；单活跃任务自动绑定 `taskId`；≤1000 字直出全文，>1000 字发摘要+路径；`explorer` 交卷即自动结单）；`report` 专责在途上报（`kind: "progress" | "blocker"` 必填，`"progress"` 非打断同步里程碑、`"blocker"` 高优上报阻塞；`to: "boss"` 对 `reviewer` 随时越级，部门内普通 `worker` / `explorer` 与子部门部长仅在极端严重情况且同时传 `severity: "critical"` 与非空 `reason` 时允许越级上报并抄送直属上级）。
+| 工具签名 | 适用角色 | 暴露方式 | 关键枚举 | 作用 |
+| --- | --- | --- | --- | --- |
+| `wait({ targets?, events?, idleTimeoutMs?, mode? })` | 全员 | `model-only` | `events`: `delivery` \| `progress` \| `blocker` \| `stalled` \| `bg_complete` \| `bg_failed` \| `talk` \| `approval`; `mode`: `any` \| `all` | Suspend turn until tasks, bg_tasks, approvals, or matching events wake you. |
+| `pause({ reason? })` | boss | `model-only` | — | [model-only] Pause all currently working members, preserving current tasks, ledgers, and worktree state; idle members stay idle. A later call to resume restores the previously working members. |
+| `resume()` | boss | `model-only` | — | [model-only] Resume work paused by pause: wake only the members that were working before the pause (clear the old state block and re-inject the latest [STEWARD ACTIVE] state block); idle members stay idle. |
+| `hire({ departments?, pools?, members? })` | boss, manager | `model-only` | — | Batch-hire direct members, departments, or homogeneous pools (standing or temporary: true; supports cloneFrom). |
+| `fire({ names })` | boss, manager | `model-only` | — | [model-only] Suspend (fire) one or more members and archive their state (recallable via /steward recall for 30 min). |
+| `dept({ action, name?, department?, manager?, members?, temporary?, parent? })` | boss, manager | `model-only` | `action`: `create` \| `move` \| `lead` \| `dissolve` | Organize seated members into departments (create/move/lead/dissolve; use hire({ departments }) to hire). |
+| `pool({ action, name?, role?, members?, temporary?, releaseMembers? })` | boss, manager | `model-only` | `action`: `create` \| `add` \| `remove` \| `dissolve` \| `list`; `role`: `worker` \| `reviewer` \| `explorer` | Manage seated homogeneous pools (create/add/remove/dissolve/list; use hire({ pools }) to hire). |
+| `note({ target, text, wfId?, mode? })` | boss, manager | `model-only` | `mode`: `prepend` \| `replace` | [model-only] Leave a silent handover tip in a member's [NOTES] block without waking them (workflow-scoped with wfId, persistent otherwise; 4,000-char cap). |
+| `board({ content?, prepend?, oldText?, newText?, wfId?, department? })` | boss, manager | `model-only` | — | Read/write the root board or a workflow-scoped board via wfId (<= 2000 chars), or read a direct department board. |
+| `create_wf({ wfId?, name?, parentWfId?, nodes?, edges?, output?, preview?, target?, goal?, title?, files?, writeScope?, readOnly?, context?, isolate?, contextMode?, independent?, overrideManager? })` | boss, manager | `model-only` | `contextMode`: `continue` \| `fresh` \| `distilled` | Launch/rework workflows: { nodes, edges } graph (parallel subgraphs, joins, branches, { run } gates & bounded loops) or { target, goal } shortcut (target='boss' for root). |
+| `update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context?, overrideManager? })` | boss, manager | `model-only` | — | Amend a running workflow node contract or Boss root in-flight. |
+| `get_wf({ wfId?, wfIds?, section?, member?, module?, format?, include? })` | 全员 | `model + codemode` | `section`: `all` \| `assigned` \| `changes` \| `plan` \| `ready` \| `decisions` \| `profiles` \| `capabilities`; `format`: `text` \| `json` \| `definition`; `include`: `deliverables` \| `diff` \| `integration` | Inspect workflows, queues, plans, capabilities, or member profiles. |
+| `finish_wf({ wfId?, items?, outcome?, summary?, merge?, strategy?, message? })` | boss, manager | `model-only` | `outcome`: `done` \| `cancelled`; `strategy`: `squash` \| `no-ff` | Settle/merge, cancel workflows, or close Boss root. |
+| `plan({ note?, wfId?, steps?, advance?, taskId? })` | 全员 | `model-only` | — | Track 2–8 step checklist: advance at each phase transition in parallel with your next tool. |
+| `talk({ target, text, wfId?, overrideManager? })` | 全员 | `model-only` | — | Send a pure-communication message (<= 400 chars, no state changes). |
+| `worktree({ action, id?, ids?, detail?, files?, include?, offset?, limit?, integration?, strategy?, units?, message?, keepWorktree?, commit?, onConflict?, abort?, overrideManager?, force?, includeSquashed?, allTeams?, dryRun?, tag?, from? })` | boss, manager, worker | `model-only` | `action`: `list` \| `show` \| `snapshot` \| `merge` \| `sync` \| `drop` \| `prune` \| `init` \| `create`; `detail`: `summary` \| `full`; `include`: `source` \| `tests` \| `config` \| `docs` \| `other`; `strategy`: `squash` \| `no-ff` \| `linear`; `onConflict`: `abort` \| `keep` | Inspect diffs / integration preview (list/show), materialize combined verification snapshot (snapshot), sync idle wf-*/dept-* against base (sync), prune stale branches, merge standing dept-* branches, or drop non-workflow worktrees (use finish_wf to settle wf-*). |
+| `bg_task({ action?, command?, id?, label?, wfId?, snapshotId?, timeoutSeconds?, tailLines? })` | boss, manager | `model-only` | `action`: `start` \| `list` \| `status` \| `cancel` | Run long build/test commands in background (start/list/status/cancel). |
+| `deliver({ taskId?, summary, verdict?, rootCause?, reworkResponse?, changes?, verification?, risks?, approach? })` | 全部成员 | `model-only` | `verdict`: `pass` \| `fail` | Call alone to submit versioned deliverable (<= 8000 chars); ends turn on sole task. |
+| `report({ text, taskId?, kind, to?, severity?, reason? })` | 全部成员 | `model-only` | `kind`: `progress` \| `blocker`; `to`: `up` \| `boss`; `severity`: `normal` \| `critical` | Report mid-task progress or blockers to the assigner or boss. |
+<!-- AUTO-GENERATED:TOOLS:END -->
+
+关键行为补充（完整架构不变量见 [`docs/DESIGN.md`](docs/DESIGN.md)）：
+- **`hire` 模型分层**：严禁透传 `model`/`thinkingLevel` 参数——成员模型与思考强度统一在 `config.json` / `/steward settings` 中按角色或部长层级配置（`roleModels`/`roleThinking`、`managerModels`/`managerThinking`）。
+- **`create_wf` 干跑与返工**：传 `preview: true` 执行零副作用编译预览（`Worktree` / `Access` / `Settlement`、拓扑层级与 `[Potential write overlap]`）；对 `awaiting_settlement` 或 `blocked` 工作流传既有 `wfId` 启动第 `N+1` 轮返工。
+- **`get_wf` 视图与 Codemode 数据面**：默认输出 Tier-2 `[ORG]` 概览树与 `[TEAM STATUS]`，严格区分 **Allocation**（`assigned`/`available`）与 **Execution**（`idle`/`starting`/`running`/`stuck`/`dead`）；`section: "ready" | "decisions"` 返回完整 `AWAITING SETTLEMENT` 结算档案；`section: "changes"` 返回增量变化；`section: "capabilities"` 与 Pi 实时注册表及运行时守卫求交；`format: "json"`（支持 `wfIds` 与 `include: ["deliverables", "diff", "integration"]`）在 `codemode` 中直接返回已解析对象，`format: "definition"`（归属人专用）导出可回放的静态 `create_wf` 定义。
+- **`worktree` 与 `bg_task`**：`worktree({ action: "show", integration: true })` 基于 `git merge-tree --write-tree` 零副作用预览合入冲突（含部门 `strategy: "linear"` 与 `units: [...]`）；`action: "snapshot"` 落盘一次性组合验证快照供 `bg_task({ snapshotId })` 使用；`action: "sync"` 同步工作树基线；活跃 `wf-*` 管线统一走 `finish_wf` 结算。
+- **`deliver` 与 `report`**：`deliver` 原子写入不可变 `members/<dir>/deliverables/<taskId>.v<N>.md`（上限 8000 字；≤1000 字内联，>1000 字摘要+路径；`v2+` 必填 `reworkResponse`）；`report` 仅限 `kind: "progress" | "blocker"`。
 
 ## 状态注入（仿 pi-goal-x）
 
-`context_with_system` 将 `display:false` 的单块 `[STEWARD ACTIVE]` 状态消息按尾部锚定方式注入给 boss 与成员读取（状态消息不落盘，历史里永远只保留 1 份）。`LiveContext` 采用全员统一的双层 `scope` / `lazyScope` 搭便车重锚策略：强一致状态变动（如 Boss 空团队首建/告警/审批/外部 `/steward` 命令、成员自身任务/笔记/角色部门/工作目录变更）立刻重锚；弱一致变动（如 Boss 自身工具引发的编制/黑板/根单/收尾变更、成员的 `[TEAM]`/`[BOARD]` 广播）仅标记漂移，在显式压缩、下次强一致重锚或首次漂移后满 33 次请求时才重锚刷新（`plan` 与 `facts` 永不触发重锚，默认不按固定时间猜 TTL 过期），最大化保住前缀缓存。详设计见 [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md)。
+`context_with_system` 将 `display:false` 的单块 `[STEWARD ACTIVE]` 状态消息按尾部锚定方式注入给 boss 与成员读取（状态消息不落盘，历史里永远只保留 1 份）。`LiveContext` 采用全员统一的双层 `scope` / `lazyScope` 搭便车重锚策略：强一致状态变动（如 Boss 空团队首建/告警/审批/外部 `/steward` 命令、成员自身任务/笔记/角色部门/工作目录变更）立刻重锚；弱一致变动（如 Boss 自身工具引发的编制/黑板/根单/收尾变更、成员的 `[TEAM]`/`[BOARD]` 广播）仅标记漂移，在显式压缩、下次强一致重锚或首次漂移后满 33 次请求时才重锚刷新（`plan` 与 `facts` 永不触发重锚，默认不按固定时间猜 TTL 过期），最大化保住前缀缓存。详设计见 [`docs/DESIGN.md`](docs/DESIGN.md)。
 
 ```
 [STEWARD ACTIVE team=2 tasks=1]
@@ -397,77 +420,10 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 
 一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。支持多团队并行维护：所有团队统一隔离在 `.pi/steward/teams/<name>/`（未取名的默认团队在 `.pi/steward/teams/default/`，各自独立保存 `team.json`、会话、任务账本、worktree 及 `logs/` 下的 `metrics.jsonl`、`token-trace.jsonl`、`timeline.jsonl`、`task-history.jsonl`；锁目录统一隔离在 `.pi/steward-locks/teams/<name>/`）。配置支持三层继承（全局 `~/.pi/steward/config.json` → 项目 `.pi/steward/config.json` → 团队专属 `teams/<name>/config.json`）。只有用户可通过 `/steward team` 或环境变量 `PI_STEWARD_TEAM=<name>` 切换团队（多终端可各自绑定不同团队，切走时自动 `pause` 原团队运行中任务、切回可 `resume`），对 boss 完全透明；`/steward clear` 仅清理 `.pi/steward/tmp/` 临时文件，清空指定或当前团队状态请使用 `/steward team clear [名称] [--force]`（绝不误删项目级配置或其他团队数据与日志）。
 
-## 参考手册（源码自动同步）
+## 默认配置
 
-<!-- AUTO-GENERATED:REFERENCE:START -->
-> 本节由源码实时导出自动生成（版本 `v0.8.6` · Node `>=22.19.0` · 默认 `maxTeamSize=30` · `rackSize=6`）。修改工具 Schema、子命令或默认配置后运行 `pnpm docs:sync` 同步，`pnpm check` 自动校验一致性。
-
-### 实时工具签名与枚举（源码导出）
-
-| 工具 | 适用角色 | 暴露方式 | 关键枚举 |
-| --- | --- | --- | --- |
-| `wait({ targets?, events?, idleTimeoutMs?, mode? })` | 全员 | `model-only` | `events`: `delivery` \| `progress` \| `blocker` \| `stalled` \| `bg_complete` \| `bg_failed` \| `talk` \| `approval`; `mode`: `any` \| `all` |
-| `pause({ reason? })` | boss | `model-only` | — |
-| `resume()` | boss | `model-only` | — |
-| `hire({ departments?, pools?, members? })` | boss, manager | `model-only` | — |
-| `fire({ names })` | boss, manager | `model-only` | — |
-| `dept({ action, name?, department?, manager?, members?, temporary?, parent? })` | boss, manager | `model-only` | `action`: `create` \| `move` \| `lead` \| `dissolve` |
-| `pool({ action, name?, role?, members?, temporary?, releaseMembers? })` | boss, manager | `model-only` | `action`: `create` \| `add` \| `remove` \| `dissolve` \| `list`; `role`: `worker` \| `reviewer` \| `explorer` |
-| `note({ target, text, wfId?, mode? })` | boss, manager | `model-only` | `mode`: `prepend` \| `replace` |
-| `board({ content?, prepend?, oldText?, newText?, wfId?, department? })` | boss, manager | `model-only` | — |
-| `create_wf({ wfId?, name?, parentWfId?, nodes?, edges?, output?, preview?, target?, goal?, title?, files?, writeScope?, readOnly?, context?, isolate?, contextMode?, independent?, overrideManager? })` | boss, manager | `model-only` | `contextMode`: `continue` \| `fresh` \| `distilled` |
-| `update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context?, overrideManager? })` | boss, manager | `model-only` | — |
-| `get_wf({ wfId?, wfIds?, section?, member?, module?, format?, include? })` | 全员 | `model + codemode` | `section`: `all` \| `assigned` \| `changes` \| `plan` \| `ready` \| `decisions` \| `profiles` \| `capabilities`; `format`: `text` \| `json` \| `definition`; `include`: `deliverables` \| `diff` \| `integration` |
-| `finish_wf({ wfId?, items?, outcome?, summary?, merge?, strategy?, message? })` | boss, manager | `model-only` | `outcome`: `done` \| `cancelled`; `strategy`: `squash` \| `no-ff` |
-| `plan({ note?, wfId?, steps?, advance?, taskId? })` | 全员 | `model-only` | — |
-| `talk({ target, text, wfId?, overrideManager? })` | 全员 | `model-only` | — |
-| `worktree({ action, id?, ids?, detail?, files?, include?, offset?, limit?, integration?, strategy?, units?, message?, keepWorktree?, commit?, onConflict?, abort?, overrideManager?, force?, includeSquashed?, allTeams?, dryRun?, tag?, from? })` | boss, manager, worker | `model-only` | `action`: `list` \| `show` \| `snapshot` \| `merge` \| `sync` \| `drop` \| `prune` \| `init` \| `create`; `detail`: `summary` \| `full`; `include`: `source` \| `tests` \| `config` \| `docs` \| `other`; `strategy`: `squash` \| `no-ff` \| `linear`; `onConflict`: `abort` \| `keep` |
-| `bg_task({ action?, command?, id?, label?, wfId?, snapshotId?, timeoutSeconds?, tailLines? })` | boss, manager | `model-only` | `action`: `start` \| `list` \| `status` \| `cancel` |
-| `deliver({ taskId?, summary, verdict?, rootCause?, reworkResponse?, changes?, verification?, risks?, approach? })` | 全部成员 | `model-only` | `verdict`: `pass` \| `fail` |
-| `report({ text, taskId?, kind, to?, severity?, reason? })` | 全部成员 | `model-only` | `kind`: `progress` \| `blocker`; `to`: `up` \| `boss`; `severity`: `normal` \| `critical` |
-
-### 角色工具矩阵（`ROLE_TOOLS`）
-
-| 角色 | 注册工具 |
-| --- | --- |
-| `boss` | `wait`, `pause`, `resume`, `hire`, `fire`, `dept`, `pool`, `note`, `board`, `create_wf`, `update_wf`, `get_wf`, `finish_wf`, `plan`, `talk`, `worktree`, `bg_task` |
-| `manager` | `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `codemode`, `board`, `hire`, `fire`, `dept`, `pool`, `create_wf`, `update_wf`, `finish_wf`, `get_wf`, `plan`, `worktree`, `bg_task`, `talk`, `note`, `deliver`, `report`, `wait` |
-| `worker` | `read`, `write`, `edit`, `grep`, `find`, `bash`, `ls`, `codemode`, `get_wf`, `plan`, `worktree`, `talk`, `deliver`, `report`, `wait` |
-| `reviewer` | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` |
-| `explorer` | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` |
-
-### `/steward` 子命令总览（`command-help.ts`）
-
-| 子命令 | 分组 | 说明 |
-| --- | --- | --- |
-| `/steward start` | 模式与会话 | 进入 steward 模式，可选同时给 boss 下达任务 |
-| `/steward attach` | 模式与会话 | 挂上 steward 面板并保留当前任务标题 |
-| `/steward exit` | 模式与会话 | 退出 steward 面板（后台任务继续运行） |
-| `/steward init` | 模式与会话 | 在当前团队生成可自定义的 boss 人设模板 |
-| `/steward switch` | 模式与会话 | 切换当前直接对话对象（boss 或指定成员） |
-| `/steward settings` | 模式与会话 | 在会话窗口交互式修改 steward 配置并立即热生效（别名 setting） |
-| `/steward help` | 模式与会话 | 查看全部 /steward 命令总览或指定子命令帮助 |
-| `/steward status` | 团队与部门 | 查看当前团队花名册、状态与待处理雇佣审批 |
-| `/steward hire` | 团队与部门 | 手动批量雇佣成员入册 |
-| `/steward fire` | 团队与部门 | 暂离/解雇指定成员（30 分钟内可召回） |
-| `/steward dept` | 团队与部门 | 管理多级树形部门（列表、建部/子部门、调人、补任部长、整部门暂离） |
-| `/steward recall` | 团队与部门 | 查看待召回名单，或召回暂离成员/整部门 |
-| `/steward pause` | 任务与控制 | 暂停全部工作中的成员并保存断点（空闲成员不动） |
-| `/steward resume` | 任务与控制 | 恢复已暂停的成员与在途任务 |
-| `/steward stop` | 任务与控制 | 强制停止指定成员或全员当前任务 |
-| `/steward compact` | 任务与控制 | 手动压缩指定成员或全员的会话上下文 |
-| `/steward delivery` | 任务与控制 | 查看或切换下级回执送达 boss 的策略 |
-| `/steward view` | 观测与隔离 | 打开终端全屏团队全景视图 |
-| `/steward plan` | 观测与隔离 | 查看 boss 与各成员的三态执行计划 |
-| `/steward profile` | 观测与隔离 | 查看或重置成员客观履历（熟悉模块、完成与返工记录） |
-| `/steward cost` | 观测与隔离 | 打开成本与效能分析窗口或输出纯文本报表 |
-| `/steward worktree` | 观测与隔离 | 查看、验收合并或清理并行写任务的隔离 worktree |
-| `/steward logs` | 观测与隔离 | 查看或清空用户级全局崩溃日志 |
-| `/steward bg` | 观测与隔离 | 查看运行中及近期的后台任务与实时命令输出 |
-| `/steward team` | 多团队与清理 | 管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明） |
-| `/steward clear` | 多团队与清理 | 清空项目临时目录 .pi/steward/tmp/（纯粹临时文件清理，不动任何团队数据） |
-
-### 默认配置表（`DEFAULT_CONFIG`）
+<!-- AUTO-GENERATED:CONFIG:START -->
+> 由 `src/team/types.ts` 的 `DEFAULT_CONFIG` 与 `package.json` 自动同步（版本 `v0.8.6` · Node `>=22.19.0`，运行 `pnpm docs:sync` 刷新）。
 
 | 配置项 | 默认值 |
 | --- | --- |
@@ -489,7 +445,7 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 | `readonlySandbox` | `true` |
 | `cloneInlineTokenLimit` | `50000` |
 | `memberCompaction` | `{"bili":true,"triggerRatio":0.7}` |
-<!-- AUTO-GENERATED:REFERENCE:END -->
+<!-- AUTO-GENERATED:CONFIG:END -->
 
 ## 开发
 

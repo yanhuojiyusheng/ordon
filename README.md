@@ -20,40 +20,48 @@ Node.js >= 22.19.0 is required. The rack sources inside the extension run throug
 
 ```bash
 /steward fix the typos in README   # if the first word is not a subcommand, the whole string becomes a new task
-/steward start                  # enter the mode without a task
-/steward init                   # write .pi/steward/teams/<name>/agents/boss.md (editable)
-/steward attach                 # open the panel without touching the current task
-                                 # (attach no longer clears the task title above the editor; a bare /steward clears the current task, and /steward <new task> switches it)
-/steward status                 # list index, codename, role, state and current tool by department
-/steward view                   # open the full-screen terminal team view (boss pinned on top, multi-level department columns, live state, message arrows and a k-key five-tab task/wait-tree & w-key workflows graph panel; Esc/q exits; h opens the keybinding help, and on short windows the help overlay states how many lines are hidden)
-/steward dept                   # list departments as a tree; dept new <dept> <member> [--parent <parent>] creates a department/sub-department, dept move <dept|direct> <members...> moves members, dept lead <dept> <member> appoints a manager, dept suspend <dept> [note] puts a whole department on temporary leave (the CLI has no dissolve subcommand; the model-side dept tool's dissolve only retires empty-shell departments; a department with no members is dissolved permanently by the CLI instead, without recall)
-/steward recall                 # list suspended members that can still be recalled; recall <member> or recall --dept <dept> recalls them
-/steward hire w1:阿岩 --部门 研发部  # hire by hand (quote department names that contain spaces); the boss can also hire in bulk with the hire tool (joins directly within maxTeamSize)
-/steward fire w1                # suspend (fire): stop work and archive the scene, recallable within 30 minutes to the same session; after that the member leaves, and re-hiring the same name creates a new generation (+1)
-/steward pause [reason]         # pause every working member, saving tasks, ledger and worktree state; idle members stay idle
-/steward resume                 # resume paused work: drop the old state block, inject a fresh one and wake the original members; idle stays idle
-/steward stop w1                # stop running and queued tasks for a member by name or codename
-/steward stop all               # stop all member tasks, keeping members and sessions
-/steward compact w1 [note]      # compact one idle member's session (or all) and reset the shared snapshot dedupe cache
-/steward cost                   # open the full-screen 6-tab cost & efficiency window (1 overview / 2 efficiency / 3 members / 4 goal tree / 5 diagnostics / 6 turns; Tab/1-6 switch tabs, Enter opens details, /steward cost goals --plain prints the goal tree as text)
-/steward bg                     # open the half-screen split viewer for live background bg_task output; /steward bg --plain prints the task list
-/steward bg bg-1 100            # print the last 100 lines of task bg-1 in plain text
-/steward delivery auto|steer|queue  # how member receipts are delivered: auto (default: normal completions queue, failures and blockers jump the queue), steer, queue
-                                 # a bad argument only prints the current value and usage, never a half-written config
-/steward clear                  # clean only the project temp dir .pi/steward/tmp/ (never touches team data; the background sweeps it on a 24h TTL / 200 MiB cap while sparing entries with live Steward locks)
-/steward wipe [team] [--force]  # same as /steward team clear (legacy name, kept for compatibility)
-/steward reset [team] [--force] # same as /steward team clear (legacy name, kept for compatibility)
-/steward switch 1               # switch by roster index; codename or internal name works too
-/steward switch                 # show the current target and the full numbered roster
-/steward switch boss            # switch back to the boss
-/steward plan                   # open the view's "[3] Plans" tab to inspect the boss's and every member's three-state step tree (add --plain, or a non-interactive terminal prints text localized to the UI language without rewriting user-authored goal/note/step text, while the model-facing get_wf query stays English; in print/JSON mode the body goes to stderr and stdout keeps only host events)
-/steward profile [member|--module <mod>|reset <member|all>]  # inspect objective per-member capability, quality & efficiency profiles (familiar modules, first-pass rate, avg reworks, first-check pass rate, median duration & tokens, reviewer flagged/adopted counts, recent work; `--module` requires a value, so an empty `--module=` prints the usage hint instead of listing everyone; models read via get_wf({ section: "profiles" }), while reset/clear is CLI-only and keeps task-history.jsonl intact)
-/steward worktree               # isolated checkouts for parallel writes: list / show <taskId> / merge <taskId> [--squash|--no-ff] [-m <title>] / drop <taskId|--all> [--force] / prune (drop refuses unaccepted deliveries by default, --force discards anyway)
-/steward team [list|create|use|clear|delete]  # multi-team management (each team's state, worktrees and logs/ are fully independent; team clear empties the given or current team, is user-only and fully transparent to the boss; each subcommand takes at most one team name, plus --stay for create and --force/-f for clear/delete, and rejects any extra word or unknown option with usage instead of silently acting on another team)
-/steward logs [lines|clear]     # show (or clear) the global crash and runtime warning log ~/.pi/steward/logs/crash.log (last 60 lines by default)
-/steward help [subcommand]      # show the subcommand overview or the usage of one subcommand (also /steward -h, /steward <subcommand> -h)
-/steward exit                   # leave the mode (one esc works while the boss is idle; while busy the first esc only aborts the turn, the next one exits)
+/steward start                     # enter steward mode without a task
+/steward switch 1                  # switch to a member by roster index (codename or internal name works too)
+/steward help [subcommand]         # full subcommand overview or per-command usage (also /steward -h)
 ```
+
+<!-- AUTO-GENERATED:COMMANDS:START -->
+> Auto-synced from `src/extension/command-help.ts` (`pnpm docs:sync`).
+
+| Subcommand | Group | Summary |
+| --- | --- | --- |
+| `/steward start` | Session & modes | Enter steward mode, optionally handing a task to boss right away |
+| `/steward attach` | Session & modes | Re-attach the steward panel while keeping the current task title |
+| `/steward exit` | Session & modes | Leave the steward panel (background tasks keep running) |
+| `/steward init` | Session & modes | Generate a customizable boss persona template for the current team |
+| `/steward switch` | Session & modes | Switch who you talk to directly (boss or a given member) |
+| `/steward settings` | Session & modes | Interactively edit steward config in the session window with instant hot reload (alias setting) |
+| `/steward help` | Session & modes | Show the full /steward command overview or the help of a given subcommand |
+| `/steward status` | Team & departments | Show the current roster, states and pending hire approvals |
+| `/steward hire` | Team & departments | Hire members into the roster in batch |
+| `/steward fire` | Team & departments | Suspend or fire the given members (recallable within 30 minutes) |
+| `/steward dept` | Team & departments | Manage multi-level department trees (list, create, move members, appoint leads, suspend a department) |
+| `/steward recall` | Team & departments | Show the recall list, or recall suspended members / a whole department |
+| `/steward pause` | Tasks & control | Pause all working members and persist their breakpoints (idle members stay put) |
+| `/steward resume` | Tasks & control | Resume paused members and their in-flight tasks |
+| `/steward stop` | Tasks & control | Force-stop the current task of the given members or everyone |
+| `/steward compact` | Tasks & control | Manually compact the session context of the given members or everyone |
+| `/steward delivery` | Tasks & control | Show or switch how member receipts are delivered to boss |
+| `/steward view` | Insights & isolation | Open the full-screen team overview in the terminal |
+| `/steward plan` | Insights & isolation | Show the three-state execution plans of boss and each member |
+| `/steward profile` | Insights & isolation | View or reset objective per-member capability and completion profiles |
+| `/steward cost` | Insights & isolation | Open the cost & team-efficiency window or print a plain-text report |
+| `/steward worktree` | Insights & isolation | Inspect, merge or clean up isolated worktrees of parallel writing tasks |
+| `/steward logs` | Insights & isolation | Show or clear the user-level global crash log |
+| `/steward bg` | Insights & isolation | Inspect running and recent background commands and their live output |
+| `/steward team` | Teams & cleanup | Manage multiple independent teams (list, create, switch, clear, delete — transparent to boss) |
+| `/steward clear` | Teams & cleanup | Clear the project temp directory .pi/steward/tmp/ (pure temp-file cleanup, no team data touched) |
+<!-- AUTO-GENERATED:COMMANDS:END -->
+
+Key CLI notes:
+- `/steward attach` re-opens the panel without touching the current task (attach no longer clears the task title above the editor; a bare `/steward` clears it).
+- `/steward delivery auto|steer|queue`: a bad argument only prints the current value and usage, never a half-written config.
+- `/steward plan` opens the view's `[3] Plans` tab (`--plain` or non-interactive prints localized text); `/steward bg` opens the half-screen background `bg_task` output viewer (`/steward bg --plain` prints plain text); `/steward dept suspend <dept>` puts a whole department on temporary leave (the CLI has no `dissolve` subcommand; memberless departments dissolve permanently without recall); `/steward wipe` / `/steward reset` remain aliases for `/steward team clear`.
 
 Once the mode is on, every input goes straight to the boss. After exiting, the boss stays online, background work keeps running to completion, and reports are still written.
 
@@ -107,7 +115,7 @@ The boss and every member keep their own `[STEWARD ACTIVE …]` dynamic state bl
 
 ## Collaboration primitives and how receipts come back
 
-Dispatch, amendment, rework, closure, pure communication and upward reporting are orthogonal primitives (see [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md)); member-side management, board and worktree tools all return real results synchronously in the same turn's `tool_result` through `rack ↔ host` request-response RPC (`member_rpc`), with no extra async wake:
+Dispatch, amendment, rework, closure, pure communication and upward reporting are orthogonal primitives (see [`docs/DESIGN.md`](docs/DESIGN.md)); member-side management, board and worktree tools all return real results synchronously in the same turn's `tool_result` through `rack ↔ host` request-response RPC (`member_rpc`), with no extra async wake:
 
 - **`create_wf` (unified dispatch and rework rounds)**: the boss dispatches by default only to direct staff (department-less direct members plus first-level sitting managers) — when a department has a sitting manager the tool layer hard-blocks level-skipping dispatch (allowed automatically while the manager seat is vacant, or with an explicit `overrideManager: true` for emergency damage control); managers may dispatch to their own direct members, direct sub-department managers, or sibling managers under the same parent (direct members and ordinary workers lack this tool). A new workflow is written into the target's `[TASKS]` state block and a minimal trigger message `[from <sender>]\nNew task <taskId> (details in the latest [TASKS] state block below)` is sent into the conversation. Two exclusive flat forms: the 1-node shortcut `{ target, goal, ... }` (`target: "boss"` opens the boss root objective) or a graph workspace `{ nodes, edges?, output? }` whose disconnected nodes/subgraphs launch independent parallel workflows and whose connected agent + 0-token `run` nodes share one `wt/<wfId>` worktree. Passing `wfId` on an `awaiting_settlement` or `blocked` workflow starts rework round `N+1` on the same worktree (the new goal/context carries the rework requirement). Non-writing roles (manager / reviewer) support several workflows in parallel, which removes cross-department AB-BA deadlocks.
 - **`update_wf` (in-flight contract amendment)**: the boss and managers can amend an open workflow's root contract or a running node's brief in place (`update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context?, overrideManager? })`); updating `writeScope` syncs live to the running member session. A workflow that has already returned refuses in-place edits and redirects to `create_wf({ wfId, ... })` for rework round `N+1`. On the boss side, amending a node in a seated department (including a department pool node still waiting in the pool queue) is refused unless `overrideManager: true` is passed.
@@ -180,13 +188,17 @@ worktree({ action: "list" | "show" | "merge" | "drop" | "prune", id?, ids?, deta
 
 ## Roles (the tool set is a hard limit, not prompt discipline)
 
+<!-- AUTO-GENERATED:ROLES:START -->
+> Auto-synced from `registerBossTools` and `ROLE_TOOLS` in `src/rack/rack-protocol.ts` (`pnpm docs:sync`).
+
 | Role | Tool set | Responsibility |
 | --- | --- | --- |
-| **boss** | Foreground session, full tool set (including `plan`, `hire`, `fire`, `dept`, `pool`, `create_wf`, `update_wf`, `finish_wf`, `get_wf`, `talk`, `worktree`, `bg_task`, `board`, `note`, `pause`, `resume`, `wait`, `codemode`) | Global gatekeeping: read-only investigation, creating its own root workflow, forming the team, delegating by default to direct staff (personally only tiny edits and global verification), settling and merging linearly |
-| **manager** | **Base:** `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `codemode`<br>**Management:** `board`, `hire`, `fire`, `dept`, `pool`, `create_wf`, `update_wf`, `finish_wf`, `get_wf`, `plan`, `worktree`, `bg_task`, `talk`, `note`, `deliver`, `report`, `wait` | A small boss for its department: maintains its board, creates the department main branch on demand and performs fine-tuning/conflict resolution plus the department's `worktree merge` / `sync` inside the department worktree (writing straight to the git root is hard-blocked until it has entered the department worktree), runs async department checks via `bg_task`, dispatches and settles workflows for its direct reports and sub-managers, and reports upward |
-| **worker** | **Base:** `read`, `write`, `edit`, `grep`, `find`, `bash`, `ls`, `codemode`<br>**Collab:** `get_wf`, `plan`, `worktree`, `talk`, `deliver`, `report`, `wait` | Does the work; inside a department it may `talk` only to colleagues and its manager (never `talk` the boss), may create/drop disposable experimental scratch worktrees strictly inside its own `members/<dir>/worktrees/` via `worktree` (never raw `git worktree` in bash, and never dropping superior-owned pipeline worktrees), and submits versioned deliverables with `deliver` |
-| **reviewer** | **Base:** `read`, `grep`, `find`, `ls`, `bash`, `codemode`<br>**Collab:** `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` | Read-only + runs tests, **no write permission**; delivers review verdicts via `deliver` and may `report({ to: "boss" })` at any time |
-| **explorer** | **Base:** `read`, `grep`, `find`, `ls`, `bash`, `codemode`<br>**Collab:** `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` | Zero-bias read-only acceptance verifier & investigator (**no `write`/`edit`, no `bili`**); ideal for clean-room `independent: true` milestone/post-merge blind acceptance, unknown-root-cause probes, and cold-start recon (**at most one standing `explorer` per department or tier**, reused serially, while parallel blind/recon bursts scale via `temporary: true` explorer `pool`s, and context-aware contract reviews/rework re-checks/rubric shards go to `reviewer`s).<br>Serial single-task context (hides queued backlog), `deliver` (up to 8000 chars) auto-closes and runs in-cache distillation (≤5000 chars, **project-structure map only, zero prior conclusions**) onto a clean root branch; a skipped reset (offline / restarted rack, paused team, aborted round) self-heals before the next fresh task |
+| **boss** | `wait`, `pause`, `resume`, `hire`, `fire`, `dept`, `pool`, `note`, `board`, `create_wf`, `update_wf`, `get_wf`, `finish_wf`, `plan`, `talk`, `worktree`, `bg_task`, `codemode` | Global gatekeeping: read-only investigation, root workflow, forming the team, delegating by default to direct staff (personally only tiny edits & global checks), settling and merging linearly |
+| **manager** | `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `codemode`, `board`, `hire`, `fire`, `dept`, `pool`, `create_wf`, `update_wf`, `finish_wf`, `get_wf`, `plan`, `worktree`, `bg_task`, `talk`, `note`, `deliver`, `report`, `wait` | Department lead: maintains its board, creates the department main branch on demand (`worktree init`; root writes are hard-blocked beforehand), runs async `bg_task` checks, dispatches/settles direct reports & sub-managers, and reports upward |
+| **worker** | `read`, `write`, `edit`, `grep`, `find`, `bash`, `ls`, `codemode`, `get_wf`, `plan`, `worktree`, `talk`, `deliver`, `report`, `wait` | Executes work; inside a department may `talk` only to colleagues & its manager (never boss), may create/drop disposable scratch worktrees under its own `members/<dir>/worktrees/`, and delivers versioned outputs via `deliver` |
+| **reviewer** | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` | Read-only + runs tests (**no write permission**); submits review verdicts via `deliver` and may escalate via `report({ to: "boss" })` at any time |
+| **explorer** | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` | Zero-bias read-only verifier & investigator (**no `write`/`edit`, no `bili`**); serial single-task context with clean-room `independent: true` acceptance & in-cache structural distillation (≤5,000 chars) on auto-close |
+<!-- AUTO-GENERATED:ROLES:END -->
 
 ### Four Orthogonal Dimensions (`Role × Context × Lifecycle × Access`)
 
@@ -298,33 +310,44 @@ Departments persist across tasks and support **multi-level nesting** (default `m
   and the same session file (continuing the previous memory). If the original department was dissolved when recalling one person, that person returns to "direct to boss".
 - A whole-department recall brings the manager back too; if the manager was fully deregistered during those 30 minutes, `/steward dept lead <dept> <member>` appoints a new one.
 
-## Tools the boss uses
+## Model Tools
 
-| Tool | Purpose |
-| --- | --- |
-| `plan({ note?, wfId?, steps })` | the shared 2-8 step three-state personal checklist (pass `[]` to clear; with several active workflows pass `wfId` on boss or `taskId` on members; trivial or 1-2 step work must never call it; no popup, no re-anchor, prefix cache preserved, returns the zero-token constant receipt `"Plan updated"`) |
-| `hire({ departments?, pools?, members? })` | single recruiting tool for bulk hiring (standing or `temporary: true` members, departments/sub-departments with optional `existingMembers`, and homogeneous `worker`/`reviewer`/`explorer` pools); all hires within `maxTeamSize` (default 30) join the roster directly with no approval needed, while batches exceeding `maxTeamSize` are rejected. Never exposes `model`/`thinkingLevel` overrides. Temporary members/departments/pools are exempt from permanent span reminders; standalone temporary members auto-release once their assigned tasks finish, and temporary departments reject non-temporary members/sub-departments and auto-dissolve once their manager's task finishes (preserving deliverables, archives, and history) |
-| `fire({ names: [...] })` | bulk suspension (not destruction): tasks stop at once, the scene is written to `.pi/steward/teams/<name>/archive/`, and `/steward recall` works for 30 minutes; only after that does the member really leave |
-| `dept({ action, ... })` | org restructuring: `create` founds a department/sub-department (existing members can be moved in the same call), `move` reassigns existing members (including back to the boss), `lead` appoints/replaces a manager, `dissolve` safely dissolves an empty shell with no members, no sub-departments, no pending handover backlog and no unmerged worktrees (this is model-side; the CLI's `/steward dept suspend` is separate whole-department temporary leave, and the CLI permanently dissolves a department that has no members instead); roles are rebound, `[STEWARD ACTIVE]` is refreshed and affected members are notified silently |
-| `pool({ action, name?, role?, members?, temporary?, releaseMembers? })` | manage homogeneous managerless leaf-role capacity pools of seated members (`role: "worker" \| "reviewer" \| "explorer"`, `action: "create" \| "add" \| "remove" \| "dissolve" \| "list"`; to hire new members into a pool atomically, use `hire({ pools })`): dispatch workflow nodes to `target: "<pool>"` for durable FIFO queueing, automatic idle-claim scheduling, and rework affinity to the claiming member (re-draining queued rows immediately on `remove` / roster changes so a pinned rework falls back to an idle peer when its claimer leaves the pool); `temporary: true` pools auto-release members once all pool tasks and worktrees settle (available to boss and sitting managers) |
-| `create_wf({ target?, goal?, ..., nodes?, edges?, output?, wfId?, name?, parentWfId?, preview?, overrideManager? })` | unified creation, dry-run preview & rework primitive with two exclusive flat forms (persisted in `.pi/steward/teams/<name>/workflows.json`): (1) 1-node shortcut `{ target, goal, title?, files?, writeScope?, readOnly?, context?, isolate?, contextMode?, independent? }` (`target: "boss"` opens the boss root objective; or target a direct member, sitting department manager, or `pool`), or (2) graph workspace `{ nodes, edges?, output? }` (no `"owner"`/`"boss"` nodes) where every disconnected node or subgraph launches an independent parallel workflow (own `wfId` & lazy `wt/<wfId>`), and connected agent + 0-token `{ run: [...] }` checks (with optional `integration`) + `fail -> fix` loops (`max=1..5`, optional `pipe: "summary" \| "full" \| "none"`, finding slices `"audit#F1 -> fix"`, or cross-workflow `"<wfId> -> join"`) share one `wt/<wfId>` with step checkpoint commits and 0 wake-ups; pass `preview: true` for a strictly zero-side-effect dry-run compilation preview showing `Worktree`, `Access`, `Settlement`, topological levels (ignoring loop back-edges), edges/loops/outputs, and `[Potential write overlap]` warnings; pass `wfId` on an `awaiting_settlement` or `blocked` workflow to launch Round `N+1` rework on the same worktree (boss level-skipping is hard-blocked unless `overrideManager: true`; available to boss and sitting managers) |
-| `update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context?, overrideManager? })` | amend an open workflow's root contract or a running node's brief in place (`title`, `goal`, `files`, `writeScope`, `context`; updating `writeScope` syncs live to the running member session); refuses returned workflows (use `create_wf({ wfId, ... })` for rework); boss side is guarded by `checkBossDirectCommandGate` / `checkBossDirectPoolGate` (`overrideManager: true` only for unreachable manager / urgent stop-loss; department pools, including a node still waiting in the pool queue, follow the same gate) |
-| `get_wf({ wfId?, section?, member?, module?, format? })` | pull live team overview and active/archived workflow state (default `section: "assigned"` on Boss, `"all"` on members): surfaces the hierarchically folded Tier-2 `[ORG]` tree (direct staff, pools, departments, ready department outputs, and awaiting/blocked workflow counts) and `[TEAM STATUS]` with **Allocation** (`assigned` / `available`) separated from **Execution** (`idle` / `starting` / `running` / `stuck` / `dead`); pass `section: "ready"` or `"decisions"` for the full uncapped actionable queue (`AWAITING SETTLEMENT` dossiers with diff/checks/eval/drift + `BLOCKED` + `IN PROGRESS` + `[DEPARTMENT OUTPUTS]` + `[Capacity]`), `section: "plan"` / `"all"` for the active step tree, `section: "profiles"` (or `member` / `module`) for objective per-member capability profiles, or `wfId` for one live/archived workflow's full graph, round history, `[WORKFLOW NOTES]`, and live-fingerprinted `[Verification]` details; pass `format: "json"` for a structured scoped snapshot (also usable directly as a parsed object in `codemode`) or `format: "definition"` (owner-only with `wfId`) for a static `create_wf`-compatible definition (honestly marking archived `missingFields` and M13 `containsRedactedValues`) |
-| `finish_wf({ wfId?, items?, outcome?, summary?, merge?, strategy?, message? })` | formally settle, merge, or cancel one (`wfId`) or a batch (`items: [{ wfId, outcome?, summary?, merge?, strategy?, message? }]`) of workflows, or close the boss root workflow once all child workflows settle (`merge: true` atomically merges `wt/<wfId>` — defaulting to `squash` on the root main branch and `no-ff` on department branches — with per-workflow conflict rollback isolation; `outcome: "cancelled"` stops running steps and discards `wt/<wfId>`; pure read-only workflows auto-complete with zero `finish_wf` calls; archives workflow, triggers downstream cross-workflow edges, releases `temporary` members/pools, and cleans workflow notes & verification files) |
-| `talk({ target, text, wfId?, overrideManager? })` | pure communication or pre-acceptance fact verification toward direct staff (400 characters max, never moves task state, never triggers rework; no progress nagging, no code/logs, no courtesy receipts) |
-| `worktree({ action, id?, ids?, detail?, integration?, files?, include?, offset?, limit?, strategy?, units?, message?, keepWorktree?, commit?, force? })` | inspect (`list`/`show` with grouped `SOURCE`/`TESTS`/`CONFIG`/`DOCS`/`OTHER` summary, `files`/`include` filters, `offset`/`limit` line pagination, batch `ids`, and zero-side-effect `integration: true` conflict preview via `git merge-tree --write-tree` supporting both whole-branch `squash`/`no-ff` and department `strategy: "linear"` / `units` replay with separate `Result: CLEAN \| CONFLICT \| UNKNOWN` and `Target:`/`Source:` checkout preconditions), merge standing `dept-*` branches locally (`merge` single `id`; root defaults to `squash`, nested departments to `no-ff` refusing `squash`; `strategy: "linear"` with optional `units: [...]` replays atomic committed delivery units in order after preflighting cleanly, refusing dirty department worktrees fail-closed and keeping the worktree open automatically when units are held back or ignored deliverables remain; optional `message`/`keepWorktree`/`commit`; never pushes), discard non-workflow/orphan worktrees (`drop`, supports batch `ids`), or clean stale directories and merged orphan branches (`prune`). Active/unsettled `wf-*` pipelines are hard-refused on `merge`/`drop` and redirected to `finish_wf` |
-| `bg_task({ action?, command?, id?, label?, wfId?, timeoutSeconds?, tailLines? })` | run long-running builds/typechecks/tests asynchronously in the background (`start` default / `list` / `status` / `cancel`; max 2 concurrent per owner, never `git push`; `wfId` targets an existing workflow/dept worktree and binds `[Verification]` under it), recording verified Git branch + commit SHA, detecting mid-run merge tainting & HEAD drift, extracting check summaries, streaming M13-redacted logs to `.pi/steward/teams/<name>/logs/bg-tasks/`, and waking `wait()` automatically on completion (available to boss and managers) |
-| `note({ target, text, wfId?, mode? })` | prepend a signed, numbered handover note into `members/<dir>/notes.md` (4,000-char cap; `wfId` attaches a workflow-scoped note on `workflows.json` that survives inner loops & rework rounds and auto-cleans on `finish_wf`) |
-| `board({ content?, department? })` | read/write the root board `.pi/steward/teams/<name>/board.md` (layered sync to direct reports and first-level departments); passing `department` reads a direct department's board only (a manager holds the same `board` tool to maintain its own department board) |
-| `wait({ targets?, events?, idleTimeoutMs?, mode? })` | end this turn; refused only when no matching workflow, member task, running `bg_task`, pending approval, or unanswered message is active; default `mode: "any"` wakes on any meaningful event (delivery, workflow checkpoint/block/convergence, blocker, `bg_task` completion/failure, approval, user message, `idleTimeoutMs` activity-stall alert, or configurable fallback timeout with live progress); `mode: "all"` converges specified `targets` (mixing `wf-*` and `bg-*` by prefix, or omitted for all own in-flight work) into one wake; `events` filters wake-ups while buffering non-matching routine updates. Every member may call it |
-| `pause({ reason? })` | pause every working member, saving the current tasks, ledger and worktree state; idle members stay idle |
-| `resume()` | resume paused work: drop the old state block, inject a fresh `[STEWARD ACTIVE]` block and wake the original members; idle members stay idle |
+<!-- AUTO-GENERATED:TOOLS:START -->
+> Auto-synced directly from live TypeBox schemas in `registerBossTools` and `createMemberTools` (`pnpm docs:sync`).
 
-On the member side there are also `deliver({ taskId?, summary, verdict?, rootCause?, reworkResponse?, changes?, verification?, risks?, approach? })` and `report({ text, kind, taskId?, to?, severity?, reason? })` (plus `get_wf({ wfId?, section?, member?, module? })` for everyone): `deliver` submits a formal versioned deliverable (`v1`, `v2+` after rework) persisted atomically to `members/<dir>/deliverables/<taskId>.v<N>.md` (rendered body up to 8,000 characters; `summary` required, `reworkResponse` required on `v2+`, optional fields omittable; single active task auto-binds `taskId`; ≤1,000 characters delivered inline to the dispatcher, >1,000 characters delivered as a compact summary plus the `.v<N>.md` path; `explorer` tasks close automatically); `report` handles mid-task upward status (`kind: "progress" | "blocker"` required; `"progress"` syncs a milestone without interrupting, `"blocker"` alerts with priority; `to: "boss"` lets `reviewer` skip levels at any time, while an ordinary `worker` / `explorer` or a sub-department manager may skip levels only with `severity: "critical"` and a non-empty `reason`, cc'ing the direct superior).
+| Tool Signature | Roles | Exposure | Key Enums | Summary |
+| --- | --- | --- | --- | --- |
+| `wait({ targets?, events?, idleTimeoutMs?, mode? })` | all | `model-only` | `events`: `delivery` \| `progress` \| `blocker` \| `stalled` \| `bg_complete` \| `bg_failed` \| `talk` \| `approval`; `mode`: `any` \| `all` | Suspend turn until tasks, bg_tasks, approvals, or matching events wake you. |
+| `pause({ reason? })` | boss | `model-only` | — | [model-only] Pause all currently working members, preserving current tasks, ledgers, and worktree state; idle members stay idle. A later call to resume restores the previously working members. |
+| `resume()` | boss | `model-only` | — | [model-only] Resume work paused by pause: wake only the members that were working before the pause (clear the old state block and re-inject the latest [STEWARD ACTIVE] state block); idle members stay idle. |
+| `hire({ departments?, pools?, members? })` | boss, manager | `model-only` | — | Batch-hire direct members, departments, or homogeneous pools (standing or temporary: true; supports cloneFrom). |
+| `fire({ names })` | boss, manager | `model-only` | — | [model-only] Suspend (fire) one or more members and archive their state (recallable via /steward recall for 30 min). |
+| `dept({ action, name?, department?, manager?, members?, temporary?, parent? })` | boss, manager | `model-only` | `action`: `create` \| `move` \| `lead` \| `dissolve` | Organize seated members into departments (create/move/lead/dissolve; use hire({ departments }) to hire). |
+| `pool({ action, name?, role?, members?, temporary?, releaseMembers? })` | boss, manager | `model-only` | `action`: `create` \| `add` \| `remove` \| `dissolve` \| `list`; `role`: `worker` \| `reviewer` \| `explorer` | Manage seated homogeneous pools (create/add/remove/dissolve/list; use hire({ pools }) to hire). |
+| `note({ target, text, wfId?, mode? })` | boss, manager | `model-only` | `mode`: `prepend` \| `replace` | [model-only] Leave a silent handover tip in a member's [NOTES] block without waking them (workflow-scoped with wfId, persistent otherwise; 4,000-char cap). |
+| `board({ content?, prepend?, oldText?, newText?, wfId?, department? })` | boss, manager | `model-only` | — | Read/write the root board or a workflow-scoped board via wfId (<= 2000 chars), or read a direct department board. |
+| `create_wf({ wfId?, name?, parentWfId?, nodes?, edges?, output?, preview?, target?, goal?, title?, files?, writeScope?, readOnly?, context?, isolate?, contextMode?, independent?, overrideManager? })` | boss, manager | `model-only` | `contextMode`: `continue` \| `fresh` \| `distilled` | Launch/rework workflows: { nodes, edges } graph (parallel subgraphs, joins, branches, { run } gates & bounded loops) or { target, goal } shortcut (target='boss' for root). |
+| `update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context?, overrideManager? })` | boss, manager | `model-only` | — | Amend a running workflow node contract or Boss root in-flight. |
+| `get_wf({ wfId?, wfIds?, section?, member?, module?, format?, include? })` | all | `model + codemode` | `section`: `all` \| `assigned` \| `changes` \| `plan` \| `ready` \| `decisions` \| `profiles` \| `capabilities`; `format`: `text` \| `json` \| `definition`; `include`: `deliverables` \| `diff` \| `integration` | Inspect workflows, queues, plans, capabilities, or member profiles. |
+| `finish_wf({ wfId?, items?, outcome?, summary?, merge?, strategy?, message? })` | boss, manager | `model-only` | `outcome`: `done` \| `cancelled`; `strategy`: `squash` \| `no-ff` | Settle/merge, cancel workflows, or close Boss root. |
+| `plan({ note?, wfId?, steps?, advance?, taskId? })` | all | `model-only` | — | Track 2–8 step checklist: advance at each phase transition in parallel with your next tool. |
+| `talk({ target, text, wfId?, overrideManager? })` | all | `model-only` | — | Send a pure-communication message (<= 400 chars, no state changes). |
+| `worktree({ action, id?, ids?, detail?, files?, include?, offset?, limit?, integration?, strategy?, units?, message?, keepWorktree?, commit?, onConflict?, abort?, overrideManager?, force?, includeSquashed?, allTeams?, dryRun?, tag?, from? })` | boss, manager, worker | `model-only` | `action`: `list` \| `show` \| `snapshot` \| `merge` \| `sync` \| `drop` \| `prune` \| `init` \| `create`; `detail`: `summary` \| `full`; `include`: `source` \| `tests` \| `config` \| `docs` \| `other`; `strategy`: `squash` \| `no-ff` \| `linear`; `onConflict`: `abort` \| `keep` | Inspect diffs / integration preview (list/show), materialize combined verification snapshot (snapshot), sync idle wf-*/dept-* against base (sync), prune stale branches, merge standing dept-* branches, or drop non-workflow worktrees (use finish_wf to settle wf-*). |
+| `bg_task({ action?, command?, id?, label?, wfId?, snapshotId?, timeoutSeconds?, tailLines? })` | boss, manager | `model-only` | `action`: `start` \| `list` \| `status` \| `cancel` | Run long build/test commands in background (start/list/status/cancel). |
+| `deliver({ taskId?, summary, verdict?, rootCause?, reworkResponse?, changes?, verification?, risks?, approach? })` | members | `model-only` | `verdict`: `pass` \| `fail` | Call alone to submit versioned deliverable (<= 8000 chars); ends turn on sole task. |
+| `report({ text, taskId?, kind, to?, severity?, reason? })` | members | `model-only` | `kind`: `progress` \| `blocker`; `to`: `up` \| `boss`; `severity`: `normal` \| `critical` | Report mid-task progress or blockers to the assigner or boss. |
+<!-- AUTO-GENERATED:TOOLS:END -->
+
+Key behavioral notes (see [`docs/DESIGN.md`](docs/DESIGN.md) for full invariants):
+- **`hire` model layering**: Never exposes `model`/`thinkingLevel` overrides — member model and thinking defaults live strictly in `config.json` / `/steward settings` (`roleModels`/`roleThinking` and `managerModels`/`managerThinking`).
+- **`create_wf` dry-run & rework**: pass `preview: true` for a zero-side-effect compilation preview (`Worktree`, `Access`, `Settlement`, topological levels, `[Potential write overlap]`); pass an existing `wfId` on an `awaiting_settlement` or `blocked` workflow to start rework round `N+1` on its `wt/<wfId>`.
+- **`get_wf` views & Codemode data plane**: surfaces the Tier-2 `[ORG]` tree and `[TEAM STATUS]` separating **Allocation** (`assigned`/`available`) from **Execution** (`idle`/`starting`/`running`/`stuck`/`dead`); `section: "ready" | "decisions"` returns uncapped `AWAITING SETTLEMENT` dossiers; `section: "changes"` returns incremental deltas; `section: "capabilities"` intersects Pi's live tool registry with runtime guards; `format: "json"` (with `wfIds` and `include: ["deliverables", "diff", "integration"]`) resolves directly to a parsed object in `codemode`, and owner-only `format: "definition"` exports a static `create_wf`-compatible spec.
+- **`worktree` & `bg_task`**: `worktree({ action: "show", integration: true })` runs zero-side-effect `git merge-tree --write-tree` previews (including department `strategy: "linear"` with `units: [...]`), `action: "snapshot"` materializes a disposable combined checkout for `bg_task({ snapshotId })`, `action: "sync"` updates a workflow/department worktree baseline, and active `wf-*` pipelines settle via `finish_wf`.
+- **`deliver` & `report`**: `deliver` writes immutable `members/<dir>/deliverables/<taskId>.v<N>.md` (8,000-character cap; ≤1,000-character inline, >1,000-character summary + path; `reworkResponse` required on `v2+`); `report` is strictly `kind: "progress" | "blocker"`.
 
 ## State injection (modeled on pi-goal-x)
 
-`context_with_system` injects a single `display:false` `[STEWARD ACTIVE]` state message, anchored at the tail, for the boss and members to read (state messages are never persisted, so history only ever holds one copy). `LiveContext` uses one shared two-layer `scope` / `lazyScope` piggyback re-anchor strategy: strong-consistency changes (e.g. the boss's empty-team bootstrap, warnings, approvals, external `/steward` commands, or a member's own task/notes/role/department/working-directory changes) re-anchor immediately; weak-consistency changes (e.g. staffing/board/root-task/closure changes triggered by the boss's own tools, or a member's `[TEAM]`/`[BOARD]` broadcasts) only mark drift and re-anchor on an explicit compaction, the next strong re-anchor, or the first drift once 33 requests have passed (`plan` and `facts` never trigger a re-anchor, and TTL expiry is never guessed from wall-clock time), maximising prefix-cache survival. See [`docs/TASK-MODEL.md`](docs/TASK-MODEL.md) for the full design.
+`context_with_system` injects a single `display:false` `[STEWARD ACTIVE]` state message, anchored at the tail, for the boss and members to read (state messages are never persisted, so history only ever holds one copy). `LiveContext` uses one shared two-layer `scope` / `lazyScope` piggyback re-anchor strategy: strong-consistency changes (e.g. the boss's empty-team bootstrap, warnings, approvals, external `/steward` commands, or a member's own task/notes/role/department/working-directory changes) re-anchor immediately; weak-consistency changes (e.g. staffing/board/root-task/closure changes triggered by the boss's own tools, or a member's `[TEAM]`/`[BOARD]` broadcasts) only mark drift and re-anchor on an explicit compaction, the next strong re-anchor, or the first drift once 33 requests have passed (`plan` and `facts` never trigger a re-anchor, and TTL expiry is never guessed from wall-clock time), maximising prefix-cache survival. See [`docs/DESIGN.md`](docs/DESIGN.md) for the full design.
 
 ```
 [STEWARD ACTIVE team=2 tasks=1]
@@ -397,77 +420,10 @@ With tasks pending and an empty roster, pending/rejected approvals, no root task
 
 One project directory holds one `.pi/steward/`; two bosses never share state. Multiple teams are supported side by side: every team is isolated under `.pi/steward/teams/<name>/` (the unnamed default team under `.pi/steward/teams/default/`, each keeping its own `team.json`, sessions, task ledger, worktrees and the `metrics.jsonl`, `token-trace.jsonl`, `timeline.jsonl`, `task-history.jsonl` under `logs/`; lock directories are isolated under `.pi/steward-locks/teams/<name>/`). Config supports three-layer inheritance (global `~/.pi/steward/config.json` → project `.pi/steward/config.json` → team `teams/<name>/config.json`). Only the user can switch teams, via `/steward team` or the `PI_STEWARD_TEAM=<name>` environment variable (several terminals may each bind a different team, switching away automatically `pause`s the previous team's running tasks and switching back can `resume`), fully transparent to the boss; `/steward clear` only cleans temporary files under `.pi/steward/tmp/`, while emptying a given or the current team uses `/steward team clear [name] [--force]` (never deleting project-level config, other teams' data or logs; only `--force`/`-f` are treated as flags, so a team literally named `force` is still targeted by name).
 
-## Reference (Auto-Synced from Source)
+## Configuration Defaults
 
-<!-- AUTO-GENERATED:REFERENCE:START -->
-> Auto-generated directly from live source exports (version `v0.8.6` · Node `>=22.19.0` · defaults `maxTeamSize=30` · `rackSize=6`). After changing tool schemas, subcommands, or config defaults, run `pnpm docs:sync`; `pnpm check` verifies exact parity.
-
-### Live Tool Signatures & Enums (Source-Derived)
-
-| Tool | Roles | Exposure | Key Enums |
-| --- | --- | --- | --- |
-| `wait({ targets?, events?, idleTimeoutMs?, mode? })` | all | `model-only` | `events`: `delivery` \| `progress` \| `blocker` \| `stalled` \| `bg_complete` \| `bg_failed` \| `talk` \| `approval`; `mode`: `any` \| `all` |
-| `pause({ reason? })` | boss | `model-only` | — |
-| `resume()` | boss | `model-only` | — |
-| `hire({ departments?, pools?, members? })` | boss, manager | `model-only` | — |
-| `fire({ names })` | boss, manager | `model-only` | — |
-| `dept({ action, name?, department?, manager?, members?, temporary?, parent? })` | boss, manager | `model-only` | `action`: `create` \| `move` \| `lead` \| `dissolve` |
-| `pool({ action, name?, role?, members?, temporary?, releaseMembers? })` | boss, manager | `model-only` | `action`: `create` \| `add` \| `remove` \| `dissolve` \| `list`; `role`: `worker` \| `reviewer` \| `explorer` |
-| `note({ target, text, wfId?, mode? })` | boss, manager | `model-only` | `mode`: `prepend` \| `replace` |
-| `board({ content?, prepend?, oldText?, newText?, wfId?, department? })` | boss, manager | `model-only` | — |
-| `create_wf({ wfId?, name?, parentWfId?, nodes?, edges?, output?, preview?, target?, goal?, title?, files?, writeScope?, readOnly?, context?, isolate?, contextMode?, independent?, overrideManager? })` | boss, manager | `model-only` | `contextMode`: `continue` \| `fresh` \| `distilled` |
-| `update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context?, overrideManager? })` | boss, manager | `model-only` | — |
-| `get_wf({ wfId?, wfIds?, section?, member?, module?, format?, include? })` | all | `model + codemode` | `section`: `all` \| `assigned` \| `changes` \| `plan` \| `ready` \| `decisions` \| `profiles` \| `capabilities`; `format`: `text` \| `json` \| `definition`; `include`: `deliverables` \| `diff` \| `integration` |
-| `finish_wf({ wfId?, items?, outcome?, summary?, merge?, strategy?, message? })` | boss, manager | `model-only` | `outcome`: `done` \| `cancelled`; `strategy`: `squash` \| `no-ff` |
-| `plan({ note?, wfId?, steps?, advance?, taskId? })` | all | `model-only` | — |
-| `talk({ target, text, wfId?, overrideManager? })` | all | `model-only` | — |
-| `worktree({ action, id?, ids?, detail?, files?, include?, offset?, limit?, integration?, strategy?, units?, message?, keepWorktree?, commit?, onConflict?, abort?, overrideManager?, force?, includeSquashed?, allTeams?, dryRun?, tag?, from? })` | boss, manager, worker | `model-only` | `action`: `list` \| `show` \| `snapshot` \| `merge` \| `sync` \| `drop` \| `prune` \| `init` \| `create`; `detail`: `summary` \| `full`; `include`: `source` \| `tests` \| `config` \| `docs` \| `other`; `strategy`: `squash` \| `no-ff` \| `linear`; `onConflict`: `abort` \| `keep` |
-| `bg_task({ action?, command?, id?, label?, wfId?, snapshotId?, timeoutSeconds?, tailLines? })` | boss, manager | `model-only` | `action`: `start` \| `list` \| `status` \| `cancel` |
-| `deliver({ taskId?, summary, verdict?, rootCause?, reworkResponse?, changes?, verification?, risks?, approach? })` | members | `model-only` | `verdict`: `pass` \| `fail` |
-| `report({ text, taskId?, kind, to?, severity?, reason? })` | members | `model-only` | `kind`: `progress` \| `blocker`; `to`: `up` \| `boss`; `severity`: `normal` \| `critical` |
-
-### Role Tool Matrix (`ROLE_TOOLS`)
-
-| Role | Registered Tools |
-| --- | --- |
-| `boss` | `wait`, `pause`, `resume`, `hire`, `fire`, `dept`, `pool`, `note`, `board`, `create_wf`, `update_wf`, `get_wf`, `finish_wf`, `plan`, `talk`, `worktree`, `bg_task` |
-| `manager` | `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `codemode`, `board`, `hire`, `fire`, `dept`, `pool`, `create_wf`, `update_wf`, `finish_wf`, `get_wf`, `plan`, `worktree`, `bg_task`, `talk`, `note`, `deliver`, `report`, `wait` |
-| `worker` | `read`, `write`, `edit`, `grep`, `find`, `bash`, `ls`, `codemode`, `get_wf`, `plan`, `worktree`, `talk`, `deliver`, `report`, `wait` |
-| `reviewer` | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` |
-| `explorer` | `read`, `grep`, `find`, `ls`, `bash`, `codemode`, `get_wf`, `plan`, `talk`, `deliver`, `report`, `wait` |
-
-### `/steward` Subcommand Index (`command-help.ts`)
-
-| Subcommand | Group | Summary |
-| --- | --- | --- |
-| `/steward start` | Session & modes | Enter steward mode, optionally handing a task to boss right away |
-| `/steward attach` | Session & modes | Re-attach the steward panel while keeping the current task title |
-| `/steward exit` | Session & modes | Leave the steward panel (background tasks keep running) |
-| `/steward init` | Session & modes | Generate a customizable boss persona template for the current team |
-| `/steward switch` | Session & modes | Switch who you talk to directly (boss or a given member) |
-| `/steward settings` | Session & modes | Interactively edit steward config in the session window with instant hot reload (alias setting) |
-| `/steward help` | Session & modes | Show the full /steward command overview or the help of a given subcommand |
-| `/steward status` | Team & departments | Show the current roster, states and pending hire approvals |
-| `/steward hire` | Team & departments | Hire members into the roster in batch |
-| `/steward fire` | Team & departments | Suspend or fire the given members (recallable within 30 minutes) |
-| `/steward dept` | Team & departments | Manage multi-level department trees (list, create, move members, appoint leads, suspend a department) |
-| `/steward recall` | Team & departments | Show the recall list, or recall suspended members / a whole department |
-| `/steward pause` | Tasks & control | Pause all working members and persist their breakpoints (idle members stay put) |
-| `/steward resume` | Tasks & control | Resume paused members and their in-flight tasks |
-| `/steward stop` | Tasks & control | Force-stop the current task of the given members or everyone |
-| `/steward compact` | Tasks & control | Manually compact the session context of the given members or everyone |
-| `/steward delivery` | Tasks & control | Show or switch how member receipts are delivered to boss |
-| `/steward view` | Insights & isolation | Open the full-screen team overview in the terminal |
-| `/steward plan` | Insights & isolation | Show the three-state execution plans of boss and each member |
-| `/steward profile` | Insights & isolation | View or reset objective per-member capability and completion profiles |
-| `/steward cost` | Insights & isolation | Open the cost & team-efficiency window or print a plain-text report |
-| `/steward worktree` | Insights & isolation | Inspect, merge or clean up isolated worktrees of parallel writing tasks |
-| `/steward logs` | Insights & isolation | Show or clear the user-level global crash log |
-| `/steward bg` | Insights & isolation | Inspect running and recent background commands and their live output |
-| `/steward team` | Teams & cleanup | Manage multiple independent teams (list, create, switch, clear, delete — transparent to boss) |
-| `/steward clear` | Teams & cleanup | Clear the project temp directory .pi/steward/tmp/ (pure temp-file cleanup, no team data touched) |
-
-### Configuration Defaults (`DEFAULT_CONFIG`)
+<!-- AUTO-GENERATED:CONFIG:START -->
+> Auto-synced from `DEFAULT_CONFIG` in `src/team/types.ts` and `package.json` (version `v0.8.6` · Node `>=22.19.0`; refresh with `pnpm docs:sync`).
 
 | Config Key | Default |
 | --- | --- |
@@ -489,7 +445,7 @@ One project directory holds one `.pi/steward/`; two bosses never share state. Mu
 | `readonlySandbox` | `true` |
 | `cloneInlineTokenLimit` | `50000` |
 | `memberCompaction` | `{"bili":true,"triggerRatio":0.7}` |
-<!-- AUTO-GENERATED:REFERENCE:END -->
+<!-- AUTO-GENERATED:CONFIG:END -->
 
 ## Develop
 

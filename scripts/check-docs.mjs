@@ -272,7 +272,7 @@ check("Sample text: README quotes the live runtime strings instead of stale Chin
 // per-member hire parameter.
 check("Core docs: v3 primitives only (no retired v1 tools) and hire never exposes model/thinkingLevel", () => {
 	const retired = /\b(create_task|update_task|rework_task|finish_task|get_task)\b/;
-	for (const file of ["README.md", "README.zh-CN.md", "docs/TASK-MODEL.md", "docs/DESIGN.md"]) {
+	for (const file of ["README.md", "README.zh-CN.md", "docs/DESIGN.md"]) {
 		const text = read(file);
 		const hit = retired.exec(text);
 		assert(
@@ -909,7 +909,7 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 		"the deliverable budget (8000 cap / 1000 inline) must be enforced at runtime by deliverable.ts and deliver.ts",
 	);
 	// Doc side of the same rule: neither README / docs/*.md / src/**/AGENTS.md may keep the retired 300-character budget,
-	// and README / docs/TASK-MODEL.md / src/tools/member/AGENTS.md must all document the 8,000-char deliver cap and 1,000-char inline threshold.
+	// and README / docs/DESIGN.md / src/tools/member/AGENTS.md must all document the 8,000-char deliver cap and 1,000-char inline threshold.
 	const docScope = trackedFiles().filter(
 		(file) =>
 			file.endsWith(".md") &&
@@ -921,14 +921,14 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 		!/300 字内|300 字|within 300 characters/.test(docScopeText),
 		"README / docs/*.md / src/**/AGENTS.md must not write the retired 300-character done budget",
 	);
-	const deliverableBudgetDocs = ["README.md", "docs/TASK-MODEL.md", "src/tools/member/AGENTS.md"].map(read);
+	const deliverableBudgetDocs = ["README.md", "docs/DESIGN.md", "src/tools/member/AGENTS.md"].map(read);
 	assert(
 		deliverableBudgetDocs.filter(
 			(doc) =>
 				/8[_,]?000[- ]character|8[_,]?000\s*chars/i.test(doc) &&
 				/1[_,]?000[- ]character|1[_,]?000\s*chars/i.test(doc),
 		).length === deliverableBudgetDocs.length,
-		"README.md, docs/TASK-MODEL.md, and src/tools/member/AGENTS.md must all state the 8,000-char deliver cap and 1,000-char inline threshold",
+		"README.md, docs/DESIGN.md, and src/tools/member/AGENTS.md must all state the 8,000-char deliver cap and 1,000-char inline threshold",
 	);
 	// Rework cap: the code is REWORK_MAX_CHARS=2400 (rack-protocol.ts); docs must not keep the retired 1200.
 	const reworkDocs = [
@@ -948,15 +948,15 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	);
 	const costAgents = read("src/tui/cost/AGENTS.md");
 	assert(costAgents.includes("member codename") && costAgents.includes("6 tabs"), "src/tui/cost/AGENTS.md must state the 6 tabs and the member-codename display rule");
-	const viewDoc = read("docs/VIEW.md");
-	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("| `p` |") && viewDoc.includes("timeline.jsonl"), "docs/VIEW.md must stay in sync with h help, k task panel, p plan tab and timeline.jsonl persistence");
+	const viewDoc = read("docs/DESIGN.md");
+	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("| `p` |") && viewDoc.includes("timeline.jsonl"), "docs/DESIGN.md must stay in sync with h help, k task panel, p plan tab and timeline.jsonl persistence");
 });
 
 // The view-doc gate only checks the existing key table and the README plan entry: it avoids banning ordinary phrases
 // like "dispatch relationship / wait relationship" across the whole file, and it does not bind the doc check to
 // production-code syntax details.
 check("view: the five task-panel tabs in the key table match the README plan entry", () => {
-	const viewDoc = read("docs/VIEW.md");
+	const viewDoc = read("docs/DESIGN.md");
 	const tabs = ["Tasks", "Waiting", "Plans", "History", "Workflows"];
 	const rows = viewDoc.split("\n").filter((line) => line.trimStart().startsWith("| `"));
 	const row = (key) => rows.find((line) => line.trimStart().startsWith(`| \`${key}\` |`));
@@ -983,7 +983,7 @@ check("view: the five task-panel tabs in the key table match the README plan ent
 	if (!wRow || !/\[5\] (?:工作流|Workflows?)/.test(wRow)) violations.push("the w row does not point at [5] Workflows");
 	if (rows.some((line) => line.trimStart().startsWith("| `空格` |")))
 		violations.push("the key table must not still list the removed space-key relationship lines");
-	assert(violations.length === 0, `docs/VIEW.md key table does not match the five-tab contract: ${violations.join("; ")}`);
+	assert(violations.length === 0, `docs/DESIGN.md key table does not match the five-tab contract: ${violations.join("; ")}`);
 
 	const planLines = readme
 		.split("\n")
@@ -1113,8 +1113,8 @@ check("Tool contracts: unified create_wf/update_wf/finish_wf/get_wf, required re
 	assert(read("src/tools/member/get-wf.ts").includes('name: "get_wf"'), "the member side is missing the get_wf tool");
 	assert(!existsSync(join(root, "src/tools/boss/rework-task.ts")) && !existsSync(join(root, "src/tools/member/rework-task.ts")), "retired rework-task tools must remain absent");
 	assert(
-		read("docs/TASK-MODEL.md").includes("create_wf") && read("docs/TASK-MODEL.md").includes("finish_wf"),
-		"TASK-MODEL must document the unified create_wf and finish_wf primitives",
+		read("docs/DESIGN.md").includes("create_wf") && read("docs/DESIGN.md").includes("finish_wf"),
+		"DESIGN must document the unified create_wf and finish_wf primitives",
 	);
 	const reportSrc = read("src/tools/member/report.ts");
 	assert(/kind:\s*Type\.Enum\(\["progress",\s*"blocker"\]/.test(reportSrc), "report.ts kind must be a required Type.Enum([\"progress\", \"blocker\"]) (never Type.Optional)");
@@ -1263,7 +1263,6 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 // This round's refactor contract gate: unified wf-* tools, member sync RPC, the direct-command gate, empty-shell
 // dissolution, the two-layer merge strategy and first-section preamble alignment.
 check("Anti-drift: unified wf primitives, member sync RPC, direct-command gate, empty-shell dissolution, two-layer squash merge and first-section preamble alignment all agree", () => {
-	const taskModel = read("docs/TASK-MODEL.md");
 	const toolsAgents = read("src/tools/AGENTS.md");
 	const protocol = read("src/rack/rack-protocol.ts");
 	const authz = read("src/team/authz.ts");
@@ -1271,7 +1270,7 @@ check("Anti-drift: unified wf primitives, member sync RPC, direct-command gate, 
 	const memberCwd = read("src/rack/member-cwd.ts");
 	const worktreeSrc = read("src/workflow/worktree.ts");
 
-	for (const [label, doc] of [["README.md", readme], ["docs/DESIGN.md", design], ["docs/TASK-MODEL.md", taskModel]]) {
+	for (const [label, doc] of [["README.md", readme], ["docs/DESIGN.md", design]]) {
 		assert(doc.includes("create_wf") && doc.includes("finish_wf"), `${label} must document the unified create_wf / finish_wf primitives`);
 		assert(doc.includes("member_rpc"), `${label} must document the member sync request-response channel member_rpc`);
 		assert(!/对 `pending_review` 工单打回会改写账本|打回 `pending_review` 工单会重激活账本|打回 `pending_review` 工单时在同一账本/.test(doc), `${label} must not attribute ledger reactivation of a pending_review send-back to the talk tool`);
@@ -2398,12 +2397,12 @@ check("strip-types: package.json's check:strip-types list matches rack.ts's real
 	);
 });
 
-// Contract check for user-facing tool parameters and runtime display labels across README.md, README.zh-CN.md, and docs/TASK-MODEL.md
+// Contract check for user-facing tool parameters and runtime display labels across README.md, README.zh-CN.md, and docs/DESIGN.md
 // so newer capabilities (`preview`, `format: "json"|"definition"`, linear worktree preview/merge, `[ORG]`, Allocation vs Execution,
 // `AWAITING SETTLEMENT`, and `/steward cost` orchestration diagnostics) do not silently drift from live code.
 check("README & docs: user-facing tool signatures and key display labels stay aligned with live runtime", () => {
 	const readmeZh = read("README.zh-CN.md");
-	const taskModel = read("docs/TASK-MODEL.md");
+	const designDoc = read("docs/DESIGN.md");
 	const wfSchema = read("src/tools/wf-schema.ts");
 	const bossWorktreeTool = read("src/tools/boss/worktree.ts");
 	const settlementSummary = read("src/workflow/settlement-summary.ts");
@@ -2436,11 +2435,11 @@ check("README & docs: user-facing tool signatures and key display labels stay al
 		);
 	}
 
-	assert(taskModel.includes("preview: true"), "docs/TASK-MODEL.md must document create_wf({ preview: true })");
-	assert(taskModel.includes('format: "json"') && taskModel.includes('format: "definition"'), "docs/TASK-MODEL.md must document get_wf format json/definition");
-	assert(taskModel.includes("AWAITING SETTLEMENT"), "docs/TASK-MODEL.md must document AWAITING SETTLEMENT");
-	assert(taskModel.includes("[ORG]"), "docs/TASK-MODEL.md must document [ORG]");
-	assert(taskModel.includes("Allocation") && taskModel.includes("Execution"), "docs/TASK-MODEL.md must document Allocation vs Execution");
+	assert(designDoc.includes("preview: true"), "docs/DESIGN.md must document create_wf({ preview: true })");
+	assert(designDoc.includes('format: "json"') && designDoc.includes('format: "definition"'), "docs/DESIGN.md must document get_wf format json/definition");
+	assert(designDoc.includes("AWAITING SETTLEMENT"), "docs/DESIGN.md must document AWAITING SETTLEMENT");
+	assert(designDoc.includes("[ORG]"), "docs/DESIGN.md must document [ORG]");
+	assert(designDoc.includes("Allocation") && designDoc.includes("Execution"), "docs/DESIGN.md must document Allocation vs Execution");
 });
 
 // Self-verification: the gate table counted `check(...)` registrations, so every one of them must have executed. A
