@@ -713,3 +713,103 @@ it("member-dir layout: long CJK department + CJK codename + long name stays with
 	// Even extreme 3-byte CJK strings > 255 bytes must be rejected by isSafeMemberDirName directly.
 	expect(isSafeMemberDirName("\u4e2d".repeat(90)), "90 CJK chars = 270 UTF-8 bytes must be rejected").toBe(false);
 });
+
+it("member-dir layout: a legacy flat sessionFile roster still derives the canonical 4-segment member paths when no recorded session path is passed", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-flat-roster-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const canonicalDir = join(paths.members, "eng-worker-Ada-w1");
+	mkdirSync(join(canonicalDir, "deliverables"), { recursive: true });
+	writeFileSync(join(canonicalDir, "session.jsonl"), '{"type":"session","id":"ada"}\n', "utf8");
+	writeFileSync(join(canonicalDir, "notes.md"), "# Ada notes\n", "utf8");
+	// Pre-2026-12-13 roster on disk: the flat legacy sessionFile is not normalized onto disk yet.
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [{ name: "eng", manager: "", members: [] }],
+			members: { w1: { name: "w1", codename: "Ada", role: "worker", department: "eng", generation: 1, sessionFile: "sessions/w1.jsonl" } },
+		})}\n`,
+		"utf8",
+	);
+
+	const team = loadTeam(paths);
+	expect(team.members.w1?.sessionFile, "loadTeam normalizes the in-memory session path to the 4-segment directory").toBe(
+		join(canonicalDir, "session.jsonl"),
+	);
+	expect(readFileSync(paths.team, "utf8"), "precondition: the on-disk roster still holds the legacy flat sessionFile").toContain("sessions/w1.jsonl");
+
+	// Callers without a recorded session path (TaskStore v1 lift, status/notes/report derivation) must resolve the same directory.
+	expect(memberDir(paths, "w1", 1)).toBe(canonicalDir);
+	expect(sessionFile(paths, "w1", 1)).toBe(join(canonicalDir, "session.jsonl"));
+	expect(statusFile(paths, "w1", 1)).toBe(join(canonicalDir, "status.json"));
+	expect(notesFile(paths, "w1", 1)).toBe(join(canonicalDir, "notes.md"));
+	expect(reportFile(paths, "t-1", "w1", 1)).toBe(join(canonicalDir, "deliverables", "t-1.md"));
+	expect(memberDeliverableFile(paths, "w1", "t-1", 1, 1)).toBe(join(canonicalDir, "deliverables", "t-1.v1.md"));
+	expect(memberDirOf(paths, team.members.w1!), "the in-memory normalized record and disk-derived path must agree").toBe(canonicalDir);
+
+	// An explicit legacy flat path is rejected as a directory anchor and still derives the canonical directory from roster metadata.
+	expect(memberDir(paths, "w1", 1, "sessions/w1.jsonl")).toBe(canonicalDir);
+	expect(statusFile(paths, "w1", 1, "sessions/w1.jsonl")).toBe(join(canonicalDir, "status.json"));
+	// No shadow `members/w1` directory is created or used.
+	expect(memberDir(paths, "w1", 1)).not.toBe(join(paths.members, "w1"));
+});
+
+it("member-dir layout: legacy default-department aliases normalize like migrateDirect before deriving paths", () => {
+	for (const alias of ["general", "\u5168\u5c40", "\u9ed8\u8ba4"]) {
+		const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-default-dept-"));
+		tmpDirs.push(dir);
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		writeFileSync(
+			paths.team,
+			`${JSON.stringify({
+				departments: [{ name: alias, manager: "", members: [] }],
+				members: { w1: { name: "w1", codename: "Ada", role: "worker", department: alias, generation: 1, sessionFile: "sessions/w1.jsonl" } },
+			})}\n`,
+			"utf8",
+		);
+		const team = loadTeam(paths);
+		const expected = join(paths.members, "worker-Ada-w1");
+		expect(team.members.w1?.sessionFile, `loadTeam must map the legacy default department ${alias} to boss-direct`).toBe(
+			join(expected, "session.jsonl"),
+		);
+		expect(memberDir(paths, "w1", 1), `derived path for legacy department ${alias} must match the normalized canonical directory`).toBe(expected);
+		expect(reportFile(paths, "t-1", "w1", 1)).toBe(join(expected, "deliverables", "t-1.md"));
+		expect(statusFile(paths, "w1", 1)).toBe(join(expected, "status.json"));
+	}
+});
+
+it("member-dir layout: a legacy recall snapshot with a default-department manager mirrors the migrateDirect role downgrade in derived paths", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-recall-manager-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const now = Date.now();
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [],
+			members: {},
+			recalls: [
+				{
+					name: "gm1",
+					member: { name: "gm1", codename: "Olaf", role: "manager", department: "general", generation: 1, sessionFile: "sessions/gm1.jsonl" },
+					firedAt: now,
+					deadline: now + 30 * 60_000,
+					reason: "fire",
+				},
+			],
+		})}\n`,
+		"utf8",
+	);
+	const team = loadTeam(paths);
+	const expected = join(paths.members, "worker-Olaf-gm1");
+	expect(team.recalls?.[0]?.member.role, "loadTeam demotes a recalled legacy default-department manager to worker").toBe("worker");
+	expect(team.recalls?.[0]?.member.sessionFile, "loadTeam normalizes the recall snapshot's session path").toBe(
+		join(expected, "session.jsonl"),
+	);
+	expect(memberDir(paths, "gm1", 1), "derived path for a recall snapshot must follow the downgraded worker role").toBe(expected);
+	expect(reportFile(paths, "t-1", "gm1", 1)).toBe(join(expected, "deliverables", "t-1.md"));
+	expect(statusFile(paths, "gm1", 1)).toBe(join(expected, "status.json"));
+});

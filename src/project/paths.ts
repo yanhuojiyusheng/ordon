@@ -724,33 +724,139 @@ export function memberDirName(name: string, generation = 1, codename?: string, m
 	return buildMemberDirName(safeName, safeDept, safeRole, safeCodename, generation > 1 ? `-g${generation}` : "");
 }
 
-/** Look up a member's recorded `sessionFile` from `team.json` when a caller omits `recordedSessionFile`. */
-function lookupRecordedMemberSessionFile(
+interface RecordedMemberLookup {
+	sessionFile?: string;
+	codename?: string;
+	meta?: MemberDirMeta;
+	owners?: SessionOwners;
+}
+
+/** Legacy "reports directly to boss" department aliases normalized by `migrateDirect()` during `loadTeam()`. */
+const LEGACY_DIRECT_DEPARTMENTS = new Set(["general", "全局", "默认"]);
+
+/** Look up a member's recorded roster entry (active or recall snapshot) from `team.json` when a caller omits `recordedSessionFile`. */
+function lookupRecordedMember(
 	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
 	name: string,
 	generation: number,
-): string | undefined {
+): RecordedMemberLookup | undefined {
 	const baseRoot = paths.root ? resolve(paths.root) : dirname(resolve(paths.members));
 	try {
 		const teamText = readRegularFileSync(join(baseRoot, "team.json"));
 		if (teamText === undefined) return undefined;
 		const raw = JSON.parse(teamText) as {
-			members?: Record<string, { generation?: unknown; sessionFile?: unknown }>;
-			recalls?: ReadonlyArray<{ name?: unknown; member?: { generation?: unknown; sessionFile?: unknown } }>;
+			departments?: ReadonlyArray<{ name?: unknown }>;
+			members?: Record<string, { generation?: unknown; sessionFile?: unknown; codename?: unknown; role?: unknown; department?: unknown }>;
+			recalls?: ReadonlyArray<{ name?: unknown; member?: { generation?: unknown; sessionFile?: unknown; codename?: unknown; role?: unknown; department?: unknown } }>;
+		};
+		const departmentNames = Array.isArray(raw?.departments)
+			? new Set(
+					raw.departments
+						.map((dept) => (dept && typeof dept === "object" && typeof dept.name === "string" ? dept.name.trim() : ""))
+						.filter(Boolean),
+				)
+			: undefined;
+		// Mirror `loadTeam`'s roster normalization without importing the team layer: `migrateDirect()` maps the
+		// legacy default-department aliases to boss-direct, and `alignDepartments()` detaches members whose
+		// department card is missing from the roster.
+		const normalizeDepartment = (value: unknown, isRecall = false): string => {
+			const department = typeof value === "string" ? value.trim() : "";
+			if (!department || LEGACY_DIRECT_DEPARTMENTS.has(department)) return "";
+			// `alignDepartments` only detaches active members; recall snapshots keep their department until recalled.
+			return isRecall || departmentNames === undefined || departmentNames.has(department) ? department : "";
+		};
+		const normalizeOwnersMember = (key: string, value: unknown, isRecall = false): SessionOwners["members"][string] | undefined => {
+			if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+			const record = value as Record<string, unknown>;
+			const legacyDirect = typeof record.department === "string" && LEGACY_DIRECT_DEPARTMENTS.has(record.department.trim());
+			const role =
+				typeof record.role === "string"
+					? isRecall && legacyDirect && record.role === "manager"
+						? "worker"
+						: record.role
+					: undefined;
+			return {
+				name: typeof record.name === "string" && record.name ? record.name : key,
+				department: normalizeDepartment(record.department, isRecall),
+				...(typeof record.codename === "string" ? { codename: record.codename } : {}),
+				...(role !== undefined ? { role } : {}),
+				...(typeof record.generation === "number" ? { generation: record.generation } : {}),
+				...(typeof record.sessionFile === "string" ? { sessionFile: record.sessionFile } : {}),
+				...(typeof record.hiredAt === "string" ? { hiredAt: record.hiredAt } : {}),
+			};
+		};
+		const buildOwners = (): SessionOwners | undefined => {
+			if (!raw || typeof raw !== "object" || !raw.members || typeof raw.members !== "object") return undefined;
+			const members: SessionOwners["members"] = {};
+			for (const [key, value] of Object.entries(raw.members)) {
+				const normalized = normalizeOwnersMember(key, value);
+				if (normalized) members[key] = normalized;
+			}
+			const rawRecord = raw as unknown as Record<string, unknown>;
+			const numericMap = (field: "retired" | "tombstones"): Record<string, number> | undefined => {
+				const value = rawRecord[field];
+				if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+				return value as Record<string, number>;
+			};
+			const recalls: Array<{ name: string; member: SessionOwners["members"][string] }> = [];
+			if (Array.isArray(raw.recalls)) {
+				for (const entry of raw.recalls) {
+					if (!entry || typeof entry !== "object" || typeof entry.name !== "string") continue;
+					const member = normalizeOwnersMember(entry.name, entry.member, true);
+					if (member) recalls.push({ name: entry.name, member });
+				}
+			}
+			const retired = numericMap("retired");
+			const tombstones = numericMap("tombstones");
+			return {
+				members,
+				...(retired ? { retired } : {}),
+				...(recalls.length > 0 ? { recalls } : {}),
+				...(tombstones ? { tombstones } : {}),
+			};
+		};
+		const owners = buildOwners();
+		const generationOf = (record: { generation?: unknown }): number =>
+			typeof record.generation === "number" && Number.isFinite(record.generation) ? record.generation : 1;
+		const toLookup = (
+			record: {
+				sessionFile?: unknown;
+				codename?: unknown;
+				role?: unknown;
+				department?: unknown;
+			},
+			isRecall = false,
+		): RecordedMemberLookup => {
+			const codename = typeof record.codename === "string" ? record.codename : undefined;
+			const legacyDirect = typeof record.department === "string" && LEGACY_DIRECT_DEPARTMENTS.has(record.department.trim());
+			const department = normalizeDepartment(record.department, isRecall);
+			const role =
+				typeof record.role === "string"
+					? isRecall && legacyDirect && record.role === "manager"
+						? "worker"
+						: record.role
+					: undefined;
+			const meta =
+				department || role
+					? {
+						...(department !== undefined ? { department } : {}),
+						...(role !== undefined ? { role } : {}),
+					}
+					: undefined;
+			return {
+				...(typeof record.sessionFile === "string" && record.sessionFile.trim() ? { sessionFile: record.sessionFile } : {}),
+				...(codename !== undefined ? { codename } : {}),
+				...(meta ? { meta } : {}),
+				...(owners ? { owners } : {}),
+			};
 		};
 		const active = raw?.members?.[name];
-		if (active && typeof active.sessionFile === "string" && active.sessionFile.trim()) {
-			const gen = typeof active.generation === "number" && Number.isFinite(active.generation) ? active.generation : 1;
-			if (gen === generation) return active.sessionFile;
-		}
+		if (active && generationOf(active) === generation) return toLookup(active);
 		if (Array.isArray(raw?.recalls)) {
 			for (const entry of raw.recalls) {
 				if (entry?.name !== name) continue;
 				const rec = entry.member;
-				if (rec && typeof rec.sessionFile === "string" && rec.sessionFile.trim()) {
-					const gen = typeof rec.generation === "number" && Number.isFinite(rec.generation) ? rec.generation : 1;
-					if (gen === generation) return rec.sessionFile;
-				}
+				if (rec && generationOf(rec) === generation) return toLookup(rec, true);
 			}
 		}
 	} catch {
@@ -778,10 +884,24 @@ export function memberDir(
 		// honoring it keeps status/notes/deliverables next to the session file already recorded in the roster.
 		return isGeneratedMemberDirName(dirName, name, generation) ? parent : undefined;
 	};
+	const roster = lookupRecordedMember(paths, name, generation);
+	const deriveMemberDirName = (): string => {
+		if (roster?.owners) {
+			try {
+				// Match `memberSessionFile`'s canonical allocation: when the roster only records a legacy flat
+				// `sessions/<name>.jsonl` (or no session path), derive `<dept>-<role>-<codename>-<name>` from the
+				// member's roster metadata and collision state instead of falling back to the shadow `members/<name>`.
+				return resolveUniqueMemberDirName(roster.owners, name, generation, roster.codename, roster.meta);
+			} catch {
+				// Malformed roster: fall through to metadata-only derivation.
+			}
+		}
+		return memberDirName(name, generation, roster?.codename, roster?.meta);
+	};
 	const dir =
 		resolveInside(recordedSessionFile) ??
-		resolveInside(lookupRecordedMemberSessionFile(paths, name, generation)) ??
-		join(paths.members, memberDirName(name, generation));
+		resolveInside(roster?.sessionFile) ??
+		join(paths.members, deriveMemberDirName());
 	// Exit check: a `members/<dir>` (or `members/`) symlink pointing outside the members root must fail loudly here, because
 	// every per-member artifact (status, notes, deliverables, worktrees) is derived from this directory.
 	if (!pathWithinMembers({ root: baseRoot, members: membersRoot }, dir)) {
