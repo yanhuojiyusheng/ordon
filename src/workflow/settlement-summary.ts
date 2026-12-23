@@ -8,7 +8,6 @@
  * evaluator verdicts, and deliverable summaries in one scan.
  */
 
-import { isAbsolute, relative } from "node:path";
 import type { AcceptanceCheckSummaryEntry } from "./acceptance.ts";
 import { nodeRequiresExplicitVerdict, type GraphNodeRecord, type GraphWorkflowRecord } from "./graph-model.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
@@ -17,6 +16,7 @@ import {
 	normalizeVerificationCommand,
 	type WorktreeVerificationEntry,
 } from "./verification.ts";
+import { relOutputPath as projectRelativePath } from "./wf-snapshot.ts";
 
 export interface SettlementDiffInfo {
 	files: number;
@@ -253,11 +253,7 @@ function formatPrimarySummaryLine(wf: GraphWorkflowRecord, projectRoot: string |
 	const summaryText = primary?.outputSummary?.trim()
 		? clipText(redactCommandSecrets(primary.outputSummary.trim()), 160, "…")
 		: undefined;
-	const relPath = primary?.outputPath
-		? projectRoot && isAbsolute(primary.outputPath)
-			? relative(projectRoot, primary.outputPath)
-			: primary.outputPath
-		: undefined;
+	const relPath = projectRelativePath(primary?.outputPath, projectRoot);
 	const riskTag = totalRisks > 0 ? ` (${totalRisks} ${totalRisks === 1 ? "risk" : "risks"})` : "";
 
 	if (!summaryText && !relPath && !riskTag) return undefined;

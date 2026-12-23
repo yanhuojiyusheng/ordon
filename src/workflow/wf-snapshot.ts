@@ -185,7 +185,8 @@ function redactShort(text: string | undefined, maxChars = 240): string | undefin
 	return clipText(redactCommandSecrets(text.trim()), maxChars, "…");
 }
 
-function relOutputPath(path: string | undefined, projectRoot: string | undefined): string | undefined {
+/** Normalize a displayed path to a project-root-relative form when it is absolute (both Host and Rack `get_wf` path fields). */
+export function relOutputPath(path: string | undefined, projectRoot: string | undefined): string | undefined {
 	if (!path?.trim()) return undefined;
 	const clean = path.trim();
 	return projectRoot && isAbsolute(clean) ? relative(projectRoot, clean) : clean;

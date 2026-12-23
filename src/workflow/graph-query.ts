@@ -7,7 +7,6 @@
  */
 
 import { existsSync } from "node:fs";
-import { isAbsolute, relative } from "node:path";
 import { childDepartments, isDescendantDepartment } from "../team/department.js";
 import { poolsInScope } from "../team/pool.js";
 import type { Member } from "../team/types.js";
@@ -43,6 +42,7 @@ import {
 	serializeArchivedWorkflowForJson,
 	serializeLiveWorkflowDefinition,
 	serializeLiveWorkflowForJson,
+	relOutputPath as projectRelativePath,
 	WF_DEFINITION_REFUSED_PREFIX,
 	type GetWfJsonDepartment,
 	type GetWfJsonMember,
@@ -128,11 +128,7 @@ function serializeTaskRecordForJson(
 	const rawTitle = rec.title?.trim() || (rec.text ? deriveTaskTitle(undefined, rec.text) : undefined);
 	const title = rawTitle ? clipText(redactCommandSecrets(rawTitle), 80, "…") : undefined;
 	const blocker = rec.lastBlockerText?.trim() ? clipText(redactCommandSecrets(rec.lastBlockerText.trim()), 160, "…") : undefined;
-	const delivPath = rec.deliverablePath?.trim()
-		? isAbsolute(rec.deliverablePath.trim())
-			? relative(projectRoot, rec.deliverablePath.trim())
-			: rec.deliverablePath.trim()
-		: undefined;
+	const delivPath = projectRelativePath(rec.deliverablePath, projectRoot);
 	return {
 		taskId: rec.taskId,
 		...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
@@ -584,7 +580,7 @@ export function getWfTextForHost(
 				}
 				if (!n.outputSummary && !n.outputPath && !n.blockReason) continue;
 				const relPath = n.outputPath
-					? ` (${isAbsolute(n.outputPath) ? relative(host.paths.projectRoot, n.outputPath) : n.outputPath})`
+					? ` (${projectRelativePath(n.outputPath, host.paths.projectRoot)})`
 					: "";
 				const detail = n.blockReason
 					? `BLOCKED: ${n.blockReason}`

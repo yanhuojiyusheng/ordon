@@ -5,7 +5,6 @@
  */
 
 import { existsSync } from "node:fs";
-import { relative } from "node:path";
 import { pickLang } from "../../i18n/index.js";
 import { sessionFile } from "../../project/paths.js";
 import { checkBossDirectCommandGate, locate } from "../../team/authz.js";
@@ -35,6 +34,7 @@ import { readTaskHistoryAll, type TaskHistoryRecord } from "../task-history.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "../task-plan.js";
 import { formatVerificationBlock } from "../verification.js";
 import { readTaskVerification } from "../verification-store.js";
+import { relOutputPath as projectRelativePath } from "../wf-snapshot.js";
 import { isPoolTarget } from "./shared.js";
 
 /** Fixed prefix returned by `getTaskText({ taskId })` when the task does not exist; `tools/boss/get-task.ts` relies on it to set `isError: true`. */
@@ -363,8 +363,9 @@ export function getTaskTextForHost(
 		const rec = host.assignedTasks.get(cleanId);
 		if (rec) {
 			const wt = rec.worktreeBranch ? `\nworktree: ${rec.worktreeBranch}` : "";
-			const deliverableLine = rec.deliverablePath
-				? `\nDeliverable: v${rec.deliverableVersion ?? 1} (${relative(host.paths.projectRoot, rec.deliverablePath)})`
+			const deliverablePath = projectRelativePath(rec.deliverablePath, host.paths.projectRoot);
+			const deliverableLine = deliverablePath
+				? `\nDeliverable: v${rec.deliverableVersion ?? 1} (${deliverablePath})`
 				: "";
 			const titleLine = rec.title ? `\nTitle: ${rec.title}` : "";
 			const parentLine = rec.parentTaskId ? `\nParent task: ${rec.parentTaskId}` : "";
@@ -462,7 +463,8 @@ export function getTaskTextForHost(
 				? `\nFollow-up of: ${histMatch.followUpOf}${histMatch.findingRef ? ` (${histMatch.findingRef})` : ""}`
 				: "";
 			const hReport = histMatch.deliverablePath ?? histMatch.reportPath;
-			const hReportLine = hReport ? `\nReport: ${relative(host.paths.projectRoot, hReport) || hReport}` : "";
+			const hReportPath = projectRelativePath(hReport, host.paths.projectRoot);
+			const hReportLine = hReportPath ? `\nReport: ${hReportPath}` : "";
 			const hSummary = histMatch.summary ? `\n\n[SUMMARY]\n${histMatch.summary}` : "";
 			const hTracking = formatFollowUpTrackingBlock(host, histMatch.taskId, histMatch.dismissedFindings);
 			return `[TASK ${histMatch.taskId}]${hTitle}\nStatus: closed (${histMatch.outcome}${histMatch.mergedAt ? ", merged" : ""})\nOwner: ${histMatch.targetLabel}\nAssigner: ${histMatch.assignerLabel}${hParent}${hReviewOf}${hFollowUp}${hReportLine}${hSummary}${hTracking}`;

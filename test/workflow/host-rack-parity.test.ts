@@ -18,7 +18,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
@@ -48,6 +48,7 @@ function freshGitRepo(tag: string): string {
 
 function makeWf(
 	overrides: Partial<GraphWorkflowRecord> & Pick<GraphWorkflowRecord, "id" | "owner" | "ownerDepartment" | "status">,
+	stepOutputPath?: string,
 ): GraphWorkflowRecord {
 	const now = Date.now();
 	return {
@@ -67,6 +68,7 @@ function makeWf(
 				assignedMember: "fe1",
 				goal: "Deliver step",
 				readOnly: true,
+				...(stepOutputPath ? { outputPath: stepOutputPath } : {}),
 				state: overrides.status === "awaiting_settlement" ? "done" : "running",
 				activations: 1,
 				updatedAt: now,
@@ -85,6 +87,7 @@ function makeWf(
 
 function makeArchivedWf(
 	overrides: Pick<GraphWorkflowHistoryRecord, "id" | "owner" | "ownerDepartment">,
+	stepOutputPath?: string,
 ): GraphWorkflowHistoryRecord {
 	const now = Date.now();
 	return {
@@ -105,6 +108,7 @@ function makeArchivedWf(
 				kind: "agent",
 				state: "done",
 				assignedMember: "fe1",
+				...(stepOutputPath ? { outputPath: stepOutputPath } : {}),
 				activations: 1,
 				outputSummary: "ok",
 			},
@@ -315,22 +319,28 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 	// 4. Pool-targeted workflow visible to worker `w1`
 	const now = Date.now();
 	mutateWorkflowLedger(paths, (ledger, markDirty) => {
-		ledger.workflows["wf-drift01"] = makeWf({
-			id: "wf-drift01",
-			name: "Drifted eng workflow",
-			owner: "newmgr",
-			ownerDepartment: "eng",
-			status: "awaiting_settlement",
-			worktreeId: "wf-drift01",
-			contributors: ["w1"],
-		});
-		ledger.workflows["wf-inh0001"] = makeWf({
-			id: "wf-inh0001",
-			name: "Inherited eng workflow",
-			owner: "oldmgr",
-			ownerDepartment: "eng",
-			status: "awaiting_settlement",
-		});
+		ledger.workflows["wf-drift01"] = makeWf(
+			{
+				id: "wf-drift01",
+				name: "Drifted eng workflow",
+				owner: "newmgr",
+				ownerDepartment: "eng",
+				status: "awaiting_settlement",
+				worktreeId: "wf-drift01",
+				contributors: ["w1"],
+			},
+			join(paths.root, "members", "worker-w1", "deliverables", "t-drift01.v1.md"),
+		);
+		ledger.workflows["wf-inh0001"] = makeWf(
+			{
+				id: "wf-inh0001",
+				name: "Inherited eng workflow",
+				owner: "oldmgr",
+				ownerDepartment: "eng",
+				status: "awaiting_settlement",
+			},
+			join(paths.root, "members", "worker-w1", "deliverables", "t-inh.v1.md"),
+		);
 		ledger.workflows["wf-vac0001"] = makeWf({
 			id: "wf-vac0001",
 			name: "Vacant frontend settlement",
@@ -383,7 +393,13 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 		markDirty();
 	});
 
-	appendWorkflowHistory(paths, makeArchivedWf({ id: "wf-archin1", owner: "oldmgr", ownerDepartment: "eng" }));
+	appendWorkflowHistory(
+		paths,
+		makeArchivedWf(
+			{ id: "wf-archin1", owner: "oldmgr", ownerDepartment: "eng" },
+			join(paths.root, "members", "worker-fe1", "deliverables", "t-archin1.v1.md"),
+		),
+	);
 	appendWorkflowHistory(paths, makeArchivedWf({ id: "wf-archvac1", owner: "exlead", ownerDepartment: "frontend" }));
 
 	// Seed tasks: 1 queued pool task, 1 live task for `wf-vacrun1`, 1 superseded step row (must be hidden on both Host & Rack).
@@ -416,6 +432,20 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 			state: "active",
 			text: "Original goal",
 			createdAt: now,
+		});
+		tasks.set("t-mgr-deliv", {
+			taskId: "t-mgr-deliv",
+			target: "w1",
+			assigner: "newmgr",
+			assignerLabel: "NewMgr",
+			assignerDepartment: "eng",
+			deliverableVersion: 1,
+			deliverablePath: join(paths.root, "members", "eng-worker-w1", "deliverables", "t-mgr-deliv.v1.md"),
+			reportPath: join(paths.root, "t-mgr-deliv.md"),
+			state: "pending_review",
+			reportedDone: true,
+			text: "Delivered eng task",
+			createdAt: now - 500,
 		});
 		tasks.set("t-superseded", {
 			taskId: "t-superseded",
@@ -459,6 +489,40 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 
 	// Verify nested/legacy state exclusion: only `wf-be0001` is reported as a ready output for `backend`.
 	const mgrHostAll = JSON.parse(rt.getWfText("newmgr", { format: "json", section: "all" })) as GetWfJsonSnapshot;
+	const mgrRackAll = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "newmgr", "manager", undefined, undefined, "all", undefined, undefined, "json"),
+	) as GetWfJsonSnapshot;
+
+	// Path fields in JSON snapshots must be normalized relative to the project root on both Host and Rack.
+	const driftOutputPath = join(paths.root, "members", "worker-w1", "deliverables", "t-drift01.v1.md");
+	const expectedDriftOutput = relative(dir, driftOutputPath);
+	const hostDriftNode = mgrHostAll.workflows!.find((w) => w.id === "wf-drift01")!.nodes.find((n) => n.id === "step")!;
+	const rackDriftNode = mgrRackAll.workflows!.find((w) => w.id === "wf-drift01")!.nodes.find((n) => n.id === "step")!;
+	expect(hostDriftNode.outputPath).toBe(expectedDriftOutput);
+	expect(rackDriftNode.outputPath).toBe(hostDriftNode.outputPath);
+
+	const expectedDeliverable = relative(
+		dir,
+		join(paths.root, "members", "eng-worker-w1", "deliverables", "t-mgr-deliv.v1.md"),
+	);
+	expect(mgrHostAll.tasks!.find((t) => t.taskId === "t-mgr-deliv")?.deliverablePath).toBe(expectedDeliverable);
+	expect(mgrRackAll.tasks!.find((t) => t.taskId === "t-mgr-deliv")?.deliverablePath).toBe(expectedDeliverable);
+
+	const hostSingleTask = JSON.parse(rt.getWfText("newmgr", { wfId: "t-mgr-deliv", format: "json" })) as GetWfJsonSnapshot;
+	const rackSingleTask = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "newmgr", "manager", "t-mgr-deliv", undefined, undefined, undefined, undefined, "json"),
+	) as GetWfJsonSnapshot;
+	expect(hostSingleTask.task?.deliverablePath).toBe(expectedDeliverable);
+	expect(rackSingleTask.task?.deliverablePath).toBe(hostSingleTask.task?.deliverablePath);
+
+	// Single-task text Deliverable paths must be project-root-relative on both Host and Rack.
+	const hostTaskText = rt.getWfText("newmgr", { wfId: "t-mgr-deliv" });
+	const rackTaskText = readMemberTasksFromDisk(paths.root, "newmgr", "manager", "t-mgr-deliv");
+	expect(hostTaskText).toContain(`Deliverable: v1 (${expectedDeliverable})`);
+	expect(rackTaskText).toContain(`Deliverable: v1 (${expectedDeliverable})`);
+	expect(rackTaskText).not.toContain(
+		join(paths.root, "members", "eng-worker-w1", "deliverables", "t-mgr-deliv.v1.md"),
+	);
 	const beDept = mgrHostAll.departments!.find((d) => d.name === "backend")!;
 	expect(beDept.readyOutputs).toBe(1);
 	expect(beDept.readyUnitIds).toEqual(["wf-be0001"]);
@@ -473,6 +537,11 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 	const mgrRackReadyText = readMemberTasksFromDisk(paths.root, "newmgr", "manager", undefined, undefined, "ready");
 	expect(mgrRackReadyText).toContain("Base drift:");
 	expect(mgrRackReadyText).toContain("a.ts");
+	// Settlement summary paths must be project-root-relative on both Host and Rack text views.
+	expect(mgrRackReadyText).toContain(expectedDriftOutput);
+	expect(mgrRackReadyText).not.toContain(driftOutputPath);
+	const hostReadyText = rt.getWfText("newmgr", { section: "ready" });
+	expect(hostReadyText).toContain(expectedDriftOutput);
 
 	// Parent department `ops` without its own worktree must report 0 readyOutputs for `infra` on both Host and Rack.
 	for (const section of ["all", "ready", "decisions"] as const) {
@@ -498,6 +567,9 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 		expect(hostSingle.workflow?.id).toBe(wfId);
 		expect(rackSingle.workflow?.status).toBe(hostSingle.workflow?.status);
 		expect(rackSingle.workflow?.ownerDepartment).toBe(hostSingle.workflow?.ownerDepartment);
+		expect(rackSingle.workflow?.nodes.map((n) => n.outputPath)).toEqual(
+			hostSingle.workflow?.nodes.map((n) => n.outputPath),
+		);
 
 		const hostDef = JSON.parse(rt.getWfText("newmgr", { wfId, format: "definition" })) as unknown;
 		const rackDef = JSON.parse(
@@ -508,6 +580,13 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 
 	// 3) Manager text views include both inherited and vacant-child workflows on Host & Rack,
 	// and `ready` / `decisions` also surface sub-department ready delivery units (`wf-be0001`).
+	const inhOutputPath = join(paths.root, "members", "worker-w1", "deliverables", "t-inh.v1.md");
+	const expectedInhOutput = relative(dir, inhOutputPath);
+	const hostInhDetail = rt.getWfText("newmgr", { wfId: "wf-inh0001" });
+	const rackInhDetail = readMemberTasksFromDisk(paths.root, "newmgr", "manager", "wf-inh0001");
+	expect(hostInhDetail).toContain(expectedInhOutput);
+	expect(rackInhDetail).toContain(expectedInhOutput);
+	expect(rackInhDetail).not.toContain(inhOutputPath);
 	for (const section of [undefined, "ready", "decisions"] as const) {
 		const hostText = rt.getWfText("newmgr", section ? { section } : {});
 		const rackText = readMemberTasksFromDisk(paths.root, "newmgr", "manager", undefined, undefined, section);

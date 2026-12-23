@@ -45,6 +45,7 @@ import {
 	serializeArchivedWorkflowForJson,
 	serializeLiveWorkflowDefinition,
 	serializeLiveWorkflowForJson,
+	relOutputPath as projectRelativePath,
 	WF_DEFINITION_REFUSED_PREFIX,
 	type GetWfJsonDepartment,
 	type GetWfJsonMember,
@@ -63,6 +64,7 @@ import {
 	synthesizeMemberExecution,
 	type ActorReadScope,
 } from "../workflow/wf-read-model.ts";
+import { projectRootFromStewardRoot } from "./member-cwd.ts";
 
 export interface DiskTaskRecord {
 	taskId?: string;
@@ -760,6 +762,7 @@ function formatDiskWorkflowDetail(
 	stewardRoot: string,
 ): string {
 	const lines: string[] = [renderWorkflowGraph(wf)];
+	const projectRoot = projectRootFromStewardRoot(stewardRoot);
 	lines.push(
 		`Owner: ${wf.owner}${wf.ownerDepartment ? ` (${wf.ownerDepartment})` : ""} · Round: #${wf.round} (${wf.reworkCount} rework)${wf.parentWfId ? ` · Parent: ${wf.parentWfId}` : ""}`,
 	);
@@ -768,7 +771,8 @@ function formatDiskWorkflowDetail(
 	for (const id of wf.nodeOrder) {
 		const n = wf.nodes[id];
 		if (!n || (!n.outputSummary && !n.outputPath && !n.blockReason)) continue;
-		lines.push(`  [${id}] ${n.blockReason ? `BLOCKED: ${n.blockReason}` : n.outputSummary ?? ""}${n.outputPath ? ` (${n.outputPath})` : ""}`);
+		const relPath = projectRelativePath(n.outputPath, projectRoot) ?? "";
+		lines.push(`  [${id}] ${n.blockReason ? `BLOCKED: ${n.blockReason}` : n.outputSummary ?? ""}${relPath ? ` (${relPath})` : ""}`);
 	}
 	if (wf.roundsHistory?.length) {
 		lines.push(`Previous rounds: ${wf.roundsHistory.map((r) => `#${r.round} (${r.status})`).join(" -> ")}`);
@@ -939,8 +943,10 @@ function buildDiskSettlementWorkflowInput(
 			: undefined;
 
 	const rawMembers = diskTeam.members ?? {};
+	const projectRoot = projectRootFromStewardRoot(stewardRoot);
 	return {
 		wf,
+		...(projectRoot ? { projectRoot } : {}),
 		formatMember: (name: string) => {
 			if (name === "boss") return "boss";
 			const codename = rawMembers[name]?.codename?.trim();
@@ -1939,8 +1945,9 @@ function readDiskMemberLiveStatus(
 	}
 }
 
-function serializeDiskTaskForJson(rec: DiskTaskRecord): GetWfJsonTask {
+function serializeDiskTaskForJson(rec: DiskTaskRecord, projectRoot?: string): GetWfJsonTask {
 	const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+	const deliverablePath = projectRelativePath(rec.deliverablePath, projectRoot);
 	const rawTitle =
 		typeof rec.title === "string" && rec.title.trim()
 			? rec.title.trim()
@@ -1969,7 +1976,7 @@ function serializeDiskTaskForJson(rec: DiskTaskRecord): GetWfJsonTask {
 		...(rec.readOnly === true ? { readOnly: true } : {}),
 		...(rec.reportedDone === true ? { reportedDone: true } : {}),
 		...(typeof rec.deliverableVersion === "number" ? { deliverableVersion: rec.deliverableVersion } : {}),
-		...(typeof rec.deliverablePath === "string" && rec.deliverablePath.trim() ? { deliverablePath: rec.deliverablePath.trim() } : {}),
+		...(deliverablePath ? { deliverablePath } : {}),
 		...(typeof rec.reworkCount === "number" && rec.reworkCount > 0 ? { reworkCount: rec.reworkCount } : {}),
 		createdAt: typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0,
 		...(blocker ? { lastBlockerText: blocker } : {}),
@@ -2007,6 +2014,7 @@ function formatDiskWfJsonSnapshot(input: {
 		visibleWorkflows,
 	} = input;
 	const now = Date.now();
+	const projectRoot = projectRootFromStewardRoot(stewardRoot);
 	const rawMembers = diskTeam.members ?? {};
 	const selfMeta = rawMembers[memberName];
 	const myDept = actorScope.ownerDept;
@@ -2025,6 +2033,7 @@ function formatDiskWfJsonSnapshot(input: {
 				generatedAt: now,
 				workflow: serializeLiveWorkflowForJson(matchedWf, {
 					now,
+					...(projectRoot ? { projectRoot } : {}),
 					includeNotesFor: { actor: memberName, isOwner },
 					...(matchedWf.status === "awaiting_settlement"
 						? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, matchedWf, diskTeam, allTasks) }
@@ -2040,7 +2049,10 @@ function formatDiskWfJsonSnapshot(input: {
 				scope,
 				section: "single",
 				generatedAt: now,
-				workflow: serializeArchivedWorkflowForJson(archived, { now }),
+				workflow: serializeArchivedWorkflowForJson(archived, {
+					now,
+					...(projectRoot ? { projectRoot } : {}),
+				}),
 			};
 			return JSON.stringify(snapshot);
 		}
@@ -2051,7 +2063,7 @@ function formatDiskWfJsonSnapshot(input: {
 				scope,
 				section: "single",
 				generatedAt: now,
-				task: serializeDiskTaskForJson(found),
+				task: serializeDiskTaskForJson(found, projectRoot),
 			};
 			return JSON.stringify(snapshot);
 		}
@@ -2102,6 +2114,7 @@ function formatDiskWfJsonSnapshot(input: {
 	const workflows = filteredWfs.map((wf) =>
 		serializeLiveWorkflowForJson(wf, {
 			now,
+			...(projectRoot ? { projectRoot } : {}),
 			...(wf.status === "awaiting_settlement"
 				? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks) }
 				: {}),
@@ -2238,7 +2251,7 @@ function formatDiskWfJsonSnapshot(input: {
 		if ((section === "ready" || section === "decisions") && st !== "pending_review" && !rec.lastBlockerText) {
 			continue;
 		}
-		tasks.push(serializeDiskTaskForJson(rec));
+		tasks.push(serializeDiskTaskForJson(rec, projectRoot));
 	}
 
 	const snapshot: GetWfJsonSnapshot = {
@@ -2356,6 +2369,7 @@ export function readMemberTasksFromDisk(
 		if (typeof r.taskId === "string" && r.taskId) byId.set(r.taskId, r);
 	}
 	const diskTeam = readDiskTeamJson(stewardRoot);
+	const projectRoot = projectRootFromStewardRoot(stewardRoot);
 	const actorScope = computeActorReadScope(diskTeam, memberName, role);
 	const actingVacantDepts = actorScope.actingVacantDepts;
 	// Generation isolation: the predecessor's unclosed rows must not be presented as "your tasks" to a rehired generation (they stay visible
@@ -2405,10 +2419,10 @@ export function readMemberTasksFromDisk(
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
 		if (found) {
 			const wt = found.worktreeBranch ? `\nworktree: ${found.worktreeBranch}` : "";
-			const deliverableLine =
-				typeof found.deliverablePath === "string" && found.deliverablePath.trim()
-					? `\nDeliverable: v${typeof found.deliverableVersion === "number" && found.deliverableVersion >= 1 ? Math.floor(found.deliverableVersion) : 1} (${found.deliverablePath.trim()})`
-					: "";
+			const foundDeliverablePath = projectRelativePath(found.deliverablePath, projectRoot);
+			const deliverableLine = foundDeliverablePath
+				? `\nDeliverable: v${typeof found.deliverableVersion === "number" && found.deliverableVersion >= 1 ? Math.floor(found.deliverableVersion) : 1} (${foundDeliverablePath})`
+				: "";
 			const targetLine = found.target !== memberName ? `\nOwner: ${found.target}` : "";
 			const titleLine = found.title ? `\nTitle: ${found.title}` : "";
 			const reviewOfLine =
