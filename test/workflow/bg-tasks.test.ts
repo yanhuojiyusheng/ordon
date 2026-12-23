@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,7 +7,7 @@ import { draftToolGate } from "../../src/extension/steward.ts";
 import { checkMemberWait } from "../../src/rack/rack-protocol.ts";
 import { reportFile, stewardPaths } from "../../src/project/paths.ts";
 import { createDepartment } from "../../src/team/department.ts";
-import { hireMembers, saveTeam } from "../../src/team/team.ts";
+import { ensureDirs, hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.ts";
 import { createMemberBgTaskTool } from "../../src/tools/member/bg-task.ts";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
@@ -1214,4 +1214,138 @@ it("keeps interruptedPending until delivery succeeds and routes removed manager 
 	};
 	expect(clearedB.tasks.find((t) => t.id === "bg-1")?.interruptedPending).toBeUndefined();
 	rtB2.stop();
+});
+
+it("backfills summary table, failure list, and redacted tail from log on restart without matching header lines", () => {
+	const dir = freshGitRepo("bg-tail-backfill");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const logDir = join(paths.logs, "bg-tasks");
+	mkdirSync(logDir, { recursive: true });
+	const logFile = join(logDir, "bg-1.log");
+	const padding = "x".repeat(80 * 1024);
+	writeFileSync(
+		logFile,
+		[
+			"# bg_task bg-1",
+			"# command: pnpm exec tsc && vitest run",
+			"# dir: .",
+			"",
+			padding,
+			"FAIL test/example.test.ts > fails cleanly",
+			"Tests  1 failed | 9 passed (10)",
+			"",
+			"# finished: 2026-12-23T00:00:00.000Z status=failed exit=1 signal=",
+		].join("\n"),
+		"utf8",
+	);
+
+	// Empty-output passed task whose `# command:` mentions `tsc` must NOT falsely report `TypeScript  PASS`.
+	const emptyLogFile = join(logDir, "bg-2.log");
+	writeFileSync(
+		emptyLogFile,
+		["# bg_task bg-2", "# command: pnpm exec tsc --noEmit", "# dir: .", "", "# finished: 2026-12-23T00:00:00.000Z status=passed exit=0 signal="].join("\n"),
+		"utf8",
+	);
+
+	const now = Date.now();
+	writeFileSync(
+		join(paths.root, "bg-tasks.json"),
+		JSON.stringify({
+			version: 1,
+			nextSeq: 2,
+			tasks: [
+				{
+					id: "bg-1",
+					owner: "boss",
+					command: "pnpm exec tsc && vitest run",
+					dir,
+					dirLabel: ".",
+					status: "failed",
+					startedAt: now - 5_000,
+					lastOutputAt: now - 1_000,
+					finishedAt: now - 1_000,
+					exitCode: 1,
+					taintedByMerge: false,
+					taintReasons: [],
+					logFile,
+					logTruncated: false,
+				},
+				{
+					id: "bg-2",
+					owner: "boss",
+					command: "pnpm exec tsc --noEmit",
+					dir,
+					dirLabel: ".",
+					status: "passed",
+					startedAt: now - 3_000,
+					lastOutputAt: now - 2_000,
+					finishedAt: now - 2_000,
+					exitCode: 0,
+					taintedByMerge: false,
+					taintReasons: [],
+					logFile: emptyLogFile,
+					logTruncated: false,
+				},
+			],
+		}),
+		"utf8",
+	);
+
+	const manager = new BgTaskManager(paths, () => {});
+	const res = manager.status("boss", "bg-1");
+	expect(res.ok).toBe(true);
+	expect(res.text).toContain("Vitest");
+	expect(res.text).toContain("FAIL (1 failed, 9/10 passed)");
+	expect(res.text).toContain("[failures (1)]");
+	expect(res.text).toContain("FAIL test/example.test.ts > fails cleanly");
+
+	const emptyRes = manager.status("boss", "bg-2");
+	expect(emptyRes.ok).toBe(true);
+	expect(emptyRes.text).not.toContain("TypeScript");
+});
+
+it("reconciles stale running bg_task when runnerPid is alive but Linux startTicks indicate PID reuse", async () => {
+	if (process.platform !== "linux") return;
+	const dir = freshGitRepo("bg-pid-reuse");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: "ignore" });
+	try {
+		await waitFor(() => typeof child.pid === "number" && child.pid > 0, 2_000);
+		const now = Date.now();
+		writeFileSync(
+			join(paths.root, "bg-tasks.json"),
+			JSON.stringify({
+				version: 1,
+				nextSeq: 1,
+				tasks: [
+					{
+						id: "bg-1",
+						owner: "boss",
+						command: "long-running",
+						dir,
+						dirLabel: ".",
+						status: "running",
+						startedAt: now - 5_000,
+						lastOutputAt: now - 5_000,
+						taintedByMerge: false,
+						taintReasons: [],
+						logFile: join(paths.logs, "bg-tasks", "bg-1.log"),
+						logTruncated: false,
+						runnerPid: child.pid,
+						runnerStartTicks: 1,
+					},
+				],
+			}),
+			"utf8",
+		);
+		const manager = new BgTaskManager(paths, () => {});
+		const st = manager.status("boss", "bg-1");
+		expect(st.ok).toBe(true);
+		expect(st.task?.status).toBe("cancelled");
+		expect(manager.peekInterruptedByOwner().get("boss")?.map((t) => t.id)).toEqual(["bg-1"]);
+	} finally {
+		child.kill("SIGKILL");
+	}
 });

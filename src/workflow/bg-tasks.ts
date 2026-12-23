@@ -8,7 +8,7 @@
  */
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, realpathSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import { withStateLock } from "../project/lock.js";
@@ -23,6 +23,7 @@ import { writeJsonAtomic } from "../team/team.js";
 import { containsGitPushCommand } from "./git-push-guard.ts";
 import { formatDuration } from "./metrics.js";
 import { clipText, readRegularFileSync, redactCommandSecrets } from "./report.js";
+import { PROJECT_PATHS } from "./worktree-git-state.ts";
 
 /** Maximum concurrent running `bg_task`s allowed per owner (`boss` or one sitting manager). */
 export const BG_TASK_MAX_CONCURRENT_PER_OWNER = 2;
@@ -54,14 +55,6 @@ const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 const BG_TASKS_STATE_FILE = "bg-tasks.json";
 const BG_ID_RE = /^bg-(\d+)$/;
 const RUNTIME_STOPPED_REASON = "runtime stopped";
-const STATE_PATHSPECS = [
-	":(exclude).pi/steward",
-	":(exclude).pi/steward/**",
-	":(exclude).pi/steward-locks",
-	":(exclude).pi/steward-locks/**",
-	":(exclude).steward",
-	":(exclude).steward/**",
-];
 
 export type BgTaskStatus = "running" | "passed" | "failed" | "cancelled" | "timed_out";
 
@@ -235,7 +228,7 @@ export function captureBgGitSnapshot(dir: string): BgGitSnapshot {
 	const commit = shortRes.ok && shortRes.stdout.trim() ? shortRes.stdout.trim() : fullCommit.slice(0, 8);
 	const branchRes = gitQuick(dir, ["rev-parse", "--abbrev-ref", "HEAD"]);
 	const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : "HEAD";
-	const statusRes = gitQuick(dir, ["status", "--porcelain", "--", ".", ...STATE_PATHSPECS]);
+	const statusRes = gitQuick(dir, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
 	const dirty = statusRes.ok ? statusRes.stdout.trim().length > 0 : false;
 	return { isGit: true, branch, commit, fullCommit, dirty };
 }
@@ -572,6 +565,8 @@ interface PersistedBgTaskRecord {
 	logTruncated: boolean;
 	sandboxed?: boolean;
 	runnerPid?: number;
+	/** Linux `/proc/<pid>/stat` field 22 (process start ticks) used to detect PID reuse across container/WSL restarts. */
+	runnerStartTicks?: number;
 }
 
 interface PersistedBgTaskLedger {
@@ -584,13 +579,116 @@ export function bgTasksStateFile(paths: Pick<StewardPaths, "root">): string {
 	return join(paths.root, BG_TASKS_STATE_FILE);
 }
 
-function isProcessAlive(pid: number): boolean {
+/** Field 22 of `/proc/<pid>/stat`: clock ticks at process start (directly comparable, no HZ conversion). */
+function procStartTicks(pid: number): number | null {
+	if (process.platform !== "linux") return null;
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const end = stat.lastIndexOf(")");
+		if (end < 0) return null;
+		const ticks = Number(stat.slice(end + 2).split(" ")[19]);
+		return Number.isFinite(ticks) ? ticks : null;
+	} catch {
+		return null;
+	}
+}
+
+/** A Linux zombie/dead task (`Z`/`X`) has already exited even though `kill(pid, 0)` still succeeds. */
+function isLinuxZombie(pid: number): boolean {
+	if (process.platform !== "linux") return false;
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const end = stat.lastIndexOf(")");
+		if (end < 0) return false;
+		const state = stat.slice(end + 2, end + 3);
+		return state === "Z" || state === "X";
+	} catch {
+		return false;
+	}
+}
+
+function isRunnerProcessAlive(pid: number, expectedStartTicks?: number): boolean {
 	if (!Number.isInteger(pid) || pid <= 0) return false;
+	if (process.platform === "linux") {
+		if (isLinuxZombie(pid)) return false;
+		if (expectedStartTicks !== undefined) {
+			const liveTicks = procStartTicks(pid);
+			if (liveTicks !== null && liveTicks !== expectedStartTicks) return false;
+		}
+	}
 	try {
 		process.kill(pid, 0);
 		return true;
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * Non-blocking bounded tail read of a regular log file (refuses FIFOs/symlinks/special files).
+ * When `truncated` is true, callers drop bytes through the first newline so partial lines are never parsed.
+ */
+function readRegularFileTailSync(filePath: string, maxBytes: number): { text: string; truncated: boolean } | undefined {
+	let fd: number | undefined;
+	try {
+		const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
+		fd = openSync(filePath, flags);
+		const st = fstatSync(fd);
+		if (!st.isFile()) return undefined;
+		const readLen = Math.min(st.size, Math.max(0, maxBytes));
+		const start = Math.max(0, st.size - readLen);
+		const buf = Buffer.allocUnsafe(readLen);
+		let offset = 0;
+		while (offset < readLen) {
+			const n = readSync(fd, buf, offset, readLen - offset, start + offset);
+			if (n <= 0) break;
+			offset += n;
+		}
+		return { text: buf.subarray(0, offset).toString("utf8"), truncated: start > 0 };
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// Ignore close error.
+			}
+		}
+	}
+}
+
+/** Strip Steward's `# bg_task ...` header block and trailing `# finished: ...` footer line from raw log output. */
+function stripBgLogFraming(text: string): string[] {
+	const lines = text.split(/\r?\n/);
+	let start = 0;
+	if (lines[0]?.startsWith("# bg_task ")) {
+		while (start < lines.length && lines[start]!.startsWith("# ")) start += 1;
+		if (start < lines.length && lines[start] === "") start += 1;
+	}
+	let end = lines.length;
+	while (end > start && lines[end - 1] === "") end -= 1;
+	if (end > start && lines[end - 1]?.startsWith("# finished: ")) end -= 1;
+	return lines.slice(start, end);
+}
+
+/** Backfill summary, rolling tail lines, and tail failures for a hydrated settled task on demand. */
+function backfillSettledLogTail(task: InternalBgTask): void {
+	if (!task.settled || task.summaryBuffer || task.tailLines.length > 0) return;
+	if (!existsSync(task.logFile)) return;
+	const tailRead = readRegularFileTailSync(task.logFile, ROLLING_SUMMARY_MAX_CHARS);
+	if (!tailRead) return;
+	let rawText = tailRead.text;
+	if (tailRead.truncated) {
+		const nl = rawText.indexOf("\n");
+		rawText = nl >= 0 ? rawText.slice(nl + 1) : "";
+	}
+	const bodyLines = stripBgLogFraming(rawText).map((line) => redactCommandSecrets(line));
+	if (bodyLines.length === 0) return;
+	task.summaryBuffer = `${bodyLines.join("\n")}\n`;
+	task.tailLines = bodyLines.slice(-ROLLING_MEMORY_LINES);
+	for (const line of bodyLines) {
+		task.failures.ingest(line);
 	}
 }
 
@@ -645,6 +743,9 @@ function readPersistedBgLedger(file: string): { ok: true; ledger: PersistedBgTas
 						? item.lastOutputAt
 						: item.startedAt,
 				logTruncated: item.logTruncated === true,
+				...(typeof item.runnerStartTicks === "number" && Number.isFinite(item.runnerStartTicks) && item.runnerStartTicks >= 0
+					? { runnerStartTicks: Math.floor(item.runnerStartTicks) }
+					: {}),
 			});
 		}
 		return { ok: true, ledger: { version: 1, nextSeq, tasks } };
@@ -707,7 +808,12 @@ function toPersistedRecord(task: InternalBgTask, finishedAtFallback?: number): P
 		logFile: task.logFile,
 		logTruncated: task.logTruncated,
 		...(task.sandboxed ? { sandboxed: true } : {}),
-		...(task.status === "running" ? { runnerPid: process.pid } : {}),
+		...(task.status === "running"
+			? {
+					runnerPid: process.pid,
+					...(procStartTicks(process.pid) !== null ? { runnerStartTicks: procStartTicks(process.pid)! } : {}),
+				}
+			: {}),
 	};
 }
 
@@ -931,7 +1037,10 @@ export class BgTaskManager {
 			if (raw.status === "running") {
 				// Reconcile orphaned `running` rows only when the owning OS process is gone (or unknown),
 				// keeping concurrent same-process `BgTaskManager` instances isolated.
-				if (raw.runnerPid === undefined || (raw.runnerPid !== process.pid && !isProcessAlive(raw.runnerPid))) {
+				if (
+					raw.runnerPid === undefined ||
+					(raw.runnerPid !== process.pid && !isRunnerProcessAlive(raw.runnerPid, raw.runnerStartTicks))
+				) {
 					const updated: PersistedBgTaskRecord = {
 						...raw,
 						status: "cancelled",
@@ -941,6 +1050,7 @@ export class BgTaskManager {
 						interruptedPending: true,
 					};
 					delete updated.runnerPid;
+					delete updated.runnerStartTicks;
 					nextTasks.push(updated);
 					this.tasks.set(updated.id, hydrateInternalTask(updated));
 					reconciled = true;
@@ -1540,6 +1650,8 @@ export class BgTaskManager {
 			`Dir: ${task.dirLabel}${task.endBranch || task.startBranch ? ` (${task.endBranch ?? task.startBranch})` : ""}`,
 		];
 
+		backfillSettledLogTail(task);
+
 		const summaryEntries = extractBgCheckSummary(task.summaryBuffer, task.exitCode);
 		if (summaryEntries.length > 0) {
 			lines.push("");
@@ -1668,6 +1780,8 @@ export class BgTaskManager {
 				: []),
 		];
 
+		backfillSettledLogTail(task);
+
 		const summaryEntries = extractBgCheckSummary(task.summaryBuffer, task.exitCode);
 		if (summaryEntries.length > 0) {
 			lines.push("");
@@ -1690,9 +1804,14 @@ export class BgTaskManager {
 
 		let tail = task.tailLines.slice(-tailLimit).join("\n").trim();
 		if (!tail && existsSync(task.logFile)) {
-			const text = readRegularFileSync(task.logFile);
-			if (text !== undefined) {
-				const raw = text.split(/\r?\n/);
+			const tailRead = readRegularFileTailSync(task.logFile, ROLLING_SUMMARY_MAX_CHARS);
+			if (tailRead) {
+				let rawText = tailRead.text;
+				if (tailRead.truncated) {
+					const nl = rawText.indexOf("\n");
+					rawText = nl >= 0 ? rawText.slice(nl + 1) : "";
+				}
+				const raw = rawText.split(/\r?\n/);
 				tail = redactCommandSecrets(raw.slice(-tailLimit).join("\n")).trim();
 			}
 		}
