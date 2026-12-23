@@ -25,7 +25,13 @@ import {
 	writeDepartmentArchive,
 } from "../suspend.js";
 import { readTaskLedger, type UnifiedTaskRecord } from "../task-store.js";
-import { inspectWorktreeValidity, isDepartmentWorktree, isScratchWorktree, type WorktreeRecord } from "../worktree.js";
+import {
+	inspectWorktreeValidity,
+	isDepartmentWorktree,
+	isScratchWorktree,
+	isSnapshotWorktree,
+	type WorktreeRecord,
+} from "../worktree.js";
 
 export type TemporaryReleaseResult = { released: boolean; deferred?: boolean; note?: string };
 
@@ -339,6 +345,7 @@ export async function autoReleaseTemporaryMemberForHost(
 			.filter(
 				(wt) =>
 					!isScratchWorktree(wt) &&
+					!isSnapshotWorktree(wt) &&
 					!isDepartmentWorktree(wt) &&
 					((wt.owner === name && (wt.ownerGeneration === undefined || wt.ownerGeneration === gen)) ||
 						(options.triggeredByTaskId !== undefined && wt.taskId === options.triggeredByTaskId)),
@@ -549,6 +556,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 		const childWorktrees = allWorktrees.filter(
 			(wt) =>
 				!isScratchWorktree(wt) &&
+				!isSnapshotWorktree(wt) &&
 				!isDepartmentWorktree(wt) &&
 				((wt.owner !== undefined &&
 					memberNameSet.has(wt.owner) &&

@@ -52,6 +52,7 @@ import {
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
 	isScratchWorktree,
+	isSnapshotWorktree,
 	pendingGitState,
 	type WorktreeMergeStrategy,
 } from "../worktree.js";
@@ -928,6 +929,12 @@ async function finishTaskLocked(
 				return {
 					ok: false,
 					message: `Cannot finish task ${cleanId}: ${liveWt.taskId} is an experimental scratch worktree and cannot be merged directly.`,
+				};
+			}
+			if (isSnapshotWorktree(liveWt)) {
+				return {
+					ok: false,
+					message: `Cannot finish task ${cleanId}: ${liveWt.taskId} is an integration snapshot and cannot be merged directly.`,
 				};
 			}
 			if (isDepartmentWorktree(liveWt)) {

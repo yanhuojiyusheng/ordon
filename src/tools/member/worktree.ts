@@ -5,12 +5,12 @@ import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const managerParameters = Type.Object({
-	action: Type.Enum(["list", "show", "init", "merge", "sync", "drop", "prune"], {
+	action: Type.Enum(["list", "show", "snapshot", "init", "merge", "sync", "drop", "prune"], {
 		description:
-			"list=dept worktrees, show=diffs or integration conflict preview, init=create dept worktree, merge=merge sub-dept branch into dept branch (use finish_wf for wf-*), sync=pull latest baseline into own dept-* (omit id) or idle dept wf-* worktree(s), drop=remove scratch/orphan, prune=clean stale",
+			"list=dept worktrees, show=diffs or integration conflict preview, snapshot=materialize clean combined checkout (snap-*) for bg_task verification, init=create dept worktree, merge=merge sub-dept branch into dept branch (use finish_wf for wf-*), sync=pull latest baseline into own dept-* (omit id) or idle dept wf-* worktree(s), drop=remove snapshot/scratch/orphan, prune=clean stale/idle snapshots",
 	}),
-	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, or scratch-* (show/merge/sync/drop; sync omits id for own dept-*)" })),
-	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/sync/drop only)" })),
+	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, snap-*, or scratch-* (show/snapshot/merge/sync/drop; sync omits id for own dept-*)" })),
+	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/snapshot/sync/drop only)" })),
 	...worktreeShowFields,
 	integration: Type.Optional(
 		Type.Boolean({
@@ -20,14 +20,14 @@ const managerParameters = Type.Object({
 	),
 	strategy: Type.Optional(
 		Type.Enum(["no-ff", "linear"], {
-			description: "merge or show(integration) (sub-dept): no-ff (default) or linear (replay sub-dept delivery units linearly)",
+			description: "merge, snapshot, or show(integration) (sub-dept): no-ff (default) or linear (replay sub-dept delivery units linearly)",
 		}),
 	),
 	units: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), {
 			minItems: 1,
 			description:
-				"merge or show(integration) on sub-dept (strategy=linear): specific ready unit ids (wf-* or commit SHA) to preview or land linearly in order",
+				"merge, snapshot, or show(integration) on sub-dept (strategy=linear): specific ready unit ids (wf-* or commit SHA) to preview, materialize, or land linearly in order",
 		}),
 	),
 	keepWorktree: Type.Optional(
@@ -81,9 +81,9 @@ export function createMemberWorktreeTool(
 			exposure: "model-only",
 			executionMode: "sequential",
 			description:
-				"Manage this department's main branch (init/sync/sub-dept merge), inspect worktree diffs (list/show), and clean scratch/orphan worktrees (drop/prune; never drop valid unmerged changes). For wf-* pipelines use finish_wf.",
+				"Manage this department's main branch (init/sync/sub-dept merge), inspect worktree diffs (list/show), materialize combined verification snapshots (snapshot -> snap-*), and clean snapshots/scratch/orphan worktrees (drop/prune; never drop valid unmerged changes). For wf-* pipelines use finish_wf.",
 			promptSnippet:
-				"Manage department branch (init/sync/sub-dept merge), inspect diffs (list/show), or clean scratch/stale worktrees (use finish_wf for wf-*).",
+				"Manage department branch (init/sync/sub-dept merge), inspect diffs / build verification snapshot (list/show/snapshot), or clean snapshots/stale worktrees (use finish_wf for wf-*).",
 			parameters: managerParameters,
 			async execute(_id, params) {
 				const action = params.action;
@@ -103,10 +103,11 @@ export function createMemberWorktreeTool(
 				) {
 					return refused('worktree files, include, offset, limit, and integration are only supported with action: "show".');
 				}
-				const allowsStrategyOrUnits = action === "merge" || (action === "show" && params.integration === true);
+				const allowsStrategyOrUnits =
+					action === "merge" || action === "snapshot" || (action === "show" && params.integration === true);
 				if (!allowsStrategyOrUnits && (params.units !== undefined || params.strategy !== undefined)) {
 					return refused(
-						'worktree strategy and units are only supported with action: "merge" or action: "show" with integration: true.',
+						'worktree strategy and units are only supported with action: "merge", action: "snapshot", or action: "show" with integration: true.',
 					);
 				}
 				if (allowsStrategyOrUnits && params.units !== undefined && params.strategy === "no-ff") {
@@ -147,7 +148,7 @@ export function createMemberWorktreeTool(
 				if (action === "merge" && !taskId) {
 					return refused('worktree merge requires id (for sub-department branches; use finish_wf for wf-* pipelines)');
 				}
-				if ((action === "show" || action === "drop") && !taskId && !taskIds) {
+				if ((action === "show" || action === "snapshot" || action === "drop") && !taskId && !taskIds) {
 					return refused(`worktree ${action} requires id or ids (use action: "list" to see the list of this department first)`);
 				}
 				if (

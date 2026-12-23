@@ -30,16 +30,20 @@ import {
 	abortWorktreeSync,
 	acquireWorktreeLock,
 	checkpointWorktreeCommit,
+	createSnapshotWorktree,
 	createWorktree,
 	currentBranch,
 	departmentWorktreeId,
 	dirtyProjectFiles,
 	findBrokenNodeModulesSymlinks,
 	ignoredArtifacts,
+	inspectSnapshotDrift,
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
 	isScratchWorktree,
+	isSnapshotWorktree,
 	loadWorktreesDetailed,
+	makeSnapshotWorktreeId,
 	mergeWorktree,
 	needsIsolation,
 	normalizeWorktreeShowFiles,
@@ -159,6 +163,17 @@ const DEPARTMENT_CREATE_POLL_MS = 150;
 export const MAX_SCRATCH_WORKTREES_PER_TASK = 2;
 /** Per-member total cap on experimental scratch worktrees across all open tasks. */
 export const MAX_SCRATCH_WORKTREES_PER_MEMBER = 4;
+/** Maximum concurrent disposable integration verification snapshots (`snap-*`) per owner (boss or manager). */
+export const MAX_SNAPSHOT_WORKTREES_PER_OWNER = 3;
+
+export interface CreateIntegrationSnapshotResult {
+	ok: boolean;
+	record?: WorktreeRecord;
+	preview: IntegrationPreviewResult;
+	evictedSnapshotId?: string;
+	message: string;
+	messageZh?: string;
+}
 
 /** Sync nap: lazy creation is a synchronous entry point, so a cross-process wait can only be a blocking poll (short window, failure path only, never on the hot path). */
 function sleepMs(ms: number): void {
@@ -801,7 +816,10 @@ export class WorktreeCoordinator {
 		const record = records.find((entry) => entry.taskId === taskId);
 		if (!record) return [];
 		return records.filter(
-			(entry) => entry.taskId !== taskId && (entry.parentTaskId === taskId || (entry.parentPath !== undefined && entry.parentPath === record.path)),
+			(entry) =>
+				entry.taskId !== taskId &&
+				!isSnapshotWorktree(entry) &&
+				(entry.parentTaskId === taskId || (entry.parentPath !== undefined && entry.parentPath === record.path)),
 		);
 	}
 
@@ -836,7 +854,12 @@ export class WorktreeCoordinator {
 		if (!record || !isDepartmentWorktree(record)) return undefined;
 		const stateOf = (entry: WorktreeRecord) => entry.stateRoot ?? this.cwd;
 		const unknowns = records.filter(
-			(entry) => entry.taskId !== record.taskId && !isScratchWorktree(entry) && entry.base === "" && stateOf(entry) === stateOf(record),
+			(entry) =>
+				entry.taskId !== record.taskId &&
+				!isScratchWorktree(entry) &&
+				!isSnapshotWorktree(entry) &&
+				entry.base === "" &&
+				stateOf(entry) === stateOf(record),
 		);
 		if (unknowns.length === 0) return undefined;
 		const ids = unknowns.map((entry) => entry.taskId).join(", ");
@@ -1031,6 +1054,8 @@ export class WorktreeCoordinator {
 			keepWorktree?: boolean;
 			/** Verified ancestor commit SHA/ref on a department branch to promote incrementally (implies `keepWorktree: true`). */
 			commit?: string;
+			/** Snapshot worktree IDs currently occupied by a running `bg_task` (refused on `drop`). */
+			busySnapshotIds?: ReadonlySet<string>;
 		} = {},
 	): BilingualMessage | undefined {
 		const record = this.worktreeOf(taskId);
@@ -1040,6 +1065,20 @@ export class WorktreeCoordinator {
 				en: `refusing to merge experimental scratch worktree ${taskId}: scratch worktrees are disposable experiments and cannot be merged directly. Cherry-pick or apply desired changes into the task worktree, or drop the scratch worktree.`,
 				zh: `拒绝直接合并实验性 scratch 工作树 ${taskId}：实验工作树仅用于临时尝试，不能直接合入主干或部门分支；请将有效改动 cherry-pick / 迁移到任务工作树，或直接 drop 清理该实验工作树。`,
 			};
+		}
+		if (isSnapshotWorktree(record)) {
+			if (action === "merge") {
+				return {
+					en: `refusing to merge integration snapshot ${taskId}: snapshots are disposable detached verification checkouts and cannot be merged directly. Merge the source workflows via finish_wf({ items: [...] }) or worktree({ action: "merge" }), then drop ${taskId}.`,
+					zh: `拒绝直接合并集成快照 ${taskId}：快照是一次性分离验证目录，不能直接合入；请通过 finish_wf 或 worktree merge 合入源工作流后，再 drop 清理 ${taskId}。`,
+				};
+			}
+			if (action === "drop" && options.busySnapshotIds?.has(taskId)) {
+				return {
+					en: `refusing to drop integration snapshot ${taskId}: a background command (bg_task) is still running inside it. Wait for it to finish or cancel it via bg_task({ action: "cancel" }) first.`,
+					zh: `拒绝丢弃集成快照 ${taskId}：其中仍有正在运行的后台任务（bg_task），请等待结束或先取消后再清理。`,
+				};
+			}
 		}
 		const requestedCommit = action === "merge" ? options.commit?.trim() || undefined : undefined;
 		const incremental = action === "merge" && (options.keepWorktree === true || requestedCommit !== undefined);
@@ -1132,7 +1171,7 @@ export class WorktreeCoordinator {
 			const dependents = this.dependentsRefusal(taskId, action === "merge" ? MERGE_VERB : DROP_VERB);
 			if (dependents) return dependents;
 		}
-		if (action === "drop" && !options.force && !isScratchWorktree(record)) {
+		if (action === "drop" && !options.force && !isScratchWorktree(record) && !isSnapshotWorktree(record)) {
 			return options.allowLinearLandedDrop === true
 				? this.linearLandedDropRefusal(record)
 				: this.discardValidityRefusal(record);
@@ -1161,6 +1200,7 @@ export class WorktreeCoordinator {
 			requester?: string;
 			keepWorktree?: boolean;
 			commit?: string;
+			busySnapshotIds?: ReadonlySet<string>;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
 	): Promise<WorktreeReply> {
@@ -1185,6 +1225,7 @@ export class WorktreeCoordinator {
 		run: () => WorktreeReply,
 		options: {
 			force?: boolean;
+			allowLinearLandedDrop?: boolean;
 			mainWriter?: string;
 			targetDir?: string;
 			strategy?: WorktreeMergeStrategy;
@@ -1192,6 +1233,7 @@ export class WorktreeCoordinator {
 			requester?: string;
 			keepWorktree?: boolean;
 			commit?: string;
+			busySnapshotIds?: ReadonlySet<string>;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
 	): Promise<WorktreeReply> {
@@ -1218,7 +1260,7 @@ export class WorktreeCoordinator {
 			released.push(member);
 		}
 		const result = run();
-		if (result.ok && record && !isDepartmentWorktree(record) && !isScratchWorktree(record)) {
+		if (result.ok && record && !isDepartmentWorktree(record) && !isScratchWorktree(record) && !isSnapshotWorktree(record)) {
 			// Task settled (merged or dropped): unconditionally reclaim any experimental scratch worktrees created for it.
 			this.cleanupScratchWorktrees((entry) => entry.ownerTaskId === taskId);
 		}
@@ -1482,6 +1524,15 @@ export class WorktreeCoordinator {
 				...msg(
 					`Refused: worktree sync only supports workflow (wf-*) and department (dept-*) worktrees, not experimental scratch worktree ${taskId}.`,
 					`拒绝：worktree sync 仅支持流水线（wf-*）和部门（dept-*）工作树，不支持实验性草稿工作树 ${taskId}。`,
+				),
+			};
+		}
+		if (isSnapshotWorktree(record)) {
+			return {
+				ok: false,
+				...msg(
+					`Refused: worktree sync only supports workflow (wf-*) and department (dept-*) worktrees, not integration snapshot ${taskId}. Create a fresh snapshot via worktree({ action: "snapshot", ... }) instead.`,
+					`拒绝：worktree sync 仅支持流水线（wf-*）和部门（dept-*）工作树，不支持集成快照 ${taskId}；如需基于最新基线验证，请重新调用 worktree({ action: "snapshot", ... })。`,
 				),
 			};
 		}
@@ -1780,18 +1831,43 @@ export class WorktreeCoordinator {
 			taskId,
 		});
 		const liveBranch = currentBranch(record.path);
-		const branchLabel =
-			liveBranch && record.branch && liveBranch !== record.branch
+		const isSnapshot = isSnapshotWorktree(record);
+		const branchLabel = isSnapshot
+			? `(detached snapshot, baseline ${record.base || "unknown"}@${record.baseCommit?.slice(0, 8) ?? "?"})`
+			: liveBranch && record.branch && liveBranch !== record.branch
 				? `${liveBranch} (recorded ${record.branch}, baseline ${record.base || "unknown"})`
 				: `${liveBranch || record.branch} (baseline ${record.base || "unknown"})`;
-		const branchLabelZh =
-			liveBranch && record.branch && liveBranch !== record.branch
+		const branchLabelZh = isSnapshot
+			? `（分离快照，基线 ${record.base || "未知"}@${record.baseCommit?.slice(0, 8) ?? "?"}）`
+			: liveBranch && record.branch && liveBranch !== record.branch
 				? `${liveBranch}（记录为 ${record.branch}，基线 ${record.base || "未知"}）`
 				: `${liveBranch || record.branch}（基线 ${record.base || "未知"}）`;
-		const tag = isDepartmentWorktree(record) && record.department ? ` [department main branch: ${record.department}]` : "";
-		const tagZh = isDepartmentWorktree(record) && record.department ? ` [部门主分支: ${record.department}]` : "";
+		const tag = isSnapshot
+			? " [integration snapshot]"
+			: isDepartmentWorktree(record) && record.department
+				? ` [department main branch: ${record.department}]`
+				: "";
+		const tagZh = isSnapshot
+			? " [集成快照]"
+			: isDepartmentWorktree(record) && record.department
+				? ` [部门主分支: ${record.department}]`
+				: "";
 		let driftSection = "";
-		if (isDepartmentWorktree(record) && record.department) {
+		if (isSnapshot) {
+			try {
+				const meta = record.snapshotMeta;
+				const drift = inspectSnapshotDrift(record, (id) => this.worktreeOf(id));
+				const inputsText = meta?.inputs.map((item) => `${item.id}@${item.commit.slice(0, 8)}`).join(", ") || "(none)";
+				const lines = [
+					`Snapshot: mode=${meta?.mode ?? "squash"} · tree=${meta?.treeSha?.slice(0, 12) ?? "?"} · owner=${record.owner ?? "boss"}`,
+					`Inputs (${meta?.inputs.length ?? 0}): ${inputsText}`,
+					`Freshness: ${drift.summary}`,
+				];
+				driftSection = `\n\n${lines.join("\n")}`;
+			} catch {
+				// Best effort: never fail worktree show on snapshot drift inspection errors.
+			}
+		} else if (isDepartmentWorktree(record) && record.department) {
 			try {
 				const resolved = resolveMergeTarget(record);
 				const targetDir = resolved.ok ? resolved.plan.targetDir : this.cwd;
@@ -1910,6 +1986,156 @@ export class WorktreeCoordinator {
 			items,
 			...(branchStrategy ? { strategy: branchStrategy } : {}),
 		});
+	}
+
+	/**
+	 * Materialize a clean simulated integration combination into a disposable detached worktree (`snap-*`) without creating
+	 * any git branch or touching the target trunk/department branch. Fail-closed on conflict or unknown status; enforces
+	 * a per-owner cap (`MAX_SNAPSHOT_WORKTREES_PER_OWNER`) by evicting the oldest idle snapshot.
+	 */
+	createIntegrationSnapshot(
+		ids: readonly string[],
+		options: {
+			owner: string;
+			department?: string;
+			targetDir?: string;
+			strategy?: IntegrationPreviewMode;
+			units?: readonly string[];
+			errors?: ReadonlyMap<string, string>;
+			busySnapshotIds?: ReadonlySet<string>;
+		},
+	): CreateIntegrationSnapshotResult {
+		const targetDir = options.targetDir ?? this.cwd;
+		const owner = options.owner.trim() || "boss";
+		const mergedErrors = new Map<string, string>(options.errors ?? []);
+		for (const id of ids) {
+			if (mergedErrors.has(id)) continue;
+			const rec = this.worktreeOf(id);
+			if (rec && isSnapshotWorktree(rec)) {
+				mergedErrors.set(id, `${id} is already an integration snapshot and cannot be used as a snapshot input`);
+			} else if (rec && isScratchWorktree(rec)) {
+				mergedErrors.set(id, `${id} is an experimental scratch worktree and cannot be used as a snapshot input`);
+			}
+		}
+		if (ids.length === 0) {
+			const emptyPreview = this.previewIntegration([], {
+				targetDir,
+				...(options.strategy ? { strategy: options.strategy } : {}),
+				...(options.units !== undefined ? { units: options.units } : {}),
+			});
+			return {
+				ok: false,
+				preview: emptyPreview,
+				message: 'Refused: worktree({ action: "snapshot" }) requires at least one id (pass id or ids).',
+			};
+		}
+		const preview = this.previewIntegration(ids, {
+			targetDir,
+			...(options.strategy ? { strategy: options.strategy } : {}),
+			...(options.units !== undefined ? { units: options.units } : {}),
+			...(mergedErrors.size > 0 ? { errors: mergedErrors } : {}),
+		});
+		if (!preview.ok || preview.verdict !== "clean") {
+			return {
+				ok: false,
+				preview,
+				message: `Snapshot not created (integration verdict: ${preview.verdict}).\n${preview.text}`,
+			};
+		}
+		if (!preview.finalTreeSha || !preview.baseHead || !preview.resolvedInputs || preview.resolvedInputs.length === 0) {
+			return {
+				ok: false,
+				preview,
+				message: `Snapshot not created: integration preview produced no materializable commit tree.\n${preview.text}`,
+			};
+		}
+
+		const busy = options.busySnapshotIds ?? new Set<string>();
+		const existingOwnerSnaps = this.worktreeList()
+			.filter((entry) => isSnapshotWorktree(entry) && (entry.owner ?? "boss") === owner)
+			.sort((a, b) => a.createdAt - b.createdAt);
+		let evictedSnapshotId: string | undefined;
+		if (existingOwnerSnaps.length >= MAX_SNAPSHOT_WORKTREES_PER_OWNER) {
+			let remaining = existingOwnerSnaps.length;
+			for (const candidate of existingOwnerSnaps) {
+				if (remaining < MAX_SNAPSHOT_WORKTREES_PER_OWNER) break;
+				if (busy.has(candidate.taskId)) continue;
+				const lockPath = worktreeLockFile(candidate.stateRoot ?? this.cwd, candidate.taskId, this.paths.teamName);
+				let release: (() => void) | undefined;
+				try {
+					release = acquireWorktreeLock(lockPath, "exclusive");
+					const fresh = this.worktreeOf(candidate.taskId);
+					if (!fresh || !isSnapshotWorktree(fresh)) {
+						remaining -= 1;
+						continue;
+					}
+					const cleaned = removeWorktree(fresh, { force: true, teamName: this.paths.teamName });
+					if (cleaned.ok) {
+						evictedSnapshotId = fresh.taskId;
+						remaining -= 1;
+						removeHeldLockFile(lockPath, release);
+						release = undefined;
+					}
+				} catch {
+					// Busy in another process — try the next oldest snapshot.
+				} finally {
+					release?.();
+				}
+			}
+			if (remaining >= MAX_SNAPSHOT_WORKTREES_PER_OWNER) {
+				const idsText = existingOwnerSnaps
+					.map((s) => `${s.taskId}${busy.has(s.taskId) ? " (running bg_task)" : ""}`)
+					.join(", ");
+				return {
+					ok: false,
+					preview,
+					message: `Refused: ${owner} already has ${remaining} active integration snapshot(s) (${idsText}), reaching the limit of ${MAX_SNAPSHOT_WORKTREES_PER_OWNER}, and none are idle to evict. Wait for a running bg_task to finish or drop a snapshot first.`,
+				};
+			}
+		}
+
+		const snapshotId = makeSnapshotWorktreeId();
+		try {
+			const record = createSnapshotWorktree({
+				root: this.cwd,
+				stateRoot: this.cwd,
+				teamName: this.paths.teamName,
+				snapshotId,
+				targetDir,
+				baseBranch: preview.baseBranch,
+				baseCommit: preview.baseHead,
+				treeSha: preview.finalTreeSha,
+				mode: preview.mode,
+				inputs: preview.resolvedInputs,
+				owner,
+				...(options.department !== undefined ? { department: options.department } : {}),
+				...(preview.subjectId ? { subjectId: preview.subjectId } : {}),
+			});
+			const inputList = preview.resolvedInputs.map((item) => `${item.id}@${item.commit.slice(0, 8)}`).join(", ");
+			const evictedNote = evictedSnapshotId ? `\nevicted oldest idle snapshot: ${evictedSnapshotId}` : "";
+			const dirtyBaseNote = preview.baseDirty ? " (target has uncommitted changes; snapshot uses committed HEAD)" : "";
+			const message = [
+				`Created integration snapshot ${record.taskId} (${preview.mode}, detached HEAD — no git branch created)`,
+				`path: ${record.path}`,
+				`base: ${preview.baseBranch}@${preview.baseHead.slice(0, 8)}${dirtyBaseNote}`,
+				`inputs (${preview.resolvedInputs.length}): ${inputList}`,
+				`tree: ${preview.finalTreeSha.slice(0, 12)}`,
+				`Next: run bg_task({ snapshotId: "${record.taskId}", command: "..." }) to verify the combined result without touching ${preview.baseBranch}; clean up with worktree({ action: "drop", id: "${record.taskId}" }) or worktree({ action: "prune" }) when done.${evictedNote}`,
+			].join("\n");
+			return {
+				ok: true,
+				record,
+				preview,
+				...(evictedSnapshotId ? { evictedSnapshotId } : {}),
+				message,
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				preview,
+				message: `Failed to materialize integration snapshot: ${(error as Error).message}`,
+			};
+		}
 	}
 
 	listDepartmentDeliveryReports(options: { ownerDepartment?: string } = {}): DepartmentDeliveryReport[] {
@@ -2326,7 +2552,7 @@ export class WorktreeCoordinator {
 			taskId,
 			DROP_VERB,
 			(record) => {
-				const effectiveForce = options.force === true || isScratchWorktree(record);
+				const effectiveForce = options.force === true || isScratchWorktree(record) || isSnapshotWorktree(record);
 				if (!effectiveForce) {
 					const refusal =
 						options.allowLinearLandedDrop === true
@@ -2335,12 +2561,22 @@ export class WorktreeCoordinator {
 					if (refusal) return { ok: false, message: refusal.en, messageZh: refusal.zh };
 				}
 				const cleaned = removeWorktree(record, { ...options, force: effectiveForce, teamName: this.paths.teamName });
+				const kindLabelEn = isSnapshotWorktree(record)
+					? "integration snapshot"
+					: isScratchWorktree(record)
+						? "experimental scratch worktree"
+						: "isolated checkout";
+				const kindLabelZh = isSnapshotWorktree(record)
+					? "集成快照"
+					: isScratchWorktree(record)
+						? "实验性 scratch 工作树"
+						: "隔离 checkout";
 				return cleaned.ok
 					? {
 							ok: true,
 							...msg(
-								`dropped the ${isScratchWorktree(record) ? "experimental scratch worktree" : "isolated checkout"} of ${taskId} (branch ${record.branch || "none"})`,
-								`已丢弃 ${taskId} 的${isScratchWorktree(record) ? "实验性 scratch 工作树" : "隔离 checkout"}（分支 ${record.branch || "无"}）`,
+								`dropped the ${kindLabelEn} of ${taskId} (branch ${record.branch || "none"})`,
+								`已丢弃 ${taskId} 的${kindLabelZh}（分支 ${record.branch || "无"}）`,
 							),
 						}
 					: {
@@ -2684,6 +2920,7 @@ export class WorktreeCoordinator {
 			allTeams?: boolean;
 			includeSquashed?: boolean;
 			dryRun?: boolean;
+			busySnapshotIds?: ReadonlySet<string>;
 		} = {},
 	): {
 		ok: boolean;
@@ -2736,7 +2973,16 @@ export class WorktreeCoordinator {
 
 		for (const record of records) {
 			if (options.filter && !options.filter(record)) continue;
-			if (isScratchWorktree(record)) {
+			if (isSnapshotWorktree(record)) {
+				if (options.busySnapshotIds?.has(record.taskId)) {
+					kept.push({
+						taskId: record.taskId,
+						reason: "integration snapshot is running a bg_task",
+						reasonZh: "集成快照仍有正在运行的 bg_task",
+					});
+					continue;
+				}
+			} else if (isScratchWorktree(record)) {
 				if (isActiveScratchParent(record.ownerTaskId)) {
 					kept.push({
 						taskId: record.taskId,
@@ -2755,6 +3001,34 @@ export class WorktreeCoordinator {
 				release = acquireWorktreeLock(lockPath, "exclusive");
 				const current = this.worktreeOf(record.taskId);
 				if (!current) continue;
+				if (isSnapshotWorktree(current)) {
+					if (options.busySnapshotIds?.has(current.taskId)) {
+						kept.push({
+							taskId: current.taskId,
+							reason: "integration snapshot is running a bg_task",
+							reasonZh: "集成快照仍有正在运行的 bg_task",
+						});
+						continue;
+					}
+					if (dryRun) {
+						prunedIds.push(current.taskId);
+						prunedIdSet.add(current.taskId);
+						continue;
+					}
+					const cleaned = removeWorktree(current, { force: true, teamName: this.paths.teamName });
+					if (cleaned.ok) {
+						prunedIds.push(current.taskId);
+						prunedIdSet.add(current.taskId);
+						if (removeHeldLockFile(lockPath, release)) {
+							prunedLocks.push(basename(lockPath));
+						}
+						release = undefined;
+					} else {
+						failed.push(`${current.taskId}: ${cleaned.reason ?? "cleanup failed"}`);
+						failedZh.push(`${current.taskId}：${cleaned.reasonZh ?? cleaned.reason ?? "清理失败"}`);
+					}
+					continue;
+				}
 				if (isScratchWorktree(current)) {
 					const freshParentRow = current.ownerTaskId ? readTaskLedger(this.paths).get(current.ownerTaskId) : undefined;
 					if (

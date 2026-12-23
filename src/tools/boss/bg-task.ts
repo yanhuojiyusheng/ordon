@@ -23,6 +23,7 @@ export function createBgTaskTool(
 				...(params.id !== undefined ? { id: params.id } : {}),
 				...(params.label !== undefined ? { label: params.label } : {}),
 				...(wfId !== undefined ? { wfId } : {}),
+				...(params.snapshotId !== undefined ? { snapshotId: params.snapshotId } : {}),
 				...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
 				...(params.tailLines !== undefined ? { tailLines: params.tailLines } : {}),
 			});

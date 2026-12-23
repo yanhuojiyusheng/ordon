@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -73,6 +73,18 @@ const IGNORED_DELIVERY_LIMIT = 10;
  *    an extra checkout, and members cannot see the main directory's new commits — do not enable it everywhere just to save trouble).
  */
 
+export interface WorktreeSnapshotInput {
+	id: string;
+	commit: string;
+}
+
+export interface WorktreeSnapshotMeta {
+	treeSha: string;
+	mode: "squash" | "no-ff" | "linear";
+	inputs: WorktreeSnapshotInput[];
+	subjectId?: string;
+}
+
 export interface WorktreeRecord {
 	taskId: string;
 	/** Git repository root (every git command runs here). */
@@ -81,7 +93,7 @@ export interface WorktreeRecord {
 	stateRoot?: string;
 	/** The isolated checkout. */
 	path: string;
-	/** Temporary branch name during isolation. */
+	/** Temporary branch name during isolation (empty string for detached integration snapshots). */
 	branch: string;
 	/** The main branch at creation; empty when an old checkout has no record. */
 	base: string;
@@ -96,14 +108,16 @@ export interface WorktreeRecord {
 	department?: string;
 	/** Assigner (`boss` or a member name). */
 	assigner?: string;
-	/** Worktree type: `"department"` for a department main-branch worktree, `"scratch"` for a member's disposable experimental worktree, `"task"` (or missing) for a task isolation worktree. */
-	kind?: "task" | "department" | "scratch";
+	/** Worktree type: `"department"` for a department main-branch worktree, `"scratch"` for a member's disposable experimental worktree, `"snapshot"` for a disposable combined integration verification checkout, `"task"` (or missing) for a task isolation worktree. */
+	kind?: "task" | "department" | "scratch" | "snapshot";
 	/** Parent task id that a `"scratch"` experimental worktree was created for (used for cap enforcement and automatic cleanup without blocking parent merges). */
 	ownerTaskId?: string;
 	/** Nested integration target directory (e.g. a parent department worktree path); missing means merge into the root repository `root` directly. */
 	parentPath?: string;
 	/** Nested parent worktree identifier (e.g. `dept-*` id of a parent department main branch). */
 	parentTaskId?: string;
+	/** Provenance metadata for `"snapshot"` combined integration checkouts (`worktree({ action: "snapshot" })`). */
+	snapshotMeta?: WorktreeSnapshotMeta;
 }
 
 export interface WorktreeValidity {
@@ -426,6 +440,16 @@ export function isDepartmentWorktree(record: Pick<WorktreeRecord, "kind">): bool
 /** Whether a worktree record is a member's disposable experimental scratch worktree. */
 export function isScratchWorktree(record: Pick<WorktreeRecord, "kind">): boolean {
 	return record.kind === "scratch";
+}
+
+/** Whether a worktree record is a disposable combined integration verification snapshot (`snap-*`). */
+export function isSnapshotWorktree(record: Pick<WorktreeRecord, "kind">): boolean {
+	return record.kind === "snapshot";
+}
+
+/** Generate a short unique snapshot worktree id (`snap-<8hex>`). */
+export function makeSnapshotWorktreeId(): string {
+	return `snap-${randomBytes(4).toString("hex")}`;
 }
 
 /** Whether a worktree identifier uses the experimental scratch prefix (`scratch-*`). */
@@ -955,24 +979,26 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 				const text = readRegularFileSync(join(index, file));
 				if (text === undefined) continue;
 				const stored = JSON.parse(text);
-				const { taskId, base, baseCommit, createdAt, owner, ownerGeneration, department, assigner, branch, kind, ownerTaskId, parentPath, parentTaskId } = stored;
+				const { taskId, base, baseCommit, createdAt, owner, ownerGeneration, department, assigner, branch, kind, ownerTaskId, parentPath, parentTaskId, snapshotMeta } = stored;
 				if (typeof taskId !== "string" || `${slug(taskId)}.json` !== file || typeof base !== "string" ||
 					typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) || typeof createdAt !== "number") continue;
 				const storedPath = typeof stored.path === "string" && stored.path.trim() ? canonicalDir(stored.path) : undefined;
 				const derivedPath = canonicalDir(
 					kind === "department" || looksLikeDepartmentId(taskId)
 						? join(state, "departments", slug(taskId), "worktree")
-						: typeof owner === "string" && owner
-							? join(
-									memberDir(
-										{ root: state, members: join(state, "members") },
-										owner,
-										typeof ownerGeneration === "number" ? ownerGeneration : 1,
-									),
-									"worktrees",
-									slug(taskId),
-								)
-							: join(state, "worktrees", slug(taskId)),
+						: kind === "snapshot"
+							? join(state, "worktrees", slug(taskId))
+							: typeof owner === "string" && owner
+								? join(
+										memberDir(
+											{ root: state, members: join(state, "members") },
+											owner,
+											typeof ownerGeneration === "number" ? ownerGeneration : 1,
+										),
+										"worktrees",
+										slug(taskId),
+									)
+								: join(state, "worktrees", slug(taskId)),
 				);
 				const path = storedPath && pathWithinState(state, storedPath) ? storedPath : derivedPath;
 				// Member-owned scenes must also stay inside `members/` once the symlinked member directory is resolved: a rebuild
@@ -980,15 +1006,36 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 				if (
 					typeof owner === "string" &&
 					owner &&
+					kind !== "snapshot" &&
 					!(kind === "department" || looksLikeDepartmentId(taskId)) &&
 					!memberPathInside({ root: state, members: join(state, "members") }, path)
 				) continue;
+				let cleanSnapshotMeta: WorktreeSnapshotMeta | undefined;
+				if (kind === "snapshot" && snapshotMeta && typeof snapshotMeta === "object" && !Array.isArray(snapshotMeta)) {
+					const sm = snapshotMeta as Partial<WorktreeSnapshotMeta>;
+					const inputs = Array.isArray(sm.inputs)
+						? sm.inputs
+								.filter(
+									(item): item is WorktreeSnapshotInput =>
+										Boolean(item && typeof item === "object" && typeof item.id === "string" && typeof item.commit === "string"),
+								)
+								.map((item) => ({ id: item.id, commit: item.commit }))
+						: [];
+					if (typeof sm.treeSha === "string" && sm.treeSha && (sm.mode === "squash" || sm.mode === "no-ff" || sm.mode === "linear")) {
+						cleanSnapshotMeta = {
+							treeSha: sm.treeSha,
+							mode: sm.mode,
+							inputs,
+							...(typeof sm.subjectId === "string" && sm.subjectId ? { subjectId: sm.subjectId } : {}),
+						};
+					}
+				}
 				records.set(path, {
 					taskId,
 					root,
 					stateRoot: typeof stored.stateRoot === "string" && stored.stateRoot ? stored.stateRoot : stateRoot,
 					path,
-					branch: typeof branch === "string" && branch ? branch : worktreeBranch(taskId, teamName),
+					branch: kind === "snapshot" ? "" : typeof branch === "string" && branch ? branch : worktreeBranch(taskId, teamName),
 					base,
 					baseCommit,
 					createdAt,
@@ -996,10 +1043,11 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 					...(typeof ownerGeneration === "number" ? { ownerGeneration } : {}),
 					...(typeof department === "string" ? { department: department.trim() } : {}),
 					...(typeof assigner === "string" ? { assigner } : {}),
-					...(kind === "task" || kind === "department" || kind === "scratch" ? { kind } : {}),
+					...(kind === "task" || kind === "department" || kind === "scratch" || kind === "snapshot" ? { kind } : {}),
 					...(typeof ownerTaskId === "string" && ownerTaskId ? { ownerTaskId } : {}),
 					...(typeof parentPath === "string" && parentPath ? { parentPath: canonicalDir(parentPath) } : {}),
 					...(typeof parentTaskId === "string" && parentTaskId ? { parentTaskId } : {}),
+					...(cleanSnapshotMeta ? { snapshotMeta: cleanSnapshotMeta } : {}),
 				});
 			} catch {
 				// Old checkouts or a corrupt index can still be recovered via git's path and branch; never guess the merge target.
@@ -2324,6 +2372,13 @@ export function mergeWorktree(
 			reasonZh: `拒绝直接合并实验性 scratch 工作树 ${record.taskId}：实验工作树仅用于临时尝试，不能直接合入主干或部门分支；请将有效改动 cherry-pick / 迁移到任务工作树，或直接 drop 清理该实验工作树。`,
 		};
 	}
+	if (isSnapshotWorktree(record)) {
+		return {
+			ok: false,
+			reason: `refusing to merge integration snapshot ${record.taskId}: snapshots are disposable verification checkouts. Settle/merge the real source workflows via finish_wf({ items, merge: true }) and drop the snapshot when done.`,
+			reasonZh: `拒绝合并集成验证快照 ${record.taskId}：快照仅用于合入前验证，不能直接合并；请通过 finish_wf({ items, merge: true }) 合并源工作流，完成后 drop 清理快照。`,
+		};
+	}
 	if (!record.base) {
 		return {
 			ok: false,
@@ -3287,8 +3342,171 @@ function countAheadCommits(cwd: string, record: WorktreeRecord, targetRef: strin
  *
  * The judgement is conservative: a missing baseline, branch mismatch or failed git query all yield `valid: true` and keep the scene, never deleting unmerged results.
  */
+/**
+ * Materialize a clean simulated combination tree (`git merge-tree --write-tree`) into a detached,
+ * branch-free integration verification worktree (`kind: "snapshot"`).
+ */
+export function createSnapshotWorktree(options: {
+	root: string;
+	stateRoot?: string;
+	teamName?: string;
+	snapshotId: string;
+	targetDir: string;
+	baseBranch: string;
+	baseCommit: string;
+	treeSha: string;
+	mode: "squash" | "no-ff" | "linear";
+	inputs: readonly WorktreeSnapshotInput[];
+	owner: string;
+	department?: string;
+	subjectId?: string;
+}): WorktreeRecord {
+	const repo = repoRoot(options.root);
+	if (!repo) {
+		throw new WorktreeError("not inside a git repository; cannot create integration snapshot.", "不在 git 仓库中，无法创建集成快照。");
+	}
+	const anchor = options.stateRoot ?? repo;
+	const teamName = options.teamName ?? DEFAULT_TEAM;
+	const checkoutPath = worktreePath(anchor, options.snapshotId, teamName);
+	const inputSummary = options.inputs.map((i) => i.id).join(", ");
+	const commitMsg = redactCommandSecrets(
+		`steward: integration snapshot ${options.snapshotId} (${inputSummary || options.baseBranch})`,
+	);
+	const createdCommit = git(options.targetDir, ["commit-tree", options.treeSha, "-p", options.baseCommit, "-m", commitMsg]);
+	if (!createdCommit.ok || !createdCommit.stdout.trim()) {
+		throw new WorktreeError(
+			`failed to build virtual snapshot commit: ${createdCommit.stderr || createdCommit.stdout || "git commit-tree failed"}`,
+			`生成快照虚拟提交失败：${createdCommit.stderr || createdCommit.stdout || "git commit-tree 失败"}`,
+		);
+	}
+	const commitSha = createdCommit.stdout.trim();
+	mkdirSync(dirname(checkoutPath), { recursive: true });
+	const added = git(options.targetDir, ["worktree", "add", "--detach", checkoutPath, commitSha]);
+	if (!added.ok) {
+		throw new WorktreeError(
+			`failed to materialize integration snapshot worktree: ${added.stderr || added.stdout || "git worktree add failed"}`,
+			`落盘集成快照工作树失败：${added.stderr || added.stdout || "git worktree add 失败"}`,
+		);
+	}
+	const canonicalCheckout = canonicalDir(checkoutPath);
+	const canonicalTarget = canonicalDir(options.targetDir);
+	const canonicalRepo = canonicalDir(repo);
+	const record: WorktreeRecord = {
+		taskId: options.snapshotId,
+		root: repo,
+		stateRoot: anchor,
+		path: canonicalCheckout,
+		branch: "",
+		base: options.baseBranch,
+		baseCommit: options.baseCommit,
+		createdAt: Date.now(),
+		owner: options.owner,
+		assigner: options.owner,
+		...(options.department !== undefined ? { department: options.department.trim() } : {}),
+		kind: "snapshot",
+		...(canonicalTarget !== canonicalRepo ? { parentPath: canonicalTarget } : {}),
+		snapshotMeta: {
+			treeSha: options.treeSha,
+			mode: options.mode,
+			inputs: options.inputs.map((item) => ({ id: item.id, commit: item.commit })),
+			...(options.subjectId ? { subjectId: options.subjectId } : {}),
+		},
+	};
+	try {
+		withStateLock(stewardPaths(anchor, teamName), () => {
+			writeJsonAtomic(recordFile(record.path, record.taskId), record);
+		});
+		projectWorktreeNodeModules(repo, record.path);
+	} catch (error) {
+		git(repo, ["worktree", "remove", "--force", record.path]);
+		rmSync(record.path, { recursive: true, force: true });
+		rmSync(recordFile(record.path, record.taskId), { force: true });
+		throw error;
+	}
+	return record;
+}
+
+export interface SnapshotDriftReport {
+	exact: boolean;
+	baseAheadCommits: number;
+	driftedInputs: string[];
+	summary: string;
+}
+
+/**
+ * Compare a materialized integration snapshot against live `base` and its recorded source inputs so callers know
+ * objectively whether a verification run on `snap-*` still matches the exact tree that `finish_wf` would land.
+ */
+export function inspectSnapshotDrift(
+	record: WorktreeRecord,
+	lookupWorktree: (id: string) => WorktreeRecord | undefined,
+): SnapshotDriftReport {
+	const meta = record.snapshotMeta;
+	let baseAheadCommits = 0;
+	let baseUnknown = false;
+	if (record.base && record.baseCommit) {
+		const ref = `refs/heads/${record.base}`;
+		if (probeRef(record.root, ref) === "present") {
+			const countRes = git(record.root, ["rev-list", "--count", `${record.baseCommit}..${ref}`]);
+			const n = countRes.ok ? Number(countRes.stdout.trim()) : Number.NaN;
+			if (Number.isFinite(n) && n >= 0) baseAheadCommits = n;
+			else baseUnknown = true;
+		} else {
+			baseUnknown = true;
+		}
+	}
+
+	const driftedInputs: string[] = [];
+	if (meta && meta.mode !== "linear") {
+		for (const input of meta.inputs) {
+			const live = lookupWorktree(input.id);
+			if (!live || !existsSync(live.path)) {
+				driftedInputs.push(`${input.id} (removed/settled)`);
+				continue;
+			}
+			const liveHead = headCommitOf(live.path);
+			const dirty = dirtyProjectFiles(live.path);
+			if (liveHead && liveHead !== input.commit) {
+				driftedInputs.push(`${input.id} (${input.commit.slice(0, 8)} → ${liveHead.slice(0, 8)})`);
+			} else if (dirty.ok && dirty.files.length > 0) {
+				driftedInputs.push(`${input.id} (${dirty.files.length + dirty.more} uncommitted)`);
+			}
+		}
+	} else if (meta?.mode === "linear" && meta.subjectId) {
+		const deptLive = lookupWorktree(meta.subjectId);
+		if (!deptLive || !existsSync(deptLive.path)) {
+			driftedInputs.push(`${meta.subjectId} (removed/settled)`);
+		} else {
+			const dirty = dirtyProjectFiles(deptLive.path);
+			if (dirty.ok && dirty.files.length > 0) {
+				driftedInputs.push(`${meta.subjectId} (${dirty.files.length + dirty.more} uncommitted)`);
+			}
+		}
+	}
+
+	const exact = !baseUnknown && baseAheadCommits === 0 && driftedInputs.length === 0;
+	const parts: string[] = [];
+	if (baseUnknown) parts.push(`base ${record.base || "?"} status unknown`);
+	else if (baseAheadCommits > 0) parts.push(`base ${record.base} moved (+${baseAheadCommits} ${baseAheadCommits === 1 ? "commit" : "commits"})`);
+	if (driftedInputs.length > 0) parts.push(`inputs changed: ${driftedInputs.join(", ")}`);
+	const summary = exact
+		? `exact match (base ${record.base}@${record.baseCommit?.slice(0, 8) ?? "?"} + ${meta?.inputs.length ?? 0} input(s) unchanged)`
+		: `drifted (${parts.join("; ")})`;
+	return { exact, baseAheadCommits, driftedInputs, summary };
+}
+
 export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidity {
 	const dirExists = existsSync(record.path);
+	if (isSnapshotWorktree(record)) {
+		return {
+			valid: false,
+			reason: "disposable integration verification snapshot (safe to drop or prune when idle)",
+			reasonZh: "一次性集成验证快照（空闲时可直接 drop 或 prune 清理）",
+			exists: dirExists,
+			dirty: false,
+			aheadCommits: 0,
+		};
+	}
 	if (!dirExists) {
 		const branchProbe = record.branch ? probeRef(record.root, `refs/heads/${record.branch}`) : "absent";
 		if (branchProbe === "unknown") {

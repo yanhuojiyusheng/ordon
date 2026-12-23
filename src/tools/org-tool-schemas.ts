@@ -153,6 +153,11 @@ function makeBgTaskParametersSchema(scope: ToolScope) {
 						: "start: run in a subordinate workflow/sub-dept worktree (wfId or dept-*) instead of dept worktree",
 			}),
 		),
+		snapshotId: Type.Optional(
+			Type.String({
+				description: 'start: run in a disposable integration snapshot (snap-*) created by worktree({ action: "snapshot" })',
+			}),
+		),
 		timeoutSeconds: Type.Optional(Type.Integer({ minimum: 10, maximum: 1800, description: "start: timeout in seconds (default 600)" })),
 		tailLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "status: redacted tail lines (default 40)" })),
 	});

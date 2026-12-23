@@ -294,6 +294,8 @@ export function previewDepartmentLinearUnits(options: {
 		combined,
 		cleanOrder: sim.cleanOrder,
 		heldBack: sim.heldBack,
+		...(sim.verdict === "clean" && sim.finalTreeSha ? { finalTreeSha: sim.finalTreeSha } : {}),
+		...(selected.length > 0 ? { resolvedInputs: selected.map((u) => ({ id: u.unitId, commit: u.sha })) } : {}),
 		...(sim.firstFailure?.verdict === "unknown" && sim.firstFailure.error ? { error: sim.firstFailure.error } : {}),
 		text: "",
 	};

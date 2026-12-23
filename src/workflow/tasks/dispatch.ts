@@ -53,7 +53,7 @@ import {
 import { readTaskHistoryAll } from "../task-history.js";
 import { clearTaskRun, isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "../task-journal.js";
 import { redactTaskBriefText, redactTaskText, toRunSnapshot } from "../task-store.js";
-import { isDepartmentWorktree, isScratchWorktree } from "../worktree.js";
+import { isDepartmentWorktree, isScratchWorktree, isSnapshotWorktree } from "../worktree.js";
 import type { MutateAssignedTasksFn } from "./shared.js";
 
 export interface DispatchInsertOptions {
@@ -201,7 +201,7 @@ function assertNoUnfrozenWorktreeReview(
 	reloadAssignedTasks();
 	const cleanParent = parentTaskId?.trim();
 	for (const wt of host.worktreeList()) {
-		if (isDepartmentWorktree(wt) || isScratchWorktree(wt)) continue;
+		if (isDepartmentWorktree(wt) || isScratchWorktree(wt) || isSnapshotWorktree(wt)) continue;
 		if (cleanParent && wt.taskId === cleanParent) continue;
 		const rec = host.assignedTasks.get(wt.taskId);
 		if (!rec || rec.state === "pending_review" || rec.reportedDone === true) continue;

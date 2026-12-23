@@ -62,6 +62,7 @@ export interface BgTaskRequestParams {
 	label?: string;
 	wfId?: string;
 	taskId?: string;
+	snapshotId?: string;
 	timeoutSeconds?: number;
 	tailLines?: number;
 }
@@ -556,6 +557,17 @@ export interface RuntimeHost {
 			errors?: ReadonlyMap<string, string>;
 		},
 	): ReturnType<WorktreeCoordinator["previewIntegration"]>;
+	createIntegrationSnapshot(
+		ids: readonly string[],
+		options: {
+			owner: string;
+			department?: string;
+			targetDir?: string;
+			strategy?: WorktreeMergeStrategy | "linear";
+			units?: readonly string[];
+			errors?: ReadonlyMap<string, string>;
+		},
+	): ReturnType<WorktreeCoordinator["createIntegrationSnapshot"]>;
 	listDepartmentDeliveryReports(options?: { ownerDepartment?: string }): ReturnType<WorktreeCoordinator["listDepartmentDeliveryReports"]>;
 	linearMergeDepartmentWorktree(
 		taskId: string,

@@ -154,7 +154,16 @@ import { readRegularFileSync } from "./safe-read-file.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
 import { detectWaitStalls, WaitBarrierManager, type BarrierEntry, type NotificationGuard, type WaitEventType, type WaitMode, type WaitRequest } from "./wait-barrier.js";
-import { isDepartmentWorktree, pendingGitState, resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord, type WorktreeShowOptions } from "./worktree.js";
+import {
+	inspectSnapshotDrift,
+	isDepartmentWorktree,
+	isSnapshotWorktree,
+	pendingGitState,
+	resolveMergeTarget,
+	type WorktreeMergeStrategy,
+	type WorktreeRecord,
+	type WorktreeShowOptions,
+} from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 
 export type {
@@ -644,6 +653,7 @@ export class StewardRuntime {
 			writeDepartmentBoard: (department, content) => rt.writeDepartmentBoard(department, content),
 			inspectWorktree: (taskId, options) => rt.inspectWorktree(taskId, options),
 			previewWorktreeIntegration: (ids, options) => rt.previewWorktreeIntegration(ids, options),
+			createIntegrationSnapshot: (ids, options) => rt.createIntegrationSnapshot(ids, options),
 			listDepartmentDeliveryReports: (options) => rt.listDepartmentDeliveryReports(options),
 			linearMergeDepartmentWorktree: (taskId, options) => rt.linearMergeDepartmentWorktree(taskId, options),
 			discardWorktree: (taskId, options) => rt.discardWorktree(taskId, options),
@@ -3211,7 +3221,15 @@ export class StewardRuntime {
 		if (this.closing || this.stopped) return;
 		const { task, receiptText } = event;
 		let notifiedReceipt = receiptText;
-		if (
+		const snapWt = task.taskId ? this.worktreeOf(task.taskId) : undefined;
+		if (snapWt && isSnapshotWorktree(snapWt)) {
+			try {
+				const drift = inspectSnapshotDrift(snapWt, (id) => this.worktreeOf(id));
+				notifiedReceipt = `${receiptText}\n[Snapshot ${snapWt.taskId}] ${drift.summary}`;
+			} catch {
+				// Best-effort snapshot freshness reporting.
+			}
+		} else if (
 			task.taskId &&
 			!task.taintedByMerge &&
 			(task.status === "passed" || task.status === "failed") &&
@@ -4656,6 +4674,7 @@ export class StewardRuntime {
 				...(commit ? { commit } : {}),
 				...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
 				...(options.requester ? { requester: options.requester } : {}),
+				...(action === "drop" ? { busySnapshotIds: this.runningSnapshotIds() } : {}),
 				isMemberActive,
 				shouldRebind: (member, record) => {
 					try {
@@ -4685,7 +4704,7 @@ export class StewardRuntime {
 		const result = this.worktrees.inspectWorktree(taskId, options);
 		if (!result.ok) return result;
 		const wt = this.worktreeOf(taskId);
-		if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return result;
+		if (!wt || isDepartmentWorktree(wt) || isSnapshotWorktree(wt) || !existsSync(wt.path)) return result;
 		const ledger = readTaskVerification(this.paths, taskId);
 		const stepTaskIds = this.workflowStepTaskIdsForVerification(taskId);
 		const entries =
@@ -4718,6 +4737,33 @@ export class StewardRuntime {
 		},
 	): ReturnType<WorktreeCoordinator["previewIntegration"]> {
 		return this.worktrees.previewIntegration(ids, options);
+	}
+
+	private runningSnapshotIds(): Set<string> {
+		const busy = new Set<string>();
+		for (const task of this.bgTasks.allTasks()) {
+			if (task.status !== "running" || !task.taskId) continue;
+			const wt = this.worktreeOf(task.taskId);
+			if (wt && isSnapshotWorktree(wt)) busy.add(wt.taskId);
+		}
+		return busy;
+	}
+
+	createIntegrationSnapshot(
+		ids: readonly string[],
+		options: {
+			owner: string;
+			department?: string;
+			targetDir?: string;
+			strategy?: WorktreeMergeStrategy | "linear";
+			units?: readonly string[];
+			errors?: ReadonlyMap<string, string>;
+		},
+	): ReturnType<WorktreeCoordinator["createIntegrationSnapshot"]> {
+		return this.worktrees.createIntegrationSnapshot(ids, {
+			...options,
+			busySnapshotIds: this.runningSnapshotIds(),
+		});
 	}
 
 	listDepartmentDeliveryReports(options?: { ownerDepartment?: string }): ReturnType<WorktreeCoordinator["listDepartmentDeliveryReports"]> {
@@ -4976,7 +5022,10 @@ export class StewardRuntime {
 	}
 
 	pruneWorktrees(options?: Parameters<WorktreeCoordinator["pruneWorktrees"]>[0]): ReturnType<WorktreeCoordinator["pruneWorktrees"]> {
-		const result = this.worktrees.pruneWorktrees(options);
+		const result = this.worktrees.pruneWorktrees({
+			...options,
+			busySnapshotIds: options?.busySnapshotIds ?? this.runningSnapshotIds(),
+		});
 		if (!result.dryRun) {
 			for (const taskId of result.prunedIds) {
 				try {

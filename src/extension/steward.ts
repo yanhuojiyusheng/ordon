@@ -44,7 +44,7 @@ import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type Re
 import { IDLE_COALESCE_MAX_MS, IDLE_COALESCE_MS, type QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { appendTextToToolResultContent, PlanReminderTracker, selectUnfinishedPlanTask } from "../workflow/task-plan.js";
-import { hasActiveGitMergeConflict, isScratchWorktree } from "../workflow/worktree.js";
+import { hasActiveGitMergeConflict, isScratchWorktree, isSnapshotWorktree } from "../workflow/worktree.js";
 import { registerBossTools } from "../tools/boss/index.js";
 import {
 	collectAvailableSkills,
@@ -1865,7 +1865,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (runtime && (name === "write" || name === "edit")) {
 			const activeRuntime = runtime;
-			const activeWorktrees = activeRuntime.worktreeList().filter((wt) => !isScratchWorktree(wt));
+			const activeWorktrees = activeRuntime.worktreeList().filter((wt) => !isScratchWorktree(wt) && !isSnapshotWorktree(wt));
 			const wtBlocked = bossActiveWorktreeEditGuard(record, {
 				cwd: activeRuntime.cwd,
 				activeWorktrees,

@@ -1378,11 +1378,17 @@ export class BgTaskManager {
 	markDirectoryMutated(targetDir: string, reason: string): number {
 		if (!targetDir) return 0;
 		const canonicalTarget = canonicalPath(targetDir);
+		const stewardSubtree = join(canonicalTarget, ".pi", "steward");
 		const safeReason = clipText(redactCommandSecrets(reason).replace(/\s+/g, " ").trim(), 80, "…");
 		let tainted = 0;
 		for (const task of this.tasks.values()) {
 			if (task.status !== "running") continue;
 			if (!isSameOrDescendantPath(task.canonicalDir, canonicalTarget)) continue;
+			// Isolated worktrees (`wf-*`, `dept-*`, `snap-*`) live physically under `<repo>/.pi/steward/...`,
+			// so mutating the outer root checkout never mutates a separate isolated checkout inside `.pi/steward/`.
+			if (task.canonicalDir !== canonicalTarget && isSameOrDescendantPath(task.canonicalDir, stewardSubtree)) {
+				continue;
+			}
 			task.taintedByMerge = true;
 			if (safeReason && !task.taintReasons.includes(safeReason)) {
 				task.taintReasons.push(safeReason);

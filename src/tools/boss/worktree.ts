@@ -8,12 +8,12 @@ import { isDepartmentWorktree } from "../../workflow/worktree.js";
 import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.js";
 
 const parameters = Type.Object({
-	action: Type.Enum(["list", "show", "merge", "sync", "drop", "prune"], {
+	action: Type.Enum(["list", "show", "snapshot", "merge", "sync", "drop", "prune"], {
 		description:
-			"list=active worktrees, show=diffs or integration conflict preview, merge=merge standing dept-* branch into base (use finish_wf for wf-*), sync=pull latest base branch commits into idle wf-*/dept-* worktree, drop=discard orphan/non-workflow worktree, prune=clean stale/merged",
+			"list=active worktrees, show=diffs or integration conflict preview, snapshot=materialize clean combined integration checkout (snap-*) for bg_task verification, merge=merge standing dept-* branch into base (use finish_wf for wf-*), sync=pull latest base branch commits into idle wf-*/dept-* worktree, drop=discard snapshot/orphan/non-workflow worktree, prune=clean stale/merged/idle snapshots",
 	}),
-	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, or scratch-* (show/merge/sync/drop)" })),
-	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/sync/drop only)" })),
+	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, snap-*, or scratch-* (show/snapshot/merge/sync/drop)" })),
+	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/snapshot/sync/drop only)" })),
 	...worktreeShowFields,
 	integration: Type.Optional(
 		Type.Boolean({
@@ -24,14 +24,14 @@ const parameters = Type.Object({
 	strategy: Type.Optional(
 		Type.Enum(["squash", "no-ff", "linear"], {
 			description:
-				"merge or show(integration): squash=single commit (root default), no-ff=preserve branch history, linear=replay ready dept units linearly (pair with units to pick a subset)",
+				"merge, snapshot, or show(integration): squash=single commit (root default), no-ff=preserve branch history, linear=replay ready dept units linearly (pair with units to pick a subset)",
 		}),
 	),
 	units: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), {
 			minItems: 1,
 			description:
-				"merge or show(integration) on dept-* (strategy=linear): specific ready unit ids (wf-* or commit SHA) to preview or land linearly in exact order",
+				"merge, snapshot, or show(integration) on dept-* (strategy=linear): specific ready unit ids (wf-* or commit SHA) to preview, materialize, or land linearly in exact order",
 		}),
 	),
 	message: Type.Optional(
@@ -86,9 +86,9 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Inspect worktrees/diffs or preview batch merge conflicts (list/show, show + integration=true), sync idle wf-*/dept-* worktrees with their latest base branch (sync), prune stale/merged branches, merge standing dept-* branches, or drop non-workflow/orphan worktrees (local-only, never git push). For settling/merging wf-* pipelines use finish_wf.",
+			"Inspect worktrees/diffs or preview batch merge conflicts (list/show, show + integration=true), materialize clean disposable integration verification checkouts (snapshot -> snap-* for bg_task), sync idle wf-*/dept-* worktrees with their latest base branch (sync), prune stale/merged branches, merge standing dept-* branches, or drop snapshots/non-workflow worktrees (local-only, never git push). For settling/merging wf-* pipelines use finish_wf.",
 		promptSnippet:
-			"Inspect diffs / integration conflict preview (list/show), sync idle wf-*/dept-* worktrees against base (sync), prune stale branches, merge standing dept-* branches, or drop non-workflow worktrees (use finish_wf to settle wf-*).",
+			"Inspect diffs / integration preview (list/show), materialize combined verification snapshot (snapshot), sync idle wf-*/dept-* against base (sync), prune stale branches, merge standing dept-* branches, or drop non-workflow worktrees (use finish_wf to settle wf-*).",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
@@ -120,13 +120,14 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				};
 			}
 
-			const allowsStrategyOrUnits = params.action === "merge" || (params.action === "show" && params.integration === true);
+			const allowsStrategyOrUnits =
+				params.action === "merge" || params.action === "snapshot" || (params.action === "show" && params.integration === true);
 			if (!allowsStrategyOrUnits && params.units !== undefined) {
 				return {
 					content: [
 						{
 							type: "text",
-							text: 'Refused: units is only supported with action: "merge" or action: "show" with integration: true.',
+							text: 'Refused: units is only supported with action: "merge", action: "snapshot", or action: "show" with integration: true.',
 						},
 					],
 					details: { ok: false, action: params.action },
@@ -138,7 +139,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 					content: [
 						{
 							type: "text",
-							text: 'Refused: strategy is only supported with action: "merge" or action: "show" with integration: true.',
+							text: 'Refused: strategy is only supported with action: "merge", action: "snapshot", or action: "show" with integration: true.',
 						},
 					],
 					details: { ok: false, action: params.action },
@@ -171,10 +172,12 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 									const tag =
 										r.kind === "department" && r.department
 											? ` [department branch:${r.department}]`
-											: r.kind === "scratch"
-												? ` [experimental scratch${r.ownerTaskId ? ` for ${r.ownerTaskId}` : ""}]`
-												: "";
-									return `${r.taskId}${tag}  ${r.branch}  base ${r.base || "unknown"}  ${r.path}`;
+											: r.kind === "snapshot"
+												? " [integration snapshot]"
+												: r.kind === "scratch"
+													? ` [experimental scratch${r.ownerTaskId ? ` for ${r.ownerTaskId}` : ""}]`
+													: "";
+									return `${r.taskId}${tag}  ${r.branch || "(detached)"}  base ${r.base || "unknown"}  ${r.path}`;
 								})
 								.join("\n");
 				return { content: [{ type: "text", text }], details: { ok: true, action: "list", records } };
@@ -219,6 +222,69 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 					content: [{ type: "text", text: "Refused: worktree cannot combine id and ids in the same call; pick one." }],
 					details: { ok: false, action: params.action },
 					isError: true,
+				};
+			}
+
+			if (params.action === "snapshot") {
+				const ids =
+					batchParam !== undefined
+						? dedupeWorktreeIds(batchParam)
+						: singleParam?.trim()
+							? [singleParam.trim()]
+							: [];
+				if (ids.length === 0) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: 'worktree snapshot requires id or ids (use action: "list" to see active worktrees first).',
+							},
+						],
+						details: { ok: false, action: "snapshot" },
+						isError: true,
+					};
+				}
+				if (params.units !== undefined && params.strategy && params.strategy !== "linear") {
+					return {
+						content: [
+							{
+								type: "text",
+								text: 'Refused: worktree snapshot with units requires strategy: "linear" (or omit strategy).',
+							},
+						],
+						details: { ok: false, action: "snapshot" },
+						isError: true,
+					};
+				}
+				const snap = runtime.createIntegrationSnapshot(ids, {
+					owner: "boss",
+					...(params.strategy ? { strategy: params.strategy } : {}),
+					...(params.units !== undefined ? { units: params.units } : {}),
+				});
+				return {
+					content: [{ type: "text", text: snap.message }],
+					details: {
+						ok: snap.ok,
+						action: "snapshot",
+						verdict: snap.preview.verdict,
+						mode: snap.preview.mode,
+						ids,
+						taskIds: ids,
+						baseBranch: snap.preview.baseBranch,
+						...(snap.preview.baseHead ? { baseHead: snap.preview.baseHead } : {}),
+						...(snap.record
+							? {
+									snapshotId: snap.record.taskId,
+									path: snap.record.path,
+									treeSha: snap.record.snapshotMeta?.treeSha,
+									inputs: snap.record.snapshotMeta?.inputs,
+								}
+							: {}),
+						...(snap.evictedSnapshotId ? { evictedSnapshotId: snap.evictedSnapshotId } : {}),
+						cleanOrder: snap.preview.cleanOrder,
+						heldBack: snap.preview.heldBack,
+					},
+					isError: !snap.ok,
 				};
 			}
 

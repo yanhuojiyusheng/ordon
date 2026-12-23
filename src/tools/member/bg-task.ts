@@ -26,6 +26,7 @@ export function createMemberBgTaskTool(
 			const requestId = nextRequestId("bg_task");
 			const legacyTaskId = (params as { taskId?: string }).taskId;
 			const wfId = params.wfId?.trim() || legacyTaskId?.trim() || undefined;
+			const snapshotId = params.snapshotId?.trim() || undefined;
 			return dispatchMemberRequest(
 				{
 					kind: "bg_task",
@@ -36,6 +37,7 @@ export function createMemberBgTaskTool(
 					...(params.id !== undefined ? { id: params.id.trim() } : {}),
 					...(params.label?.trim() ? { label: params.label.trim() } : {}),
 					...(wfId ? { wfId, taskId: wfId } : {}),
+					...(snapshotId ? { snapshotId } : {}),
 					...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
 					...(params.tailLines !== undefined ? { tailLines: params.tailLines } : {}),
 				},

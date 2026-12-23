@@ -18,7 +18,7 @@ import {
 import { ownWorkflow, readWorkflowLedger } from "./graph-store.js";
 import type { AssignedTaskRecord, BgTaskRequestParams } from "./runtime-types.js";
 import type { BufferedReceipt, WaitBarrierManager } from "./wait-barrier.js";
-import { isDepartmentWorktree, type WorktreeRecord } from "./worktree.js";
+import { isDepartmentWorktree, isSnapshotWorktree, type WorktreeRecord } from "./worktree.js";
 import { computeWorktreeContentFingerprint } from "./worktree-fingerprint.js";
 
 export interface BgTaskExecHost {
@@ -150,19 +150,42 @@ export function runBgTaskForHost(
 	let boundTaskId: string | undefined;
 	let sandboxArgv: string[] | undefined;
 
-	const cleanRef = params.wfId?.trim() || params.taskId?.trim();
+	const cleanSnapshotId = params.snapshotId?.trim() || undefined;
+	const cleanRef = params.wfId?.trim() || params.taskId?.trim() || undefined;
+	if (cleanSnapshotId && cleanRef && cleanSnapshotId !== cleanRef) {
+		return { ok: false, text: "Refused: pass either snapshotId or wfId, not both." };
+	}
+	const resolveLabel = (wt: WorktreeRecord, fallback: string): string =>
+		isSnapshotWorktree(wt)
+			? `snap:${wt.taskId}`
+			: isDepartmentWorktree(wt)
+				? `dept:${wt.department ?? fallback}`
+				: wt.taskId.startsWith("wf-")
+					? `wf:${wt.taskId}`
+					: `task:${wt.taskId}`;
+
 	if (isBoss) {
-		if (cleanRef) {
+		if (cleanSnapshotId) {
+			const wt = host.worktreeOf(cleanSnapshotId);
+			if (!wt || !existsSync(wt.path)) {
+				return { ok: false, text: `Refused: integration snapshot "${cleanSnapshotId}" does not exist.` };
+			}
+			if (!isSnapshotWorktree(wt)) {
+				return {
+					ok: false,
+					text: `Refused: "${cleanSnapshotId}" is not an integration snapshot (pass wfId for workflow or department worktrees).`,
+				};
+			}
+			targetDir = wt.path;
+			dirLabel = `snap:${wt.taskId}`;
+			boundTaskId = wt.taskId;
+		} else if (cleanRef) {
 			const wt = resolveBgTaskWorktree(host, cleanRef);
 			if (!wt || !existsSync(wt.path)) {
 				return { ok: false, text: `Refused: worktree for "${cleanRef}" does not exist.` };
 			}
 			targetDir = wt.path;
-			dirLabel = isDepartmentWorktree(wt)
-				? `dept:${wt.department ?? cleanRef}`
-				: wt.taskId.startsWith("wf-")
-					? `wf:${wt.taskId}`
-					: `task:${wt.taskId}`;
+			dirLabel = resolveLabel(wt, cleanRef);
 			boundTaskId = wt.taskId;
 		}
 		const blocked = host.blockedFromEditing();
@@ -177,7 +200,26 @@ export function runBgTaskForHost(
 	} else {
 		const mgr = member!;
 		const mgrDept = (mgr.department ?? "").trim();
-		if (cleanRef) {
+		if (cleanSnapshotId) {
+			const wt = host.worktreeOf(cleanSnapshotId);
+			if (!wt || !existsSync(wt.path)) {
+				return { ok: false, text: `Refused: integration snapshot "${cleanSnapshotId}" does not exist.` };
+			}
+			if (!isSnapshotWorktree(wt)) {
+				return {
+					ok: false,
+					text: `Refused: "${cleanSnapshotId}" is not an integration snapshot (pass wfId for workflow or department worktrees).`,
+				};
+			}
+			const wtDept = host.resolveWorktreeDepartment(wt) ?? "";
+			const authorized = wt.owner === mgr.name || Boolean(mgrDept && wtDept && wtDept === mgrDept);
+			if (!authorized) {
+				return { ok: false, text: `Refused: integration snapshot "${cleanSnapshotId}" is outside your department's scope.` };
+			}
+			targetDir = wt.path;
+			dirLabel = `snap:${wt.taskId}`;
+			boundTaskId = wt.taskId;
+		} else if (cleanRef) {
 			const wt = resolveBgTaskWorktree(host, cleanRef);
 			if (!wt || !existsSync(wt.path)) {
 				return { ok: false, text: `Refused: worktree for "${cleanRef}" does not exist.` };
@@ -195,11 +237,7 @@ export function runBgTaskForHost(
 				return { ok: false, text: `Refused: worktree "${cleanRef}" is outside your department's scope.` };
 			}
 			targetDir = wt.path;
-			dirLabel = isDepartmentWorktree(wt)
-				? `dept:${wtDept || mgrDept}`
-				: wt.taskId.startsWith("wf-")
-					? `wf:${wt.taskId}`
-					: `task:${wt.taskId}`;
+			dirLabel = resolveLabel(wt, wtDept || mgrDept);
 			boundTaskId = wt.taskId;
 		} else {
 			const deptWt = mgrDept ? host.departmentWorktreeOf(mgrDept) : undefined;

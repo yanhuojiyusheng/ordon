@@ -778,7 +778,7 @@ export type RackEvent =
 			kind: "worktree";
 			requestId: string;
 			generation: number;
-			action: "list" | "show" | "init" | "create" | "merge" | "sync" | "drop" | "prune";
+			action: "list" | "show" | "snapshot" | "init" | "create" | "merge" | "sync" | "drop" | "prune";
 			taskId?: string;
 			taskIds?: string[];
 			integration?: boolean;
@@ -853,6 +853,7 @@ export type RackEvent =
 			label?: string;
 			wfId?: string;
 			taskId?: string;
+			snapshotId?: string;
 			timeoutSeconds?: number;
 			tailLines?: number;
 	  };

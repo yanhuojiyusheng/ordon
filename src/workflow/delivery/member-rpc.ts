@@ -29,6 +29,7 @@ import {
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
 	isScratchWorktree,
+	isSnapshotWorktree,
 	type WorktreeRecord,
 } from "../worktree.js";
 
@@ -766,6 +767,7 @@ export async function executeMemberWorktree(
 	}
 	if (event.action === "list") {
 		const own = host.worktreeList().filter((record) => {
+			if (isSnapshotWorktree(record) && record.owner === actor.name) return true;
 			const wtDept = host.resolveWorktreeDepartment(record);
 			if (wtDept && (isSameOrDirectChildDepartment(team, wtDept, dept) || actingSuperiorOfDepartment(team, wtDept) === actor.name)) {
 				return true;
@@ -785,11 +787,13 @@ export async function executeMemberWorktree(
 			const wtDept = host.resolveWorktreeDepartment(r);
 			const kindTag = isDepartmentWorktree(r)
 				? " [department main branch]"
-				: isScratchWorktree(r)
-					? ` [experimental scratch${r.ownerTaskId ? ` for ${r.ownerTaskId}` : ""}]`
-					: "";
+				: isSnapshotWorktree(r)
+					? " [integration snapshot]"
+					: isScratchWorktree(r)
+						? ` [experimental scratch${r.ownerTaskId ? ` for ${r.ownerTaskId}` : ""}]`
+						: "";
 			const deptTag = wtDept && wtDept !== dept ? ` [${wtDept}]` : "";
-			return `${r.taskId}${kindTag}${deptTag}  ${r.branch || "(no branch)"}  base ${r.base || "unknown"}  ${tag}  ${r.path}`;
+			return `${r.taskId}${kindTag}${deptTag}  ${r.branch || "(detached)"}  base ${r.base || "unknown"}  ${tag}  ${r.path}`;
 		});
 		return {
 			ok: true,
@@ -800,6 +804,7 @@ export async function executeMemberWorktree(
 	if (event.action === "prune") {
 		const result = host.pruneWorktrees({
 			filter: (record) => {
+				if (isSnapshotWorktree(record) && record.owner === actor.name) return true;
 				const wtDept = host.resolveWorktreeDepartment(record);
 				return Boolean(
 					wtDept && (isSameOrDirectChildDepartment(team, wtDept, dept) || actingSuperiorOfDepartment(team, wtDept) === actor.name),
@@ -836,7 +841,8 @@ export async function executeMemberWorktree(
 		const transferredAssignedTask = Boolean(
 			!isDepartmentWorktree(record) && host.assignedTasks.get(record.taskId)?.assigner === actor.name,
 		);
-		if (!targetVerdict.ok && !transferredAssignedTask) {
+		const ownSnapshot = isSnapshotWorktree(record) && record.owner === actor.name;
+		if (!targetVerdict.ok && !transferredAssignedTask && !ownSnapshot) {
 			return { ok: false, text: targetVerdict.reason ?? "worktree refused" };
 		}
 		const inspected = host.inspectWorktree(taskId, {
@@ -852,6 +858,80 @@ export async function executeMemberWorktree(
 
 	if (event.action !== "show" && event.integration !== undefined) {
 		return { ok: false, text: 'Refused: integration preview is only supported with action: "show".' };
+	}
+
+	if (event.action === "snapshot") {
+		const ids =
+			event.taskIds !== undefined
+				? [...new Set(event.taskIds.map((id) => String(id ?? "").trim()).filter(Boolean))]
+				: event.taskId?.trim()
+					? [event.taskId.trim()]
+					: [];
+		if (ids.length === 0) {
+			return { ok: false, text: 'worktree snapshot requires taskId or taskIds (use action: "list" to see them first).' };
+		}
+		const allWorktrees = host.worktreeList();
+		const errors = new Map<string, string>();
+		for (const id of ids) {
+			const record = allWorktrees.find((r) => r.taskId === id);
+			if (!record) {
+				errors.set(id, `Task ${id} has no isolated checkout`);
+				continue;
+			}
+			const wtDept = host.resolveWorktreeDepartment(record);
+			const targetVerdict = authorize(team, {
+				from: actor.name,
+				action: "worktree",
+				department: wtDept,
+			});
+			const transferredAssignedTask = Boolean(
+				!isDepartmentWorktree(record) && host.assignedTasks.get(record.taskId)?.assigner === actor.name,
+			);
+			if (!targetVerdict.ok && !transferredAssignedTask) {
+				errors.set(id, targetVerdict.reason ?? "worktree refused");
+			}
+		}
+		if (event.units !== undefined && event.strategy === "no-ff") {
+			return {
+				ok: false,
+				text: 'Refused: worktree snapshot with units requires strategy: "linear" (or omit strategy).',
+			};
+		}
+		const deptWt = sender.department ? host.departmentWorktreeOf(sender.department) : undefined;
+		const hasDeptWt = Boolean(deptWt && existsSync(deptWt.path));
+		const snapshotStrategy =
+			event.strategy ?? (event.units !== undefined ? "linear" : hasDeptWt ? "no-ff" : "squash");
+		const snap = host.createIntegrationSnapshot(ids, {
+			owner: actor.name,
+			department: dept,
+			targetDir: hasDeptWt && deptWt ? deptWt.path : host.cwd,
+			strategy: snapshotStrategy,
+			...(event.units !== undefined ? { units: event.units } : {}),
+			...(errors.size > 0 ? { errors } : {}),
+		});
+		return {
+			ok: snap.ok,
+			text: snap.message,
+			details: {
+				action: "snapshot",
+				verdict: snap.preview.verdict,
+				mode: snap.preview.mode,
+				taskIds: ids,
+				baseBranch: snap.preview.baseBranch,
+				...(snap.preview.baseHead ? { baseHead: snap.preview.baseHead } : {}),
+				...(snap.record
+					? {
+							snapshotId: snap.record.taskId,
+							path: snap.record.path,
+							treeSha: snap.record.snapshotMeta?.treeSha,
+							inputs: snap.record.snapshotMeta?.inputs,
+						}
+					: {}),
+				...(snap.evictedSnapshotId ? { evictedSnapshotId: snap.evictedSnapshotId } : {}),
+				cleanOrder: snap.preview.cleanOrder,
+				heldBack: snap.preview.heldBack,
+			},
+		};
 	}
 
 	if (event.action === "show") {
@@ -994,13 +1074,20 @@ export async function executeMemberWorktree(
 		const transferredAssignedTask = Boolean(
 			!isDepartmentWorktree(record) && host.assignedTasks.get(record.taskId)?.assigner === actor.name,
 		);
-		if (!targetVerdict.ok && !transferredAssignedTask) {
+		const ownSnapshot = isSnapshotWorktree(record) && record.owner === actor.name;
+		if (!targetVerdict.ok && !transferredAssignedTask && !ownSnapshot) {
 			return { ok: false, text: targetVerdict.reason ?? "worktree refused" };
 		}
 		if (isScratchWorktree(record)) {
 			return {
 				ok: false,
 				text: `Refused: ${record.taskId} is an experimental scratch worktree and cannot be merged directly; ask the worker to move desired changes into their task worktree, or drop the scratch worktree.`,
+			};
+		}
+		if (isSnapshotWorktree(record)) {
+			return {
+				ok: false,
+				text: `Refused: ${record.taskId} is an integration snapshot and cannot be merged directly; merge the source workflows via finish_wf and drop the snapshot.`,
 			};
 		}
 		if (isDepartmentWorktree(record) && record.department === dept) {
@@ -1071,7 +1158,8 @@ export async function executeMemberWorktree(
 			action: "worktree",
 			department: wtDept,
 		});
-		if (!targetVerdict.ok) {
+		const ownSnapshot = isSnapshotWorktree(record) && record.owner === actor.name;
+		if (!targetVerdict.ok && !ownSnapshot) {
 			return { ok: false, text: targetVerdict.reason ?? "worktree refused" };
 		}
 		if (isDepartmentWorktree(record) && record.department === dept) {
@@ -1385,6 +1473,7 @@ export async function handleMemberRpcForHost(
 						...(request.label !== undefined ? { label: request.label } : {}),
 						...(request.wfId !== undefined ? { wfId: request.wfId } : {}),
 						...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
+						...(request.snapshotId !== undefined ? { snapshotId: request.snapshotId } : {}),
 						...(request.timeoutSeconds !== undefined ? { timeoutSeconds: request.timeoutSeconds } : {}),
 						...(request.tailLines !== undefined ? { tailLines: request.tailLines } : {}),
 					},

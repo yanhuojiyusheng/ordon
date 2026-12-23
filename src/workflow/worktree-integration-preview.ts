@@ -160,6 +160,8 @@ export interface SequentialSimulationResult {
 	steps: SequentialSimulationStepResult[];
 	cleanOrder: string[];
 	heldBack: string[];
+	/** Combined Git tree SHA after the final clean step (present when `verdict === "clean"` and at least one step ran). */
+	finalTreeSha?: string;
 	/** First non-clean step (when `verdict !== "clean"`). */
 	firstFailure?: SequentialSimulationStepResult;
 }
@@ -191,6 +193,7 @@ export function simulateCommitSequence(options: {
 	let firstFailure: SequentialSimulationStepResult | undefined;
 
 	let accCommit = baseCommit;
+	let lastCleanTreeSha: string | undefined;
 	let lastCleanLabel = baseLabel;
 	let hasAppliedAny = false;
 	const accTouched = new Set<string>();
@@ -312,6 +315,7 @@ export function simulateCommitSequence(options: {
 			accCommit = nextAcc;
 		}
 
+		lastCleanTreeSha = outcome.treeSha;
 		const stepRes: SequentialSimulationStepResult = {
 			fromLabel: lastCleanLabel,
 			toId: cur.id,
@@ -338,6 +342,7 @@ export function simulateCommitSequence(options: {
 		steps: results,
 		cleanOrder,
 		heldBack,
+		...(overall === "clean" && lastCleanTreeSha ? { finalTreeSha: lastCleanTreeSha } : {}),
 		...(firstFailure ? { firstFailure } : {}),
 	};
 }
@@ -503,6 +508,10 @@ export interface IntegrationPreviewResult {
 	combined: CombinedIntegrationStep[];
 	cleanOrder: string[];
 	heldBack: string[];
+	/** Combined Git tree SHA when `verdict === "clean"` and at least one input was simulated (used by `worktree snapshot`). */
+	finalTreeSha?: string;
+	/** Exact resolved input commits used during simulation (`id` + snapshot commit SHA). */
+	resolvedInputs?: Array<{ id: string; commit: string }>;
 	error?: string;
 	text: string;
 }
@@ -620,11 +629,16 @@ export function previewWorktreeIntegration(options: {
 	let combined: CombinedIntegrationStep[] = [];
 	let cleanOrder: string[] = [];
 	let heldBack: string[] = [];
+	let finalTreeSha: string | undefined;
 
 	if (seqInputs.length === 1) {
 		const only = individual[0]!;
-		if (only.status === "clean") cleanOrder = [only.id];
-		else heldBack = [only.id];
+		if (only.status === "clean") {
+			cleanOrder = [only.id];
+			finalTreeSha = seqInputs[0]!.precomputedOnBase?.treeSha;
+		} else {
+			heldBack = [only.id];
+		}
 	} else if (seqInputs.length >= 2) {
 		const sim = simulateCommitSequence({
 			targetDir,
@@ -645,6 +659,7 @@ export function previewWorktreeIntegration(options: {
 		}));
 		cleanOrder = sim.cleanOrder;
 		heldBack = sim.heldBack;
+		finalTreeSha = sim.finalTreeSha;
 	}
 
 	let verdict: IntegrationCheckVerdict = "clean";
@@ -653,6 +668,10 @@ export function previewWorktreeIntegration(options: {
 	} else if (individual.some((r) => r.status === "conflict") || combined.some((s) => s.status === "conflict")) {
 		verdict = "conflict";
 	}
+
+	const resolvedInputs = seqInputs
+		.filter((s): s is SequentialSimulationStepInput & { commit: string } => typeof s.commit === "string" && s.commit.length > 0)
+		.map((s) => ({ id: s.id, commit: s.commit }));
 
 	const result: IntegrationPreviewResult = {
 		ok: verdict !== "unknown",
@@ -667,6 +686,8 @@ export function previewWorktreeIntegration(options: {
 		combined,
 		cleanOrder,
 		heldBack,
+		...(verdict === "clean" && finalTreeSha ? { finalTreeSha } : {}),
+		...(resolvedInputs.length > 0 ? { resolvedInputs } : {}),
 		text: "",
 	};
 	result.text = formatIntegrationPreview(result);
