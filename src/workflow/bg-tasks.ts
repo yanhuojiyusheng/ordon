@@ -8,7 +8,7 @@
  */
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readSync, realpathSync, writeSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import { withStateLock } from "../project/lock.js";
@@ -582,29 +582,23 @@ export function bgTasksStateFile(paths: Pick<StewardPaths, "root">): string {
 /** Field 22 of `/proc/<pid>/stat`: clock ticks at process start (directly comparable, no HZ conversion). */
 function procStartTicks(pid: number): number | null {
 	if (process.platform !== "linux") return null;
-	try {
-		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-		const end = stat.lastIndexOf(")");
-		if (end < 0) return null;
-		const ticks = Number(stat.slice(end + 2).split(" ")[19]);
-		return Number.isFinite(ticks) ? ticks : null;
-	} catch {
-		return null;
-	}
+	const stat = readRegularFileSync(`/proc/${pid}/stat`);
+	if (stat === undefined) return null;
+	const end = stat.lastIndexOf(")");
+	if (end < 0) return null;
+	const ticks = Number(stat.slice(end + 2).split(" ")[19]);
+	return Number.isFinite(ticks) ? ticks : null;
 }
 
 /** A Linux zombie/dead task (`Z`/`X`) has already exited even though `kill(pid, 0)` still succeeds. */
 function isLinuxZombie(pid: number): boolean {
 	if (process.platform !== "linux") return false;
-	try {
-		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-		const end = stat.lastIndexOf(")");
-		if (end < 0) return false;
-		const state = stat.slice(end + 2, end + 3);
-		return state === "Z" || state === "X";
-	} catch {
-		return false;
-	}
+	const stat = readRegularFileSync(`/proc/${pid}/stat`);
+	if (stat === undefined) return false;
+	const end = stat.lastIndexOf(")");
+	if (end < 0) return false;
+	const state = stat.slice(end + 2, end + 3);
+	return state === "Z" || state === "X";
 }
 
 function isRunnerProcessAlive(pid: number, expectedStartTicks?: number): boolean {
