@@ -19,6 +19,8 @@ export interface NodeAnchor {
 	/** When a node lives on another department page or outside the scroll area, mark its direction relative to the viewport. */
 	offscreen?: "left" | "right" | "up" | "down";
 	isManager?: boolean;
+	/** True for a homogeneous pool's dispatcher/queue hub card at the top of a pool column. */
+	isPoolHub?: boolean;
 	/** Vertical row index of this card inside its column (0 = manager row or first row). */
 	rowIndex?: number;
 }
@@ -31,6 +33,8 @@ export interface CardPlacement {
 	member?: MemberView;
 	isManager?: boolean;
 	isVacancy?: boolean;
+	isPoolHub?: boolean;
+	poolDept?: DepartmentView;
 	handoverCount?: number;
 	rowIndex: number;
 }
@@ -233,7 +237,7 @@ export function computeLayout(
 
 		let relY = 0;
 		let rowIndex = 0;
-		const hasTopSlot = Boolean(dept.manager) || dept.vacancy;
+		const hasTopSlot = Boolean(dept.manager) || dept.vacancy || dept.kind === "pool";
 		let restMembers = dept.members;
 
 		if (dept.vacancy && dept.name) {
@@ -248,6 +252,22 @@ export function computeLayout(
 				rowIndex: rowIndex++,
 			});
 			relY += vacH;
+			if (restMembers.length > 0) {
+				rowGapYs.push(relY);
+				relY += rowGap;
+			}
+		} else if (dept.kind === "pool") {
+			const hubH = mode === "compact" ? 2 : 3;
+			rawCards.push({
+				id: dept.name,
+				rect: { x: curX, y: relY, w: colW, h: hubH },
+				deptName: dept.name,
+				colIndex: idx,
+				isPoolHub: true,
+				poolDept: dept,
+				rowIndex: rowIndex++,
+			});
+			relY += hubH;
 			if (restMembers.length > 0) {
 				rowGapYs.push(relY);
 				relY += rowGap;
@@ -332,7 +352,11 @@ export function computeLayout(
 		// Keep any card intersecting the viewport [cardsTop, cardsBottom); the render stage clips per row to give smooth row-by-row scrolling.
 		const visible = absY + rect.h > cardsTop && absY < cardsBottom;
 		const inboxLabel = fill(lang, TXT.node.inbox, { dept: raw.deptName });
-		const label = raw.member ? raw.member.codename : inboxLabel;
+		const label = raw.member
+			? raw.member.codename
+			: raw.isPoolHub && raw.poolDept
+				? `⊞ ${raw.poolDept.label}`
+				: inboxLabel;
 		if (visible) {
 			cards.push({ ...raw, rect });
 		}
@@ -345,6 +369,7 @@ export function computeLayout(
 			deptName: raw.deptName,
 			colIndex: raw.colIndex,
 			isManager: raw.isManager,
+			...(raw.isPoolHub ? { isPoolHub: true } : {}),
 			rowIndex: raw.rowIndex,
 			...(visible ? {} : { offscreen: offscreenSide }),
 		});
@@ -372,7 +397,17 @@ export function computeLayout(
 		const edgeX = side === "left" ? deptArea.x : deptArea.x + deptArea.w - 1;
 		const edgeY = deptArea.y + Math.min(2, Math.max(0, deptArea.h - 1));
 		const edgeRect: Rect = { x: edgeX, y: edgeY, w: 1, h: 1 };
-		if (dept.name && dept.kind !== "pool") {
+		if (dept.name && dept.kind === "pool") {
+			anchors.set(dept.name, {
+				id: dept.name,
+				label: `⊞ ${dept.label}`,
+				rect: edgeRect,
+				visible: false,
+				deptName: dept.name,
+				isPoolHub: true,
+				offscreen: side,
+			});
+		} else if (dept.name) {
 			anchors.set(`dept:${dept.name}`, {
 				id: `dept:${dept.name}`,
 				label: fill(lang, TXT.node.inbox, { dept: dept.label }),

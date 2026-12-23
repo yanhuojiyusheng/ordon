@@ -253,8 +253,10 @@ export class StewardViewComponent implements Component {
 
 		this.unsubMsg = feed.onMessage((msg) => {
 			if (this.disposed) return;
+			const now = Date.now();
 			const pathLen = this.lastLayout ? (routeMessage(this.lastLayout, msg.from, msg.to)?.points.length ?? 40) : 40;
-			this.animator.enqueue(msg, Date.now(), pathLen);
+			const delayMs = this.animator.enqueue(msg, now, pathLen);
+			if (delayMs > 0) this.feed.extendBubble(msg.to, msg.id, delayMs);
 			this.scheduleRender(true);
 		});
 
@@ -392,6 +394,7 @@ export class StewardViewComponent implements Component {
 		if (this.showHelp && !helpVisible) this.showHelp = false;
 
 		const arrows = this.animator.tick(now);
+		const pendingMessages = this.animator.pendingMessages();
 		const palette = createPalette(this.theme, ascii, lang);
 		let detailTranscript: TranscriptEntry[] | undefined;
 		let taskDeliverable: TaskDeliverableView | undefined;
@@ -444,6 +447,7 @@ export class StewardViewComponent implements Component {
 			timelineMode: effectiveTimelineMode,
 			timelineCursor: this.feed.prefs.timelineCursor,
 			arrows,
+			...(pendingMessages.length > 0 ? { pendingMessages } : {}),
 			lang,
 			scrollLimits: this.scrollLimits,
 		});
@@ -1200,7 +1204,7 @@ function hitTestCard(layout: ViewLayout, col: number, row: number): string | und
 	const cardsBottom = layout.deptArea.y + layout.deptArea.h;
 	if (row < cardsTop || row >= cardsBottom) return undefined;
 	for (const card of layout.cards) {
-		if (!card.isVacancy && inRect(card.rect)) return card.id;
+		if (!card.isVacancy && !card.isPoolHub && inRect(card.rect)) return card.id;
 	}
 	return undefined;
 }

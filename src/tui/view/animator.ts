@@ -14,6 +14,8 @@ const FLY_CELLS_PER_SEC = 40;
 const FLY_MIN_MS = 550;
 const FLY_MAX_MS = 1_500;
 const REDUCED_MOTION_MS = 1_200;
+/** Brief beat after an upstream hop arrives at a relay hub (e.g. a pool) before the forwarding hop launches. */
+const RELAY_PAUSE_MS = 100;
 
 export type ArrowPhase = "launch" | "fly" | "arrive" | "afterglow" | "static";
 
@@ -37,6 +39,23 @@ interface InternalArrow {
 	lastCoalescedAt: number;
 	count: number;
 	flyDurationMs: number;
+	/** All taskIds carried by this arrow (including coalesced dispatches) so relayed hops chain accurately. */
+	taskIds: Set<string>;
+}
+
+interface QueuedArrow {
+	msg: ViewMessage;
+	pathLengthHint: number;
+	taskIds: Set<string>;
+}
+
+interface StagedArrow {
+	msg: ViewMessage;
+	pathLengthHint: number;
+	/** Clock time at which this relayed hop launches (`undefined` while its upstream hop is still in `queue`). */
+	launchAt: number | undefined;
+	waitForTo: string;
+	waitForTaskId: string;
 }
 
 /**
@@ -44,13 +63,17 @@ interface InternalArrow {
  *
  * - at most 6 concurrent; extras go into a FIFO queue;
  * - the same `(from, to, kind)` within 300ms merges into one arrow and accumulates `count` (rendered `×N`);
- * - with `motion: "off"` nothing flies; it shows in the `static` phase for 1s and then fades out;
+ * - relay hops whose `(from, taskId)` matches an in-flight upstream arrow's `(to, taskId)` (e.g. boss → pool → member)
+ *   wait in a staged buffer until the upstream hop arrives, then fan out from the relay hub;
+ * - with `motion: "off"` nothing flies; it shows in the `static` phase for 1.2s and then fades out;
  * - supports `paused` to freeze the animation clock.
  */
 export class MessageAnimator {
 	private active: InternalArrow[] = [];
 	/** Queue entries remember the route length at enqueue time so a promoted slot is timed by the real distance. */
-	private queue: { msg: ViewMessage; pathLengthHint: number }[] = [];
+	private queue: QueuedArrow[] = [];
+	/** Relayed second-hop arrows waiting for their upstream hop to arrive at the relay hub. */
+	private staged: StagedArrow[] = [];
 	private motion: "on" | "off";
 	private paused = false;
 	private pausedAt: number | undefined;
@@ -86,9 +109,69 @@ export class MessageAnimator {
 		return now - this.pausedOffset;
 	}
 
-	/** Enqueue a new message (merged when within 300ms). */
-	enqueue(msg: ViewMessage, now = Date.now(), pathLengthHint = 40): void {
+	private flyDurationFor(pathLengthHint: number): number {
+		return Math.max(FLY_MIN_MS, Math.min(FLY_MAX_MS, Math.round((pathLengthHint / FLY_CELLS_PER_SEC) * 1000)));
+	}
+
+	/**
+	 * Enqueue a new message (merged when within 300ms; staged behind an in-flight upstream hop when relayed).
+	 * Returns the estimated delay in ms before launch (`0` for immediate arrows, `> 0` for staged relay hops).
+	 */
+	enqueue(msg: ViewMessage, now = Date.now(), pathLengthHint = 40): number {
 		const t = this.clock(now);
+
+		// Pool relay chaining: when a task is dispatched to a pool and immediately forwarded to a member,
+		// both hops share `(poolId, taskId)`. Hold the forwarding hop (`pool:<name> → member`) until the
+		// upstream hop (`dispatcher → pool:<name>`) arrives at the pool hub.
+		if (this.motion === "on" && msg.taskId && msg.from.startsWith("pool:")) {
+			const taskId = msg.taskId;
+			const activeUpstream = this.active.find((item) => item.msg.to === msg.from && item.taskIds.has(taskId));
+			if (activeUpstream) {
+				const arriveAt = activeUpstream.startedAt + LAUNCH_MS + activeUpstream.flyDurationMs + RELAY_PAUSE_MS;
+				if (t < arriveAt) {
+					if (this.staged.length >= 64) this.staged.shift();
+					this.staged.push({
+						msg,
+						pathLengthHint,
+						launchAt: arriveAt,
+						waitForTo: msg.from,
+						waitForTaskId: taskId,
+					});
+					return arriveAt - t;
+				}
+			}
+			const queuedUpstream = this.queue.find((item) => item.msg.to === msg.from && item.taskIds.has(taskId));
+			if (queuedUpstream) {
+				if (this.staged.length >= 64) this.staged.shift();
+				this.staged.push({
+					msg,
+					pathLengthHint,
+					launchAt: undefined,
+					waitForTo: msg.from,
+					waitForTaskId: taskId,
+				});
+				return LAUNCH_MS + this.flyDurationFor(queuedUpstream.pathLengthHint) + RELAY_PAUSE_MS;
+			}
+			const stagedUpstream = this.staged.find((item) => item.msg.to === msg.from && item.msg.taskId === taskId);
+			if (stagedUpstream) {
+				const estLaunch =
+					stagedUpstream.launchAt !== undefined
+						? stagedUpstream.launchAt + LAUNCH_MS + this.flyDurationFor(stagedUpstream.pathLengthHint) + RELAY_PAUSE_MS
+						: undefined;
+				if (this.staged.length >= 64) this.staged.shift();
+				this.staged.push({
+					msg,
+					pathLengthHint,
+					launchAt: estLaunch,
+					waitForTo: msg.from,
+					waitForTaskId: taskId,
+				});
+				return estLaunch !== undefined
+					? Math.max(0, estLaunch - t)
+					: LAUNCH_MS + this.flyDurationFor(stagedUpstream.pathLengthHint) + RELAY_PAUSE_MS;
+			}
+		}
+
 		// Try merging into an active arrow first: same sender/receiver, same kind and ≤ 300ms since that arrow's last merge; only body and count are updated, the start point stays, queued items never merge.
 		for (const item of this.active) {
 			if (
@@ -100,33 +183,62 @@ export class MessageAnimator {
 				item.count += 1;
 				item.msg = msg;
 				item.lastCoalescedAt = t;
-				return;
+				if (msg.taskId) item.taskIds.add(msg.taskId);
+				return 0;
 			}
 		}
 		if (this.active.length < MAX_CONCURRENT) {
 			this.active.push(this.createItem(msg, t, pathLengthHint));
 		} else {
 			if (this.queue.length >= 64) this.queue.shift();
-			this.queue.push({ msg, pathLengthHint });
+			const taskIds = new Set<string>();
+			if (msg.taskId) taskIds.add(msg.taskId);
+			this.queue.push({ msg, pathLengthHint, taskIds });
 		}
+		return 0;
 	}
 
-	/** Manually replay a history message (no merging, starts playing immediately). */
+	/** Manually replay a history message (no merging or staging, starts playing immediately). */
 	replay(msg: ViewMessage, now = Date.now(), pathLengthHint = 40): void {
 		const t = this.clock(now);
 		if (this.active.length >= MAX_CONCURRENT) this.active.shift();
 		this.active.push(this.createItem(msg, t, pathLengthHint));
 	}
 
-	private createItem(msg: ViewMessage, t: number, pathLengthHint: number): InternalArrow {
-		const flyDurationMs = Math.max(FLY_MIN_MS, Math.min(FLY_MAX_MS, Math.round((pathLengthHint / FLY_CELLS_PER_SEC) * 1000)));
+	private createItem(msg: ViewMessage, t: number, pathLengthHint: number, seedTaskIds?: ReadonlySet<string>): InternalArrow {
+		const flyDurationMs = this.flyDurationFor(pathLengthHint);
+		const taskIds = new Set<string>(seedTaskIds);
+		if (msg.taskId) taskIds.add(msg.taskId);
 		return {
 			msg,
 			startedAt: t,
 			lastCoalescedAt: t,
 			count: 1,
 			flyDurationMs,
+			taskIds,
 		};
+	}
+
+	private initialArrowState(item: InternalArrow): ActiveArrowState {
+		return {
+			msg: item.msg,
+			count: item.count,
+			phase: this.motion === "off" ? "static" : "launch",
+			flyProgress: this.motion === "off" ? 1 : 0,
+			sourceGlow: this.motion !== "off",
+			targetFlash: false,
+			elapsedMs: 0,
+		};
+	}
+
+	private stampStagedFor(upstream: InternalArrow): void {
+		if (upstream.taskIds.size === 0) return;
+		const arriveAt = upstream.startedAt + LAUNCH_MS + upstream.flyDurationMs + RELAY_PAUSE_MS;
+		for (const st of this.staged) {
+			if (st.launchAt === undefined && st.waitForTo === upstream.msg.to && upstream.taskIds.has(st.waitForTaskId)) {
+				st.launchAt = arriveAt;
+			}
+		}
 	}
 
 	/** Advance the animation and return the state of all active arrows. */
@@ -202,31 +314,97 @@ export class MessageAnimator {
 			}
 		}
 
+		// Promote any staged relay hops whose upstream has arrived (or when motion is turned off / upstream vanished).
+		const stillStaged: StagedArrow[] = [];
+		const readyStaged: StagedArrow[] = [];
+		for (const st of this.staged) {
+			if (this.motion === "off") {
+				readyStaged.push(st);
+				continue;
+			}
+			if (st.launchAt === undefined) {
+				const activeUp = nextActive.find((item) => item.msg.to === st.waitForTo && item.taskIds.has(st.waitForTaskId));
+				if (activeUp) {
+					st.launchAt = activeUp.startedAt + LAUNCH_MS + activeUp.flyDurationMs + RELAY_PAUSE_MS;
+				} else {
+					const hasPendingUp =
+						this.queue.some((item) => item.msg.to === st.waitForTo && item.taskIds.has(st.waitForTaskId)) ||
+						stillStaged.some((item) => item.msg.to === st.waitForTo && item.msg.taskId === st.waitForTaskId);
+					if (!hasPendingUp) {
+						readyStaged.push(st);
+						continue;
+					}
+				}
+			}
+			if (st.launchAt !== undefined && t >= st.launchAt) {
+				readyStaged.push(st);
+			} else {
+				stillStaged.push(st);
+			}
+		}
+		this.staged = stillStaged;
+
+		for (const st of readyStaged) {
+			let merged = false;
+			for (let i = 0; i < nextActive.length; i++) {
+				const item = nextActive[i]!;
+				if (
+					item.msg.from === st.msg.from &&
+					item.msg.to === st.msg.to &&
+					item.msg.kind === st.msg.kind &&
+					t - item.lastCoalescedAt <= COALESCE_WINDOW_MS
+				) {
+					item.count += 1;
+					item.msg = st.msg;
+					item.lastCoalescedAt = t;
+					if (st.msg.taskId) item.taskIds.add(st.msg.taskId);
+					if (out[i]) {
+						out[i]!.count = item.count;
+						out[i]!.msg = item.msg;
+					}
+					merged = true;
+					break;
+				}
+			}
+			if (merged) continue;
+			if (nextActive.length < MAX_CONCURRENT) {
+				const item = this.createItem(st.msg, t, st.pathLengthHint);
+				nextActive.push(item);
+				out.push(this.initialArrowState(item));
+				this.stampStagedFor(item);
+			} else {
+				if (this.queue.length >= 64) this.queue.shift();
+				const taskIds = new Set<string>();
+				if (st.msg.taskId) taskIds.add(st.msg.taskId);
+				this.queue.push({ msg: st.msg, pathLengthHint: st.pathLengthHint, taskIds });
+			}
+		}
+
 		this.active = nextActive;
 		while (this.active.length < MAX_CONCURRENT && this.queue.length > 0) {
 			const queued = this.queue.shift()!;
-			const item = this.createItem(queued.msg, t, queued.pathLengthHint);
+			const item = this.createItem(queued.msg, t, queued.pathLengthHint, queued.taskIds);
 			this.active.push(item);
-			out.push({
-				msg: item.msg,
-				count: 1,
-				phase: this.motion === "off" ? "static" : "launch",
-				flyProgress: this.motion === "off" ? 1 : 0,
-				sourceGlow: this.motion !== "off",
-				targetFlash: false,
-				elapsedMs: 0,
-			});
+			out.push(this.initialArrowState(item));
+			this.stampStagedFor(item);
 		}
 
 		return out;
 	}
 
+	/** Messages staged behind an upstream hop or waiting in the overflow queue (their target cards must hold bubbles until arrival). */
+	pendingMessages(): readonly ViewMessage[] {
+		if (this.staged.length === 0 && this.queue.length === 0) return [];
+		return [...this.staged.map((s) => s.msg), ...this.queue.map((q) => q.msg)];
+	}
+
 	get hasActive(): boolean {
-		return this.active.length > 0 || this.queue.length > 0;
+		return this.active.length > 0 || this.queue.length > 0 || this.staged.length > 0;
 	}
 
 	clear(): void {
 		this.active = [];
 		this.queue = [];
+		this.staged = [];
 	}
 }

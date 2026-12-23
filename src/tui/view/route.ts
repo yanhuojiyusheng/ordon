@@ -226,7 +226,10 @@ export function routeMessage(
 		from.id !== "boss" &&
 		to.id !== "boss"
 	) {
-		const startX = portX(from.rect);
+		const goingDown = to.rect.y > from.rect.y;
+		// Pool hub cards receive on their right top port (aligned with the header filler) and fan out from their bottom center,
+		// giving a clear horizontal-then-down relay leg even to single-column row-1 members.
+		const startX = from.isPoolHub && goingDown ? centerX(from.rect) : portX(from.rect);
 		const endX = portX(to.rect);
 		if (to.rect.y === from.rect.y) {
 			// Adjacent left/right on the same row (two-column grid): exit the top border, cross the gap above, enter through the top border; if that row has scrolled above the viewport, fold back along the header row / bus.
@@ -238,7 +241,6 @@ export function routeMessage(
 			pushSegment(points, endX, portY);
 			return { points, entryDir: "down" };
 		}
-		const goingDown = to.rect.y > from.rect.y;
 		const startY = goingDown ? bottomBorderY(from.rect) : topBorderY(from.rect);
 		const exitGap = goingDown ? startY + 1 : startY - 1;
 		const endY = goingDown ? topBorderY(to.rect) : bottomBorderY(to.rect);

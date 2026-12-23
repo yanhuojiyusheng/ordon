@@ -823,6 +823,25 @@ export function enqueueWaitingPoolTaskForHost(
 		},
 		{ strict: true },
 	);
+	const isUserDirect = input.sender === "user" && !input.assigner;
+	const fromId = isUserDirect ? "user" : assigner;
+	const fromLabel = isUserDirect ? "you" : assigner === "boss" ? "boss" : host.codenameOf(assigner);
+	const goalSummary = input.brief?.title ?? resolveTaskGoal({ brief: storedBrief, text: input.text });
+	const queueSummary =
+		normalizedDeps && normalizedDeps.length > 0
+			? `Queued in pool "${input.pool.name}" (waiting on dependencies): ${goalSummary}`
+			: `Queued in pool "${input.pool.name}" (#${queuePos}): ${goalSummary}`;
+	host.emitViz({
+		kind: "message",
+		from: fromId,
+		fromLabel,
+		to: `pool:${input.pool.name}`,
+		toLabel: `⊞ ${input.pool.name}`,
+		messageKind: isUserDirect ? "user" : "assign",
+		taskId,
+		summary: queueSummary,
+		...(input.pool.department ? { department: input.pool.department } : {}),
+	});
 	hooks.onChange();
 
 	return {
@@ -1088,13 +1107,14 @@ export function drainPoolQueueForHost(
 			claimed.push({ taskId: row.taskId, pool: pName, member: memberName });
 			host.emitViz({
 				kind: "message",
-				from: row.assigner,
-				fromLabel: row.assignerLabel,
+				from: `pool:${pName}`,
+				fromLabel: `⊞ ${pName}`,
 				to: memberName,
 				toLabel: host.codenameOf(memberName),
 				messageKind: "assign",
 				taskId: row.taskId,
-				summary: `Claimed from pool "${pName}": ${row.title ?? resolveTaskGoal(row)}`,
+				summary: row.title ?? resolveTaskGoal(row),
+				...(pool.department ? { department: pool.department } : {}),
 			});
 			void hooks.syncMemberContext(memberName, true).catch(() => {});
 		} catch (error) {

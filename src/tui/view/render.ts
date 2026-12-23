@@ -31,6 +31,7 @@ import {
 } from "./task-tree.js";
 import type {
 	CardBubble,
+	DepartmentView,
 	DetailMode,
 	MemberView,
 	Rect,
@@ -80,6 +81,8 @@ export interface RenderState {
 	timelineMode: TimelineMode;
 	timelineCursor: number;
 	arrows: readonly ActiveArrowState[];
+	/** Staged / queued messages not yet launched; their targets keep arrival bubbles suppressed until their arrow arrives. */
+	pendingMessages?: readonly ViewMessage[];
 	/** UI language: passed through from `ViewConfig.language` (defaults to en; zh keeps the legacy Chinese wording verbatim). */
 	lang?: StewardLanguage;
 	/**
@@ -115,6 +118,13 @@ export function renderViewToCanvas(
 		if (arrow.sourceGlow) glowingIds.add(arrow.msg.from);
 		if (arrow.targetFlash) flashingIds.add(arrow.msg.to);
 		if (arrow.phase === "launch" || arrow.phase === "fly") inFlightTargets.add(arrow.msg.to);
+	}
+	if (state.pendingMessages?.length) {
+		for (const msg of state.pendingMessages) {
+			if (passesFilter(msg, state.filter, state.selectedId)) {
+				inFlightTargets.add(msg.to);
+			}
+		}
 	}
 	if (inFlightTargets.size > 0) {
 		// Preserve the snapshot's null-prototype bubble table while filtering (a plain `{ ...snapshot.bubbles }` would reset it).
@@ -655,23 +665,22 @@ function drawDepartments(
 	canvas.withClip(
 		{ x: 1, y: cardsTop, w: Math.max(0, layout.width - 2), h: cardsClipH },
 		() => {
-			for (const col of layout.columns) {
-				if (col.dept.kind === "pool" && col.dept.members.length === 0 && cardsClipH > 0) {
-					const emptyText = pickLang(lang, TXT.dept.emptyPool);
-					canvas.drawText(
-						col.x + 1,
-						cardsTop,
-						emptyText,
-						palette.style("dim"),
-						Math.max(1, col.w - 2),
-						true,
-						palette.ascii,
-					);
-				}
-			}
 			for (const card of layout.cards) {
 				if (card.isVacancy) {
 					drawVacancyCard(canvas, card, palette, allDeptNames, lang);
+				} else if (card.isPoolHub && card.poolDept) {
+					drawPoolHubCard(
+						canvas,
+						card,
+						card.poolDept,
+						snapshot,
+						layout,
+						palette,
+						state,
+						allDeptNames,
+						glowingIds,
+						flashingIds,
+					);
 				} else if (card.member) {
 					drawMemberCard(
 						canvas,
@@ -723,6 +732,110 @@ function drawVacancyCard(
 		: pickLang(lang, TXT.dept.vacancy);
 	const row = y + Math.floor(h / 2);
 	canvas.drawText(x + 2, row, text, palette.style("warning", { dim: count === 0 }), Math.max(1, w - 4), true, palette.ascii);
+}
+
+function drawPoolHubCard(
+	canvas: Canvas,
+	card: CardPlacement,
+	dept: DepartmentView,
+	snapshot: ViewSnapshot,
+	layout: ViewLayout,
+	palette: ViewPalette,
+	state: RenderState,
+	allDeptNames: readonly string[],
+	glowingIds: ReadonlySet<string>,
+	flashingIds: ReadonlySet<string>,
+): void {
+	const lang = state.lang ?? "en";
+	const { x, y, w, h } = card.rect;
+	const glow = glowingIds.has(card.id);
+	const flash = flashingIds.has(card.id);
+	const bubble = snapshot.bubbles[card.id];
+	const activeBubble = bubble && bubble.expiresAt > state.now ? bubble : undefined;
+	const bubbleVis = activeBubble ? palette.messageVisual(activeBubble.msg.kind, activeBubble.msg.ok) : undefined;
+	const queuedCount = dept.queuedCount ?? 0;
+	const totalMembers = dept.members.length;
+	const idleMembers = Math.max(0, totalMembers - dept.runningCount);
+	const deptBorder = palette.deptStyle(card.deptName, allDeptNames);
+	const hubTitle = `${palette.icons.pool} ${pickLang(lang, TXT.dept.poolHub)}`;
+	const statusText =
+		totalMembers === 0
+			? pickLang(lang, TXT.dept.emptyPool)
+			: queuedCount > 0
+				? fill(lang, TXT.dept.poolQueueStatus, { n: queuedCount })
+				: idleMembers > 0
+					? fill(lang, TXT.dept.poolReady, { idle: idleMembers, total: totalMembers })
+					: pickLang(lang, TXT.dept.poolAllBusy);
+	const statusStyle =
+		queuedCount > 0 ? palette.style("warning", { bold: true }) : palette.style("dim");
+
+	if (layout.mode === "compact") {
+		const barStyle: CellStyle = flash
+			? { ...deptBorder, bold: true, inverse: true }
+			: bubbleVis
+				? { fg: bubbleVis.style.fg, bold: true }
+				: glow
+					? { ...deptBorder, bold: true }
+					: deptBorder;
+		const bar = palette.ascii ? "|" : "▌";
+		canvas.setCell(x, y, bar, barStyle);
+		canvas.setCell(x, y + 1, bar, barStyle);
+
+		if (activeBubble && bubbleVis) {
+			const kindText = messageKindLabel(activeBubble.msg.kind, activeBubble.msg.ok, lang);
+			const head = `${bubbleVis.headChar} ${dept.label} ← ${activeBubble.msg.fromLabel}·${kindText}`;
+			canvas.drawText(x + 2, y, head, { ...bubbleVis.style, bold: true }, Math.max(1, w - 2), true, palette.ascii);
+			canvas.drawText(
+				x + 2,
+				y + 1,
+				activeBubble.text ?? activeBubble.msg.detail ?? activeBubble.msg.summary,
+				palette.style("text"),
+				Math.max(1, w - 2),
+				true,
+				palette.ascii,
+			);
+			return;
+		}
+
+		const head = queuedCount > 0 ? `${hubTitle} · ${fill(lang, TXT.dept.poolQueued, { n: queuedCount })}` : hubTitle;
+		const headStyle: CellStyle = flash
+			? { ...deptBorder, bold: true, inverse: true }
+			: { ...deptBorder, bold: glow || queuedCount > 0 };
+		canvas.drawText(x + 2, y, head, headStyle, Math.max(1, w - 2), true, palette.ascii);
+		canvas.drawText(x + 2, y + 1, statusText, statusStyle, Math.max(1, w - 2), true, palette.ascii);
+		return;
+	}
+
+	let borderStyle: CellStyle =
+		totalMembers === 0 && queuedCount === 0
+			? palette.deptStyle(card.deptName, allDeptNames, { dim: true })
+			: deptBorder;
+	if (bubbleVis) {
+		borderStyle = { fg: bubbleVis.style.fg, bold: true, dim: false };
+	}
+	if (glow) {
+		borderStyle = { ...borderStyle, bold: true, dim: false };
+	}
+	if (flash) {
+		borderStyle = { ...borderStyle, bold: true, inverse: true, dim: false };
+	}
+
+	canvas.drawBox(x, y, w, h, borderStyle, {
+		kind: "rounded",
+		title: ` ${hubTitle} `,
+		titleStyle: { ...deptBorder, bold: true },
+		fill: true,
+		ascii: palette.ascii,
+	});
+
+	if (h < 3) return;
+	const innerX = x + 2;
+	const innerW = Math.max(1, w - 4);
+	if (activeBubble) {
+		drawCardMessageOverlay(canvas, innerX, y + 1, innerW, 1, activeBubble, palette, lang);
+		return;
+	}
+	canvas.drawText(innerX, y + 1, statusText, statusStyle, innerW, true, palette.ascii);
 }
 
 function drawMemberCard(

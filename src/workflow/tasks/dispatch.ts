@@ -5,6 +5,7 @@ import { resolveMemberModelConfig } from "../../rack/model-spec.js";
 import { parseContextModeStrict, type ContextMode } from "../../rack/rack-protocol.js";
 import { authorize, checkBossDirectCommandGate, isSuperiorOf, verifyActorGeneration } from "../../team/authz.js";
 import { actingSuperiorOfDepartment } from "../../team/department.js";
+import { poolBy } from "../../team/pool.js";
 import type { Member } from "../../team/types.js";
 import {
 	findWriteScopeOverlaps,
@@ -998,7 +999,35 @@ export async function insertTaskForHost(
 	// the normal branch publishes only after `queueTask` really registered, the busy non-write branch only after a real delivery or a successful fallback queueing.
 	// This way an exception from a UI observer only loses one viz event and does not roll back an already booked, already queued ticket as "failed";
 	// conversely, a rejected or already rolled back dispatch never leaks an assign event.
-	const announce = () =>
+	const poolTargetId = opts.pool ? `pool:${opts.pool}` : undefined;
+	const poolLabel = opts.pool ? `⊞ ${opts.pool}` : undefined;
+	const poolDept = opts.pool ? poolBy(host.team, opts.pool)?.department || undefined : undefined;
+	const announce = () => {
+		if (poolTargetId && poolLabel) {
+			host.emitViz({
+				kind: "message",
+				from: fromId,
+				fromLabel,
+				to: poolTargetId,
+				toLabel: poolLabel,
+				messageKind: isUserDirect ? "user" : "assign",
+				taskId,
+				summary: safeText,
+				...(poolDept ? { department: poolDept } : {}),
+			});
+			host.emitViz({
+				kind: "message",
+				from: poolTargetId,
+				fromLabel: poolLabel,
+				to: target,
+				toLabel: host.codenameOf(target),
+				messageKind: "assign",
+				taskId,
+				summary: safeText,
+				...(poolDept ? { department: poolDept } : {}),
+			});
+			return;
+		}
 		host.emitViz({
 			kind: "message",
 			from: fromId,
@@ -1009,6 +1038,7 @@ export async function insertTaskForHost(
 			taskId,
 			summary: safeText,
 		});
+	};
 
 	// The member is busy (non-write task): fall back to independent queueing. `queueTask`'s side effects all happen after enqueue, so when it throws synchronously
 	// the queue tail has not been touched, and a failure only rolls back this registration — never `taskQueues.delete(target)` taking the existing tail with it.
@@ -1118,11 +1148,12 @@ export async function insertTaskForHost(
 			kind: "message",
 			from: fromId,
 			fromLabel,
-			to: target,
-			toLabel: host.codenameOf(target),
+			to: poolTargetId ?? target,
+			toLabel: poolLabel ?? host.codenameOf(target),
 			messageKind: "assign",
 			taskId,
 			summary: `Queued waiting on dependencies (${formatDependencySummary(unmetDependencies ?? normalizedDeps ?? [])}): ${normTitle ?? resolveTaskGoal({ brief: storedBrief, text: safeText })}`,
+			...(poolDept ? { department: poolDept } : {}),
 		});
 		host.onChange();
 		return talkResult;

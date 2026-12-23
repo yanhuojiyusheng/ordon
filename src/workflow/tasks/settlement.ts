@@ -1815,7 +1815,7 @@ async function finishTaskLocked(
 		from: actor,
 		fromLabel: actorLabel,
 		to: target,
-		toLabel: codename,
+		toLabel: isPoolTarget(target) ? `⊞ ${target.slice(5)}` : codename,
 		messageKind: "finish",
 		ok: outcome === "done",
 		taskId: cleanId,

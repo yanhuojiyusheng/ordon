@@ -3,6 +3,7 @@
  */
 
 import type { NotPromise } from "../../project/lock.js";
+import { poolBy } from "../../team/pool.js";
 import { resolveTaskGoal, type WriteScopeEntry } from "../brief.js";
 import type { TaskLifecycleState } from "../inject.js";
 import type { AssignedTaskRecord, QueuedTask, RuntimeHost } from "../runtime-types.js";
@@ -322,15 +323,18 @@ export function reconcileDependentTasksForHost(
 					host.clearAutoReleasePending(row.target);
 					const codename = host.codenameOf(row.target);
 					activated.push({ taskId: row.taskId, target: row.target, codename });
+					const fromPool = row.pool?.trim();
+					const fromPoolDept = fromPool ? poolBy(host.team, fromPool)?.department || undefined : undefined;
 					host.emitViz({
 						kind: "message",
-						from: row.assigner,
-						fromLabel: row.assignerLabel,
+						from: fromPool ? `pool:${fromPool}` : row.assigner,
+						fromLabel: fromPool ? `⊞ ${fromPool}` : row.assignerLabel,
 						to: row.target,
 						toLabel: codename,
 						messageKind: "assign",
 						taskId: row.taskId,
 						summary: `Auto-activated after dependencies satisfied: ${row.title ?? resolveTaskGoal(row)}`,
+						...(fromPoolDept ? { department: fromPoolDept } : {}),
 					});
 					void host.syncMemberContext(row.target, true).catch(() => {});
 					progressed = true;

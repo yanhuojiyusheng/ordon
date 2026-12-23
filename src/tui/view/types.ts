@@ -29,10 +29,10 @@ export type ViewMessageKind =
 export interface ViewMessage {
 	id: string;
 	ts: number;
-	/** Sender id: `"user" | "boss" | "system" | member.name | "dept:<name>"`. */
+	/** Sender id: `"user" | "boss" | "system" | member.name | "dept:<name>" | "pool:<name>"`. */
 	from: string;
 	fromLabel: string;
-	/** Receiver id: `"boss" | "system" | member.name`. */
+	/** Receiver id: `"boss" | "system" | member.name | "dept:<name>" | "pool:<name>"`. */
 	to: string;
 	toLabel: string;
 	kind: ViewMessageKind;

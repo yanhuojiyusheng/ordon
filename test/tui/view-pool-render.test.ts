@@ -1,6 +1,7 @@
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { expect, it } from "vitest";
 import type { Member, MemberStatus, Team } from "../../src/team/types.js";
+import { MessageAnimator } from "../../src/tui/view/animator.js";
 import { ViewFeed } from "../../src/tui/view/feed.js";
 import { computeLayout } from "../../src/tui/view/layout.js";
 import { createPalette } from "../../src/tui/view/palette.js";
@@ -279,4 +280,216 @@ it("view/pool: omits empty Boss direct column when all direct members are in poo
 		).join("\n"),
 	);
 	expect(detailDept).toContain("Chen (e-fix1) · Worker · eng · ⊞ eng-fixers");
+});
+
+it("view/pool: renders pool hub cards, routes two-hop dispatcher -> pool -> member cleanly, and handles off-screen pool anchors", () => {
+	const team = makePoolTeam();
+	const feed = new ViewFeed();
+	const snap = buildViewSnapshot(makeSource(team), feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 100_000, lang: "en" });
+	const layout = computeLayout(snap, 200, 40, { page: 0, scrollY: 0, timelineMode: "compact", lang: "en" });
+
+	const fixHub = layout.cards.find((c) => c.id === "pool:fix-pool");
+	expect(fixHub?.isPoolHub).toBe(true);
+	expect(fixHub?.rowIndex).toBe(0);
+	const fix1Card = layout.cards.find((c) => c.id === "fix1")!;
+	const fix2Card = layout.cards.find((c) => c.id === "fix2")!;
+	expect(fix1Card.rowIndex).toBe(1);
+	expect(fix2Card.rowIndex).toBe(2);
+
+	// Hop 1: boss -> pool:fix-pool lands on the top border of the pool hub card via the bus.
+	const hop1 = routeMessage(layout, "boss", "pool:fix-pool");
+	expect(hop1).toBeDefined();
+	expect(hop1!.entryDir).toBe("down");
+	expect(hop1!.points.some((p) => p.y === layout.busY)).toBe(true);
+	expect(hop1!.points[hop1!.points.length - 1]!.y).toBe(fixHub!.rect.y);
+
+	// Hop 2a: pool:fix-pool -> fix1 (row 1) leaves from the bottom center of the pool hub and enters fix1's top border.
+	const hop2a = routeMessage(layout, "pool:fix-pool", "fix1");
+	expect(hop2a).toBeDefined();
+	expect(hop2a!.entryDir).toBe("down");
+	expect(hop2a!.points[0]).toEqual({
+		x: fixHub!.rect.x + Math.floor(fixHub!.rect.w / 2),
+		y: fixHub!.rect.y + fixHub!.rect.h - 1,
+	});
+	expect(hop2a!.points[hop2a!.points.length - 1]!.y).toBe(fix1Card.rect.y);
+	expect(hop2a!.points.length).toBeGreaterThan(3);
+
+	// Hop 2b: pool:fix-pool -> fix2 (row 2) detours via the column side corridor without crossing fix1's interior.
+	const hop2b = routeMessage(layout, "pool:fix-pool", "fix2");
+	expect(hop2b).toBeDefined();
+	expect(hop2b!.entryDir).toBe("down");
+	const isInside = (p: { x: number; y: number }, r: { x: number; y: number; w: number; h: number }) =>
+		r.w >= 3 && r.h >= 3 && p.x > r.x && p.x < r.x + r.w - 1 && p.y > r.y && p.y < r.y + r.h - 1;
+	for (const route of [hop1!, hop2a!, hop2b!]) {
+		for (const pt of route.points) {
+			expect(isInside(pt, layout.bossCard)).toBe(false);
+			for (const card of layout.cards) {
+				expect(isInside(pt, card.rect)).toBe(false);
+			}
+		}
+	}
+
+	// Manager m1 -> department-scoped pool eng-fixers routes cleanly across the bus to the pool hub.
+	const mgrToPool = routeMessage(layout, "m1", "pool:eng-fixers");
+	expect(mgrToPool).toBeDefined();
+	expect(mgrToPool!.points.some((p) => p.y === layout.busY)).toBe(true);
+
+	// Narrow width paginates pools onto page 2; off-screen pool anchors still route with an edge marker.
+	const pagedLayout = computeLayout(snap, 90, 28, { page: 0, scrollY: 0, timelineMode: "compact", lang: "en" });
+	expect(pagedLayout.totalPages).toBeGreaterThan(1);
+	const offscreenPoolRoute = routeMessage(pagedLayout, "boss", "pool:eng-fixers");
+	expect(offscreenPoolRoute?.offscreenEdge?.side).toBe("right");
+	expect(offscreenPoolRoute?.offscreenEdge?.label).toContain("eng-fixers");
+
+	// Compact mode also renders the pool hub queue strip cleanly without overflowing width.
+	const compactLayout = computeLayout(snap, 66, 20, { page: 0, scrollY: 0, timelineMode: "compact", lang: "en" });
+	const compactPlain = stripTerminalSequences(
+		renderViewLines(snap, compactLayout, createPalette(fakeTheme("dark"), false, "en"), makeBaseState()).join("\n"),
+	);
+	expect(compactPlain).toContain("Queue");
+});
+
+it("view/pool: chains two-hop pool relay animation, holds member bubble until forwarding lands, and fans out coalesced bursts", () => {
+	const team = makePoolTeam();
+	const feed = new ViewFeed();
+	const source = makeSource(team);
+	const anim = new MessageAnimator("on");
+
+	// Dispatch task t-relay to fix-pool immediately claimed by fix1 -> two VizEvents at the same timestamp.
+	const m1 = feed.pushMessage({
+		from: "boss",
+		fromLabel: "boss",
+		to: "pool:fix-pool",
+		toLabel: "⊞ fix-pool",
+		kind: "assign",
+		taskId: "t-relay",
+		summary: "Fix pool relay timeout",
+		ts: 100_000,
+	});
+	const m2 = feed.pushMessage({
+		from: "pool:fix-pool",
+		fromLabel: "⊞ fix-pool",
+		to: "fix1",
+		toLabel: "Shen",
+		kind: "assign",
+		taskId: "t-relay",
+		summary: "Fix pool relay timeout",
+		ts: 100_000,
+	});
+	expect(anim.enqueue(m1, 100_000, 40)).toBe(0);
+	const delayMs = anim.enqueue(m2, 100_000, 24);
+	// pathLengthHint=40 -> flyDurationMs=1000 -> launch(220) + fly(1000) + relayPause(100) = 1320ms
+	expect(delayMs).toBe(1_320);
+	feed.extendBubble("fix1", m2.id, delayMs);
+
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 100_500, lang: "en" });
+	const layout = computeLayout(snap, 200, 40, { page: 0, scrollY: 0, timelineMode: "compact", lang: "en" });
+	const palette = createPalette(fakeTheme("dark"), false, "en");
+
+	// Mid-flight of hop 1 (t = 100_500): only boss -> pool:fix-pool is active; hop 2 is staged and suppresses fix1's bubble.
+	const arrowsMid1 = anim.tick(100_500);
+	expect(arrowsMid1.map((a) => `${a.msg.from}->${a.msg.to}:${a.phase}`)).toEqual(["boss->pool:fix-pool:fly"]);
+	expect(anim.pendingMessages().map((m) => m.to)).toEqual(["fix1"]);
+	const plainMid1 = stripTerminalSequences(
+		renderViewLines(
+			snap,
+			layout,
+			palette,
+			makeBaseState({ now: 100_500, arrows: arrowsMid1, pendingMessages: anim.pendingMessages() }),
+		).join("\n"),
+	);
+	expect(plainMid1).not.toContain("From ⊞ fix-pool");
+	expect(plainMid1).not.toContain("boss·assign: Fix pool relay timeout");
+
+	// At hop 1 arrival (t = 101_250): pool hub flashes & shows incoming bubble, while hop 2 is still staged (before +100ms beat).
+	const arrowsArr1 = anim.tick(101_250);
+	expect(arrowsArr1.map((a) => `${a.msg.from}->${a.msg.to}:${a.phase}`)).toEqual(["boss->pool:fix-pool:arrive"]);
+	const plainArr1 = stripTerminalSequences(
+		renderViewLines(
+			buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 101_250, lang: "en" }),
+			layout,
+			palette,
+			makeBaseState({ now: 101_250, arrows: arrowsArr1, pendingMessages: anim.pendingMessages() }),
+		).join("\n"),
+	);
+	expect(plainArr1).toContain("▶ boss·assign: Fix pool");
+	expect(plainArr1).not.toContain("From ⊞ fix-pool");
+
+	// At t = 101_320: hop 2 launches from pool:fix-pool with sourceGlow on the pool hub.
+	const arrowsLaunch2 = anim.tick(101_320);
+	const hop2Launch = arrowsLaunch2.find((a) => a.msg.from === "pool:fix-pool" && a.msg.to === "fix1");
+	expect(hop2Launch?.phase).toBe("launch");
+	expect(hop2Launch?.sourceGlow).toBe(true);
+
+	// At t = 102_200 (after hop 2 launch 220 + fly 600 = 820ms): hop 2 arrives at fix1, flashing fix1 and showing its bubble!
+	const arrowsArr2 = anim.tick(102_200);
+	const hop2Arr = arrowsArr2.find((a) => a.msg.from === "pool:fix-pool" && a.msg.to === "fix1");
+	expect(hop2Arr?.phase).toBe("arrive");
+	expect(hop2Arr?.targetFlash).toBe(true);
+	const plainArr2 = stripTerminalSequences(
+		renderViewLines(
+			buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 102_200, lang: "en" }),
+			layout,
+			palette,
+			makeBaseState({ now: 102_200, arrows: arrowsArr2, pendingMessages: anim.pendingMessages() }),
+		).join("\n"),
+	);
+	expect(plainArr2).toContain("From ⊞ fix-pool");
+
+	// Extended bubble keeps fix1's bubble alive beyond the original 104_800ms window (up to 106_120ms).
+	expect(feed.activeBubbles(105_500).fix1).toBeDefined();
+
+	// Burst fan-out: 3 tasks dispatched within 300ms coalesce hop 1 into x3 and fan out all 3 hop-2 arrows together on arrival.
+	const burst = new MessageAnimator("on");
+	for (const [idx, target] of (["fix1", "fix2", "aud1"] as const).entries()) {
+		const taskId = `t-burst-${idx}`;
+		const h1 = {
+			id: `h1-${idx}`,
+			ts: 200_000 + idx * 10,
+			from: "boss",
+			fromLabel: "boss",
+			to: "pool:fix-pool",
+			toLabel: "⊞ fix-pool",
+			kind: "assign" as const,
+			taskId,
+			summary: `Burst ${idx}`,
+		};
+		const h2 = {
+			id: `h2-${idx}`,
+			ts: 200_000 + idx * 10,
+			from: "pool:fix-pool",
+			fromLabel: "⊞ fix-pool",
+			to: target,
+			toLabel: target,
+			kind: "assign" as const,
+			taskId,
+			summary: `Burst ${idx}`,
+		};
+		expect(burst.enqueue(h1, 200_000 + idx * 10, 40)).toBe(0);
+		expect(burst.enqueue(h2, 200_000 + idx * 10, 24)).toBeGreaterThan(0);
+	}
+	const midBurst = burst.tick(200_500);
+	expect(midBurst).toHaveLength(1);
+	expect(midBurst[0]!.count).toBe(3);
+	expect(burst.pendingMessages()).toHaveLength(3);
+
+	// Pause/resume freezes both the coalesced hop 1 and all 3 staged fan-out hops.
+	burst.setPaused(true, 200_500);
+	expect(burst.tick(210_000)).toHaveLength(1);
+	expect(burst.pendingMessages()).toHaveLength(3);
+	burst.setPaused(false, 210_000);
+
+	// Advance past hop 1 arrival + relay pause (200_000 + 1320 + 9500 pause offset = 210_820) -> all 3 fan out simultaneously!
+	const fanout = burst.tick(210_820);
+	const forwarded = fanout.filter((a) => a.msg.from === "pool:fix-pool");
+	expect(forwarded.map((a) => a.msg.to)).toEqual(["fix1", "fix2", "aud1"]);
+	expect(forwarded.every((a) => a.phase === "launch")).toBe(true);
+
+	// Reduced motion (`motion: "off"`) shows both hops immediately without staging delay.
+	const staticAnim = new MessageAnimator("off");
+	expect(staticAnim.enqueue(m1, 300_000, 40)).toBe(0);
+	expect(staticAnim.enqueue(m2, 300_000, 24)).toBe(0);
+	const staticFrame = staticAnim.tick(300_100);
+	expect(staticFrame).toHaveLength(2);
+	expect(staticFrame.every((a) => a.phase === "static")).toBe(true);
 });

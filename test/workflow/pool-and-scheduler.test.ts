@@ -1776,3 +1776,91 @@ it("finish_task(cancelled) on a waitingPool task settles without InvalidNameErro
 
 	for (const resolve of gates.values()) resolve();
 });
+
+it("pool VizEvents emit two-hop dispatcher -> pool -> member for immediate claims, queue -> pool on busy, and pool -> member on drain", async () => {
+	const dir = initGitRepo("steward-pool-viz-relay-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+
+	type MsgEvent = {
+		kind: string;
+		from?: string;
+		fromLabel?: string;
+		to?: string;
+		toLabel?: string;
+		messageKind?: string;
+		ok?: boolean;
+		taskId?: string;
+	};
+	const viz: MsgEvent[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => true,
+		onWarning: () => {},
+		onViz: (event) => viz.push(event as unknown as MsgEvent),
+		sessionId: "sess-pool-viz-relay",
+	});
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		await new Promise<void>((resolve) => {
+			gates.set(`${member}:${activeRow?.taskId ?? "x"}`, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+	expect(
+		(await rt.handlePoolAction("boss", { action: "create", name: "fixers", role: "worker", members: ["w1"] })).ok,
+	).toBe(true);
+
+	// 1) Immediate claim: boss -> pool:fixers followed by pool:fixers -> w1 sharing taskId.
+	viz.length = 0;
+	const firstTask = await rt.createTask("fixers", "First pool task", "boss");
+	expect(await waitUntil(() => gates.has(`w1:${firstTask.taskId}`))).toBe(true);
+	const firstMsgs = viz.filter((e) => e.kind === "message" && e.taskId === firstTask.taskId);
+	expect(firstMsgs.map((e) => `${e.from}->${e.to}:${e.messageKind}`)).toEqual([
+		"boss->pool:fixers:assign",
+		"pool:fixers->w1:assign",
+	]);
+	expect(firstMsgs[0]!.toLabel).toBe("⊞ fixers");
+	expect(firstMsgs[1]!.fromLabel).toBe("⊞ fixers");
+
+	// 2) Busy pool: second task queues with a single boss -> pool:fixers event (nothing forwarded to w1 yet).
+	viz.length = 0;
+	const queuedTask = await rt.createTask("fixers", "Queued pool task", "boss");
+	expect(queuedTask.waitingPool).toBe(true);
+	const queuedMsgs = viz.filter((e) => e.kind === "message" && e.taskId === queuedTask.taskId);
+	expect(queuedMsgs.map((e) => `${e.from}->${e.to}:${e.messageKind}`)).toEqual(["boss->pool:fixers:assign"]);
+
+	// 3) Third task queued then cancelled before claim -> finish(false) addressed to pool:fixers with pool label.
+	viz.length = 0;
+	const cancelledTask = await rt.createTask("fixers", "Cancelled pool task", "boss");
+	expect(cancelledTask.waitingPool).toBe(true);
+	const cancelRes = await rt.finishTask("boss", cancelledTask.taskId, { outcome: "cancelled" });
+	expect(cancelRes.ok).toBe(true);
+	const cancelMsgs = viz.filter((e) => e.kind === "message" && e.taskId === cancelledTask.taskId);
+	expect(cancelMsgs.map((e) => `${e.from}->${e.to}:${e.messageKind}:${e.ok ?? ""}`)).toEqual([
+		"boss->pool:fixers:assign:",
+		"boss->pool:fixers:finish:false",
+	]);
+	expect(cancelMsgs[1]!.toLabel).toBe("⊞ fixers");
+
+	// 4) Drain: finishing firstTask causes pool:fixers itself to forward queuedTask to w1 (from pool:fixers, NOT boss).
+	viz.length = 0;
+	gates.get(`w1:${firstTask.taskId}`)?.();
+	expect(await waitUntil(() => readTaskLedger(paths).get(firstTask.taskId)?.state === "pending_review")).toBe(true);
+	expect((await rt.finishTask("boss", firstTask.taskId, { outcome: "done" })).ok).toBe(true);
+	expect(await waitUntil(() => readTaskLedger(paths).get(queuedTask.taskId)?.waitingPool !== true)).toBe(true);
+	const claimMsgs = viz.filter((e) => e.kind === "message" && e.taskId === queuedTask.taskId);
+	expect(claimMsgs.map((e) => `${e.from}->${e.to}:${e.messageKind}`)).toEqual(["pool:fixers->w1:assign"]);
+	expect(claimMsgs[0]!.fromLabel).toBe("⊞ fixers");
+
+	for (const resolve of gates.values()) resolve();
+});

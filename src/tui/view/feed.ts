@@ -883,6 +883,15 @@ export class ViewFeed {
 		return this.messages.slice();
 	}
 
+	/** Extend an active card bubble's deadline when its message is staged behind an upstream relay hop (e.g. boss → pool → member). */
+	extendBubble(target: string, msgId: string, extraMs: number): void {
+		if (!Number.isFinite(extraMs) || extraMs <= 0) return;
+		const cur = this.bubbles.get(target);
+		if (cur && cur.msg.id === msgId) {
+			cur.expiresAt += extraMs;
+		}
+	}
+
 	/** Light up the target card's bubble when replaying a history message and restart the deadline from the moment of the key press (start + 4.8s), regardless of whether it is still within the old lifetime. */
 	triggerBubble(msg: ViewMessage, now = Date.now()): void {
 		const text = msg.detail ?? msg.summary;
@@ -1002,6 +1011,7 @@ export function defaultNodeLabel(id: string, lang: StewardLanguage = "en"): stri
 	if (id === "boss") return pickLang(lang, TXT.node.boss);
 	if (id === "system" || id === "steward") return "⚙ steward";
 	if (id.startsWith("dept:")) return fill(lang, TXT.node.inbox, { dept: id.slice(5) });
+	if (id.startsWith("pool:")) return `⊞ ${id.slice(5)}`;
 	return id;
 }
 

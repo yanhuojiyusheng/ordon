@@ -103,6 +103,10 @@ export const TXT = {
 		worktree: { en: "worktree", zh: "隔离" },
 		emptyPool: { en: "(empty pool)", zh: "(空池)" },
 		poolQueued: { en: "Q:{n}", zh: "排{n}" },
+		poolHub: { en: "Queue", zh: "队列" },
+		poolQueueStatus: { en: "{n} queued · FIFO", zh: "排队 {n} 项 · FIFO" },
+		poolReady: { en: "FIFO · {idle}/{total} idle", zh: "FIFO · 空闲 {idle}/{total}" },
+		poolAllBusy: { en: "FIFO · all busy", zh: "FIFO · 全员忙碌" },
 	},
 	member: {
 		waitingOn: { en: " waiting on {who}", zh: " 等 {who}" },
