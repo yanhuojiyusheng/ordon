@@ -156,6 +156,7 @@ import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
 import { detectWaitStalls, WaitBarrierManager, type BarrierEntry, type NotificationGuard, type WaitEventType, type WaitMode, type WaitRequest } from "./wait-barrier.js";
 import {
+	headTreeOf,
 	inspectSnapshotDrift,
 	isDepartmentWorktree,
 	isSnapshotWorktree,
@@ -3231,6 +3232,53 @@ export class StewardRuntime {
 				notifiedReceipt = `${receiptText}\n[Snapshot ${snapWt.taskId}] ${drift.summary}`;
 			} catch {
 				// Best-effort snapshot freshness reporting.
+			}
+			const meta = snapWt.snapshotMeta;
+			if (
+				meta?.treeSha &&
+				!task.taintedByMerge &&
+				(task.status === "passed" || task.status === "failed") &&
+				isTrustworthyVerificationCommand(task.command)
+			) {
+				const fp = computeWorktreeContentFingerprint(task.dir);
+				const commitMatches = !task.startFullCommit || !task.endFullCommit || task.startFullCommit === task.endFullCommit;
+				const fingerprintMatches = Boolean(fp && task.startFingerprint && fp === task.startFingerprint);
+				const liveTree = headTreeOf(snapWt.path);
+				const treeMatches = Boolean(liveTree && liveTree === meta.treeSha);
+				if (fp && task.startFingerprint && commitMatches && fingerprintMatches && treeMatches) {
+					const bgSummary = extractBgCheckSummary(`${task.command}\n${receiptText}`, task.exitCode);
+					recordTaskVerification(
+						this.paths,
+						snapWt.taskId,
+						{
+							command: task.command,
+							relCwd: ".",
+							fingerprint: fp,
+							ok: task.status === "passed",
+							exitCode: task.exitCode ?? null,
+							durationMs: Math.max(0, (task.finishedAt ?? Date.now()) - task.startedAt),
+							source: "bg",
+							actor: task.owner,
+							...(bgSummary.length > 0 ? { summary: bgSummary } : {}),
+							...(task.logFile ? { logPath: relative(this.cwd, task.logFile) } : {}),
+							at: task.finishedAt ?? Date.now(),
+						},
+						{
+							snapshot: {
+								treeSha: meta.treeSha,
+								mode: meta.mode,
+								baseBranch: snapWt.base,
+								baseCommit: snapWt.baseCommit ?? "",
+								targetDir: snapWt.parentPath ?? snapWt.root,
+								owner: snapWt.owner ?? task.owner,
+								...(snapWt.department ? { department: snapWt.department } : {}),
+								inputs: meta.inputs.map((item) => ({ id: item.id, commit: item.commit })),
+							},
+						},
+					);
+				} else if (fp && task.startFingerprint && (!commitMatches || !fingerprintMatches || !treeMatches)) {
+					notifiedReceipt = `${notifiedReceipt}\n[steward] Verification not recorded: snapshot content changed while ${task.id} was running.`;
+				}
 			}
 		} else if (
 			task.taskId &&

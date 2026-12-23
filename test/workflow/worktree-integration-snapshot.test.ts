@@ -8,14 +8,19 @@ import { bossActiveWorktreeEditGuard } from "../../src/extension/steward.js";
 import { stewardPaths } from "../../src/project/paths.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.js";
+import { createFinishWfTool } from "../../src/tools/boss/finish-wf.js";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
 import { executeMemberWorktree } from "../../src/workflow/delivery/member-rpc.js";
+import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { readTaskVerification } from "../../src/workflow/verification-store.js";
 import {
 	createWorktree,
+	headTreeOf,
 	inspectSnapshotDrift,
 	isSnapshotWorktree,
 } from "../../src/workflow/worktree.js";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -38,16 +43,16 @@ function git(cwd: string, args: string[]): string {
 }
 
 function initRepo(): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-integration-snapshot-"));
-	tempDirs.push(dir);
-	git(dir, ["init", "-b", "master"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	writeFileSync(join(dir, "base.txt"), "base-v1\n");
-	writeFileSync(join(dir, "shared.txt"), ["line-1", "line-2", "line-3", "line-4", "line-5", ""].join("\n"));
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
-	return dir;
+	return freshTemplateRepo("integration-snapshot", {
+		branch: "master",
+		files: {
+			"base.txt": "base-v1\n",
+			"shared.txt": ["line-1", "line-2", "line-3", "line-4", "line-5", ""].join("\n"),
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 }
 
 function createRuntime(dir: string, bossMessages: string[] = []): StewardRuntime {
@@ -659,5 +664,364 @@ describe("worktree integration snapshots (action: snapshot + bg_task snapshotId)
 		const linearMoved = inspectSnapshotDrift(linearSnap, (id) => (id === "dept-eng" ? wtA : undefined));
 		expect(linearMoved.exact).toBe(false);
 		expect(linearMoved.driftedInputs.some((d) => d.startsWith("dept-eng"))).toBe(true);
+	});
+});
+
+describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", () => {
+	function stubPoolForWorkflows(rt: StewardRuntime) {
+		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => {};
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+		rt.pool.abort = async (member: string) => {
+			const g = gates.get(member);
+			if (g) {
+				gates.delete(member);
+				g({ status: "failed", text: "aborted" });
+			}
+		};
+		rt.pool.runTask = async (member: string, _prompt: string, _timeoutMs?: number, signal?: AbortSignal) => {
+			return await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+				const gate = (outcome: { status: "done" | "failed"; text: string }) => {
+					if (gates.get(member) === gate) gates.delete(member);
+					resolve(outcome);
+				};
+				gates.set(member, gate);
+				const onAbort = () => gate({ status: "failed", text: "aborted" });
+				if (signal?.aborted) onAbort();
+				else signal?.addEventListener("abort", onAbort, { once: true });
+			});
+		};
+		const deliver = (member: string, taskId: string, summary: string, beforeDeliver?: () => void) => {
+			beforeDeliver?.();
+			const sender = rt.reload().members[member]!;
+			const nextVer = (rt.assignedTasks.get(taskId)?.deliverableVersion ?? 0) + 1;
+			const out = (
+				rt as unknown as {
+					delivery: {
+						deliverDeliverable: (
+							s: typeof sender,
+							ev: {
+								kind: "deliver";
+								generation: number;
+								taskId: string;
+								expectedVersion?: number;
+								fields: { summary: string };
+							},
+						) => { ok: boolean; text?: string };
+					};
+				}
+			).delivery.deliverDeliverable(sender, {
+				kind: "deliver",
+				generation: sender.generation ?? 1,
+				taskId,
+				expectedVersion: nextVer,
+				fields: { summary },
+			});
+			const g = gates.get(member);
+			if (g) {
+				gates.delete(member);
+				g({ status: "done", text: summary });
+			}
+			return out;
+		};
+		return { gates, deliver };
+	}
+
+	async function createDeliveredWorkflow(
+		rt: StewardRuntime,
+		deliver: (member: string, taskId: string, summary: string, beforeDeliver?: () => void) => { ok: boolean },
+		actor: string,
+		target: string,
+		fileName: string,
+		fileContent: string,
+	): Promise<string> {
+		const created = await rt.createWf(actor, {
+			target,
+			goal: `Add ${fileName}`,
+			writeScope: [fileName],
+			isolate: true,
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(rt.paths).workflows[wfId]!;
+		await waitFor(() => Boolean(wf()?.nodes.step?.taskId && rt.worktreeOf(wfId)));
+		const wt = rt.worktreeOf(wfId)!;
+		const taskId = wf().nodes.step!.taskId!;
+		const res = deliver(target, taskId, `Implemented ${fileName}`, () => {
+			writeFileSync(join(wt.path, fileName), fileContent, "utf8");
+		});
+		expect(res.ok).toBe(true);
+		await waitFor(() => wf()?.status === "awaiting_settlement");
+		return wfId;
+	}
+
+	it("persists snapshot bg_task verification and emits [CONTENT IDENTITY] match=yes on batch finish_wf even after snapshot drop", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "Ada", role: "worker", department: "" },
+			{ name: "w2", codename: "Bo", role: "worker", department: "" },
+			{ name: "w3", codename: "Cy", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const bossMessages: string[] = [];
+		const rt = createRuntime(dir, bossMessages);
+		const { deliver } = stubPoolForWorkflows(rt);
+		rt.start();
+
+		const wfA = await createDeliveredWorkflow(rt, deliver, "boss", "w1", "a.txt", "from-A\n");
+		const wfB = await createDeliveredWorkflow(rt, deliver, "boss", "w2", "b.txt", "from-B\n");
+		const wfC = await createDeliveredWorkflow(rt, deliver, "boss", "w3", "c.txt", "from-C\n");
+
+		const wtTool = createWorktreeTool(() => rt);
+		const snapRes = await wtTool.execute(
+			"snap-batch",
+			{ action: "snapshot", ids: [wfA, wfB, wfC] },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(snapRes.isError).toBeFalsy();
+		const snapDetails = snapRes.details as { snapshotId?: string; treeSha?: string };
+		const snapId = snapDetails.snapshotId!;
+		const verifiedTree = snapDetails.treeSha!;
+		expect(snapId).toMatch(/^snap-/);
+		expect(verifiedTree).toMatch(/^[0-9a-f]{40}$/);
+
+		const bgTool = createBgTaskTool(() => rt);
+		const bgRes = await bgTool.execute(
+			"bg-snap-pass",
+			{
+				action: "start",
+				snapshotId: snapId,
+				command: 'node -e "const fs = require(\'fs\'); if (!fs.existsSync(\'a.txt\') || !fs.existsSync(\'b.txt\') || !fs.existsSync(\'c.txt\')) throw new Error(\'missing\')"',
+				label: "verify-abc",
+			},
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(bgRes.isError).toBeFalsy();
+		const bgPassId = (bgRes.details as { id: string }).id;
+		await waitFor(() => bossMessages.some((m) => m.includes(bgPassId)));
+
+		// Snapshot verification ledger persists the passing run + snapshot metadata.
+		const ledger = readTaskVerification(paths, snapId);
+		expect(ledger.entries.length).toBe(1);
+		expect(ledger.entries[0]!.ok).toBe(true);
+		expect(ledger.snapshot?.treeSha).toBe(verifiedTree);
+		expect(ledger.snapshot?.inputs.map((i) => i.id)).toEqual([wfA, wfB, wfC]);
+
+		// Drop the disposable snapshot BEFORE landing — provenance must still correlate at finish_wf!
+		const dropRes = await wtTool.execute("drop-snap", { action: "drop", id: snapId }, undefined, undefined, fakeCtx());
+		expect(dropRes.isError).toBeFalsy();
+		expect(rt.worktreeOf(snapId)).toBeUndefined();
+
+		const finishTool = createFinishWfTool(() => rt);
+		const finRes = await finishTool.execute(
+			"fin-batch",
+			{
+				items: [
+					{ wfId: wfA, merge: true },
+					{ wfId: wfB, merge: true },
+					{ wfId: wfC, merge: true },
+				],
+			},
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(finRes.isError).toBeFalsy();
+		const landedTree = headTreeOf(dir);
+		expect(landedTree).toBe(verifiedTree);
+
+		const text = finRes.content.map((p) => (p.type === "text" ? p.text : "")).join("\n");
+		expect(text).toContain("[CONTENT IDENTITY]");
+		expect(text).toContain(`Verified snapshot: ${snapId}`);
+		expect(text).toContain(`Verified tree:     ${verifiedTree}`);
+		expect(text).toContain(`Landed tree:       ${landedTree}`);
+		expect(text).toContain("Content match:     yes");
+		expect(finRes.details?.contentIdentity?.snapshotId).toBe(snapId);
+		expect(finRes.details?.contentIdentity?.verificationStatus).toBe("passed");
+		expect(finRes.details?.contentIdentity?.contentMatch).toBe("yes");
+	});
+
+	it("reports match=no on partial sequential landing, match=yes once the final workflow lands, and match=no when base drifted", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "Ada", role: "worker", department: "" },
+			{ name: "w2", codename: "Bo", role: "worker", department: "" },
+			{ name: "w3", codename: "Cy", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const bossMessages: string[] = [];
+		const rt = createRuntime(dir, bossMessages);
+		const { deliver } = stubPoolForWorkflows(rt);
+		rt.start();
+
+		const wf1 = await createDeliveredWorkflow(rt, deliver, "boss", "w1", "one.txt", "one\n");
+		const wf2 = await createDeliveredWorkflow(rt, deliver, "boss", "w2", "two.txt", "two\n");
+
+		const snap = rt.createIntegrationSnapshot([wf1, wf2], { owner: "boss" });
+		expect(snap.ok, snap.message).toBe(true);
+		const snapId = snap.record!.taskId;
+		const snapTree = snap.record!.snapshotMeta!.treeSha;
+
+		const bg = rt.runBgTask("boss", { snapshotId: snapId, command: 'node -e "console.log(\'seq-ok\')"', label: "seq-check" });
+		expect(bg.ok).toBe(true);
+		await waitFor(() => bossMessages.some((m) => m.includes(bg.task!.id)));
+
+		// Landing only wf1 produces a tree different from the verified (wf1 + wf2) snapshot -> Content match: no.
+		const fin1 = await rt.finishWf("boss", { wfId: wf1, merge: true });
+		expect(fin1.ok, fin1.message).toBe(true);
+		expect(fin1.contentIdentity?.snapshotId).toBe(snapId);
+		expect(fin1.contentIdentity?.contentMatch).toBe("no");
+		expect(fin1.message).toContain("Content match:     no");
+
+		// Landing wf2 completes the exact verified combination -> Content match: yes.
+		const fin2 = await rt.finishWf("boss", { wfId: wf2, merge: true });
+		expect(fin2.ok, fin2.message).toBe(true);
+		expect(fin2.contentIdentity?.snapshotId).toBe(snapId);
+		expect(fin2.contentIdentity?.verifiedTree).toBe(snapTree);
+		expect(fin2.contentIdentity?.landedTree).toBe(snapTree);
+		expect(fin2.contentIdentity?.contentMatch).toBe("yes");
+		expect(fin2.message).toContain("Content match:     yes");
+
+		// Base drift case: verify snapshot for wf3, then land an extra commit on master before finish_wf -> match: no.
+		const wf3 = await createDeliveredWorkflow(rt, deliver, "boss", "w3", "three.txt", "three\n");
+		const snap3 = rt.createIntegrationSnapshot([wf3], { owner: "boss" });
+		expect(snap3.ok, snap3.message).toBe(true);
+		const snap3Id = snap3.record!.taskId;
+		const bg3 = rt.runBgTask("boss", { snapshotId: snap3Id, command: 'node -e "console.log(\'drift-ok\')"', label: "drift-check" });
+		expect(bg3.ok).toBe(true);
+		await waitFor(() => bossMessages.some((m) => m.includes(bg3.task!.id)));
+
+		writeFileSync(join(dir, "extra-on-master.txt"), "drift\n");
+		git(dir, ["add", "extra-on-master.txt"]);
+		git(dir, ["commit", "-m", "unrelated master commit"]);
+
+		const fin3 = await rt.finishWf("boss", { wfId: wf3, merge: true });
+		expect(fin3.ok, fin3.message).toBe(true);
+		expect(fin3.contentIdentity?.snapshotId).toBe(snap3Id);
+		expect(fin3.contentIdentity?.verificationStatus).toBe("passed");
+		expect(fin3.contentIdentity?.contentMatch).toBe("no");
+		expect(fin3.message).toContain("Content match:     no");
+	});
+
+	it("never mislabels failed or unverified snapshots as Verified snapshot, and emits zero noise when no snapshot was used", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "Ada", role: "worker", department: "" },
+			{ name: "w2", codename: "Bo", role: "worker", department: "" },
+			{ name: "w3", codename: "Cy", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const bossMessages: string[] = [];
+		const rt = createRuntime(dir, bossMessages);
+		const { deliver } = stubPoolForWorkflows(rt);
+		rt.start();
+
+		// A) Workflow with NO snapshot -> no [CONTENT IDENTITY] block at all.
+		const wfPlain = await createDeliveredWorkflow(rt, deliver, "boss", "w1", "plain.txt", "plain\n");
+		const finPlain = await rt.finishWf("boss", { wfId: wfPlain, merge: true });
+		expect(finPlain.ok, finPlain.message).toBe(true);
+		expect(finPlain.contentIdentity).toBeUndefined();
+		expect(finPlain.message).not.toContain("[CONTENT IDENTITY]");
+
+		// B) Snapshot with FAILING bg_task -> reported honestly as failed, never "Verified snapshot".
+		const wfFail = await createDeliveredWorkflow(rt, deliver, "boss", "w2", "fail-snap.txt", "fail\n");
+		const snapFail = rt.createIntegrationSnapshot([wfFail], { owner: "boss" });
+		expect(snapFail.ok, snapFail.message).toBe(true);
+		const snapFailId = snapFail.record!.taskId;
+		const bgFail = rt.runBgTask("boss", { snapshotId: snapFailId, command: 'node -e "throw new Error(\'boom\')"', label: "snap-fail-run" });
+		expect(bgFail.ok).toBe(true);
+		await waitFor(() => bossMessages.some((m) => m.includes(bgFail.task!.id)));
+
+		const finFail = await rt.finishWf("boss", { wfId: wfFail, merge: true });
+		expect(finFail.ok, finFail.message).toBe(true);
+		expect(finFail.contentIdentity?.snapshotId).toBe(snapFailId);
+		expect(finFail.contentIdentity?.verificationStatus).toBe("failed");
+		expect(finFail.contentIdentity?.contentMatch).toBe("yes");
+		expect(finFail.message).toContain("[CONTENT IDENTITY]");
+		expect(finFail.message).toContain(`Snapshot:          ${snapFailId} (last bg_task failed:`);
+		expect(finFail.message).not.toContain("Verified snapshot:");
+
+		// C) Unverified snapshot (created, no bg_task run) -> reported as unverified, never "Verified snapshot".
+		const wfUnver = await createDeliveredWorkflow(rt, deliver, "boss", "w3", "unver.txt", "unver\n");
+		const snapUnver = rt.createIntegrationSnapshot([wfUnver], { owner: "boss" });
+		expect(snapUnver.ok, snapUnver.message).toBe(true);
+		const snapUnverId = snapUnver.record!.taskId;
+
+		const finUnver = await rt.finishWf("boss", { wfId: wfUnver, merge: true });
+		expect(finUnver.ok, finUnver.message).toBe(true);
+		expect(finUnver.contentIdentity?.snapshotId).toBe(snapUnverId);
+		expect(finUnver.contentIdentity?.verificationStatus).toBe("unverified");
+		expect(finUnver.contentIdentity?.contentMatch).toBe("yes");
+		expect(finUnver.message).toContain("no recorded bg_task verification");
+		expect(finUnver.message).not.toContain("Verified snapshot:");
+	});
+
+	it("correlates department-branch snapshots when a manager lands department workflows via finish_wf", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "Mia", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
+			{ name: "w2", codename: "Bo", role: "worker", department: "eng" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = createRuntime(dir);
+		const { deliver } = stubPoolForWorkflows(rt);
+		rt.start();
+
+		const deptInit = rt.ensureDepartmentWorktree("eng");
+		expect(deptInit.ok, deptInit.message).toBe(true);
+		const deptWt = rt.departmentWorktreeOf("eng")!;
+
+		const wf1 = await createDeliveredWorkflow(rt, deliver, "m1", "w1", "dept-a.txt", "dept-A\n");
+		const wf2 = await createDeliveredWorkflow(rt, deliver, "m1", "w2", "dept-b.txt", "dept-B\n");
+
+		const snap = rt.createIntegrationSnapshot([wf1, wf2], { owner: "m1", department: "eng", targetDir: deptWt.path });
+		expect(snap.ok, snap.message).toBe(true);
+		const snapId = snap.record!.taskId;
+		const snapTree = snap.record!.snapshotMeta!.treeSha;
+
+		const bg = rt.runBgTask("m1", { snapshotId: snapId, command: 'node -e "console.log(\'dept-ok\')"', label: "dept-snap-ok" });
+		expect(bg.ok, bg.text).toBe(true);
+		await waitFor(() => readTaskVerification(paths, snapId).entries.some((e) => e.ok));
+
+		const fin = await rt.finishWf("m1", {
+			items: [
+				{ wfId: wf1, merge: true },
+				{ wfId: wf2, merge: true },
+			],
+		});
+		expect(fin.ok, fin.message).toBe(true);
+		const deptLandedTree = headTreeOf(deptWt.path);
+		expect(deptLandedTree).toBe(snapTree);
+		expect(fin.contentIdentity?.snapshotId).toBe(snapId);
+		expect(fin.contentIdentity?.verificationStatus).toBe("passed");
+		expect(fin.contentIdentity?.contentMatch).toBe("yes");
+		expect(fin.message).toContain("[CONTENT IDENTITY]");
+		expect(fin.message).toContain("Content match:     yes");
 	});
 });

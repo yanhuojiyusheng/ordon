@@ -101,13 +101,16 @@ import { clearPendingWorktreeMergeMarker, readTaskHistory, readTaskHistoryAll, t
 import { collectWriteScopeOverlapWarningsForHost, resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { recordWorkflowPoolRoute } from "./tasks/pool-scheduler.js";
 import { sanitizeDeliverableDecisionBrief, type DeliverableDecisionBrief } from "./deliverable.js";
-import { clearTaskVerification } from "./verification-store.js";
+import { clearTaskVerification, readAllTaskVerifications } from "./verification-store.js";
 import type { NotificationGuard } from "./wait-barrier.js";
 import { computeActorReadScope } from "./wf-read-model.js";
 import { checkpointSharedWorktreeForStep } from "./worktree-coordinator.js";
 import {
+	canonicalDir,
 	formatDeliverWorktreeDiffDetailed,
+	headTreeOf,
 	ignoredArtifacts,
+	inspectWorkingTreeDirtiness,
 	isDepartmentWorktree,
 	isScratchWorktree,
 	isSnapshotWorktree,
@@ -158,6 +161,21 @@ export interface FinishWfItemResult {
 	messageZh?: string;
 }
 
+export interface ContentIdentityReport {
+	snapshotId: string;
+	verificationStatus: "passed" | "failed" | "unverified";
+	verifiedCommand?: string;
+	verifiedAt?: number;
+	verifiedTree: string;
+	landedTree?: string;
+	contentMatch: "yes" | "no" | "unknown";
+	targetDirtyFiles?: number;
+	targetDirtyUnknown?: boolean;
+	snapshotInputs: string[];
+	landedWfIds: string[];
+	summary: string;
+}
+
 export interface FinishWfResult {
 	ok: boolean;
 	outcome: "done" | "cancelled";
@@ -166,6 +184,7 @@ export interface FinishWfResult {
 	failed: number;
 	message: string;
 	messageZh?: string;
+	contentIdentity?: ContentIdentityReport;
 }
 
 export interface WorkflowEngineHooks {
@@ -4236,6 +4255,7 @@ export async function finishWfForHost(
 
 	const isBatch = entries.length > 1;
 	const results: FinishWfItemResult[] = [];
+	const landedByTarget = new Map<string, string[]>();
 
 	for (const entry of entries) {
 		host.reloadAssignedTasks();
@@ -4523,6 +4543,10 @@ export async function finishWfForHost(
 					}
 					merged = true;
 					mergeNote = ` · ${mergeRes.message}`;
+					const landedTarget = canonicalDir(wt.parentPath ?? wt.root);
+					const list = landedByTarget.get(landedTarget) ?? [];
+					list.push(entry.wfId);
+					landedByTarget.set(landedTarget, list);
 				} else {
 					const changeState = worktreeChangeState(wt);
 					if (changeState === "dirty") {
@@ -4695,10 +4719,23 @@ export async function finishWfForHost(
 	hooks.onChange();
 	const succeeded = results.filter((r) => r.ok).length;
 	const failed = results.length - succeeded;
-	const message =
+	let message =
 		results.length === 1
 			? results[0]!.message
 			: `finish_wf (${outcome}): ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}:\n${results.map((r) => `- ${r.wfId}: ${r.ok ? "ok" : "FAILED"} — ${r.message}`).join("\n")}`;
+
+	const contentIdentities: ContentIdentityReport[] = [];
+	if (landedByTarget.size > 0) {
+		const latestTeam = host.reload();
+		const actorDept = actor === "boss" ? "" : (findMember(latestTeam, actor)?.department ?? "").trim();
+		for (const [targetDir, landedWfIds] of landedByTarget) {
+			const identity = resolveFinishWfContentIdentity(host, actor, actorDept, targetDir, landedWfIds);
+			if (identity) contentIdentities.push(identity);
+		}
+	}
+	if (contentIdentities.length > 0) {
+		message = `${message}\n\n${contentIdentities.map((item) => item.summary).join("\n\n")}`;
+	}
 
 	return {
 		ok: failed === 0,
@@ -4707,6 +4744,196 @@ export async function finishWfForHost(
 		succeeded,
 		failed,
 		message,
+		...(contentIdentities.length > 0 ? { contentIdentity: contentIdentities[0] } : {}),
+	};
+}
+
+interface SnapshotCandidate {
+	snapshotId: string;
+	treeSha: string;
+	targetDir: string;
+	owner: string;
+	department?: string;
+	inputs: string[];
+	createdAt: number;
+	verificationStatus: "passed" | "failed" | "unverified";
+	verifiedCommand?: string;
+	verifiedAt?: number;
+}
+
+function resolveFinishWfContentIdentity(
+	host: RuntimeHost,
+	actor: string,
+	actorDept: string,
+	targetDir: string,
+	landedWfIds: readonly string[],
+): ContentIdentityReport | undefined {
+	const canonicalTarget = canonicalDir(targetDir);
+	const byId = new Map<string, SnapshotCandidate>();
+
+	// 1) Persisted snapshot verification ledgers (survive snapshot drop/eviction).
+	for (const ledger of readAllTaskVerifications(host.paths)) {
+		const meta = ledger.snapshot;
+		if (!meta || !meta.treeSha) continue;
+		if (canonicalDir(meta.targetDir) !== canonicalTarget) continue;
+		if (actor !== "boss" && meta.owner !== actor && (!actorDept || meta.department !== actorDept)) continue;
+
+		let bestPass: { command: string; at: number } | undefined;
+		let latestAny: { command: string; at: number } | undefined;
+		for (const entry of ledger.entries) {
+			if (!latestAny || entry.at >= latestAny.at) latestAny = { command: entry.command, at: entry.at };
+			if (entry.ok && (!bestPass || entry.at >= bestPass.at)) bestPass = { command: entry.command, at: entry.at };
+		}
+		const verificationStatus: SnapshotCandidate["verificationStatus"] = bestPass
+			? "passed"
+			: latestAny
+				? "failed"
+				: "unverified";
+		const chosen = bestPass ?? latestAny;
+		byId.set(ledger.taskId, {
+			snapshotId: ledger.taskId,
+			treeSha: meta.treeSha,
+			targetDir: canonicalTarget,
+			owner: meta.owner,
+			...(meta.department ? { department: meta.department } : {}),
+			inputs: meta.inputs.map((i) => i.id),
+			createdAt: chosen?.at ?? 0,
+			verificationStatus,
+			...(chosen ? { verifiedCommand: chosen.command, verifiedAt: chosen.at } : {}),
+		});
+	}
+
+	// 2) Live snapshot worktrees (captures unverified snapshots too, and preserves createdAt).
+	for (const rec of host.worktrees.worktreeList()) {
+		if (!isSnapshotWorktree(rec) || !rec.snapshotMeta?.treeSha) continue;
+		const recTarget = canonicalDir(rec.parentPath ?? rec.root);
+		if (recTarget !== canonicalTarget) continue;
+		if (actor !== "boss" && rec.owner !== actor && (!actorDept || rec.department !== actorDept)) continue;
+
+		const existing = byId.get(rec.taskId);
+		if (existing) {
+			if (!existing.createdAt) existing.createdAt = rec.createdAt;
+		} else {
+			byId.set(rec.taskId, {
+				snapshotId: rec.taskId,
+				treeSha: rec.snapshotMeta.treeSha,
+				targetDir: canonicalTarget,
+				owner: rec.owner ?? actor,
+				...(rec.department ? { department: rec.department } : {}),
+				inputs: rec.snapshotMeta.inputs.map((i) => i.id),
+				createdAt: rec.createdAt,
+				verificationStatus: "unverified",
+			});
+		}
+	}
+
+	if (byId.size === 0) return undefined;
+
+	const landedTree = headTreeOf(canonicalTarget);
+	const dirtiness = inspectWorkingTreeDirtiness(canonicalTarget);
+	const landedSet = new Set(landedWfIds);
+
+	const scored: Array<{
+		candidate: SnapshotCandidate;
+		exactTree: boolean;
+		exactInputs: boolean;
+		overlap: number;
+		tier: number;
+		statusRank: number;
+		recency: number;
+	}> = [];
+
+	for (const candidate of byId.values()) {
+		const exactTree = Boolean(landedTree && candidate.treeSha === landedTree);
+		let overlap = 0;
+		for (const id of candidate.inputs) {
+			if (landedSet.has(id)) overlap += 1;
+		}
+		if (!exactTree && overlap === 0) continue;
+
+		const exactInputs = candidate.inputs.length === landedSet.size && overlap === landedSet.size;
+		const isPassed = candidate.verificationStatus === "passed";
+		const statusRank = isPassed ? 2 : candidate.verificationStatus === "failed" ? 1 : 0;
+		const tier = isPassed
+			? exactTree
+				? 5
+				: exactInputs
+					? 4
+					: 3
+			: exactTree
+				? 2
+				: exactInputs
+					? 1
+					: 0;
+		scored.push({
+			candidate,
+			exactTree,
+			exactInputs,
+			overlap,
+			tier,
+			statusRank,
+			recency: candidate.verifiedAt ?? candidate.createdAt,
+		});
+	}
+
+	if (scored.length === 0) return undefined;
+
+	scored.sort((a, b) => {
+		if (b.tier !== a.tier) return b.tier - a.tier;
+		if (b.overlap !== a.overlap) return b.overlap - a.overlap;
+		if (b.statusRank !== a.statusRank) return b.statusRank - a.statusRank;
+		return b.recency - a.recency;
+	});
+
+	const best = scored[0]!;
+	const c = best.candidate;
+	const contentMatch: ContentIdentityReport["contentMatch"] = !landedTree
+		? "unknown"
+		: best.exactTree
+			? "yes"
+			: "no";
+
+	const tsLabel = c.verifiedAt ? new Date(c.verifiedAt).toISOString() : undefined;
+	const snapshotHeader =
+		c.verificationStatus === "passed"
+			? `Verified snapshot: ${c.snapshotId} (passed: \`${c.verifiedCommand}\`${tsLabel ? ` @ ${tsLabel}` : ""})`
+			: c.verificationStatus === "failed"
+				? `Snapshot:          ${c.snapshotId} (last bg_task failed: \`${c.verifiedCommand}\`${tsLabel ? ` @ ${tsLabel}` : ""})`
+				: `Snapshot:          ${c.snapshotId} (no recorded bg_task verification)`;
+	const treeLabel = c.verificationStatus === "passed" ? "Verified tree:    " : "Snapshot tree:    ";
+	let matchLine = `Content match:     ${contentMatch}`;
+	if (contentMatch === "no" && c.inputs.length > 0 && !best.exactInputs) {
+		matchLine += ` (snapshot inputs: ${c.inputs.join(", ")}; landed in this call: ${landedWfIds.join(", ")})`;
+	}
+
+	const lines = [
+		"[CONTENT IDENTITY]",
+		snapshotHeader,
+		`${treeLabel} ${c.treeSha}`,
+		`Landed tree:       ${landedTree ?? "unknown"}`,
+		matchLine,
+	];
+	if (!dirtiness.ok) {
+		lines.push("Note:              target working tree status unknown (untracked/uncommitted files could not be inspected)");
+	} else if (dirtiness.count > 0) {
+		lines.push(
+			`Note:              target working tree has ${dirtiness.count} untracked/uncommitted file(s) not covered by Git tree SHA`,
+		);
+	}
+
+	return {
+		snapshotId: c.snapshotId,
+		verificationStatus: c.verificationStatus,
+		...(c.verifiedCommand ? { verifiedCommand: c.verifiedCommand } : {}),
+		...(c.verifiedAt ? { verifiedAt: c.verifiedAt } : {}),
+		verifiedTree: c.treeSha,
+		...(landedTree ? { landedTree } : {}),
+		contentMatch,
+		...(dirtiness.ok && dirtiness.count > 0 ? { targetDirtyFiles: dirtiness.count } : {}),
+		...(!dirtiness.ok ? { targetDirtyUnknown: true } : {}),
+		snapshotInputs: c.inputs,
+		landedWfIds: [...landedWfIds],
+		summary: lines.join("\n"),
 	};
 }
 

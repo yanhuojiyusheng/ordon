@@ -18,6 +18,7 @@ import {
 	MAX_VERIFICATION_ENTRIES,
 	normalizeVerificationCommand,
 	normalizeVerificationLedgerLenient,
+	type SnapshotVerificationMeta,
 	type WorktreeVerificationEntry,
 	type WorktreeVerificationLedger,
 } from "./verification.js";
@@ -86,6 +87,7 @@ export function recordTaskVerification(
 	paths: Pick<StewardPaths, "root"> & Partial<Pick<StewardPaths, "locks">>,
 	taskId: string,
 	entry: Omit<WorktreeVerificationEntry, "normalizedCommand"> & { normalizedCommand?: string },
+	options?: { snapshot?: SnapshotVerificationMeta },
 ): WorktreeVerificationLedger {
 	const cleanCommand = redactCommandSecrets(entry.command).trim();
 	if (!isTrustworthyVerificationCommand(cleanCommand)) {
@@ -130,10 +132,12 @@ export function recordTaskVerification(
 			}
 			const deduped = current.entries.filter((existing) => !sameKey(existing));
 			deduped.push(sanitized);
+			const snapshotMeta = options?.snapshot ?? current.snapshot;
 			const next: WorktreeVerificationLedger = {
 				version: 1,
 				taskId,
 				entries: deduped.slice(-MAX_VERIFICATION_ENTRIES),
+				...(snapshotMeta ? { snapshot: snapshotMeta } : {}),
 			};
 
 			try {

@@ -649,7 +649,7 @@ function hasCheckoutOrIndexForSlug(root: string, slugName: string, teamName: str
 	return false;
 }
 
-function canonicalDir(dir: string): string {
+export function canonicalDir(dir: string): string {
 	const abs = resolve(dir);
 	try {
 		return realpathSync(abs);
@@ -2057,6 +2057,22 @@ export function headCommitOf(dir: string): string | undefined {
 	const head = git(dir, ["rev-parse", "--verify", "HEAD"]);
 	const sha = head.ok ? head.stdout.trim() : "";
 	return sha || undefined;
+}
+
+/** Return the current HEAD Git tree SHA (`HEAD^{tree}`) of a git worktree directory, or `undefined` on error. */
+export function headTreeOf(dir: string): string | undefined {
+	if (!dir || !existsSync(dir)) return undefined;
+	const tree = git(dir, ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]);
+	const sha = tree.ok ? tree.stdout.trim() : "";
+	return sha || undefined;
+}
+
+/** Inspect whether a git worktree directory has uncommitted/untracked project files (excluding `.pi/steward*`). */
+export function inspectWorkingTreeDirtiness(dir: string): { ok: boolean; count: number; files: string[] } {
+	if (!dir || !existsSync(dir)) return { ok: false, count: 0, files: [] };
+	const dirty = dirtyProjectFiles(dir);
+	if (!dirty.ok) return { ok: false, count: 0, files: [] };
+	return { ok: true, count: dirty.files.length + dirty.more, files: dirty.files };
 }
 
 const CONFLICT_MARKER_MAX_BYTES = 4 * 1024 * 1024;

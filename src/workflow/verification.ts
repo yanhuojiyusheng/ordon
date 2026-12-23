@@ -45,10 +45,22 @@ export interface WorktreeVerificationEntry {
 	at: number;
 }
 
+export interface SnapshotVerificationMeta {
+	treeSha: string;
+	mode: "squash" | "no-ff" | "linear";
+	baseBranch: string;
+	baseCommit: string;
+	targetDir: string;
+	owner: string;
+	department?: string;
+	inputs: Array<{ id: string; commit: string }>;
+}
+
 export interface WorktreeVerificationLedger {
 	version: 1;
 	taskId: string;
 	entries: WorktreeVerificationEntry[];
+	snapshot?: SnapshotVerificationMeta;
 }
 
 export const MAX_VERIFICATION_ENTRIES = 24;
@@ -951,11 +963,48 @@ export function isRecognizedVerificationCommand(raw: string, declaredChecks?: re
 	return RECOGNIZED_VERIFICATION_RES.some((re) => re.test(norm));
 }
 
+function normalizeSnapshotVerificationMeta(raw: unknown): SnapshotVerificationMeta | undefined {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+	const s = raw as Record<string, unknown>;
+	const treeSha = typeof s.treeSha === "string" ? s.treeSha.trim() : "";
+	const baseBranch = typeof s.baseBranch === "string" ? s.baseBranch.trim() : "";
+	const baseCommit = typeof s.baseCommit === "string" ? s.baseCommit.trim() : "";
+	const targetDir = typeof s.targetDir === "string" ? s.targetDir.trim() : "";
+	const owner = typeof s.owner === "string" ? s.owner.trim() : "";
+	const mode: SnapshotVerificationMeta["mode"] =
+		s.mode === "linear" ? "linear" : s.mode === "no-ff" ? "no-ff" : "squash";
+	if (!treeSha || !baseBranch || !baseCommit || !targetDir || !owner) return undefined;
+	const inputs = Array.isArray(s.inputs)
+		? s.inputs
+				.filter(
+					(item): item is { id: string; commit: string } =>
+						typeof item === "object" &&
+						item !== null &&
+						typeof (item as Record<string, unknown>).id === "string" &&
+						Boolean(((item as Record<string, unknown>).id as string).trim()) &&
+						typeof (item as Record<string, unknown>).commit === "string",
+				)
+				.map((item) => ({ id: item.id.trim(), commit: item.commit.trim() }))
+		: [];
+	const department = typeof s.department === "string" && s.department.trim() ? s.department.trim() : undefined;
+	return {
+		treeSha,
+		mode,
+		baseBranch,
+		baseCommit,
+		targetDir,
+		owner,
+		...(department ? { department } : {}),
+		inputs,
+	};
+}
+
 export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId: string): WorktreeVerificationLedger | undefined {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
 	const obj = raw as Record<string, unknown>;
 	const taskId = typeof obj.taskId === "string" && obj.taskId.trim() ? obj.taskId.trim() : fallbackTaskId;
-	if (!Array.isArray(obj.entries)) return { version: 1, taskId, entries: [] };
+	const snapshot = normalizeSnapshotVerificationMeta(obj.snapshot);
+	if (!Array.isArray(obj.entries)) return { version: 1, taskId, entries: [], ...(snapshot ? { snapshot } : {}) };
 	const entries: WorktreeVerificationEntry[] = [];
 	for (const item of obj.entries) {
 		if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
@@ -1002,7 +1051,7 @@ export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId:
 			at: typeof e.at === "number" && Number.isFinite(e.at) && e.at > 0 ? Math.floor(e.at) : 0,
 		});
 	}
-	return { version: 1, taskId, entries: entries.slice(-MAX_VERIFICATION_ENTRIES) };
+	return { version: 1, taskId, entries: entries.slice(-MAX_VERIFICATION_ENTRIES), ...(snapshot ? { snapshot } : {}) };
 }
 
 /**
