@@ -47,6 +47,7 @@ export interface CreateTaskWorkflowMeta {
 	workflowId: string;
 	workflowNodeId: string;
 	workflowNodeKind: "work" | "eval";
+	ownerDepartment?: string;
 	requireVerdict?: boolean;
 	excludeTargets?: string[];
 }
@@ -127,7 +128,12 @@ export async function createTaskForHost(
 	hooks.reloadAssignedTasks();
 	const teamSnap = hooks.getTeam();
 	const assignerMember = assigner && assigner !== "boss" ? teamSnap.members[assigner] : undefined;
-	const callerScopeDept = assignerMember ? departmentOf(assignerMember) : "";
+	const callerScopeDept =
+		workflowMeta?.ownerDepartment !== undefined
+			? workflowMeta.ownerDepartment
+			: assignerMember
+				? departmentOf(assignerMember)
+				: "";
 	const matchedPool = resolvePoolInScope(teamSnap, target, callerScopeDept);
 	const deptTarget = resolveDepartmentManagerTarget(teamSnap, target);
 	const locatedMember = locate(teamSnap, target);

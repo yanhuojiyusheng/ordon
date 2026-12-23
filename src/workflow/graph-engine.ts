@@ -192,6 +192,8 @@ export interface WorkflowEngineHooks {
 		workflowId: string;
 		workflowNodeId: string;
 		workflowNodeKind: "work" | "eval";
+		/** Workflow department scope for resolving `pool:<name>` targets when boss or an acting superior dispatches. */
+		ownerDepartment?: string;
 		requireVerdict?: boolean;
 		excludeTargets?: string[];
 	}): Promise<TalkResult>;
@@ -1655,6 +1657,7 @@ async function dispatchAgent(
 			workflowId: wf.id,
 			workflowNodeId: node.id,
 			workflowNodeKind: node.readOnly ? "eval" : "work",
+			ownerDepartment: refreshedWf.ownerDepartment,
 			...(requireVerdict ? { requireVerdict: true } : {}),
 			...(excludeTargets.length ? { excludeTargets } : {}),
 		});

@@ -3636,6 +3636,7 @@ export class StewardRuntime {
 						workflowId: opts.workflowId,
 						workflowNodeId: opts.workflowNodeId,
 						workflowNodeKind: opts.workflowNodeKind,
+						...(opts.ownerDepartment !== undefined ? { ownerDepartment: opts.ownerDepartment } : {}),
 						...(opts.requireVerdict ? { requireVerdict: true } : {}),
 						...(opts.excludeTargets?.length ? { excludeTargets: opts.excludeTargets } : {}),
 					},
