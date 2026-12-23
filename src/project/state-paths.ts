@@ -18,6 +18,8 @@ export const STEWARD_LOCK_DIR = ".pi/steward-locks";
 /** All Steward state directories excluded from Git merge/diff/status project pathspecs. */
 export const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR] as const;
 
+/** Filename of the shared pause state snapshot inside a team root (`<stewardRoot>/pause-state.json`). */
+export const PAUSE_STATE_FILE = "pause-state.json";
 /** Relative path of the archived workflow ledger inside a team root (`<stewardRoot>/...`). */
 export const WORKFLOW_HISTORY_REL = "logs/workflow-history.jsonl";
 /** Directory name holding per-task verification ledgers inside a team root. */

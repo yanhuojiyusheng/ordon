@@ -37,7 +37,7 @@ import {
 } from "./settlement-summary.js";
 import { readTaskVerification } from "./verification-store.js";
 import { formatVerificationBlock } from "./verification.js";
-import { classifyWorkflowStepRow, computeActorReadScope } from "./wf-read-model.js";
+import { classifyWorkflowStepRow, computeActorReadScope, synthesizeMemberExecution } from "./wf-read-model.js";
 import {
 	serializeArchivedWorkflowDefinition,
 	serializeArchivedWorkflowForJson,
@@ -422,17 +422,15 @@ function getWfJsonForHost(
 		.sort((a, b) => a.name.localeCompare(b.name))
 		.map((m) => {
 			const st = host.tracker.get(m.name);
-			const trackerState = st?.state ?? "idle";
-			const allocatedTaskId = allocatedTaskByMember.get(m.name);
-			const allocation: "assigned" | "available" =
-				allocatedTaskId || trackerState === "running" || trackerState === "stuck" ? "assigned" : "available";
-			const execution = allocatedTaskId && trackerState === "idle" ? "starting" : trackerState;
-			const displayTaskId = st?.taskId ?? allocatedTaskId;
-			const silentMs =
-				st && typeof st.lastEventAt === "number" && st.lastEventAt > 0 && (trackerState === "running" || trackerState === "stuck")
-					? Math.max(0, now - st.lastEventAt)
-					: undefined;
-			const paused = host.pausedTarget(m.name);
+			const status = synthesizeMemberExecution({
+				allocatedTaskId: allocatedTaskByMember.get(m.name),
+				trackerState: st?.state,
+				trackerTaskId: st?.taskId,
+				activityPhase: st?.activityPhase,
+				lastEventAt: st?.lastEventAt,
+				now,
+				paused: host.pausedTarget(m.name),
+			});
 			return {
 				name: m.name,
 				codename: host.codenameOf(m.name),
@@ -440,12 +438,7 @@ function getWfJsonForHost(
 				department: m.department ?? "",
 				...(m.pool ? { pool: m.pool } : {}),
 				temporary: m.temporary === true,
-				allocation,
-				execution,
-				...(displayTaskId ? { taskId: displayTaskId } : {}),
-				...(st?.activityPhase ? { activity: st.activityPhase } : {}),
-				...(silentMs !== undefined ? { silentMs } : {}),
-				...(paused ? { paused: true } : {}),
+				...status,
 			};
 		});
 

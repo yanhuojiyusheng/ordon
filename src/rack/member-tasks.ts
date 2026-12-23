@@ -10,7 +10,7 @@
 
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, verificationFileRel, worktreeIndexFileRel } from "../project/state-paths.ts";
+import { PAUSE_STATE_FILE, WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, verificationFileRel, worktreeIndexFileRel } from "../project/state-paths.ts";
 import { actingVacantDeptsOfActor, isSameOrDescendantDepartmentLike } from "../team/dept-tree.ts";
 import { deriveTaskTitle, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
 import { formatDepartmentOutputsForReady, inspectDepartmentDeliveryUnits, parseNumstatZ, runGit, type DepartmentDeliveryReport } from "../workflow/dept-unit-inspect.ts";
@@ -55,7 +55,14 @@ import {
 import { computeIntegrationDrift } from "../workflow/integration-drift.ts";
 import { computeWorktreeContentFingerprint } from "../workflow/worktree-fingerprint.ts";
 import { fastWorktreeConflictMarker, PROJECT_PATHS } from "../workflow/worktree-git-state.ts";
-import { classifyWorkflowStepRow, computeActorReadScope, type ActorReadScope } from "../workflow/wf-read-model.ts";
+import {
+	classifyWorkflowStepRow,
+	computeActorReadScope,
+	isMemberPausedFromDisk,
+	parsePauseStateJson,
+	synthesizeMemberExecution,
+	type ActorReadScope,
+} from "../workflow/wf-read-model.ts";
 
 export interface DiskTaskRecord {
 	taskId?: string;
@@ -1880,6 +1887,7 @@ interface DiskTeamJson {
 			codename?: string;
 			role?: string;
 			department?: string;
+			generation?: number;
 			pool?: string;
 			temporary?: boolean;
 			sessionFile?: string;
@@ -2050,12 +2058,14 @@ function formatDiskWfJsonSnapshot(input: {
 		return `${MEMBER_TASK_NOT_FOUND_PREFIX}${taskId}`;
 	}
 
-	// Build Allocation map across disk tasks
+	// Build Allocation map & pause lookup across disk tasks (matching Host `graph-query.ts`).
 	const allocatedTaskByMember = new Map<string, string>();
+	const openTaskIds = new Set<string>();
 	for (const rec of allTasks) {
 		const target = typeof rec.target === "string" ? rec.target.trim() : "";
 		const tid = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
 		const st = rec.state ?? "active";
+		if (tid && rec.reportedDone !== true && st !== "pending_review") openTaskIds.add(tid);
 		if (
 			target &&
 			target !== "boss" &&
@@ -2070,6 +2080,19 @@ function formatDiskWfJsonSnapshot(input: {
 			}
 		}
 	}
+	const pauseState = parsePauseStateJson(readRegularFileSync(join(stewardRoot, PAUSE_STATE_FILE)), rawMembers);
+	const liveStatusCache = new Map<string, ReturnType<typeof readDiskMemberLiveStatus>>();
+	const liveStatusOfMember = (name: string): ReturnType<typeof readDiskMemberLiveStatus> => {
+		if (!liveStatusCache.has(name)) {
+			liveStatusCache.set(name, readDiskMemberLiveStatus(stewardRoot, rawMembers[name]?.sessionFile));
+		}
+		return liveStatusCache.get(name);
+	};
+	const isMemberPaused = (name: string): boolean => {
+		const meta = rawMembers[name];
+		if (!meta) return false;
+		return isMemberPausedFromDisk(pauseState, name, meta.generation, liveStatusOfMember(name)?.state, openTaskIds);
+	};
 
 	const wfById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
 	const filteredWfs =
@@ -2094,7 +2117,7 @@ function formatDiskWfJsonSnapshot(input: {
 					.filter((p) => (p.department ?? "").trim() === myDept && typeof p.name === "string" && p.name.trim())
 					.map((p) => {
 						const pName = p.name!.trim();
-						const pMembers = (p.members ?? []).filter((m) => Boolean(rawMembers[m]));
+						const pMembers = (p.members ?? []).filter((m) => Boolean(rawMembers[m]) && !isMemberPaused(m));
 						const active = pMembers.filter((m) => allocatedTaskByMember.has(m)).length;
 						const queued = allTasks.filter((t) => t.waitingPool === true && t.pool === pName).length;
 						return {
@@ -2116,8 +2139,8 @@ function formatDiskWfJsonSnapshot(input: {
 		.filter((d) => typeof d.name === "string" && d.name.trim())
 		.map((d) => {
 			const dName = d.name!.trim();
-			const staff = Object.entries(rawMembers).filter(([, m]) => {
-				if (m.role === "manager") return false;
+			const staff = Object.entries(rawMembers).filter(([mName, m]) => {
+				if (m.role === "manager" || isMemberPaused(mName)) return false;
 				return isSubtreeOf((m.department ?? "").trim(), dName);
 			});
 			const activeStaff = staff.filter(([mName]) => allocatedTaskByMember.has(mName)).length;
@@ -2138,6 +2161,7 @@ function formatDiskWfJsonSnapshot(input: {
 				parent: myDept,
 				...(mgrName ? { manager: mgrName } : {}),
 				...(mgrMeta?.codename ? { managerCodename: mgrMeta.codename } : {}),
+				...(mgrName && isMemberPaused(mgrName) ? { managerPaused: true } : {}),
 				temporary: d.temporary === true,
 				totalStaff: staff.length,
 				activeStaff,
@@ -2177,17 +2201,16 @@ function formatDiskWfJsonSnapshot(input: {
 	const members: GetWfJsonMember[] = [...visibleMemberEntries]
 		.sort(([a], [b]) => a.localeCompare(b))
 		.map(([mName, m]) => {
-			const live = readDiskMemberLiveStatus(stewardRoot, m.sessionFile);
-			const trackerState = live?.state ?? "idle";
-			const allocatedTaskId = allocatedTaskByMember.get(mName);
-			const allocation: "assigned" | "available" =
-				allocatedTaskId || trackerState === "running" || trackerState === "stuck" ? "assigned" : "available";
-			const execution = allocatedTaskId && trackerState === "idle" ? "starting" : trackerState;
-			const displayTaskId = live?.taskId ?? allocatedTaskId;
-			const silentMs =
-				live?.lastEventAt && (trackerState === "running" || trackerState === "stuck")
-					? Math.max(0, now - live.lastEventAt)
-					: undefined;
+			const live = liveStatusOfMember(mName);
+			const status = synthesizeMemberExecution({
+				allocatedTaskId: allocatedTaskByMember.get(mName),
+				trackerState: live?.state,
+				trackerTaskId: live?.taskId,
+				activityPhase: live?.activityPhase,
+				lastEventAt: live?.lastEventAt,
+				now,
+				paused: isMemberPaused(mName),
+			});
 			return {
 				name: mName,
 				codename: m.codename?.trim() || mName,
@@ -2195,11 +2218,7 @@ function formatDiskWfJsonSnapshot(input: {
 				department: m.department ?? "",
 				...(m.pool ? { pool: m.pool } : {}),
 				temporary: m.temporary === true,
-				allocation,
-				execution,
-				...(displayTaskId ? { taskId: displayTaskId } : {}),
-				...(live?.activityPhase ? { activity: live.activityPhase } : {}),
-				...(silentMs !== undefined ? { silentMs } : {}),
+				...status,
 			};
 		});
 

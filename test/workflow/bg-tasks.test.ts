@@ -1349,3 +1349,75 @@ it("reconciles stale running bg_task when runnerPid is alive but Linux startTick
 		child.kill("SIGKILL");
 	}
 });
+
+it("skips a demoted former manager still listed on dept.manager and routes interrupted bg_task notice to acting superior", async () => {
+	const dir = freshGitRepo("bg-demoted-mgr");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = {
+		version: 1 as const,
+		createdAt: new Date().toISOString(),
+		root: dir,
+		departments: [
+			{ name: "eng", parent: "", manager: "pmgr", members: ["pmgr"] },
+			{ name: "dev", parent: "eng", manager: "demoted", members: ["demoted"] },
+		],
+		members: {},
+	};
+	hireMembers(team, paths, [
+		{ name: "pmgr", codename: "PMgr", role: "manager", department: "eng" },
+		{ name: "demoted", codename: "Demoted", role: "worker", department: "dev" },
+	]);
+	saveTeam(paths, team);
+
+	const now = Date.now();
+	writeFileSync(
+		join(paths.root, "bg-tasks.json"),
+		JSON.stringify({
+			version: 1,
+			nextSeq: 1,
+			tasks: [
+				{
+					id: "bg-1",
+					owner: "gone",
+					ownerDepartment: "dev",
+					command: "pnpm test",
+					dir,
+					dirLabel: ".",
+					status: "cancelled",
+					cancelledReason: "runtime stopped",
+					interruptedPending: true,
+					startedAt: now - 5_000,
+					lastOutputAt: now - 1_000,
+					finishedAt: now - 1_000,
+					taintedByMerge: false,
+					taintReasons: [],
+					logFile: join(paths.logs, "bg-tasks", "bg-1.log"),
+					logTruncated: false,
+				},
+			],
+		}),
+		"utf8",
+	);
+
+	const routed: Array<{ member: string; text: string }> = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-demoted",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.insert = async (member, text) => {
+		routed.push({ member, text });
+		return "";
+	};
+	rt.start();
+	rt.flushFollowUps("pmgr");
+	rt.flushFollowUps("demoted");
+	await waitFor(() => routed.some((r) => r.member === "pmgr" && r.text.includes("[INTERRUPTED]")));
+
+	expect(routed.some((r) => r.member === "demoted")).toBe(false);
+	expect(routed.find((r) => r.member === "pmgr")?.text).toContain("bg-1");
+	rt.stop();
+});

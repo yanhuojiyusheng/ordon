@@ -143,6 +143,7 @@ function normalizeJsonForParity(snap: GetWfJsonSnapshot) {
 				name: d.name,
 				parent: d.parent,
 				manager: d.manager,
+				managerPaused: d.managerPaused === true,
 				totalStaff: d.totalStaff,
 				activeStaff: d.activeStaff,
 				availableStaff: d.availableStaff,
@@ -159,6 +160,8 @@ function normalizeJsonForParity(snap: GetWfJsonSnapshot) {
 				role: m.role,
 				department: m.department,
 				allocation: m.allocation,
+				execution: m.execution,
+				paused: m.paused === true,
 			}))
 			.sort((a, b) => a.name.localeCompare(b.name)),
 		tasks: (snap.tasks ?? [])
@@ -431,6 +434,18 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 		markDirty();
 	});
 
+	// Pause `bmgr` via shared `pause-state.json` so both Host and Rack must surface `paused` and `managerPaused`.
+	writeFileSync(
+		join(paths.root, "pause-state.json"),
+		JSON.stringify({
+			version: 1,
+			paused: false,
+			tasks: [],
+			talkMembers: [{ name: "bmgr", by: "other-session" }],
+		}),
+		"utf8",
+	);
+
 	// 1) Manager JSON parity across `all`, `ready`, and `decisions`.
 	for (const section of ["all", "ready", "decisions"] as const) {
 		const hostSnap = JSON.parse(rt.getWfText("newmgr", { format: "json", section })) as GetWfJsonSnapshot;
@@ -447,6 +462,8 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 	const beDept = mgrHostAll.departments!.find((d) => d.name === "backend")!;
 	expect(beDept.readyOutputs).toBe(1);
 	expect(beDept.readyUnitIds).toEqual(["wf-be0001"]);
+	expect(beDept.managerPaused).toBe(true);
+	expect(mgrHostAll.members!.find((m) => m.name === "bmgr")?.paused).toBe(true);
 
 	// Verify `settlement.drift` matches identically on Host and Rack (including overlapping file `a.ts`).
 	const driftHostWf = mgrHostAll.workflows!.find((w) => w.id === "wf-drift01")!;

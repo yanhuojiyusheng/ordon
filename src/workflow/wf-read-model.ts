@@ -215,3 +215,131 @@ export function classifyWorkflowStepRow(
 		workflowManagedInFlight,
 	};
 }
+
+export interface ParsedPauseState {
+	teamPaused: boolean;
+	pausedTalkMembers: Set<string>;
+	pausedTasks: Array<{ taskId: string; target: string; generation: number }>;
+}
+
+/**
+ * Parse a team's shared `pause-state.json` snapshot into member-level pause data usable by both Host
+ * and Rack disk queries. Malformed or non-v1 snapshots degrade to unpaused.
+ */
+export function parsePauseStateJson(
+	rawText: string | undefined,
+	members: Readonly<Record<string, { generation?: number } | undefined>>,
+): ParsedPauseState {
+	const empty: ParsedPauseState = { teamPaused: false, pausedTalkMembers: new Set<string>(), pausedTasks: [] };
+	if (rawText === undefined) return empty;
+	try {
+		const raw = JSON.parse(rawText) as {
+			version?: unknown;
+			paused?: unknown;
+			tasks?: unknown;
+			talkMembers?: unknown;
+		};
+		if (!raw || typeof raw !== "object" || raw.version !== 1) return empty;
+		const pausedTalkMembers = new Set<string>();
+		if (Array.isArray(raw.talkMembers)) {
+			for (const entry of raw.talkMembers) {
+				const name =
+					typeof entry === "string"
+						? entry
+						: entry && typeof entry === "object" && typeof (entry as { name?: unknown }).name === "string"
+							? (entry as { name: string }).name
+							: "";
+				if (name && members[name]) pausedTalkMembers.add(name);
+			}
+		}
+		const pausedTasks: Array<{ taskId: string; target: string; generation: number }> = [];
+		if (Array.isArray(raw.tasks)) {
+			for (const item of raw.tasks) {
+				if (!item || typeof item !== "object") continue;
+				const t = item as { taskId?: unknown; target?: unknown; generation?: unknown };
+				if (typeof t.taskId !== "string" || typeof t.target !== "string" || !members[t.target]) continue;
+				const generation =
+					typeof t.generation === "number" && Number.isFinite(t.generation) && t.generation >= 1
+						? Math.floor(t.generation)
+						: 1;
+				pausedTasks.push({ taskId: t.taskId, target: t.target, generation });
+			}
+		}
+		return {
+			teamPaused: raw.paused === true,
+			pausedTalkMembers,
+			pausedTasks,
+		};
+	} catch {
+		return empty;
+	}
+}
+
+/**
+ * Disk-side mirror of `StewardRuntime.pausedTarget` using `pause-state.json`, live `status.json`, and
+ * the open task id set from `tasks.json`.
+ */
+export function isMemberPausedFromDisk(
+	pause: ParsedPauseState,
+	memberName: string,
+	memberGeneration: number | undefined,
+	trackerState: string | undefined,
+	openTaskIds: ReadonlySet<string>,
+): boolean {
+	if (pause.pausedTalkMembers.has(memberName)) return true;
+	const generation =
+		typeof memberGeneration === "number" && Number.isFinite(memberGeneration) && memberGeneration >= 1
+			? Math.floor(memberGeneration)
+			: 1;
+	const hasMatchingTask = pause.pausedTasks.some(
+		(task) => task.target === memberName && task.generation === generation,
+	);
+	if (!hasMatchingTask) return false;
+	if (trackerState === "interrupted") return true;
+	return pause.pausedTasks.some(
+		(task) => task.target === memberName && task.generation === generation && openTaskIds.has(task.taskId),
+	);
+}
+
+export interface MemberExecutionView {
+	allocation: "assigned" | "available";
+	execution: string;
+	taskId?: string;
+	activity?: string;
+	silentMs?: number;
+	paused?: boolean;
+}
+
+/**
+ * Synthesize the canonical `Allocation × Execution` member status fields shared by Host
+ * (`graph-query.ts`) and Rack (`src/rack/member-tasks.ts`).
+ */
+export function synthesizeMemberExecution(input: {
+	allocatedTaskId?: string;
+	trackerState?: string;
+	trackerTaskId?: string;
+	activityPhase?: string;
+	lastEventAt?: number;
+	now: number;
+	paused?: boolean;
+}): MemberExecutionView {
+	const trackerState = input.trackerState ?? "idle";
+	const allocation: "assigned" | "available" =
+		input.allocatedTaskId || trackerState === "running" || trackerState === "stuck" ? "assigned" : "available";
+	const execution = input.allocatedTaskId && trackerState === "idle" ? "starting" : trackerState;
+	const displayTaskId = input.trackerTaskId ?? input.allocatedTaskId;
+	const silentMs =
+		typeof input.lastEventAt === "number" &&
+		input.lastEventAt > 0 &&
+		(trackerState === "running" || trackerState === "stuck")
+			? Math.max(0, input.now - input.lastEventAt)
+			: undefined;
+	return {
+		allocation,
+		execution,
+		...(displayTaskId ? { taskId: displayTaskId } : {}),
+		...(input.activityPhase ? { activity: input.activityPhase } : {}),
+		...(silentMs !== undefined ? { silentMs } : {}),
+		...(input.paused ? { paused: true } : {}),
+	};
+}

@@ -27,7 +27,7 @@ import {
 import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RackEvent, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
-import { actingSuperiorOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, directReportsOf, membersOf, migrateDirect, parentOf, permanentDirectSpan, vacancies } from "../team/department.js";
+import { actingSuperiorOfDepartment, activeManagerOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, directReportsOf, membersOf, migrateDirect, parentOf, permanentDirectSpan, vacancies } from "../team/department.js";
 import { locate } from "../team/authz.js";
 import type { PoolToolParams } from "../tools/pool-schema.js";
 import type {
@@ -1073,9 +1073,7 @@ export class StewardRuntime {
 					const note = dept ? `(original owner: ${owner}, department: ${dept})` : `(original owner: ${owner})`;
 					const text = formatNotice(deptTasks, note);
 					if (dept) {
-						const deptRec = departmentBy(team, dept);
-						const sittingMgr = deptRec?.manager && team.members[deptRec.manager] ? deptRec.manager : undefined;
-						const acting = sittingMgr ?? actingSuperiorOfDepartment(team, dept);
+						const acting = actingSuperiorOfDepartment(team, dept) ?? activeManagerOfDepartment(team, dept);
 						if (acting && acting !== "boss" && team.members[acting]) {
 							const outcome = this.delivery.deliverReceipt(acting, text, {
 								from: "steward",

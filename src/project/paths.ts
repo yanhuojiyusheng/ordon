@@ -6,7 +6,7 @@ import { readRegularFileSync } from "../workflow/safe-read-file.js";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { withStateLock } from "./lock.js";
 
-import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR } from "./state-paths.js";
+import { LEGACY_STEWARD_DIR, PAUSE_STATE_FILE, STEWARD_DIR, STEWARD_LOCK_DIR } from "./state-paths.js";
 
 export { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR };
 /** Default team name (with no name chosen, state lives in `.pi/steward/teams/default/`). */
@@ -1462,7 +1462,7 @@ export function departmentBoardFile(paths: Pick<StewardPaths, "boards">, departm
 
 /** Team paused-state file path (`.pi/steward/.../pause-state.json`). */
 export function pauseStateFile(paths: Pick<StewardPaths, "root">): string {
-	return join(paths.root, "pause-state.json");
+	return join(paths.root, PAUSE_STATE_FILE);
 }
 
 /** Boss pending-delivery buffer file path (`.pi/steward/.../boss-buffer.json`). */
