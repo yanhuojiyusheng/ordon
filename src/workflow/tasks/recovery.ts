@@ -161,9 +161,13 @@ function recordAutoClosedRecovery(host: RuntimeHost, closed: AssignedTaskRecord,
 			...(closed.findingRef ? { findingRef: closed.findingRef } : {}),
 			...(closed.independent ? { independent: true } : {}),
 			...(closed.readOnly === true || closed.run?.readOnly === true ? { readOnly: true } : {}),
+			...(closed.dependsOn?.length ? { dependsOn: closed.dependsOn } : {}),
 			text: closed.text,
 			outcome: "done",
 			createdAt: closed.createdAt,
+			...(closed.dependenciesSatisfiedAt !== undefined
+				? { dependenciesSatisfiedAt: closed.dependenciesSatisfiedAt }
+				: {}),
 			...(closedStartedAt !== undefined ? { startedAt: closedStartedAt } : {}),
 			...(closed.deliveredAt !== undefined ? { deliveredAt: closed.deliveredAt } : {}),
 			...(closed.reviewStartedAt !== undefined ? { reviewStartedAt: closed.reviewStartedAt } : {}),

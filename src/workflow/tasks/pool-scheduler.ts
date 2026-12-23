@@ -799,7 +799,7 @@ export function enqueueWaitingPoolTaskForHost(
 			if (lineage.parentTaskId) record.parentTaskId = lineage.parentTaskId;
 			record.rootTaskId = lineage.rootTaskId;
 			if (normalizedDeps && normalizedDeps.length > 0) {
-				validateTaskDependencyLinks({
+				const depCheck = validateTaskDependencyLinks({
 					taskId,
 					deps: normalizedDeps,
 					openTasks: tasks,
@@ -809,6 +809,9 @@ export function enqueueWaitingPoolTaskForHost(
 					team: host.team,
 					hasLiveWorktree: (id) => Boolean(host.worktreeOf(id)),
 				});
+				if (!depCheck.waiting) {
+					record.dependenciesSatisfiedAt = now;
+				}
 			}
 			if (reviewOf) {
 				const liveSubject = tasks.get(reviewOf);
@@ -976,6 +979,22 @@ export function drainPoolQueueForHost(
 					}
 				}
 				continue;
+			}
+			if (row.dependenciesSatisfiedAt === undefined) {
+				const satisfiedAt = Date.now();
+				try {
+					hooks.mutateAssignedTasks((tasks, markDirty) => {
+						const live = tasks.get(row.taskId);
+						if (!live || live.waitingPool !== true || live.dependenciesSatisfiedAt !== undefined) return;
+						live.dependenciesSatisfiedAt = satisfiedAt;
+						delete live.dependencyBlock;
+						bumpTaskStateRevision(live);
+						markDirty();
+					});
+					row.dependenciesSatisfiedAt = satisfiedAt;
+				} catch {
+					// Best-effort timestamp persist.
+				}
 			}
 		}
 

@@ -2508,6 +2508,7 @@ it("cost view: computes objective per-workflow time breakdown, per-member execut
 				text: "Implement step 2",
 				dependsOn: [{ taskId: "t-wf-step1", condition: "delivered" }],
 				createdAt: t0 + 12 * 60_000,
+				dependenciesSatisfiedAt: t0 + 13 * 60_000,
 				startedAt: t0 + 13 * 60_000,
 				finishedAt: t0 + 16 * 60_000,
 				durationMs: 3 * 60_000,
@@ -2748,3 +2749,182 @@ it("ops-counters: read-only integration previews never increment integrationConf
 	const snap = rt.createIntegrationSnapshot(["wf-prev-a", "wf-prev-b"], { owner: "boss" });
 	expect(snap.ok).toBe(false);
 	expect(readOpsCounters(rt.paths).integrationConflicts).toBe(1);
+});
+
+it("workflow wait breakdown: splits upstream wait vs queue wait identically across live and archived tasks, and keeps legacy unknown splits unclassified", () => {
+	const t0 = 1_700_200_000_000;
+	const members = [
+		{
+			who: "Ada(w1)",
+			name: "w1",
+			role: "worker" as const,
+			department: "eng",
+			tokens: 0,
+			cost: 0,
+			usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 },
+		},
+	];
+
+	// Exact transition timestamps: created 00:00, upstream satisfied 00:10, execution started 00:40 -> 10s upstream + 30s queue.
+	const liveSnap = costMod.buildCostSnapshot({
+		members,
+		metrics: [],
+		now: t0 + 60_000,
+		tasks: [
+			{
+				taskId: "t-split",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "Ada",
+				department: "eng",
+				state: "active",
+				dependsOn: [{ taskId: "t-up", condition: "delivered" }],
+				text: "Downstream work",
+				createdAt: t0,
+				dependenciesSatisfiedAt: t0 + 10_000,
+				startedAt: t0 + 40_000,
+				workflowId: "wf-split",
+			},
+		],
+		workflows: [
+			{
+				version: 3,
+				id: "wf-split",
+				name: "Split test",
+				owner: "boss",
+				ownerDepartment: "",
+				contributors: ["w1"],
+				status: "running",
+				round: 1,
+				reworkCount: 0,
+				createdAt: t0,
+				roundStartedAt: t0,
+				updatedAt: t0 + 40_000,
+				entryNodes: ["step"],
+				outputNodes: ["step"],
+				nodeOrder: ["step"],
+				nodes: {
+					step: {
+						id: "step",
+						kind: "agent",
+						target: "w1",
+						goal: "Downstream work",
+						pipe: "none",
+						state: "running",
+						activations: 1,
+						taskId: "t-split",
+						updatedAt: t0 + 40_000,
+					},
+				},
+				edges: [],
+				edgeStates: {},
+				edgeSeq: 0,
+				activitySeq: 0,
+			},
+		],
+		traces: [],
+	});
+
+	const archivedSnap = costMod.buildCostSnapshot({
+		members,
+		metrics: [],
+		now: t0 + 90_000,
+		taskHistory: [
+			{
+				version: 1,
+				taskId: "t-split",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "Ada",
+				targetRole: "worker",
+				department: "eng",
+				outcome: "done",
+				dependsOn: [{ taskId: "t-up", condition: "delivered" }],
+				text: "Downstream work",
+				createdAt: t0,
+				dependenciesSatisfiedAt: t0 + 10_000,
+				startedAt: t0 + 40_000,
+				finishedAt: t0 + 70_000,
+				durationMs: 70_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			},
+			// Legacy record: has dependsOn, lacks dependenciesSatisfiedAt -> must report unclassifiedWaitMs instead of fabricating upstreamWaitMs.
+			{
+				version: 1,
+				taskId: "t-legacy",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "Ada",
+				targetRole: "worker",
+				department: "eng",
+				outcome: "done",
+				dependsOn: [{ taskId: "t-up", condition: "delivered" }],
+				text: "Legacy downstream",
+				createdAt: t0,
+				startedAt: t0 + 40_000,
+				finishedAt: t0 + 70_000,
+				durationMs: 70_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			},
+		],
+		workflowHistory: [
+			{
+				version: 3,
+				id: "wf-split",
+				name: "Split test",
+				owner: "boss",
+				ownerDepartment: "",
+				contributors: ["w1"],
+				status: "completed",
+				round: 1,
+				reworkCount: 0,
+				nodeCount: 1,
+				edgeCount: 0,
+				createdAt: t0,
+				finishedAt: t0 + 70_000,
+				nodeSummary: [{ id: "step", kind: "agent", state: "done", taskId: "t-split", activations: 1 }],
+			},
+			{
+				version: 3,
+				id: "wf-legacy",
+				name: "Legacy test",
+				owner: "boss",
+				ownerDepartment: "",
+				contributors: ["w1"],
+				status: "completed",
+				round: 1,
+				reworkCount: 0,
+				nodeCount: 1,
+				edgeCount: 0,
+				createdAt: t0,
+				finishedAt: t0 + 70_000,
+				nodeSummary: [{ id: "step", kind: "agent", state: "done", taskId: "t-legacy", activations: 1 }],
+			},
+		],
+		traces: [],
+	});
+
+	const liveWf = liveSnap.scheduling.orchestration?.workflows.find((w) => w.wfId === "wf-split")!;
+	const archivedWf = archivedSnap.scheduling.orchestration?.workflows.find((w) => w.wfId === "wf-split")!;
+	expect(liveWf.upstreamWaitMs).toBe(10_000);
+	expect(liveWf.queueMs).toBe(30_000);
+	expect(liveWf.unclassifiedWaitMs).toBe(0);
+	// Exact parity before and after archiving!
+	expect(archivedWf.upstreamWaitMs).toBe(10_000);
+	expect(archivedWf.queueMs).toBe(30_000);
+	expect(archivedWf.unclassifiedWaitMs).toBe(0);
+	expect(archivedSnap.scheduling.orchestration?.totalQueueMs).toBe(30_000);
+
+	// Legacy record without dependenciesSatisfiedAt stays unclassified (neither upstreamWaitMs nor queueMs fabricated).
+	const legacyWf = archivedSnap.scheduling.orchestration?.workflows.find((w) => w.wfId === "wf-legacy")!;
+	expect(legacyWf.upstreamWaitMs).toBe(0);
+	expect(legacyWf.queueMs).toBe(0);
+	expect(legacyWf.unclassifiedWaitMs).toBe(40_000);
+	expect(costMod.formatWorkflowTimeBreakdown(legacyWf, "en")).toContain("wait (unclassified) 40.0s");
+	expect(costMod.formatWorkflowTimeBreakdown(legacyWf, "zh")).toContain("等待（未细分）40.0s");
+});

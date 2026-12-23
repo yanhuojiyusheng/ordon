@@ -709,9 +709,13 @@ export function settleDeliveredReportForHost(
 						...(closed.findingRef ? { findingRef: closed.findingRef } : {}),
 						...(closed.independent ? { independent: true } : {}),
 						...(closed.readOnly === true || closed.run?.readOnly === true ? { readOnly: true } : {}),
+						...(closed.dependsOn?.length ? { dependsOn: closed.dependsOn } : {}),
 						text: closed.text,
 						outcome: "done",
 						createdAt: closed.createdAt,
+						...(closed.dependenciesSatisfiedAt !== undefined
+							? { dependenciesSatisfiedAt: closed.dependenciesSatisfiedAt }
+							: {}),
 						...(closed.startedAt !== undefined ? { startedAt: closed.startedAt } : {}),
 						...(closed.deliveredAt !== undefined ? { deliveredAt: closed.deliveredAt } : {}),
 						...(closed.reviewStartedAt !== undefined ? { reviewStartedAt: closed.reviewStartedAt } : {}),
@@ -1100,9 +1104,15 @@ export function settleTaskOutcomeForHost(
 					...(res.record.findingRef ? { findingRef: res.record.findingRef } : {}),
 					...(res.record.independent ? { independent: true } : {}),
 					...(res.record.readOnly === true || res.record.run?.readOnly === true ? { readOnly: true } : {}),
+					...(res.record.dependsOn?.length ? { dependsOn: res.record.dependsOn } : {}),
 					text: res.record.text,
 					outcome: error && !res.reported ? "cancelled" : res.workflowStepUndelivered ? "cancelled" : "done",
 					createdAt: res.record.createdAt,
+					...(res.record.dependenciesSatisfiedAt !== undefined
+						? { dependenciesSatisfiedAt: res.record.dependenciesSatisfiedAt }
+						: {}),
+					...(res.record.startedAt !== undefined ? { startedAt: res.record.startedAt } : {}),
+					...(res.record.deliveredAt !== undefined ? { deliveredAt: res.record.deliveredAt } : {}),
 					finishedAt,
 					durationMs: Math.max(0, finishedAt - res.record.createdAt),
 					closedBy: target,

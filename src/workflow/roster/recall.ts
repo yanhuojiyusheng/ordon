@@ -354,9 +354,14 @@ export function flushStoppedTaskHistoryForHost(
 				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
 				...(rec.rootTaskId ? { rootTaskId: rec.rootTaskId } : {}),
 				...(rec.readOnly === true || rec.run?.readOnly === true ? { readOnly: true } : {}),
+				...(rec.dependsOn?.length ? { dependsOn: rec.dependsOn } : {}),
 				text: rec.text,
 				outcome: "stopped",
 				createdAt: rec.createdAt,
+				...(rec.dependenciesSatisfiedAt !== undefined
+					? { dependenciesSatisfiedAt: rec.dependenciesSatisfiedAt }
+					: {}),
+				...(rec.startedAt !== undefined ? { startedAt: rec.startedAt } : rec.run?.started?.at !== undefined ? { startedAt: rec.run.started.at } : {}),
 				finishedAt: now,
 				durationMs: Math.max(0, now - rec.createdAt),
 				closedBy: "steward",

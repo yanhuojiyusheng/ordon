@@ -214,6 +214,8 @@ export interface UnifiedTaskRecord {
 	/** Monotonic state revision bumped on create, deliver/turn-end, rework, and contract update; used to discard stale queued notifications before injection. */
 	stateRevision?: number;
 	createdAt: number;
+	/** Epoch ms when all `dependsOn` gates became satisfied (enables exact upstream-wait vs queue-wait split). */
+	dependenciesSatisfiedAt?: number;
 	/** Epoch ms when the task first began active execution (persisted across rounds & restarts). */
 	startedAt?: number;
 	/** Epoch ms when the current execution or rework round began (reset on each `rework_task`). */
@@ -1182,6 +1184,7 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				const normPhaseTs = (val: unknown): number | undefined =>
 					typeof val === "number" && Number.isFinite(val) && val > 0 ? Math.floor(val) : undefined;
 				for (const field of [
+					"dependenciesSatisfiedAt",
 					"startedAt",
 					"roundStartedAt",
 					"lastProgressAt",

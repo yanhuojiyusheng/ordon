@@ -305,6 +305,7 @@ export function reconcileDependentTasksForHost(
 						delete live.waitingDependency;
 						delete live.dependencyBlock;
 						delete live.dispatchSpec;
+						live.dependenciesSatisfiedAt = Date.now();
 						live.state = nextState;
 						live.generation = pendingTask.generation;
 						if (sessionId) live.run = toRunSnapshot(pendingTask, sessionId);

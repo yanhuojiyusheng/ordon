@@ -37,6 +37,7 @@ import {
 } from "../deliverable.js";
 import { nodeRequiresExplicitVerdict } from "../graph-model.js";
 import { ownWorkflow, readWorkflowLedger } from "../graph-store.js";
+import type { TaskDependency } from "../task-deps.js";
 import type { NotificationGuard, QueuedFollowUp } from "../followup-batch.js";
 import {
 	extractExplorerFindingsEvidence,
@@ -465,7 +466,9 @@ export function deliverReportForHost(
 					briefFiles?: string[];
 					touchedFiles?: string[];
 					plan?: TaskPlanSnapshot;
+					dependsOn?: TaskDependency[];
 					createdAt: number;
+					dependenciesSatisfiedAt?: number;
 					startedAt?: number;
 			  }
 			| undefined;
@@ -831,7 +834,11 @@ export function deliverReportForHost(
 						...(rec.brief?.files?.length ? { briefFiles: rec.brief.files } : {}),
 						...(rec.deliverableTouchedFiles?.length ? { touchedFiles: rec.deliverableTouchedFiles } : {}),
 						...(rec.plan ? { plan: rec.plan } : {}),
+						...(rec.dependsOn?.length ? { dependsOn: rec.dependsOn } : {}),
 						createdAt: rec.createdAt,
+						...(rec.dependenciesSatisfiedAt !== undefined
+							? { dependenciesSatisfiedAt: rec.dependenciesSatisfiedAt }
+							: {}),
 						...(rec.startedAt !== undefined ? { startedAt: rec.startedAt } : rec.run?.started?.at !== undefined ? { startedAt: rec.run.started.at } : {}),
 					};
 					standaloneAutoClosedTask = true;
@@ -923,9 +930,13 @@ export function deliverReportForHost(
 						...(closedAutoSnapshot.findingRef ? { findingRef: closedAutoSnapshot.findingRef } : {}),
 						...(closedAutoSnapshot.independent ? { independent: true } : {}),
 						...(closedAutoSnapshot.readOnly === true ? { readOnly: true } : {}),
+						...(closedAutoSnapshot.dependsOn?.length ? { dependsOn: closedAutoSnapshot.dependsOn } : {}),
 						text: closedAutoSnapshot.text,
 						outcome: "done",
 						createdAt: closedAutoSnapshot.createdAt,
+						...(closedAutoSnapshot.dependenciesSatisfiedAt !== undefined
+							? { dependenciesSatisfiedAt: closedAutoSnapshot.dependenciesSatisfiedAt }
+							: {}),
 						...(closedAutoSnapshot.startedAt !== undefined ? { startedAt: closedAutoSnapshot.startedAt } : {}),
 						deliveredAt: now,
 						acceptedAt: now,

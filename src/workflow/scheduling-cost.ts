@@ -140,6 +140,11 @@ export interface WorkflowCostSummaryRow {
 	queueMs: number;
 	/** Time spent waiting on upstream dependencies before step execution started (ms). */
 	upstreamWaitMs: number;
+	/**
+	 * Pre-start wait time on tasks that declared `dependsOn` but lacked a persisted `dependenciesSatisfiedAt`
+	 * transition timestamp (e.g. legacy history records), so upstream wait vs queue wait cannot be cleanly separated.
+	 */
+	unclassifiedWaitMs: number;
 	/** LLM inference duration reconstructed from turn traces (ms). */
 	llmMs: number;
 	/** Tool execution duration reconstructed between consecutive tool-calling turns (ms). */
@@ -844,6 +849,7 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 		taskId: string;
 		target: string;
 		createdAt: number;
+		dependenciesSatisfiedAt?: number;
 		startedAt?: number;
 		deliveredAt?: number;
 		finishedAt?: number;
@@ -851,10 +857,40 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 		state: string;
 		waitingPool: boolean;
 		waitingDependency: boolean;
+		hasDependsOn: boolean;
 		workflowId?: string;
 		reviewOf?: string;
 		targetRole?: string;
 	}
+	const classifyTaskPreStartWait = (
+		t: UnifiedTaskTiming,
+		waitEnd: number,
+	): { upstreamMs: number; queueMs: number; unclassifiedMs: number; queueStart: number } => {
+		const total = Math.max(0, waitEnd - t.createdAt);
+		if (total === 0) return { upstreamMs: 0, queueMs: 0, unclassifiedMs: 0, queueStart: t.createdAt };
+		if (t.waitingDependency) {
+			return { upstreamMs: total, queueMs: 0, unclassifiedMs: 0, queueStart: waitEnd };
+		}
+		if (t.dependenciesSatisfiedAt !== undefined) {
+			const sat = Math.max(t.createdAt, Math.min(t.dependenciesSatisfiedAt, waitEnd));
+			return {
+				upstreamMs: sat - t.createdAt,
+				queueMs: waitEnd - sat,
+				unclassifiedMs: 0,
+				queueStart: sat,
+			};
+		}
+		if (!t.hasDependsOn) {
+			return { upstreamMs: 0, queueMs: total, unclassifiedMs: 0, queueStart: t.createdAt };
+		}
+		if (t.isLive && t.waitingPool) {
+			// Pool task whose `dependsOn` gates have not been satisfied yet (`dependenciesSatisfiedAt` not stamped).
+			return { upstreamMs: total, queueMs: 0, unclassifiedMs: 0, queueStart: waitEnd };
+		}
+		// Legacy record (declared `dependsOn`, no longer waiting, no `dependenciesSatisfiedAt`): keep unclassified
+		// rather than fabricating an upstream-only or queue-only attribution.
+		return { upstreamMs: 0, queueMs: 0, unclassifiedMs: total, queueStart: waitEnd };
+	};
 	const taskById = new Map<string, UnifiedTaskTiming>();
 	for (const h of input.taskHistory ?? []) {
 		if (!h.taskId || h.target === "boss") continue;
@@ -862,13 +898,15 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			taskId: h.taskId,
 			target: h.target,
 			createdAt: h.createdAt,
+			...(h.dependenciesSatisfiedAt !== undefined ? { dependenciesSatisfiedAt: h.dependenciesSatisfiedAt } : {}),
 			...(h.startedAt !== undefined ? { startedAt: h.startedAt } : {}),
 			...(h.deliveredAt !== undefined ? { deliveredAt: h.deliveredAt } : {}),
 			finishedAt: h.finishedAt,
 			isLive: false,
 			state: h.outcome,
 			waitingPool: false,
-			waitingDependency: Boolean(h.dependsOn && h.dependsOn.length > 0),
+			waitingDependency: false,
+			hasDependsOn: Boolean(h.dependsOn && h.dependsOn.length > 0),
 			...(h.reviewOf ? { reviewOf: h.reviewOf } : {}),
 			...(h.targetRole ? { targetRole: h.targetRole } : {}),
 		});
@@ -879,12 +917,14 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			taskId: t.taskId,
 			target: t.target,
 			createdAt: t.createdAt,
+			...(t.dependenciesSatisfiedAt !== undefined ? { dependenciesSatisfiedAt: t.dependenciesSatisfiedAt } : {}),
 			...(t.startedAt !== undefined ? { startedAt: t.startedAt } : {}),
 			...(t.deliveredAt !== undefined ? { deliveredAt: t.deliveredAt } : {}),
 			isLive: true,
 			state: t.state,
 			waitingPool: t.waitingPool === true,
 			waitingDependency: t.waitingDependency === true,
+			hasDependsOn: Boolean(t.dependsOn && t.dependsOn.length > 0),
 			...(t.workflowId ? { workflowId: t.workflowId } : {}),
 			...(t.reviewOf ? { reviewOf: t.reviewOf } : {}),
 		});
@@ -899,19 +939,19 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 
 	for (const t of taskById.values()) {
 		if (t.createdAt > 0) {
-			let queueEnd: number | undefined;
+			let waitEnd: number | undefined;
 			if (t.startedAt !== undefined && t.startedAt > t.createdAt) {
-				queueEnd = t.startedAt;
+				waitEnd = t.startedAt;
 			} else if (t.isLive && t.startedAt === undefined && (t.state === "queued" || t.waitingPool || t.waitingDependency)) {
-				queueEnd = Math.max(t.createdAt, now);
+				waitEnd = Math.max(t.createdAt, now);
 			}
-			if (queueEnd !== undefined && queueEnd > t.createdAt) {
-				const qMs = queueEnd - t.createdAt;
-				queuedTasks += 1;
-				totalQueueMs += qMs;
-				if (qMs > maxQueueMs) maxQueueMs = qMs;
-				if (!t.waitingDependency) {
-					assignableSpans.push([t.createdAt, queueEnd]);
+			if (waitEnd !== undefined && waitEnd > t.createdAt) {
+				const split = classifyTaskPreStartWait(t, waitEnd);
+				if (split.queueMs > 0) {
+					queuedTasks += 1;
+					totalQueueMs += split.queueMs;
+					if (split.queueMs > maxQueueMs) maxQueueMs = split.queueMs;
+					assignableSpans.push([split.queueStart, waitEnd]);
 				}
 			}
 		}
@@ -1039,16 +1079,26 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 
 	const sumWorkflowUsage = (
 		wfId: string,
-	): { tokens: number; cost: number; workMs: number; queueMs: number; upstreamWaitMs: number; llmMs: number; toolMs: number } => {
+	): {
+		tokens: number;
+		cost: number;
+		workMs: number;
+		queueMs: number;
+		upstreamWaitMs: number;
+		unclassifiedWaitMs: number;
+		llmMs: number;
+		toolMs: number;
+	} => {
 		const ids = taskIdsByWf.get(wfId);
 		if (!ids || ids.size === 0) {
-			return { tokens: 0, cost: 0, workMs: 0, queueMs: 0, upstreamWaitMs: 0, llmMs: 0, toolMs: 0 };
+			return { tokens: 0, cost: 0, workMs: 0, queueMs: 0, upstreamWaitMs: 0, unclassifiedWaitMs: 0, llmMs: 0, toolMs: 0 };
 		}
 		let tokens = 0;
 		let cost = 0;
 		let workMs = 0;
 		let queueMs = 0;
 		let upstreamWaitMs = 0;
+		let unclassifiedWaitMs = 0;
 		let llmMs = 0;
 		let toolMs = 0;
 		for (const tid of ids) {
@@ -1075,13 +1125,14 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 					waitEnd = Math.max(t.createdAt, now);
 				}
 				if (waitEnd !== undefined && waitEnd > t.createdAt) {
-					const waitDelta = waitEnd - t.createdAt;
-					if (t.waitingDependency) upstreamWaitMs += waitDelta;
-					else queueMs += waitDelta;
+					const split = classifyTaskPreStartWait(t, waitEnd);
+					upstreamWaitMs += split.upstreamMs;
+					queueMs += split.queueMs;
+					unclassifiedWaitMs += split.unclassifiedMs;
 				}
 			}
 		}
-		return { tokens, cost, workMs, queueMs, upstreamWaitMs, llmMs, toolMs };
+		return { tokens, cost, workMs, queueMs, upstreamWaitMs, unclassifiedWaitMs, llmMs, toolMs };
 	};
 
 	for (const wf of liveById.values()) {
@@ -1144,6 +1195,7 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			workMs: usage.workMs,
 			queueMs: usage.queueMs,
 			upstreamWaitMs: usage.upstreamWaitMs,
+			unclassifiedWaitMs: usage.unclassifiedWaitMs,
 			llmMs: usage.llmMs,
 			toolMs: usage.toolMs,
 			settlementWaitMs,
@@ -1203,6 +1255,7 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			workMs: usage.workMs,
 			queueMs: usage.queueMs,
 			upstreamWaitMs: usage.upstreamWaitMs,
+			unclassifiedWaitMs: usage.unclassifiedWaitMs,
 			llmMs: usage.llmMs,
 			toolMs: usage.toolMs,
 			settlementWaitMs,

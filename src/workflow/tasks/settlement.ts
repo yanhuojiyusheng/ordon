@@ -1458,6 +1458,9 @@ async function finishTaskLocked(
 				text: finalRec.text ?? pendingJob?.text ?? "",
 				outcome,
 				createdAt,
+				...(finalRec.dependenciesSatisfiedAt !== undefined
+					? { dependenciesSatisfiedAt: finalRec.dependenciesSatisfiedAt }
+					: {}),
 				...(finalRec.startedAt !== undefined ? { startedAt: finalRec.startedAt } : {}),
 				...(finalRec.deliveredAt !== undefined ? { deliveredAt: finalRec.deliveredAt } : {}),
 				...(finalRec.reviewStartedAt !== undefined ? { reviewStartedAt: finalRec.reviewStartedAt } : {}),

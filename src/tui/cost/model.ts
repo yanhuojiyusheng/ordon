@@ -1001,6 +1001,14 @@ export function formatWorkflowTimeBreakdown(wf: WorkflowCostSummaryRow, lang: St
 	if (wf.upstreamWaitMs > 0) {
 		parts.push(t(`upstream ${formatDuration(wf.upstreamWaitMs)}`, `等上游 ${formatDuration(wf.upstreamWaitMs)}`));
 	}
+	if (wf.unclassifiedWaitMs > 0) {
+		parts.push(
+			t(
+				`wait (unclassified) ${formatDuration(wf.unclassifiedWaitMs)}`,
+				`等待（未细分）${formatDuration(wf.unclassifiedWaitMs)}`,
+			),
+		);
+	}
 	if (wf.llmMs > 0 || wf.toolMs > 0) {
 		const activeMs = wf.llmMs + wf.toolMs;
 		const toolSuffix =

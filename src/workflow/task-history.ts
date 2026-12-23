@@ -69,6 +69,8 @@ export interface TaskHistoryRecord {
 	contract?: TaskContract;
 	outcome: TaskHistoryOutcome;
 	createdAt: number;
+	/** Epoch ms when all `dependsOn` gates became satisfied (exact boundary between upstream wait and queue wait). */
+	dependenciesSatisfiedAt?: number;
 	startedAt?: number;
 	deliveredAt?: number;
 	reviewStartedAt?: number;
@@ -119,6 +121,8 @@ export interface InFlightTaskRecord {
 	droppedUnmergedAt?: number;
 	text: string;
 	createdAt: number;
+	/** Epoch ms when all `dependsOn` gates became satisfied (exact boundary between upstream wait and queue wait). */
+	dependenciesSatisfiedAt?: number;
 	startedAt?: number;
 	deliveredAt?: number;
 	worktreeBranch?: string;
@@ -307,6 +311,11 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 			...(toTaskContract(raw.contract) ? { contract: toTaskContract(raw.contract) } : {}),
 			outcome: raw.outcome,
 			createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : raw.finishedAt,
+			...(typeof raw.dependenciesSatisfiedAt === "number" &&
+			Number.isFinite(raw.dependenciesSatisfiedAt) &&
+			raw.dependenciesSatisfiedAt > 0
+				? { dependenciesSatisfiedAt: Math.floor(raw.dependenciesSatisfiedAt) }
+				: {}),
 			...(typeof raw.startedAt === "number" && Number.isFinite(raw.startedAt) && raw.startedAt > 0
 				? { startedAt: Math.floor(raw.startedAt) }
 				: {}),
@@ -495,6 +504,11 @@ export function normalizeTaskHistoryRecord(record: TaskHistoryRecord): TaskHisto
 		...(normContract ? { contract: normContract } : {}),
 		outcome: record.outcome,
 		createdAt: record.createdAt,
+		...(typeof record.dependenciesSatisfiedAt === "number" &&
+		Number.isFinite(record.dependenciesSatisfiedAt) &&
+		record.dependenciesSatisfiedAt > 0
+			? { dependenciesSatisfiedAt: Math.floor(record.dependenciesSatisfiedAt) }
+			: {}),
 		...(typeof record.startedAt === "number" && Number.isFinite(record.startedAt) && record.startedAt > 0
 			? { startedAt: Math.floor(record.startedAt) }
 			: {}),

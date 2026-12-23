@@ -6079,7 +6079,7 @@ export class StewardRuntime {
 			const assigner = rec.assigner || "boss";
 			const targetLabel = this.team.members[rec.target] ? this.codenameOf(rec.target) : rec.target;
 			const worktreeBranch = rec.worktreeBranch ?? worktreeMap.get(taskId);
-			const startedAt = job?.started?.at ?? rec.run?.started?.at;
+			const startedAt = rec.startedAt ?? job?.started?.at ?? rec.run?.started?.at;
 			out.push({
 				taskId,
 				assigner,
@@ -6092,8 +6092,10 @@ export class StewardRuntime {
 				...(rec.title ? { title: rec.title } : {}),
 				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
 				...(rec.rootTaskId ? { rootTaskId: rec.rootTaskId } : {}),
+				...(rec.dependsOn?.length ? { dependsOn: rec.dependsOn } : {}),
 				text: rec.text,
 				createdAt: rec.createdAt,
+				...(rec.dependenciesSatisfiedAt !== undefined ? { dependenciesSatisfiedAt: rec.dependenciesSatisfiedAt } : {}),
 				...(startedAt !== undefined ? { startedAt } : {}),
 				...(rec.deliveredAt !== undefined ? { deliveredAt: rec.deliveredAt } : {}),
 				...(worktreeBranch ? { worktreeBranch } : {}),

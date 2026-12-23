@@ -941,6 +941,7 @@ export async function insertTaskForHost(
 				: undefined;
 			const storedGoal = storedBrief?.goal ? redactCommandSecrets(storedBrief.goal) : resolveTaskGoal({ brief: storedBrief, text: safeText });
 			const storedContract = storedBrief ? toTaskContract(storedBrief) : undefined;
+			const createdAt = Date.now();
 			tasks.set(taskId, {
 				taskId,
 				target,
@@ -966,6 +967,7 @@ export async function insertTaskForHost(
 				...(normalizeFindingRef(opts.findingRef) ? { findingRef: normalizeFindingRef(opts.findingRef) } : {}),
 				...(normalizedDeps ? { dependsOn: normalizedDeps } : {}),
 				...(waitingDependency ? { waitingDependency: true } : {}),
+				...(normalizedDeps?.length && !waitingDependency ? { dependenciesSatisfiedAt: createdAt } : {}),
 				...(dispatchSpec && Object.keys(dispatchSpec).length > 0 ? { dispatchSpec } : {}),
 				text: safeText,
 				...(storedGoal ? { goal: storedGoal } : {}),
@@ -978,7 +980,7 @@ export async function insertTaskForHost(
 				state: waitingDependency ? "queued" : initialState,
 				stateRevision: 1,
 				reportPath,
-				createdAt: Date.now(),
+				createdAt,
 				generation: pendingTask.generation,
 				...(!waitingDependency && sessionId ? { run: toRunSnapshot(pendingTask, sessionId) } : {}),
 			});

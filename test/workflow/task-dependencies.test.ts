@@ -305,7 +305,10 @@ it("Boss E2E batch DAG: A -> B (merged) -> C (delivered) cuts B worktree off pos
 	expect(startedMembers).toEqual(["bai", "le"]);
 	expect(rt.worktreeOf(idB)).toBeDefined();
 	expect(bSawStoreErrorOnStart).toBe(true);
-	expect(readTaskLedger(rt.paths).get(idB)?.waitingDependency).toBeUndefined();
+	const bLedgerRow = readTaskLedger(rt.paths).get(idB);
+	expect(bLedgerRow?.waitingDependency).toBeUndefined();
+	expect(bLedgerRow?.dependenciesSatisfiedAt).toBeTypeOf("number");
+	expect(bLedgerRow!.dependenciesSatisfiedAt!).toBeGreaterThanOrEqual(bLedgerRow!.createdAt);
 	expect(rt.getTaskText({ taskId: idB })).toContain(`Depends on: ${idA} merged (satisfied)`);
 
 	// Now that B is actively running, `wait({ tasks: [idC], mode: "all" })` IS allowed because C depends on B `delivered`!
@@ -331,9 +334,20 @@ it("Boss E2E batch DAG: A -> B (merged) -> C (delivered) cuts B worktree off pos
 		await new Promise((r) => setTimeout(r, 20));
 	}
 	expect(startedMembers).toEqual(["bai", "le", "chen"]);
-	expect(readTaskLedger(rt.paths).get(idC)?.waitingDependency).toBeUndefined();
+	const cLedgerRow = readTaskLedger(rt.paths).get(idC);
+	expect(cLedgerRow?.waitingDependency).toBeUndefined();
+	expect(cLedgerRow?.dependenciesSatisfiedAt).toBeTypeOf("number");
+	expect(cLedgerRow!.dependenciesSatisfiedAt!).toBeGreaterThanOrEqual(cLedgerRow!.createdAt);
 	gates.get("chen")!.resolve({ status: "done", text: "reviewed C" });
 	await rt.settlePending(5_000);
+	const cLive = rt.inFlightTasks().find((t) => t.taskId === idC);
+	expect(cLive?.dependenciesSatisfiedAt).toBe(cLedgerRow!.dependenciesSatisfiedAt);
+	expect(cLive?.dependsOn).toEqual([{ taskId: idB, condition: "delivered" }]);
+	const finC = await rt.finishTask("boss", idC, { outcome: "done" });
+	expect(finC.ok, finC.message).toBe(true);
+	const cHist = rt.taskHistory(50).find((h) => h.taskId === idC);
+	expect(cHist?.dependenciesSatisfiedAt).toBe(cLedgerRow!.dependenciesSatisfiedAt);
+	expect(cHist?.dependsOn).toEqual([{ taskId: idB, condition: "delivered" }]);
 });
 
 it("dependency failure, cancel cascade, rework re-evaluation, and unmerged worktree drop handling", async () => {
