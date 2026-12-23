@@ -270,6 +270,11 @@ export interface GetWfJsonPlanStep {
 	status: "pending" | "in_progress" | "done";
 }
 
+export interface GetWfJsonMissingWorkflow {
+	id: string;
+	code: "NOT_FOUND" | "OUT_OF_SCOPE";
+}
+
 export interface GetWfJsonSnapshot {
 	schemaVersion: 1;
 	scope: { actor: string; role: string; department: string };
@@ -279,8 +284,10 @@ export interface GetWfJsonSnapshot {
 	workflow?: GetWfJsonWorkflow;
 	/** Single-lookup task (only populated when `wfId` matches a direct/step task). */
 	task?: GetWfJsonTask;
-	/** Visible live workflows (filtered by `section` when `ready` / `decisions`). */
+	/** Visible live (and, in `batch`, archived) workflows (filtered by `section` when `ready` / `decisions`). */
 	workflows?: GetWfJsonWorkflow[];
+	/** Missing or out-of-scope IDs reported on non-integration `wfIds` batch reads (omitted when empty). */
+	missing?: GetWfJsonMissingWorkflow[];
 	/** Visible pools in scope (direct-tier for Boss; own department for Manager). */
 	pools?: GetWfJsonPool[];
 	/** Direct child departments in scope (hierarchically folded). */
@@ -1303,12 +1310,105 @@ export function serializeArchivedWorkflowDefinition(hist: GraphWorkflowHistoryRe
 	};
 }
 
+function buildArchivedWorkflowJsonOutput(
+	hist: GraphWorkflowHistoryRecord,
+	options: {
+		projectRoot?: string;
+		membersRoot?: string;
+		includeDeliverableBodies?: boolean;
+	},
+): GetWfJsonOutput | undefined {
+	const summaryById = new Map(hist.nodeSummary.map((n) => [n.id, n] as const));
+	const outputIds = hist.topology?.outputNodes ?? [];
+	const outputNodes = outputIds
+		.map((id) => summaryById.get(id))
+		.filter((n): n is NonNullable<typeof n> => Boolean(n && n.state !== "skipped" && n.state !== "waiting"));
+	const candidates =
+		outputNodes.length > 0
+			? outputNodes
+			: hist.nodeSummary.filter((n) => Boolean(n.deliverableBrief || n.outputSummary || n.outputPath));
+	const primary =
+		[...candidates]
+			.reverse()
+			.find((n) => n.kind === "agent" && (n.deliverableBrief || n.outputSummary || n.outputPath)) ??
+		candidates[candidates.length - 1];
+
+	const primaryBrief = primary?.deliverableBrief ? sanitizeDeliverableDecisionBrief(primary.deliverableBrief) : undefined;
+	const risksSet = new Set<string>();
+	const remainingSet = new Set<string>();
+	let sawNoKnownRisks = false;
+	let fallbackBrief: DeliverableDecisionBrief | undefined;
+	for (const n of hist.nodeSummary) {
+		if (n.kind !== "agent" || n.state === "skipped") continue;
+		const brief = n.deliverableBrief ? sanitizeDeliverableDecisionBrief(n.deliverableBrief) : undefined;
+		if (!brief) continue;
+		fallbackBrief = brief;
+		for (const item of brief.risks ?? []) risksSet.add(item);
+		for (const item of brief.remainingIssues ?? []) remainingSet.add(item);
+		if (brief.noKnownRisks) sawNoKnownRisks = true;
+	}
+	const chosenBrief = primaryBrief ?? fallbackBrief;
+	const summary = chosenBrief?.summary ?? redactShort(primary?.outputSummary, 240);
+	const verdict = chosenBrief?.verdict ?? primary?.verdict;
+	const path = relOutputPath(primary?.outputPath, options.projectRoot);
+	const body =
+		options.includeDeliverableBodies && options.membersRoot
+			? readContainedDeliverableBody(options.membersRoot, primary?.outputPath)
+			: undefined;
+	const risks = [...risksSet];
+	const remainingIssues = [...remainingSet];
+	const noKnownRisks = risks.length === 0 && remainingIssues.length === 0 && sawNoKnownRisks ? true : undefined;
+
+	if (
+		!summary &&
+		!verdict &&
+		!chosenBrief?.rootCause &&
+		!chosenBrief?.changes &&
+		!chosenBrief?.verification?.length &&
+		!chosenBrief?.verificationSummary &&
+		risks.length === 0 &&
+		remainingIssues.length === 0 &&
+		!noKnownRisks &&
+		!path &&
+		!body
+	) {
+		return undefined;
+	}
+	return {
+		...(summary ? { summary } : {}),
+		...(verdict ? { verdict } : {}),
+		...(chosenBrief?.rootCause ? { rootCause: chosenBrief.rootCause } : {}),
+		...(chosenBrief?.changes ? { changes: chosenBrief.changes } : {}),
+		...(chosenBrief?.verification?.length ? { verification: chosenBrief.verification } : {}),
+		...(chosenBrief?.verificationSummary ? { verificationSummary: chosenBrief.verificationSummary } : {}),
+		...(risks.length > 0 ? { risks } : {}),
+		...(noKnownRisks ? { noKnownRisks: true } : {}),
+		...(remainingIssues.length > 0 ? { remainingIssues } : {}),
+		...(path ? { path } : {}),
+		...(body ? { body } : {}),
+	};
+}
+
 export function serializeArchivedWorkflowForJson(
 	hist: GraphWorkflowHistoryRecord,
-	options: { now: number; projectRoot?: string },
+	options: {
+		now: number;
+		projectRoot?: string;
+		membersRoot?: string;
+		includeOutput?: boolean;
+		includeDeliverableBodies?: boolean;
+	},
 ): GetWfJsonWorkflow {
+	const includeStructured = options.includeOutput === true || options.includeDeliverableBodies === true;
 	const name = redactShort(hist.name, 80);
 	const reason = redactShort(hist.reason, 240);
+	const output = includeStructured
+		? buildArchivedWorkflowJsonOutput(hist, {
+				projectRoot: options.projectRoot,
+				membersRoot: options.membersRoot,
+				includeDeliverableBodies: options.includeDeliverableBodies,
+			})
+		: undefined;
 	return {
 		id: hist.id,
 		...(name ? { name } : {}),
@@ -1330,6 +1430,18 @@ export function serializeArchivedWorkflowForJson(
 			const outSummary = redactShort(n.outputSummary, 240);
 			const outPath = relOutputPath(n.outputPath, options.projectRoot);
 			const topoNode = hist.topology?.nodes[n.id];
+			const deliverable =
+				includeStructured && n.deliverableBrief ? sanitizeDeliverableDecisionBrief(n.deliverableBrief) : undefined;
+			const deliverableBody =
+				options.includeDeliverableBodies && options.membersRoot
+					? readContainedDeliverableBody(options.membersRoot, n.outputPath)
+					: undefined;
+			const risksCount =
+				typeof n.risksCount === "number" && n.risksCount > 0
+					? n.risksCount
+					: deliverable?.risks?.length
+						? deliverable.risks.length
+						: undefined;
 			return {
 				id: n.id,
 				kind: n.kind,
@@ -1341,10 +1453,14 @@ export function serializeArchivedWorkflowForJson(
 				...(n.taskId ? { taskId: n.taskId } : {}),
 				...(outSummary ? { outputSummary: outSummary } : {}),
 				...(outPath ? { outputPath: outPath } : {}),
+				...(risksCount ? { risksCount } : {}),
+				...(deliverable ? { deliverable } : {}),
+				...(deliverableBody ? { deliverableBody } : {}),
 				activations: n.activations,
 				updatedAt: hist.finishedAt,
 			};
 		}),
+		...(output ? { output } : {}),
 		...(reason ? { reason } : {}),
 	};
 }

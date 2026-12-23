@@ -8,7 +8,7 @@ import { memberDeliverableFile, stewardPaths } from "../../src/project/paths.js"
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.js";
-import { mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
+import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { createWorktree } from "../../src/workflow/worktree.js";
@@ -188,7 +188,7 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		expect(batchSnap.integration?.sequence).toEqual(["wf-b", "wf-a"]);
 		expect(batchSnap.integration?.cleanOrder).toEqual(["wf-b", "wf-a"]);
 
-		// 3) Reject combining wfId and wfIds, and fail closed on unknown id in wfIds
+		// 3) Reject combining wfId and wfIds; plain wfIds reports partial missing, while include=["integration"] fails closed
 		const badCombine = await getWfTool.execute(
 			"gw-bad",
 			{ wfId: "wf-a", wfIds: ["wf-b"], format: "json" },
@@ -198,14 +198,27 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		);
 		expect(badCombine.isError).toBe(true);
 
-		const badMissing = await getWfTool.execute(
-			"gw-miss",
+		const partialMissing = await getWfTool.execute(
+			"gw-miss-partial",
 			{ wfIds: ["wf-a", "wf-does-not-exist"], format: "json" },
 			undefined,
 			undefined,
 			fakeCtx(),
 		);
-		expect(badMissing.isError).toBe(true);
+		expect(partialMissing.isError).toBeFalsy();
+		const partialSnap = partialMissing.structuredContent as unknown as GetWfJsonSnapshot;
+		expect(partialSnap.section).toBe("batch");
+		expect(partialSnap.workflows?.map((w) => w.id)).toEqual(["wf-a"]);
+		expect(partialSnap.missing).toEqual([{ id: "wf-does-not-exist", code: "NOT_FOUND" }]);
+
+		const strictIntegrationMissing = await getWfTool.execute(
+			"gw-miss-strict",
+			{ wfIds: ["wf-a", "wf-does-not-exist"], format: "json", include: ["integration"] },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(strictIntegrationMissing.isError).toBe(true);
 	});
 
 	it("supports diff on running workflows and manager disk-side Rack batch lookup with integration preview against department branch", () => {
@@ -325,8 +338,27 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		expect(snap.integration?.baseBranch).toBe(deptWt!.branch);
 		expect(snap.integration?.cleanOrder).toEqual(["wf-eng-1", "wf-eng-2"]);
 
-		// Manager cannot inspect Boss's out-of-scope workflow via wfIds
-		const denied = readMemberTasksFromDisk(
+		// Manager cannot inspect Boss's out-of-scope workflow via wfIds:
+		// plain read reports OUT_OF_SCOPE in `missing`; include=["integration"] stays strict fail-closed.
+		const deniedPartial = JSON.parse(
+			readMemberTasksFromDisk(
+				paths.root,
+				"m1",
+				"manager",
+				undefined,
+				1,
+				"all",
+				undefined,
+				undefined,
+				"json",
+				["diff"],
+				["wf-eng-1", "wf-boss-only"],
+			),
+		) as GetWfJsonSnapshot;
+		expect(deniedPartial.workflows?.map((w) => w.id)).toEqual(["wf-eng-1"]);
+		expect(deniedPartial.missing).toEqual([{ id: "wf-boss-only", code: "OUT_OF_SCOPE" }]);
+
+		const deniedStrict = readMemberTasksFromDisk(
 			paths.root,
 			"m1",
 			"manager",
@@ -336,9 +368,246 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 			undefined,
 			undefined,
 			"json",
-			["diff"],
-			["wf-boss-only"],
+			["integration"],
+			["wf-eng-1", "wf-boss-only"],
 		);
-		expect(denied).toContain("Workflow not found:");
+		expect(deniedStrict).toContain("Workflow not found:");
+		expect(deniedStrict).toContain("outside your visibility scope");
+	});
+
+	it("resolves archived workflows + deliverables uniformly across single wfId and batch wfIds on Host and Rack", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", role: "manager", department: "eng" },
+			{ name: "ning", role: "explorer", department: "eng" },
+			{ name: "other", role: "worker", department: "ops" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = createRuntime(dir);
+		const deptInit = rt.ensureDepartmentWorktree("eng", { owner: "m1", assigner: "boss" });
+		expect(deptInit.ok).toBe(true);
+		const deptWt = deptInit.ok ? deptInit.record! : undefined;
+
+		// Live write workflow in eng
+		const wtLive = createWorktree({
+			root: dir,
+			taskId: "wf-live-1",
+			owner: "m1",
+			department: "eng",
+			baseDir: deptWt!.path,
+		});
+		writeFileSync(join(wtLive.path, "live.txt"), "live change\n");
+		git(wtLive.path, ["add", "."]);
+		git(wtLive.path, ["commit", "-m", "live"]);
+
+		// Immutable on-disk deliverable for an auto-archived read-only workflow executed by `ning`
+		const delivDir = join(paths.members, "ning", "deliverables");
+		mkdirSync(delivDir, { recursive: true });
+		const archivedDelivPath = join(delivDir, "t-ro-1.v1.md");
+		writeFileSync(
+			archivedDelivPath,
+			"# Deliverable: t-ro-1 (v1)\n\n## Summary\nRead-only audit finished.\n\n## Risks\n- Legacy fallback path still active\n",
+		);
+
+		const now = Date.now();
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-live-1"] = {
+				version: 3,
+				id: "wf-live-1",
+				name: "Live Write",
+				owner: "m1",
+				ownerDepartment: "eng",
+				round: 1,
+				reworkCount: 0,
+				worktreeId: "wf-live-1",
+				contributors: ["m1"],
+				entryNodes: ["work"],
+				outputNodes: ["work"],
+				status: "awaiting_settlement",
+				nodes: {
+					work: {
+						id: "work",
+						kind: "agent",
+						target: "m1",
+						goal: "Write live.txt",
+						state: "done",
+						pipe: "summary",
+						activations: 1,
+						updatedAt: now,
+					},
+				},
+				nodeOrder: ["work"],
+				edges: [],
+				edgeStates: Object.create(null),
+				edgeSeq: 0,
+				activitySeq: 1,
+				createdAt: now,
+				roundStartedAt: now,
+				updatedAt: now,
+			};
+			markDirty();
+		});
+
+		appendWorkflowHistory(paths, {
+			version: 3,
+			id: "wf-arch-ro",
+			name: "Read-only Recon",
+			owner: "m1",
+			ownerDepartment: "eng",
+			round: 1,
+			reworkCount: 0,
+			contributors: ["ning"],
+			status: "completed",
+			nodeCount: 1,
+			edgeCount: 0,
+			createdAt: now - 5_000,
+			finishedAt: now - 1_000,
+			nodeSummary: [
+				{
+					id: "recon",
+					kind: "agent",
+					state: "done",
+					assignedMember: "ning",
+					taskId: "t-ro-1",
+					activations: 1,
+					outputSummary: "Read-only audit finished.",
+					outputPath: archivedDelivPath,
+					risksCount: 1,
+					deliverableBrief: {
+						summary: "Read-only audit finished.",
+						risks: ["Legacy fallback path still active"],
+					},
+				},
+			],
+			topology: {
+				entryNodes: ["recon"],
+				outputNodes: ["recon"],
+				nodes: { recon: { target: "ning", readOnly: true } },
+				edges: [],
+			},
+		});
+
+		const getWfTool = createGetWfTool(() => rt);
+
+		// 1) Boss Host JSON batch: live + archived + missing with deliverables -> partial success & archived deliverables loaded!
+		const bossBatchRes = await getWfTool.execute(
+			"gw-arch-batch",
+			{
+				wfIds: ["wf-arch-ro", "wf-live-1", "wf-pruned"],
+				format: "json",
+				include: ["deliverables"],
+			},
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(bossBatchRes.isError).toBeFalsy();
+		const bossBatch = bossBatchRes.structuredContent as unknown as GetWfJsonSnapshot;
+		expect(bossBatch.section).toBe("batch");
+		expect(bossBatch.workflows?.map((w) => w.id)).toEqual(["wf-arch-ro", "wf-live-1"]);
+		expect(bossBatch.missing).toEqual([{ id: "wf-pruned", code: "NOT_FOUND" }]);
+		const archWf = bossBatch.workflows![0]!;
+		expect(archWf.archived).toBe(true);
+		expect(archWf.status).toBe("completed");
+		expect(archWf.output?.summary).toBe("Read-only audit finished.");
+		expect(archWf.output?.risks).toEqual(["Legacy fallback path still active"]);
+		expect(archWf.output?.body).toContain("Legacy fallback path still active");
+		expect(archWf.nodes[0]?.deliverableBody).toContain("# Deliverable: t-ro-1 (v1)");
+
+		// 2) Boss Host Text batch: renders live + archived + [DELIVERABLES] + [MISSING]
+		const bossTextBatch = rt.getWfText("boss", {
+			wfIds: ["wf-arch-ro", "wf-live-1", "wf-pruned"],
+			include: ["deliverables"],
+		});
+		expect(bossTextBatch).toContain("[WF wf-arch-ro");
+		expect(bossTextBatch).toContain("completed (archived)");
+		expect(bossTextBatch).toContain("[DELIVERABLES]");
+		expect(bossTextBatch).toContain("--- [wf-arch-ro/recon] ---");
+		expect(bossTextBatch).toContain("[MISSING]");
+		expect(bossTextBatch).toContain("wf-pruned  [NOT_FOUND]");
+
+		// 3) Mixing valid archived + live with include=["integration"] succeeds cleanly (live worktree previewed, archived kept)
+		const bossIntRes = await getWfTool.execute(
+			"gw-arch-int",
+			{ wfIds: ["wf-arch-ro", "wf-live-1"], format: "json", include: ["integration"] },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(bossIntRes.isError).toBeFalsy();
+		const bossInt = bossIntRes.structuredContent as unknown as GetWfJsonSnapshot;
+		expect(bossInt.workflows?.map((w) => w.id)).toEqual(["wf-arch-ro", "wf-live-1"]);
+		expect(bossInt.missing).toBeUndefined();
+
+		// 4) Rack disk-side owning manager (`m1`) can view archived workflow via both wfId and wfIds + deliverables
+		const mgrBatch = JSON.parse(
+			readMemberTasksFromDisk(
+				paths.root,
+				"m1",
+				"manager",
+				undefined,
+				1,
+				"all",
+				undefined,
+				undefined,
+				"json",
+				["deliverables"],
+				["wf-arch-ro"],
+			),
+		) as GetWfJsonSnapshot;
+		expect(mgrBatch.workflows?.map((w) => w.id)).toEqual(["wf-arch-ro"]);
+		expect(mgrBatch.workflows?.[0]?.output?.risks).toEqual(["Legacy fallback path still active"]);
+		expect(mgrBatch.workflows?.[0]?.output?.body).toContain("Read-only audit finished.");
+
+		const mgrTextSingle = readMemberTasksFromDisk(
+			paths.root,
+			"m1",
+			"manager",
+			"wf-arch-ro",
+			1,
+			"all",
+			undefined,
+			undefined,
+			"text",
+			["deliverables"],
+		);
+		expect(mgrTextSingle).toContain("completed (archived)");
+		expect(mgrTextSingle).toContain("[DELIVERABLES]");
+
+		// 5) Non-owner member (`other` in ops) sees OUT_OF_SCOPE on plain batch, fail-closed on single wfId
+		const otherBatch = JSON.parse(
+			readMemberTasksFromDisk(
+				paths.root,
+				"other",
+				"worker",
+				undefined,
+				1,
+				"all",
+				undefined,
+				undefined,
+				"json",
+				undefined,
+				["wf-arch-ro"],
+			),
+		) as GetWfJsonSnapshot;
+		expect(otherBatch.workflows).toEqual([]);
+		expect(otherBatch.missing).toEqual([{ id: "wf-arch-ro", code: "OUT_OF_SCOPE" }]);
+
+		const otherSingle = readMemberTasksFromDisk(
+			paths.root,
+			"other",
+			"worker",
+			"wf-arch-ro",
+			1,
+			"all",
+			undefined,
+			undefined,
+			"json",
+		);
+		expect(otherSingle).toContain("outside your visibility scope");
 	});
 });

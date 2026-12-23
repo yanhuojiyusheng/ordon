@@ -55,6 +55,7 @@ import {
 	type GetWfJsonDepartment,
 	type GetWfJsonIntegrationPreview,
 	type GetWfJsonMember,
+	type GetWfJsonMissingWorkflow,
 	type GetWfJsonPool,
 	type GetWfJsonSnapshot,
 	type GetWfJsonTask,
@@ -78,6 +79,7 @@ import {
 	computeActorReadScope,
 	isMemberPausedFromDisk,
 	parsePauseStateJson,
+	resolveVisibleWorkflow,
 	synthesizeMemberExecution,
 	type ActorReadScope,
 } from "../workflow/wf-read-model.ts";
@@ -2417,27 +2419,58 @@ function formatDiskWfJsonSnapshot(input: {
 
 	// Ordered batch lookup (`wfIds` passed)
 	if (wfIds && wfIds.length > 0) {
-		const matchedWfs: GraphWorkflowRecord[] = [];
+		const liveById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
+		const findArchived = buildDiskArchivedLookup(stewardRoot);
+		const liveWfs: GraphWorkflowRecord[] = [];
+		const workflows: GetWfJsonWorkflow[] = [];
+		const missing: GetWfJsonMissingWorkflow[] = [];
 		for (const id of wfIds) {
-			const wf = visibleWorkflows.find((item) => item.id === id);
-			if (!wf) return `Workflow not found: "${id}".`;
-			matchedWfs.push(wf);
+			const resolved = resolveVisibleWorkflow({
+				id,
+				actorScope,
+				findLive: (targetId) => liveById.get(targetId),
+				findArchived,
+			});
+			if (resolved.kind === "live") {
+				const wf = resolved.workflow;
+				liveWfs.push(wf);
+				workflows.push(
+					serializeLiveWorkflowForJson(wf, {
+						now,
+						...(projectRoot ? { projectRoot } : {}),
+						membersRoot,
+						includeOutput: true,
+						...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
+						includeNotesFor: { actor: memberName, isOwner: actorScope.canOwnWorkflow(wf) },
+						...(wf.status === "awaiting_settlement" || includeDiff
+							? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks) }
+							: {}),
+					}),
+				);
+			} else if (resolved.kind === "archived") {
+				workflows.push(
+					serializeArchivedWorkflowForJson(resolved.workflow, {
+						now,
+						...(projectRoot ? { projectRoot } : {}),
+						membersRoot,
+						includeOutput: true,
+						...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
+					}),
+				);
+			} else if (resolved.kind === "out_of_scope") {
+				if (includeIntegration) {
+					return `Workflow not found: "${id}" (outside your visibility scope).`;
+				}
+				missing.push({ id, code: "OUT_OF_SCOPE" });
+			} else {
+				if (includeIntegration) {
+					return `Workflow not found: "${id}".`;
+				}
+				missing.push({ id, code: "NOT_FOUND" });
+			}
 		}
-		const workflows = matchedWfs.map((wf) =>
-			serializeLiveWorkflowForJson(wf, {
-				now,
-				...(projectRoot ? { projectRoot } : {}),
-				membersRoot,
-				includeOutput: true,
-				...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
-				includeNotesFor: { actor: memberName, isOwner: actorScope.canOwnWorkflow(wf) },
-				...(wf.status === "awaiting_settlement" || includeDiff
-					? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks) }
-					: {}),
-			}),
-		);
 		const integrationPreview = includeIntegration
-			? attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, matchedWfs, workflows)
+			? attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, liveWfs, workflows)
 			: undefined;
 		const snapshot: GetWfJsonSnapshot = {
 			schemaVersion: 1,
@@ -2445,6 +2478,7 @@ function formatDiskWfJsonSnapshot(input: {
 			section: "batch",
 			generatedAt: now,
 			workflows,
+			...(missing.length > 0 ? { missing } : {}),
 			...(integrationPreview ? { integration: integrationPreview.json } : {}),
 		};
 		return JSON.stringify(snapshot);
@@ -2452,8 +2486,15 @@ function formatDiskWfJsonSnapshot(input: {
 
 	// Single-ID lookup
 	if (taskId) {
-		const matchedWf = visibleWorkflows.find((wf) => wf.id === taskId);
-		if (matchedWf) {
+		const liveById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
+		const resolved = resolveVisibleWorkflow({
+			id: taskId,
+			actorScope,
+			findLive: (targetId) => liveById.get(targetId),
+			findArchived: (targetId) => readDiskArchivedWorkflow(stewardRoot, targetId),
+		});
+		if (resolved.kind === "live") {
+			const matchedWf = resolved.workflow;
 			const isOwner = actorScope.canOwnWorkflow(matchedWf);
 			const serializedWf = serializeLiveWorkflowForJson(matchedWf, {
 				now,
@@ -2479,19 +2520,24 @@ function formatDiskWfJsonSnapshot(input: {
 			};
 			return JSON.stringify(snapshot);
 		}
-		const archived = readDiskArchivedWorkflow(stewardRoot, taskId);
-		if (archived && actorScope.canOwnWorkflow(archived)) {
+		if (resolved.kind === "archived") {
 			const snapshot: GetWfJsonSnapshot = {
 				schemaVersion: 1,
 				scope,
 				section: "single",
 				generatedAt: now,
-				workflow: serializeArchivedWorkflowForJson(archived, {
+				workflow: serializeArchivedWorkflowForJson(resolved.workflow, {
 					now,
 					...(projectRoot ? { projectRoot } : {}),
+					membersRoot,
+					includeOutput: true,
+					...(includeDeliverables ? { includeDeliverableBodies: true } : {}),
 				}),
 			};
 			return JSON.stringify(snapshot);
+		}
+		if (resolved.kind === "out_of_scope") {
+			return `Workflow not found: "${taskId}" (outside your visibility scope).`;
 		}
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
 		if (found) {
@@ -2607,6 +2653,66 @@ function formatDiskWfJsonSnapshot(input: {
 		diskWfChangesTracker.set(key, buildWfChangeSnapshot(snapshot));
 	}
 	return JSON.stringify(snapshot);
+}
+
+function buildDiskArchivedLookup(
+	stewardRoot: string,
+): (wfId: string) => GraphWorkflowHistoryRecord | undefined {
+	let byId: Map<string, GraphWorkflowHistoryRecord> | undefined;
+	return (wfId: string) => {
+		if (!byId) {
+			byId = new Map();
+			const text = readRegularFileSync(join(stewardRoot, WORKFLOW_HISTORY_REL));
+			if (text) {
+				for (const line of text.split(/\r?\n/)) {
+					const trimmed = line.trim();
+					if (!trimmed) continue;
+					try {
+						const parsed = JSON.parse(trimmed) as GraphWorkflowHistoryRecord;
+						if (parsed && typeof parsed.id === "string" && parsed.id) {
+							byId.set(parsed.id, parsed);
+						}
+					} catch {
+						// Skip malformed lines.
+					}
+				}
+			}
+		}
+		return byId.get(wfId);
+	};
+}
+
+function renderDiskArchivedWorkflowSummaryLine(hist: GraphWorkflowHistoryRecord): string {
+	const namePart = hist.name ? ` "${hist.name}"` : "";
+	const doneCount = hist.nodeSummary.filter((n) => n.state === "done").length;
+	return `[WF ${hist.id}${namePart}] ${hist.status} (archived) · round #${hist.round} · ${doneCount}/${hist.nodeSummary.length} done`;
+}
+
+function renderDiskArchivedWorkflowDetailText(
+	hist: GraphWorkflowHistoryRecord,
+	membersRoot: string,
+	includeDeliverables: boolean,
+): string {
+	const lines = [
+		`[WF ${hist.id}${hist.name ? ` · ${hist.name}` : ""}] ${hist.status} (archived)`,
+		`Owner: ${hist.owner} · Round: #${hist.round} (${hist.reworkCount} rework)${hist.contributors.length ? ` · Writers: ${hist.contributors.join(", ")}` : ""}`,
+	];
+	if (hist.reason) lines.push(`Reason: ${hist.reason}`);
+	for (const n of hist.nodeSummary) {
+		lines.push(
+			`  - ${n.id} (${n.state}${n.verdict ? ` · ${n.verdict}` : ""}${n.assignedMember ? ` · ${n.assignedMember}` : ""})${n.outputSummary ? `: ${n.outputSummary}` : ""}`,
+		);
+	}
+	if (includeDeliverables) {
+		const delivBlocks: string[] = [];
+		for (const n of hist.nodeSummary) {
+			if (!n.outputPath) continue;
+			const body = readContainedDeliverableBody(membersRoot, n.outputPath);
+			if (body) delivBlocks.push(`--- [${hist.id}/${n.id}] ---\n${body}`);
+		}
+		if (delivBlocks.length > 0) lines.push("", "[DELIVERABLES]", ...delivBlocks);
+	}
+	return lines.join("\n");
 }
 
 function readDiskArchivedWorkflow(stewardRoot: string, wfId: string): GraphWorkflowHistoryRecord | undefined {
@@ -2772,36 +2878,75 @@ export function readMemberTasksFromDisk(
 	}
 
 	if (wfIds) {
-		const matchedWfs: GraphWorkflowRecord[] = [];
+		const liveById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
+		const findArchived = buildDiskArchivedLookup(stewardRoot);
+		const membersRoot = join(stewardRoot, "members");
+		const liveWfs: GraphWorkflowRecord[] = [];
+		const lines: string[] = [];
+		const delivBlocks: string[] = [];
+		const missing: GetWfJsonMissingWorkflow[] = [];
 		for (const id of wfIds) {
-			const wf = visibleWorkflows.find((item) => item.id === id);
-			if (!wf) return withDiagnostics(`Workflow not found: "${id}".`);
-			matchedWfs.push(wf);
+			const resolved = resolveVisibleWorkflow({
+				id,
+				actorScope,
+				findLive: (targetId) => liveById.get(targetId),
+				findArchived,
+			});
+			if (resolved.kind === "live") {
+				const wf = resolved.workflow;
+				liveWfs.push(wf);
+				lines.push(renderWorkflowSummaryLine(wf));
+				if (includeDeliverables) {
+					for (const nodeId of wf.nodeOrder) {
+						const n = wf.nodes[nodeId];
+						if (!n?.outputPath) continue;
+						const body = readContainedDeliverableBody(membersRoot, n.outputPath);
+						if (body) delivBlocks.push(`--- [${wf.id}/${nodeId}] ---\n${body}`);
+					}
+				}
+			} else if (resolved.kind === "archived") {
+				const hist = resolved.workflow;
+				lines.push(renderDiskArchivedWorkflowSummaryLine(hist));
+				if (includeDeliverables) {
+					for (const n of hist.nodeSummary) {
+						if (!n.outputPath) continue;
+						const body = readContainedDeliverableBody(membersRoot, n.outputPath);
+						if (body) delivBlocks.push(`--- [${hist.id}/${n.id}] ---\n${body}`);
+					}
+				}
+			} else if (resolved.kind === "out_of_scope") {
+				if (includeIntegration) {
+					return withDiagnostics(`Workflow not found: "${id}" (outside your visibility scope).`);
+				}
+				missing.push({ id, code: "OUT_OF_SCOPE" });
+			} else {
+				if (includeIntegration) {
+					return withDiagnostics(`Workflow not found: "${id}".`);
+				}
+				missing.push({ id, code: "NOT_FOUND" });
+			}
 		}
-		const lines: string[] = matchedWfs.map((wf) => renderWorkflowSummaryLine(wf));
 		if (includeIntegration) {
-			const preview = attachDiskIntegrationPreview(stewardRoot, projectRoot, actorScope.ownerDept, matchedWfs);
+			const preview = attachDiskIntegrationPreview(stewardRoot, projectRoot, actorScope.ownerDept, liveWfs);
 			if (preview) lines.push("", preview.text);
 		}
-		if (includeDeliverables) {
-			const membersRoot = join(stewardRoot, "members");
-			const delivBlocks: string[] = [];
-			for (const wf of matchedWfs) {
-				for (const id of wf.nodeOrder) {
-					const n = wf.nodes[id];
-					if (!n?.outputPath) continue;
-					const body = readContainedDeliverableBody(membersRoot, n.outputPath);
-					if (body) delivBlocks.push(`--- [${wf.id}/${id}] ---\n${body}`);
-				}
-			}
-			if (delivBlocks.length > 0) lines.push("", "[DELIVERABLES]", ...delivBlocks);
+		if (delivBlocks.length > 0) lines.push("", "[DELIVERABLES]", ...delivBlocks);
+		if (missing.length > 0) {
+			lines.push("", "[MISSING]", ...missing.map((m) => `- ${m.id}  [${m.code}]`));
 		}
-		return withDiagnostics(lines.join("\n"));
+		return withDiagnostics(lines.join("\n").trim());
 	}
 
 	if (taskId) {
-		const matchedWf = visibleWorkflows.find((wf) => wf.id === taskId);
-		if (matchedWf) {
+		const liveById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
+		const resolved = resolveVisibleWorkflow({
+			id: taskId,
+			actorScope,
+			findLive: (targetId) => liveById.get(targetId),
+			findArchived: (targetId) => readDiskArchivedWorkflow(stewardRoot, targetId),
+		});
+		if (resolved.kind === "live") {
+			const matchedWf = resolved.workflow;
 			const isOwner = actorScope.canOwnWorkflow(matchedWf);
 			const baseDetail = formatDiskWorkflowDetail(matchedWf, memberName, isOwner, stewardRoot, includeDeliverables);
 			if (includeIntegration) {
@@ -2809,6 +2954,14 @@ export function readMemberTasksFromDisk(
 				if (preview) return withDiagnostics(`${baseDetail}\n\n${preview.text}`);
 			}
 			return withDiagnostics(baseDetail);
+		}
+		if (resolved.kind === "archived") {
+			return withDiagnostics(
+				renderDiskArchivedWorkflowDetailText(resolved.workflow, join(stewardRoot, "members"), includeDeliverables),
+			);
+		}
+		if (resolved.kind === "out_of_scope") {
+			return withDiagnostics(`${MEMBER_TASK_NOT_FOUND_PREFIX}${taskId}`);
 		}
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
 		if (found) {

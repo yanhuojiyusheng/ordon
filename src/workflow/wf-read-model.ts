@@ -28,6 +28,12 @@ export interface WorkflowVisibilityLike extends WorkflowOwnerLike {
 	nodes: Record<string, { target?: string; assignedMember?: string } | undefined>;
 }
 
+export interface ArchivedWorkflowVisibilityLike extends WorkflowOwnerLike {
+	contributors?: readonly string[];
+	nodeSummary?: ReadonlyArray<{ assignedMember?: string }>;
+	topology?: { nodes?: Record<string, { target?: string }> };
+}
+
 export interface ActorReadScope {
 	actor: string;
 	role: string;
@@ -39,6 +45,7 @@ export interface ActorReadScope {
 	memberPools: Set<string>;
 	canOwnWorkflow(wf: WorkflowOwnerLike): boolean;
 	canViewWorkflow(wf: WorkflowVisibilityLike): boolean;
+	canViewArchivedWorkflow(wf: ArchivedWorkflowVisibilityLike): boolean;
 }
 
 /** Collect all pool names containing `actor` (via `pool.members` or `member.pool`). */
@@ -108,6 +115,11 @@ export function computeActorReadScope(team: TeamLike, actor: string, explicitRol
 		return Object.values(wf.nodes).some((node) => nodeNamesActor(node, actor, memberPools));
 	};
 
+	const canViewArchivedWorkflow = (wf: ArchivedWorkflowVisibilityLike): boolean => {
+		// Preserve strict owner-isolation for archived workflow history (Boss + owning/acting-vacant Manager only).
+		return canOwnWorkflow(wf);
+	};
+
 	return {
 		actor,
 		role,
@@ -119,7 +131,43 @@ export function computeActorReadScope(team: TeamLike, actor: string, explicitRol
 		memberPools,
 		canOwnWorkflow,
 		canViewWorkflow,
+		canViewArchivedWorkflow,
 	};
+}
+
+/** Unified lookup outcome for both single (`wfId`) and batch (`wfIds`) workflow queries across Host and Rack. */
+export type ResolvedVisibleWorkflow<TLive, TArchived> =
+	| { kind: "live"; workflow: TLive }
+	| { kind: "archived"; workflow: TArchived }
+	| { kind: "out_of_scope"; id: string }
+	| { kind: "not_found"; id: string };
+
+/**
+ * Single source of truth for resolving a workflow ID against live + archived records with actor visibility checks.
+ * Used identically by `wfId` and `wfIds` on both Host (`graph-query.ts`) and Rack (`member-tasks.ts`).
+ */
+export function resolveVisibleWorkflow<
+	TLive extends WorkflowVisibilityLike,
+	TArchived extends ArchivedWorkflowVisibilityLike,
+>(input: {
+	id: string;
+	actorScope: Pick<ActorReadScope, "canViewWorkflow" | "canViewArchivedWorkflow">;
+	findLive: (id: string) => TLive | undefined;
+	findArchived: (id: string) => TArchived | undefined;
+}): ResolvedVisibleWorkflow<TLive, TArchived> {
+	const live = input.findLive(input.id);
+	if (live) {
+		return input.actorScope.canViewWorkflow(live)
+			? { kind: "live", workflow: live }
+			: { kind: "out_of_scope", id: input.id };
+	}
+	const archived = input.findArchived(input.id);
+	if (archived) {
+		return input.actorScope.canViewArchivedWorkflow(archived)
+			? { kind: "archived", workflow: archived }
+			: { kind: "out_of_scope", id: input.id };
+	}
+	return { kind: "not_found", id: input.id };
 }
 
 export interface WorkflowStepRowLike {

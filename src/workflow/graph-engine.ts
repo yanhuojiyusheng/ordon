@@ -302,6 +302,8 @@ function summarizeRoundNodes(wf: GraphWorkflowRecord): GraphRoundNodeSummary[] {
 			activations: n.activations,
 			...(n.outputSummary ? { outputSummary: n.outputSummary } : {}),
 			...(n.outputPath ? { outputPath: n.outputPath } : {}),
+			...(typeof n.risksCount === "number" && n.risksCount > 0 ? { risksCount: n.risksCount } : {}),
+			...(n.deliverableBrief ? { deliverableBrief: n.deliverableBrief } : {}),
 		}));
 }
 

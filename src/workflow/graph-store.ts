@@ -98,10 +98,14 @@ function redactNode(node: GraphNodeRecord): GraphNodeRecord {
 function redactRoundArchive(archive: GraphRoundArchive): GraphRoundArchive {
 	return {
 		...archive,
-		nodeSummary: archive.nodeSummary.map((n) => ({
-			...n,
-			...(n.outputSummary ? { outputSummary: redactCommandSecrets(n.outputSummary) } : {}),
-		})),
+		nodeSummary: archive.nodeSummary.map((n) => {
+			const cleanBrief = n.deliverableBrief ? sanitizeDeliverableDecisionBrief(n.deliverableBrief) : undefined;
+			return {
+				...n,
+				...(n.outputSummary ? { outputSummary: redactCommandSecrets(n.outputSummary) } : {}),
+				...(cleanBrief ? { deliverableBrief: cleanBrief } : { deliverableBrief: undefined }),
+			};
+		}),
 	};
 }
 
@@ -404,10 +408,14 @@ function redactHistoryRecord(record: GraphWorkflowHistoryRecord): GraphWorkflowH
 		...record,
 		...(record.name ? { name: redactCommandSecrets(record.name) } : {}),
 		...(record.reason ? { reason: redactCommandSecrets(record.reason) } : {}),
-		nodeSummary: record.nodeSummary.map((n) => ({
-			...n,
-			...(n.outputSummary ? { outputSummary: redactCommandSecrets(n.outputSummary) } : {}),
-		})),
+		nodeSummary: record.nodeSummary.map((n) => {
+			const cleanBrief = n.deliverableBrief ? sanitizeDeliverableDecisionBrief(n.deliverableBrief) : undefined;
+			return {
+				...n,
+				...(n.outputSummary ? { outputSummary: redactCommandSecrets(n.outputSummary) } : {}),
+				...(cleanBrief ? { deliverableBrief: cleanBrief } : { deliverableBrief: undefined }),
+			};
+		}),
 		...(record.roundsHistory?.length ? { roundsHistory: record.roundsHistory.map(redactRoundArchive) } : {}),
 		...(record.topology ? { topology: redactTopology(record.topology) } : {}),
 	};

@@ -287,7 +287,7 @@ export const bossGetWfParametersSchema = Type.Object({
 		Type.Array(Type.String({ minLength: 1 }), {
 			minItems: 1,
 			description:
-				'Ordered batch lookup of specific workflow IDs (mutually exclusive with wfId; ideal in codemode with format="json" and include=["deliverables","diff","integration"])',
+				'Ordered batch lookup of live or archived workflow IDs (mutually exclusive with wfId; plain reads report unknown/inaccessible IDs in `missing`, while include=["integration"] stays strict fail-closed; ideal in codemode with format="json" and include=["deliverables","diff","integration"])',
 		}),
 	),
 	section: Type.Optional(
@@ -318,7 +318,7 @@ export const memberGetWfParametersSchema = Type.Object({
 		Type.Array(Type.String({ minLength: 1 }), {
 			minItems: 1,
 			description:
-				'Ordered batch lookup of specific visible workflow IDs (mutually exclusive with wfId; ideal in codemode with format="json" and include=["deliverables","diff","integration"])',
+				'Ordered batch lookup of visible live or archived workflow IDs (mutually exclusive with wfId; plain reads report unknown/inaccessible IDs in `missing`, while include=["integration"] stays strict fail-closed; ideal in codemode with format="json" and include=["deliverables","diff","integration"])',
 		}),
 	),
 	section: Type.Optional(

@@ -165,6 +165,8 @@ export interface GraphRoundNodeSummary {
 	activations: number;
 	outputSummary?: string;
 	outputPath?: string;
+	risksCount?: number;
+	deliverableBrief?: DeliverableDecisionBrief;
 }
 
 export interface GraphRoundArchive {
@@ -1293,6 +1295,10 @@ export function isValidHistoryNodeSummary(raw: unknown): boolean {
 	if (raw.verdict !== undefined && raw.verdict !== "pass" && raw.verdict !== "fail") return false;
 	if (raw.outputSummary !== undefined && typeof raw.outputSummary !== "string") return false;
 	if (raw.outputPath !== undefined && typeof raw.outputPath !== "string") return false;
+	if (raw.risksCount !== undefined && (typeof raw.risksCount !== "number" || !Number.isFinite(raw.risksCount))) {
+		return false;
+	}
+	if (raw.deliverableBrief !== undefined && !storedIsPlainObject(raw.deliverableBrief)) return false;
 	return true;
 }
 
