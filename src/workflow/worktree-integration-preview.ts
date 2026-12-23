@@ -18,6 +18,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
+import { markManagedTempDir } from "../project/tmp-owner.ts";
 import { redactCommandSecrets } from "./report.ts";
 import { dirtyProjectFiles, pendingGitState, PROJECT_PATHS } from "./worktree-git-state.ts";
 import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.ts";
@@ -363,6 +364,14 @@ function snapshotWorktreeCommit(
 		}
 		// Build a virtual tree from a temporary index file so the real worktree index stays untouched.
 		const tmpDir = mkdtempSync(join(tmpdir(), "steward-preview-idx-"));
+		// Stamp the ownership marker right after creation so a crash/SIGKILL leftover is reclaimable by
+		// `sweepStaleTempDirs` once idle; an unmarked same-prefix directory is never swept. Best-effort:
+		// a marker failure must not break the snapshot (the unmarked leftover is kept, never mis-deleted).
+		try {
+			markManagedTempDir(tmpDir);
+		} catch {
+			// Only automatic reclaim is forfeited.
+		}
 		const tmpIndex = join(tmpDir, "index");
 		try {
 			const readTree = runGit(record.path, ["read-tree", head], { GIT_INDEX_FILE: tmpIndex });

@@ -1,9 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
+import {
+	DEFAULT_STALE_TMP_MS,
+	MANAGED_TMP_MARKER,
+	markManagedTempDir,
+	sweepStaleTempDirs,
+} from "../../src/project/tmp-cleanup.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
@@ -363,5 +370,54 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 		expect(mgrCrossDept.ok).toBe(false);
 		expect(mgrCrossDept.text).toContain("Result: UNKNOWN");
 		expect(mgrCrossDept.text).toContain("UNKNOWN:");
+	});
+
+	it("stamps its steward-preview-idx-* temp dir with the ownership marker so a crash leftover is reclaimable", () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const wt = createWorktree({ root: dir, taskId: "wf-dirty", owner: "w1" });
+		writeFileSync(join(wt.path, "extra.txt"), "dirty edit\n");
+
+		const isolatedTmp = mkdtempSync(join(tmpdir(), "preview-idx-tmpdir-"));
+		tempDirs.push(isolatedTmp);
+		const prevTmpdir = process.env.TMPDIR;
+		try {
+			process.env.TMPDIR = isolatedTmp;
+			const preview = previewWorktreeIntegration({
+				targetDir: dir,
+				items: [{ id: "wf-dirty", record: wt }],
+			});
+			expect(preview.ok).toBe(true);
+			expect(preview.individual[0]).toMatchObject({ id: "wf-dirty", status: "clean", dirty: true });
+			expect(readdirSync(isolatedTmp), "normal completion must remove its temp directory").toEqual([]);
+
+			// Simulated crash residue: mkdtemp dir + ownership marker, no process left to clean it.
+			const marked = join(isolatedTmp, "steward-preview-idx-crash");
+			mkdirSync(marked);
+			writeFileSync(join(marked, "index"), "", "utf8");
+			markManagedTempDir(marked);
+			const oldSec = (Date.now() - DEFAULT_STALE_TMP_MS - 60_000) / 1000;
+			utimesSync(join(marked, MANAGED_TMP_MARKER), oldSec, oldSec);
+			utimesSync(join(marked, "index"), oldSec, oldSec);
+			utimesSync(marked, oldSec, oldSec);
+			const swept = sweepStaleTempDirs({ baseDir: isolatedTmp, maxDurationMs: 5_000 });
+			expect(swept.removed, `marked crash leftover must be reclaimed: ${JSON.stringify(swept)}`).toContain(marked);
+			expect(existsSync(marked)).toBe(false);
+
+			// Static guard: the ownership marker must be stamped right after mkdtempSync, otherwise a killed
+			// process leaves an unmarked directory that sweepStaleTempDirs deliberately refuses to reclaim.
+			const source = readFileSync(
+				fileURLToPath(new URL("../../src/workflow/worktree-integration-preview.ts", import.meta.url)),
+				"utf8",
+			);
+			const createIdx = source.indexOf('mkdtempSync(join(tmpdir(), "steward-preview-idx-"))');
+			const markIdx = source.indexOf("markManagedTempDir(tmpDir)");
+			expect(createIdx, "steward-preview-idx-* temp dir creation must stay present").toBeGreaterThanOrEqual(0);
+			expect(markIdx, "the temp dir must be marked via markManagedTempDir(tmpDir)").toBeGreaterThan(createIdx);
+		} finally {
+			if (prevTmpdir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = prevTmpdir;
+		}
 	});
 });
