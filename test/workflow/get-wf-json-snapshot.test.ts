@@ -20,8 +20,12 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { serializeLiveWorkflowForJson, type GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.ts";
-import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
+import {
+	serializeArchivedWorkflowForJson,
+	serializeLiveWorkflowForJson,
+	type GetWfJsonSnapshot,
+} from "../../src/workflow/wf-snapshot.ts";
+import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
@@ -301,6 +305,60 @@ it("Member & Manager disk-side get_wf({ format: 'json' }) enforces hierarchical 
 	} finally {
 		for (const fn of holdGates) fn();
 	}
+});
+
+it("serializeArchivedWorkflowForJson keeps the archived node target from topology and never fabricates it on legacy records", () => {
+	const now = 1_700_000_000_000;
+	const base: GraphWorkflowHistoryRecord = {
+		version: 3,
+		id: "wf-arch-target",
+		name: "Archived pool work",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["w1"],
+		status: "completed",
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: now - 10_000,
+		finishedAt: now - 1_000,
+		nodeSummary: [
+			{ id: "step", kind: "agent", state: "done", assignedMember: "w1", taskId: "t-step", activations: 1 },
+		],
+		topology: {
+			entryNodes: ["step"],
+			outputNodes: ["step"],
+			nodes: { step: { target: "pool:workers", title: "Audit", readOnly: true } },
+			edges: [],
+		},
+	};
+
+	const archived = serializeArchivedWorkflowForJson(base, { now });
+	expect(archived.archived).toBe(true);
+	expect(archived.entryNodes).toEqual(["step"]);
+	expect(archived.outputNodes).toEqual(["step"]);
+	expect(archived.nodes).toEqual([
+		{
+			id: "step",
+			kind: "agent",
+			state: "done",
+			target: "pool:workers",
+			assignedMember: "w1",
+			readOnly: true,
+			taskId: "t-step",
+			activations: 1,
+			updatedAt: base.finishedAt,
+		},
+	]);
+
+	// Legacy records without topology omit target (never fabricated).
+	const { topology: _topology, ...legacy } = base;
+	const legacySnap = serializeArchivedWorkflowForJson(legacy, { now });
+	expect(legacySnap.nodes[0]?.target).toBeUndefined();
+	expect(legacySnap.nodes[0]?.readOnly).toBe(false);
+	expect(legacySnap.entryNodes).toEqual([]);
+	expect(legacySnap.outputNodes).toEqual([]);
 });
 
 it("serializeLiveWorkflowForJson exposes unified provenance (observed/reported/unknown) and freshness (fresh/stale/mixed) on settlement data", () => {

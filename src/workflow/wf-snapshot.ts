@@ -590,12 +590,14 @@ export function serializeArchivedWorkflowForJson(
 		nodes: hist.nodeSummary.map((n) => {
 			const outSummary = redactShort(n.outputSummary, 240);
 			const outPath = relOutputPath(n.outputPath, options.projectRoot);
+			const topoNode = hist.topology?.nodes[n.id];
 			return {
 				id: n.id,
 				kind: n.kind,
 				state: n.state,
+				...(topoNode?.target ? { target: topoNode.target } : {}),
 				...(n.assignedMember ? { assignedMember: n.assignedMember } : {}),
-				readOnly: n.kind === "run" ? true : Boolean(hist.topology?.nodes[n.id]?.readOnly),
+				readOnly: n.kind === "run" ? true : Boolean(topoNode?.readOnly),
 				...(n.verdict ? { verdict: n.verdict } : {}),
 				...(n.taskId ? { taskId: n.taskId } : {}),
 				...(outSummary ? { outputSummary: outSummary } : {}),
