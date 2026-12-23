@@ -8,13 +8,13 @@
  *   never grandparent tasks, sibling subtasks or tasks of other departments).
  */
 
-import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { PAUSE_STATE_FILE, WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, verificationFileRel, worktreeIndexFileRel } from "../project/state-paths.ts";
 import { actingVacantDeptsOfActor, isSameOrDescendantDepartmentLike } from "../team/dept-tree.ts";
-import { deriveTaskTitle, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
+import { deriveTaskTitle, normalizeLiteralPath, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
 import { readContainedDeliverableBody } from "../workflow/deliverable.ts";
-import { formatDepartmentOutputsForReady, inspectDepartmentDeliveryUnits, parseNumstatZ, runGit, type DepartmentDeliveryReport } from "../workflow/dept-unit-inspect.ts";
+import { formatDepartmentOutputsForReady, inspectDepartmentDeliveryUnits, runGit, type DepartmentDeliveryReport } from "../workflow/dept-unit-inspect.ts";
 import { sanitizeStoredWorkflow, type GraphWorkflowHistoryRecord, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
 import { renderWorkflowGraph, renderWorkflowSummaryLine } from "../workflow/graph-render.ts";
 import {
@@ -957,6 +957,93 @@ function createDiskSettlementQueryContext(): DiskSettlementQueryContext {
 	};
 }
 
+/** Bounded untracked-file line/binary stats: same rule as Host `inspectUntrackedFileStats` (`src/workflow/worktree-show.ts`). */
+function inspectDiskUntrackedFileStats(dir: string, relPath: string): { added: number; binary: boolean } {
+	try {
+		const abs = join(dir, relPath);
+		const st = lstatSync(abs);
+		if (st.isSymbolicLink()) return { added: 1, binary: false };
+		if (!st.isFile()) return { added: 0, binary: false };
+		if (st.size === 0) return { added: 0, binary: false };
+		// Bound disk read for untracked line-counting to 256 KB so multi-MB binaries never stall settlement queries.
+		if (st.size > 256 * 1024) return { added: 0, binary: true };
+		const buf = readFileSync(abs);
+		if (buf.includes(0)) return { added: 0, binary: true };
+		const text = buf.toString("utf8");
+		const lines = text.endsWith("\n") ? text.slice(0, -1).split("\n").length : text.split("\n").length;
+		return { added: lines, binary: false };
+	} catch {
+		return { added: 0, binary: false };
+	}
+}
+
+/**
+ * Host-compatible live worktree diff summary (`files`/`added`/`deleted`/`binary`/`touchedFiles`).
+ *
+ * Mirrors `summarizeWorktreeDiffStat` behind `summarizeDeliverWorktreeDiff` (`src/workflow/worktree-show.ts`) — same
+ * git flags (`--no-ext-diff --no-textconv --no-renames`), same untracked collection (`status --porcelain -z
+ * --untracked-files=all`), same `PROJECT_PATHS` filter. That Host module cannot be imported here: its `.js`
+ * relative value-import chain would break the rack source direct-run strip-types red line, so this module keeps the
+ * equivalent calculation to stop Host and Rack settlement diff diverging.
+ */
+function summarizeDiskSettlementDiff(
+	dir: string,
+	ref: string,
+	cleanWorkingTree: boolean,
+): { files: number; added: number; deleted: number; binary?: number; touchedFiles: string[] } | undefined {
+	let untracked: string[] = [];
+	if (!cleanWorkingTree) {
+		const status = runGit(dir, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ...PROJECT_PATHS]);
+		if (status.status === 0) {
+			untracked = status.stdout
+				.split("\0")
+				.filter((item) => item.startsWith("?? "))
+				.map((item) => item.slice(3));
+		}
+	}
+	const numstat = runGit(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z", ref, "--", ...PROJECT_PATHS]);
+	const numstatOk = numstat.status === 0;
+	// A failed diff with no untracked file yields no summary (caller falls back to the recorded deliverable stat).
+	if (!numstatOk && untracked.length === 0) return undefined;
+	const seen = new Set<string>();
+	let added = 0;
+	let deleted = 0;
+	let binary = 0;
+	if (numstatOk && numstat.stdout) {
+		for (const token of numstat.stdout.split("\0")) {
+			if (!token) continue;
+			const parts = token.split("\t");
+			if (parts.length < 3) continue;
+			const addedRaw = parts[0] ?? "";
+			const deletedRaw = parts[1] ?? "";
+			const filePath = normalizeLiteralPath(parts.slice(2).join("\t"));
+			if (!filePath || seen.has(filePath)) continue;
+			seen.add(filePath);
+			if (addedRaw === "-" || deletedRaw === "-") {
+				binary += 1;
+			} else {
+				added += Math.max(0, Number.parseInt(addedRaw, 10) || 0);
+				deleted += Math.max(0, Number.parseInt(deletedRaw, 10) || 0);
+			}
+		}
+	}
+	for (const rawFilePath of untracked) {
+		const filePath = normalizeLiteralPath(rawFilePath);
+		if (!filePath || seen.has(filePath)) continue;
+		seen.add(filePath);
+		const info = inspectDiskUntrackedFileStats(dir, rawFilePath);
+		if (info.binary) binary += 1;
+		else added += info.added;
+	}
+	return {
+		files: seen.size,
+		added,
+		deleted,
+		...(binary > 0 ? { binary } : {}),
+		touchedFiles: [...seen],
+	};
+}
+
 function buildDiskSettlementWorkflowInput(
 	stewardRoot: string,
 	wf: GraphWorkflowRecord,
@@ -1002,14 +1089,14 @@ function buildDiskSettlementWorkflowInput(
 
 	let diff: SettlementWorkflowInput["diff"];
 	if (wtPath && wtEntry?.kind !== "department" && (wtMergeBase || baseBranch)) {
-		const numstat = runGit(wtPath, ["diff", "--numstat", "-z", wtMergeBase || baseBranch!, "--", ...PROJECT_PATHS]);
-		if (numstat.status === 0) {
-			const stat = parseNumstatZ(numstat.stdout);
+		const summary = summarizeDiskSettlementDiff(wtPath, wtMergeBase || baseBranch!, probe?.clean === true);
+		if (summary) {
 			diff = {
-				files: stat.files,
-				added: stat.added,
-				deleted: stat.deleted,
-				...(stat.touchedFiles.length > 0 ? { touchedFiles: stat.touchedFiles } : {}),
+				files: summary.files,
+				added: summary.added,
+				deleted: summary.deleted,
+				...(summary.binary ? { binary: summary.binary } : {}),
+				...(summary.touchedFiles.length > 0 ? { touchedFiles: summary.touchedFiles } : {}),
 			};
 		}
 	}

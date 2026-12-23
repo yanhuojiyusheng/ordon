@@ -926,3 +926,138 @@ it("maintains exact Host <-> Rack parity across changes, capabilities, wfIds, de
 	expect({ ...rackChDelta, generatedAt: 0 }).toEqual({ ...hostChDelta, generatedAt: 0 });
 	expect(hostChDelta.hasChanges).toBe(true);
 });
+
+it("Host and Rack agree on settlement diff for untracked files, binary files, and clean worktrees", () => {
+	const dir = freshGitRepo("host-rack-settlement-diff");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "M1", role: "manager", department: "eng" },
+		{ name: "w1", codename: "W1", role: "worker", department: "eng" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-host-rack-settlement-diff",
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+
+	const engDeptInit = rt.ensureDepartmentWorktree("eng", { owner: "m1", assigner: "boss" });
+	expect(engDeptInit.ok).toBe(true);
+	const engDeptWt = engDeptInit.ok ? engDeptInit.record! : undefined;
+
+	// 1) untracked text file only: Host counts its lines and touched file, Rack must match.
+	const wtUntracked = createWorktree({
+		root: dir,
+		taskId: "wf-untracked",
+		owner: "w1",
+		department: "eng",
+		assigner: "m1",
+		baseDir: engDeptWt!.path,
+	});
+	writeFileSync(join(wtUntracked.path, "untracked.txt"), "line one\nline two\n", "utf8");
+
+	// 2) committed binary file: Host records `binary: 1`, Rack must not drop the binary count.
+	const wtBinary = createWorktree({
+		root: dir,
+		taskId: "wf-binary",
+		owner: "w1",
+		department: "eng",
+		assigner: "m1",
+		baseDir: engDeptWt!.path,
+	});
+	writeFileSync(join(wtBinary.path, "blob.bin"), Buffer.from([0, 1, 2, 3, 0, 255, 7, 8]));
+	gitIn(wtBinary.path, "add", "blob.bin");
+	gitIn(wtBinary.path, "commit", "-m", "binary blob");
+
+	// 3) clean worktree: both sides keep the zero-change summary instead of falling back or dropping it.
+	const wtClean = createWorktree({
+		root: dir,
+		taskId: "wf-clean",
+		owner: "w1",
+		department: "eng",
+		assigner: "m1",
+		baseDir: engDeptWt!.path,
+	});
+
+	const now = Date.now();
+	const ids = ["wf-untracked", "wf-binary", "wf-clean"];
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		for (const [id, worktreeId] of [
+			["wf-untracked", wtUntracked.taskId],
+			["wf-binary", wtBinary.taskId],
+			["wf-clean", wtClean.taskId],
+		] as const) {
+			ledger.workflows[id] = {
+				...makeWf({ id, owner: "m1", ownerDepartment: "eng", status: "awaiting_settlement", worktreeId }),
+				nodes: {
+					step: {
+						id: "step",
+						kind: "agent",
+						target: "w1",
+						assignedMember: "w1",
+						taskId: `t-${id}`,
+						goal: "Deliver step",
+						state: "done",
+						pipe: "summary",
+						activations: 1,
+						updatedAt: now,
+					},
+				},
+			};
+		}
+		markDirty();
+	});
+
+	const hostJson = JSON.parse(
+		rt.getWfText("m1", { wfIds: ids, format: "json", include: ["diff"] }),
+	) as GetWfJsonSnapshot;
+	const rackJson = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "all", undefined, undefined, "json", ["diff"], ids),
+	) as GetWfJsonSnapshot;
+	const hostDiffs = new Map((hostJson.workflows ?? []).map((w) => [w.id, w.settlement?.diff]));
+	const rackDiffs = new Map((rackJson.workflows ?? []).map((w) => [w.id, w.settlement?.diff]));
+
+	expect(rackDiffs.get("wf-untracked"), "Rack must match Host settlement diff for an untracked file").toEqual(
+		hostDiffs.get("wf-untracked"),
+	);
+	expect(hostDiffs.get("wf-untracked")).toMatchObject({
+		files: 1,
+		added: 2,
+		deleted: 0,
+		touchedFiles: ["untracked.txt"],
+	});
+	expect(rackDiffs.get("wf-untracked")).toMatchObject({
+		files: 1,
+		added: 2,
+		deleted: 0,
+		touchedFiles: ["untracked.txt"],
+	});
+
+	expect(rackDiffs.get("wf-binary"), "Rack must match Host settlement diff for a binary file").toEqual(
+		hostDiffs.get("wf-binary"),
+	);
+	expect(hostDiffs.get("wf-binary")).toMatchObject({
+		files: 1,
+		added: 0,
+		deleted: 0,
+		binary: 1,
+		touchedFiles: ["blob.bin"],
+	});
+	expect(rackDiffs.get("wf-binary")).toMatchObject({
+		files: 1,
+		added: 0,
+		deleted: 0,
+		binary: 1,
+		touchedFiles: ["blob.bin"],
+	});
+
+	expect(rackDiffs.get("wf-clean"), "Rack must match Host settlement diff for a clean worktree").toEqual(
+		hostDiffs.get("wf-clean"),
+	);
+	expect(hostDiffs.get("wf-clean")).toMatchObject({ files: 0, added: 0, deleted: 0 });
+});
