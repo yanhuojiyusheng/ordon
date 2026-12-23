@@ -10,6 +10,7 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.js";
 import { createFinishWfTool } from "../../src/tools/boss/finish-wf.js";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
+import { captureBgGitSnapshot } from "../../src/workflow/bg-tasks.js";
 import { executeMemberWorktree } from "../../src/workflow/delivery/member-rpc.js";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
@@ -813,10 +814,11 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 		const bgPassId = (bgRes.details as { id: string }).id;
 		await waitFor(() => bossMessages.some((m) => m.includes(bgPassId)));
 
-		// Snapshot verification ledger persists the passing run + snapshot metadata.
+		// Snapshot verification ledger persists the passing run + snapshot metadata with clean git_tree scope.
 		const ledger = readTaskVerification(paths, snapId);
 		expect(ledger.entries.length).toBe(1);
 		expect(ledger.entries[0]!.ok).toBe(true);
+		expect(ledger.entries[0]!.verificationScope).toBe("git_tree");
 		expect(ledger.snapshot?.treeSha).toBe(verifiedTree);
 		expect(ledger.snapshot?.inputs.map((i) => i.id)).toEqual([wfA, wfB, wfC]);
 
@@ -845,13 +847,18 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 
 		const text = finRes.content.map((p) => (p.type === "text" ? p.text : "")).join("\n");
 		expect(text).toContain("[CONTENT IDENTITY]");
-		expect(text).toContain(`Verified snapshot: ${snapId}`);
-		expect(text).toContain(`Verified tree:     ${verifiedTree}`);
+		expect(text).toContain(`Snapshot:          ${snapId}`);
+		expect(text).toContain(`Snapshot tree:     ${verifiedTree}`);
 		expect(text).toContain(`Landed tree:       ${landedTree}`);
 		expect(text).toContain("Content match:     yes");
+		expect(text).toContain("Verification:      1 passed · 0 failed");
+		expect(text).toContain("  PASS  ");
 		expect(finRes.details?.contentIdentity?.snapshotId).toBe(snapId);
 		expect(finRes.details?.contentIdentity?.verificationStatus).toBe("passed");
+		expect(finRes.details?.contentIdentity?.verification.passed).toBe(1);
+		expect(finRes.details?.contentIdentity?.verification.failed).toBe(0);
 		expect(finRes.details?.contentIdentity?.contentMatch).toBe("yes");
+		expect(finRes.details?.contentIdentity?.contentMatches).toBe(true);
 	});
 
 	it("reports match=no on partial sequential landing, match=yes once the final workflow lands, and match=no when base drifted", async () => {
@@ -957,9 +964,13 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 		expect(finFail.ok, finFail.message).toBe(true);
 		expect(finFail.contentIdentity?.snapshotId).toBe(snapFailId);
 		expect(finFail.contentIdentity?.verificationStatus).toBe("failed");
+		expect(finFail.contentIdentity?.verification.passed).toBe(0);
+		expect(finFail.contentIdentity?.verification.failed).toBe(1);
 		expect(finFail.contentIdentity?.contentMatch).toBe("yes");
 		expect(finFail.message).toContain("[CONTENT IDENTITY]");
-		expect(finFail.message).toContain(`Snapshot:          ${snapFailId} (last bg_task failed:`);
+		expect(finFail.message).toContain(`Snapshot:          ${snapFailId}`);
+		expect(finFail.message).toContain("Verification:      0 passed · 1 failed");
+		expect(finFail.message).toContain("  FAIL  ");
 		expect(finFail.message).not.toContain("Verified snapshot:");
 
 		// C) Unverified snapshot (created, no bg_task run) -> reported as unverified, never "Verified snapshot".
@@ -972,8 +983,10 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 		expect(finUnver.ok, finUnver.message).toBe(true);
 		expect(finUnver.contentIdentity?.snapshotId).toBe(snapUnverId);
 		expect(finUnver.contentIdentity?.verificationStatus).toBe("unverified");
+		expect(finUnver.contentIdentity?.verification.passed).toBe(0);
+		expect(finUnver.contentIdentity?.verification.failed).toBe(0);
 		expect(finUnver.contentIdentity?.contentMatch).toBe("yes");
-		expect(finUnver.message).toContain("no recorded bg_task verification");
+		expect(finUnver.message).toContain("Verification:      none recorded on clean Git tree");
 		expect(finUnver.message).not.toContain("Verified snapshot:");
 	});
 
@@ -1023,5 +1036,142 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 		expect(fin.contentIdentity?.contentMatch).toBe("yes");
 		expect(fin.message).toContain("[CONTENT IDENTITY]");
 		expect(fin.message).toContain("Content match:     yes");
+	});
+
+	it("never attributes a passing bg_task run on a dirty snapshot working directory to the clean Git tree", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "Ada", role: "worker", department: "" },
+			{ name: "w2", codename: "Bo", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const bossMessages: string[] = [];
+		const rt = createRuntime(dir, bossMessages);
+		const { deliver } = stubPoolForWorkflows(rt);
+		rt.start();
+
+		// Case 1: tracked file modified in snapshot BEFORE bg_task starts (same HEAD, stable fingerprint, same HEAD^{tree}).
+		const wfDirty = await createDeliveredWorkflow(rt, deliver, "boss", "w1", "dirty.txt", "clean-committed\n");
+		const snapDirty = rt.createIntegrationSnapshot([wfDirty], { owner: "boss" });
+		expect(snapDirty.ok, snapDirty.message).toBe(true);
+		const snapDirtyRec = snapDirty.record!;
+		const snapDirtyId = snapDirtyRec.taskId;
+
+		// Mutate tracked file before bg_task launches -> HEAD^{tree} stays identical, fingerprint stays stable during run!
+		writeFileSync(join(snapDirtyRec.path, "dirty.txt"), "uncommitted-override\n", "utf8");
+
+		const bgDirty = rt.runBgTask("boss", {
+			snapshotId: snapDirtyId,
+			command: 'node -e "console.log(\'dirty-pass\')"',
+			label: "dirty-run",
+		});
+		expect(bgDirty.ok, bgDirty.text).toBe(true);
+		await waitFor(() => bossMessages.some((m) => m.includes(bgDirty.task!.id)));
+		const dirtyReceipt = bossMessages.find((m) => m.includes(bgDirty.task!.id))!;
+		expect(dirtyReceipt).toContain("working-directory verification only");
+		expect(dirtyReceipt).toContain("not attributed to clean Git tree");
+
+		const dirtyLedger = readTaskVerification(paths, snapDirtyId);
+		expect(dirtyLedger.entries).toHaveLength(1);
+		expect(dirtyLedger.entries[0]!.ok).toBe(true);
+		expect(dirtyLedger.entries[0]!.verificationScope).toBe("working_dir");
+
+		const finDirty = await rt.finishWf("boss", { wfId: wfDirty, merge: true });
+		expect(finDirty.ok, finDirty.message).toBe(true);
+		expect(finDirty.contentIdentity?.snapshotId).toBe(snapDirtyId);
+		expect(finDirty.contentIdentity?.contentMatch).toBe("yes");
+		expect(finDirty.contentIdentity?.verificationStatus).toBe("unverified");
+		expect(finDirty.contentIdentity?.verification.passed).toBe(0);
+		expect(finDirty.contentIdentity?.verification.failed).toBe(0);
+		expect(finDirty.contentIdentity?.verification.checks).toEqual([]);
+		expect(finDirty.contentIdentity?.verification.workingDirChecks).toHaveLength(1);
+		expect(finDirty.message).toContain("Verification:      none recorded on clean Git tree");
+		expect(finDirty.message).toContain("Working-dir only:  1 check ran on dirty/unconfirmed working tree");
+		expect(finDirty.message).toContain("[working-dir only]");
+
+		// Case 2: untracked file present in snapshot before bg_task starts -> also working_dir only.
+		const wfUntracked = await createDeliveredWorkflow(rt, deliver, "boss", "w2", "clean2.txt", "v1\n");
+		const snapUntracked = rt.createIntegrationSnapshot([wfUntracked], { owner: "boss" });
+		expect(snapUntracked.ok, snapUntracked.message).toBe(true);
+		const snapUntrackedRec = snapUntracked.record!;
+		writeFileSync(join(snapUntrackedRec.path, "extra-untracked.tmp"), "generated\n", "utf8");
+
+		const bgUntracked = rt.runBgTask("boss", {
+			snapshotId: snapUntrackedRec.taskId,
+			command: 'node -e "console.log(\'untracked-pass\')"',
+		});
+		expect(bgUntracked.ok, bgUntracked.text).toBe(true);
+		await waitFor(() => bossMessages.some((m) => m.includes(bgUntracked.task!.id)));
+		const untrackedLedger = readTaskVerification(paths, snapUntrackedRec.taskId);
+		expect(untrackedLedger.entries).toHaveLength(1);
+		expect(untrackedLedger.entries[0]!.verificationScope).toBe("working_dir");
+
+		const finUntracked = await rt.finishWf("boss", { wfId: wfUntracked, merge: true });
+		expect(finUntracked.ok, finUntracked.message).toBe(true);
+		expect(finUntracked.contentIdentity?.verificationStatus).toBe("unverified");
+		expect(finUntracked.contentIdentity?.verification.workingDirChecks).toHaveLength(1);
+	});
+
+	it("fails closed on git status probe failure in captureBgGitSnapshot (dirty stays undefined, never false)", () => {
+		const dir = initRepo();
+		// Corrupt .git/index so `git rev-parse HEAD` succeeds while `git status --porcelain` fails!
+		writeFileSync(join(dir, ".git", "index"), "corrupted-index-bytes", "utf8");
+		const snap = captureBgGitSnapshot(dir);
+		expect(snap.isGit).toBe(true);
+		expect(snap.fullCommit).toMatch(/^[0-9a-f]{40}$/);
+		expect(snap.dirty).toBeUndefined();
+	});
+
+	it("keeps passing and failing checks independent on one snapshot instead of collapsing mixed results to passed", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+
+		const bossMessages: string[] = [];
+		const rt = createRuntime(dir, bossMessages);
+		const { deliver } = stubPoolForWorkflows(rt);
+		rt.start();
+
+		const wfMix = await createDeliveredWorkflow(rt, deliver, "boss", "w1", "mix.txt", "mix-v1\n");
+		const snapMix = rt.createIntegrationSnapshot([wfMix], { owner: "boss" });
+		expect(snapMix.ok, snapMix.message).toBe(true);
+		const snapMixId = snapMix.record!.taskId;
+
+		// Run 1: PASS
+		const passCmd = 'node -e "console.log(\'typecheck-ok\')"';
+		const bgPass = rt.runBgTask("boss", { snapshotId: snapMixId, command: passCmd, label: "typecheck" });
+		expect(bgPass.ok, bgPass.text).toBe(true);
+		await waitFor(() => bossMessages.some((m) => m.includes(bgPass.task!.id)));
+
+		// Run 2: FAIL on the same clean snapshot
+		const failCmd = 'node -e "throw new Error(\'unit-fail\')"';
+		const bgFail = rt.runBgTask("boss", { snapshotId: snapMixId, command: failCmd, label: "unit" });
+		expect(bgFail.ok, bgFail.text).toBe(true);
+		await waitFor(() => bossMessages.some((m) => m.includes(bgFail.task!.id)));
+
+		const fin = await rt.finishWf("boss", { wfId: wfMix, merge: true });
+		expect(fin.ok, fin.message).toBe(true);
+		expect(fin.contentIdentity?.snapshotId).toBe(snapMixId);
+		expect(fin.contentIdentity?.contentMatch).toBe("yes");
+		expect(fin.contentIdentity?.contentMatches).toBe(true);
+		expect(fin.contentIdentity?.verificationStatus).toBe("partial");
+		expect(fin.contentIdentity?.verification.status).toBe("partial");
+		expect(fin.contentIdentity?.verification.passed).toBe(1);
+		expect(fin.contentIdentity?.verification.failed).toBe(1);
+		expect(fin.contentIdentity?.verification.checks.map((c) => ({ command: c.command, ok: c.ok }))).toEqual([
+			{ command: passCmd, ok: true },
+			{ command: failCmd, ok: false },
+		]);
+		expect(fin.message).toContain("Content match:     yes");
+		expect(fin.message).toContain("Verification:      1 passed · 1 failed");
+		expect(fin.message).toContain(`  PASS  ${passCmd}`);
+		expect(fin.message).toContain(`  FAIL  ${failCmd}`);
 	});
 });

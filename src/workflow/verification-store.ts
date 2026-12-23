@@ -106,6 +106,7 @@ export function recordTaskVerification(
 		exitCode: entry.exitCode,
 		durationMs: Math.max(0, Math.floor(entry.durationMs)),
 		source: entry.source,
+		...(entry.verificationScope ? { verificationScope: entry.verificationScope } : {}),
 		...(entry.actor?.trim() ? { actor: entry.actor.trim() } : {}),
 		...(entry.summary?.length ? { summary: entry.summary } : {}),
 		...(entry.errorSnippet?.trim() ? { errorSnippet: redactCommandSecrets(entry.errorSnippet.trim()) } : {}),
@@ -123,7 +124,8 @@ export function recordTaskVerification(
 			const sameKey = (existing: WorktreeVerificationEntry): boolean =>
 				existing.relCwd === sanitized.relCwd &&
 				existing.normalizedCommand === sanitized.normalizedCommand &&
-				existing.fingerprint === sanitized.fingerprint;
+				existing.fingerprint === sanitized.fingerprint &&
+				existing.verificationScope === sanitized.verificationScope;
 			const priorSameContent = current.entries.find(sameKey);
 			if (priorSameContent) {
 				// Keep the first run's durationMs and accumulate every repeat separately so total = first + repeats.

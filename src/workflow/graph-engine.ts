@@ -161,14 +161,32 @@ export interface FinishWfItemResult {
 	messageZh?: string;
 }
 
+export interface ContentIdentityCheck {
+	command: string;
+	ok: boolean;
+	exitCode: number | null;
+	at: number;
+}
+
+export interface ContentIdentityVerificationSummary {
+	status: "passed" | "partial" | "failed" | "unverified";
+	passed: number;
+	failed: number;
+	checks: ContentIdentityCheck[];
+	/** Checks run on a dirty or status-unknown snapshot working directory (never attributed to the clean Git tree). */
+	workingDirChecks?: ContentIdentityCheck[];
+}
+
 export interface ContentIdentityReport {
 	snapshotId: string;
-	verificationStatus: "passed" | "failed" | "unverified";
+	verificationStatus: "passed" | "partial" | "failed" | "unverified";
+	verification: ContentIdentityVerificationSummary;
 	verifiedCommand?: string;
 	verifiedAt?: number;
 	verifiedTree: string;
 	landedTree?: string;
 	contentMatch: "yes" | "no" | "unknown";
+	contentMatches?: boolean;
 	targetDirtyFiles?: number;
 	targetDirtyUnknown?: boolean;
 	snapshotInputs: string[];
@@ -4756,9 +4774,39 @@ interface SnapshotCandidate {
 	department?: string;
 	inputs: string[];
 	createdAt: number;
-	verificationStatus: "passed" | "failed" | "unverified";
+	verificationStatus: ContentIdentityVerificationSummary["status"];
+	checks: ContentIdentityCheck[];
+	workingDirChecks: ContentIdentityCheck[];
+	passed: number;
+	failed: number;
 	verifiedCommand?: string;
 	verifiedAt?: number;
+}
+
+const MAX_CONTENT_IDENTITY_CHECKS_SHOWN = 8;
+
+function formatContentIdentityCheckLines(
+	checks: readonly ContentIdentityCheck[],
+	suffix = "",
+): string[] {
+	let selected: ContentIdentityCheck[];
+	if (checks.length <= MAX_CONTENT_IDENTITY_CHECKS_SHOWN) {
+		selected = [...checks];
+	} else {
+		// Never hide a failing check when truncating a long check list.
+		const failing = checks.filter((c) => !c.ok);
+		const passing = checks.filter((c) => c.ok);
+		const keptFail = failing.slice(-MAX_CONTENT_IDENTITY_CHECKS_SHOWN);
+		const remainingSlots = Math.max(0, MAX_CONTENT_IDENTITY_CHECKS_SHOWN - keptFail.length);
+		const keptPass = remainingSlots > 0 ? passing.slice(-remainingSlots) : [];
+		selected = [...keptFail, ...keptPass].sort((a, b) => a.at - b.at);
+	}
+	const out = selected.map((c) => `  ${c.ok ? "PASS" : "FAIL"}  ${c.command}${suffix}`);
+	const omitted = checks.length - selected.length;
+	if (omitted > 0) {
+		out.push(`  … +${omitted} more check${omitted === 1 ? "" : "s"}`);
+	}
+	return out;
 }
 
 function resolveFinishWfContentIdentity(
@@ -4778,18 +4826,43 @@ function resolveFinishWfContentIdentity(
 		if (canonicalDir(meta.targetDir) !== canonicalTarget) continue;
 		if (actor !== "boss" && meta.owner !== actor && (!actorDept || meta.department !== actorDept)) continue;
 
-		let bestPass: { command: string; at: number } | undefined;
-		let latestAny: { command: string; at: number } | undefined;
+		// Only entries confirmed on a clean working tree (`verificationScope === "git_tree"`) may be attributed
+		// to the snapshot's Git tree SHA. Dirty or status-unknown runs stay isolated as working-dir-only facts.
+		const gitTreeByKey = new Map<string, ContentIdentityCheck>();
+		const workingDirByKey = new Map<string, ContentIdentityCheck>();
 		for (const entry of ledger.entries) {
-			if (!latestAny || entry.at >= latestAny.at) latestAny = { command: entry.command, at: entry.at };
-			if (entry.ok && (!bestPass || entry.at >= bestPass.at)) bestPass = { command: entry.command, at: entry.at };
+			const key = `${entry.relCwd}\0${entry.normalizedCommand}`;
+			const bucket = entry.verificationScope === "git_tree" ? gitTreeByKey : workingDirByKey;
+			const prev = bucket.get(key);
+			if (!prev || entry.at >= prev.at) {
+				bucket.set(key, {
+					command: entry.command,
+					ok: entry.ok,
+					exitCode: entry.exitCode,
+					at: entry.at,
+				});
+			}
 		}
-		const verificationStatus: SnapshotCandidate["verificationStatus"] = bestPass
-			? "passed"
-			: latestAny
-				? "failed"
-				: "unverified";
-		const chosen = bestPass ?? latestAny;
+
+		const checks = [...gitTreeByKey.values()].sort((a, b) => a.at - b.at);
+		const workingDirChecks = [...workingDirByKey.values()].sort((a, b) => a.at - b.at);
+		let passed = 0;
+		let failed = 0;
+		let latestCheck: ContentIdentityCheck | undefined;
+		for (const check of checks) {
+			if (check.ok) passed += 1;
+			else failed += 1;
+			if (!latestCheck || check.at >= latestCheck.at) latestCheck = check;
+		}
+		const latestWorkingDir = workingDirChecks[workingDirChecks.length - 1];
+		const verificationStatus: SnapshotCandidate["verificationStatus"] =
+			passed > 0 && failed === 0
+				? "passed"
+				: passed > 0 && failed > 0
+					? "partial"
+					: failed > 0
+						? "failed"
+						: "unverified";
 		byId.set(ledger.taskId, {
 			snapshotId: ledger.taskId,
 			treeSha: meta.treeSha,
@@ -4797,9 +4870,14 @@ function resolveFinishWfContentIdentity(
 			owner: meta.owner,
 			...(meta.department ? { department: meta.department } : {}),
 			inputs: meta.inputs.map((i) => i.id),
-			createdAt: chosen?.at ?? 0,
+			createdAt: latestCheck?.at ?? latestWorkingDir?.at ?? 0,
 			verificationStatus,
-			...(chosen ? { verifiedCommand: chosen.command, verifiedAt: chosen.at } : {}),
+			checks,
+			workingDirChecks,
+			passed,
+			failed,
+			...(verificationStatus === "passed" && latestCheck ? { verifiedCommand: latestCheck.command } : {}),
+			...(latestCheck ? { verifiedAt: latestCheck.at } : {}),
 		});
 	}
 
@@ -4823,6 +4901,10 @@ function resolveFinishWfContentIdentity(
 				inputs: rec.snapshotMeta.inputs.map((i) => i.id),
 				createdAt: rec.createdAt,
 				verificationStatus: "unverified",
+				checks: [],
+				workingDirChecks: [],
+				passed: 0,
+				failed: 0,
 			});
 		}
 	}
@@ -4852,9 +4934,16 @@ function resolveFinishWfContentIdentity(
 		if (!exactTree && overlap === 0) continue;
 
 		const exactInputs = candidate.inputs.length === landedSet.size && overlap === landedSet.size;
-		const isPassed = candidate.verificationStatus === "passed";
-		const statusRank = isPassed ? 2 : candidate.verificationStatus === "failed" ? 1 : 0;
-		const tier = isPassed
+		const isAllPassed = candidate.verificationStatus === "passed";
+		const statusRank =
+			candidate.verificationStatus === "passed"
+				? 3
+				: candidate.verificationStatus === "partial"
+					? 2
+					: candidate.verificationStatus === "failed"
+						? 1
+						: 0;
+		const tier = isAllPassed
 			? exactTree
 				? 5
 				: exactInputs
@@ -4893,14 +4982,6 @@ function resolveFinishWfContentIdentity(
 			? "yes"
 			: "no";
 
-	const tsLabel = c.verifiedAt ? new Date(c.verifiedAt).toISOString() : undefined;
-	const snapshotHeader =
-		c.verificationStatus === "passed"
-			? `Verified snapshot: ${c.snapshotId} (passed: \`${c.verifiedCommand}\`${tsLabel ? ` @ ${tsLabel}` : ""})`
-			: c.verificationStatus === "failed"
-				? `Snapshot:          ${c.snapshotId} (last bg_task failed: \`${c.verifiedCommand}\`${tsLabel ? ` @ ${tsLabel}` : ""})`
-				: `Snapshot:          ${c.snapshotId} (no recorded bg_task verification)`;
-	const treeLabel = c.verificationStatus === "passed" ? "Verified tree:    " : "Snapshot tree:    ";
 	let matchLine = `Content match:     ${contentMatch}`;
 	if (contentMatch === "no" && c.inputs.length > 0 && !best.exactInputs) {
 		matchLine += ` (snapshot inputs: ${c.inputs.join(", ")}; landed in this call: ${landedWfIds.join(", ")})`;
@@ -4908,11 +4989,23 @@ function resolveFinishWfContentIdentity(
 
 	const lines = [
 		"[CONTENT IDENTITY]",
-		snapshotHeader,
-		`${treeLabel} ${c.treeSha}`,
+		`Snapshot:          ${c.snapshotId}`,
+		`Snapshot tree:     ${c.treeSha}`,
 		`Landed tree:       ${landedTree ?? "unknown"}`,
 		matchLine,
 	];
+	if (c.checks.length > 0) {
+		lines.push(`Verification:      ${c.passed} passed · ${c.failed} failed`);
+		lines.push(...formatContentIdentityCheckLines(c.checks));
+	} else {
+		lines.push("Verification:      none recorded on clean Git tree");
+	}
+	if (c.workingDirChecks.length > 0) {
+		lines.push(
+			`Working-dir only:  ${c.workingDirChecks.length} check${c.workingDirChecks.length === 1 ? "" : "s"} ran on dirty/unconfirmed working tree (not attributed to Git tree)`,
+		);
+		lines.push(...formatContentIdentityCheckLines(c.workingDirChecks, "  [working-dir only]"));
+	}
 	if (!dirtiness.ok) {
 		lines.push("Note:              target working tree status unknown (untracked/uncommitted files could not be inspected)");
 	} else if (dirtiness.count > 0) {
@@ -4921,14 +5014,24 @@ function resolveFinishWfContentIdentity(
 		);
 	}
 
+	const verification: ContentIdentityVerificationSummary = {
+		status: c.verificationStatus,
+		passed: c.passed,
+		failed: c.failed,
+		checks: c.checks,
+		...(c.workingDirChecks.length > 0 ? { workingDirChecks: c.workingDirChecks } : {}),
+	};
+
 	return {
 		snapshotId: c.snapshotId,
 		verificationStatus: c.verificationStatus,
+		verification,
 		...(c.verifiedCommand ? { verifiedCommand: c.verifiedCommand } : {}),
 		...(c.verifiedAt ? { verifiedAt: c.verifiedAt } : {}),
 		verifiedTree: c.treeSha,
 		...(landedTree ? { landedTree } : {}),
 		contentMatch,
+		...(contentMatch !== "unknown" ? { contentMatches: contentMatch === "yes" } : {}),
 		...(dirtiness.ok && dirtiness.count > 0 ? { targetDirtyFiles: dirtiness.count } : {}),
 		...(!dirtiness.ok ? { targetDirtyUnknown: true } : {}),
 		snapshotInputs: c.inputs,

@@ -160,6 +160,7 @@ import { detectWaitStalls, WaitBarrierManager, type BarrierEntry, type Notificat
 import {
 	headTreeOf,
 	inspectSnapshotDrift,
+	inspectWorkingTreeDirtiness,
 	isDepartmentWorktree,
 	isSnapshotWorktree,
 	pendingGitState,
@@ -3243,11 +3244,24 @@ export class StewardRuntime {
 				isTrustworthyVerificationCommand(task.command)
 			) {
 				const fp = computeWorktreeContentFingerprint(task.dir);
-				const commitMatches = !task.startFullCommit || !task.endFullCommit || task.startFullCommit === task.endFullCommit;
+				const commitMatches = Boolean(
+					task.startFullCommit && task.endFullCommit && task.startFullCommit === task.endFullCommit,
+				);
 				const fingerprintMatches = Boolean(fp && task.startFingerprint && fp === task.startFingerprint);
 				const liveTree = headTreeOf(snapWt.path);
 				const treeMatches = Boolean(liveTree && liveTree === meta.treeSha);
 				if (fp && task.startFingerprint && commitMatches && fingerprintMatches && treeMatches) {
+					const endDirtiness = inspectWorkingTreeDirtiness(snapWt.path);
+					const cleanThroughout =
+						task.startDirty === false &&
+						task.endDirty === false &&
+						endDirtiness.ok &&
+						endDirtiness.count === 0;
+					const statusUnknown =
+						task.startDirty === undefined ||
+						task.endDirty === undefined ||
+						!endDirtiness.ok;
+					const verificationScope = cleanThroughout ? "git_tree" : "working_dir";
 					const bgSummary = extractBgCheckSummary(`${task.command}\n${receiptText}`, task.exitCode);
 					recordTaskVerification(
 						this.paths,
@@ -3260,6 +3274,7 @@ export class StewardRuntime {
 							exitCode: task.exitCode ?? null,
 							durationMs: Math.max(0, (task.finishedAt ?? Date.now()) - task.startedAt),
 							source: "bg",
+							verificationScope,
 							actor: task.owner,
 							...(bgSummary.length > 0 ? { summary: bgSummary } : {}),
 							...(task.logFile ? { logPath: relative(this.cwd, task.logFile) } : {}),
@@ -3278,6 +3293,11 @@ export class StewardRuntime {
 							},
 						},
 					);
+					if (!cleanThroughout) {
+						notifiedReceipt = statusUnknown
+							? `${notifiedReceipt}\n[steward] Recorded as working-directory verification only: snapshot working tree cleanliness could not be confirmed (not attributed to Git tree ${meta.treeSha.slice(0, 8)}).`
+							: `${notifiedReceipt}\n[steward] Recorded as working-directory verification only: snapshot working tree had uncommitted changes (not attributed to clean Git tree ${meta.treeSha.slice(0, 8)}).`;
+					}
 				} else if (fp && task.startFingerprint && (!commitMatches || !fingerprintMatches || !treeMatches)) {
 					notifiedReceipt = `${notifiedReceipt}\n[steward] Verification not recorded: snapshot content changed while ${task.id} was running.`;
 					incrementOpsCounters(this.paths, { verificationsExpired: 1 });

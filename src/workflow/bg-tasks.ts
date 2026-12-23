@@ -229,8 +229,8 @@ export function captureBgGitSnapshot(dir: string): BgGitSnapshot {
 	const branchRes = gitQuick(dir, ["rev-parse", "--abbrev-ref", "HEAD"]);
 	const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : "HEAD";
 	const statusRes = gitQuick(dir, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
-	const dirty = statusRes.ok ? statusRes.stdout.trim().length > 0 : false;
-	return { isGit: true, branch, commit, fullCommit, dirty };
+	const dirty = statusRes.ok ? statusRes.stdout.trim().length > 0 : undefined;
+	return { isGit: true, branch, commit, fullCommit, ...(dirty !== undefined ? { dirty } : {}) };
 }
 
 /** Compare two commits in `dir` to report clean forward commit count vs diverged/rewritten history. */
@@ -895,7 +895,12 @@ function formatCommitVerificationLines(
 
 	if (task.status === "cancelled") {
 		const branchPart = task.startBranch ? ` (${task.startBranch})` : "";
-		const dirtyPart = task.startDirty ? " (dirty working tree)" : "";
+		const dirtyPart =
+			task.startDirty === true
+				? " (dirty working tree)"
+				: task.startDirty === undefined
+					? " (working tree status unknown)"
+					: "";
 		lines.push(`Commit: ${task.startCommit}${branchPart}${dirtyPart}`);
 		if (commitChanged || branchChanged) {
 			lines.push(`Current commit: ${currentCommit}${currentBranch && branchChanged ? ` (branch ${currentBranch})` : ""}`);
@@ -918,7 +923,12 @@ function formatCommitVerificationLines(
 	}
 
 	if (commitChanged || branchChanged) {
-		const dirtyNote = task.startDirty ? " (started on dirty working tree)" : "";
+		const dirtyNote =
+			task.startDirty === true
+				? " (started on dirty working tree)"
+				: task.startDirty === undefined
+					? " (start working tree status unknown)"
+					: "";
 		lines.push(`Verified commit: ${task.startCommit}${dirtyNote}`);
 		lines.push(`Current commit: ${currentCommit}${currentBranch && branchChanged ? ` (branch ${currentBranch})` : ""}`);
 		if (liveCmp.diverged || branchChanged) {
@@ -933,8 +943,13 @@ function formatCommitVerificationLines(
 		return lines;
 	}
 
-	if (task.startDirty || currentDirty) {
+	if (task.startDirty === true || currentDirty === true) {
 		lines.push(`Verified commit: ${task.startCommit} (dirty working tree — uncommitted local changes present)`);
+		return lines;
+	}
+
+	if (task.startDirty !== false || currentDirty !== false) {
+		lines.push(`Verified commit: ${task.startCommit} (working tree status unknown)`);
 		return lines;
 	}
 
@@ -1595,7 +1610,7 @@ export class BgTaskManager {
 			...(snapshot.isGit
 				? [
 						`Branch: ${snapshot.branch ?? "HEAD"}`,
-						`Commit: ${snapshot.commit ?? "unknown"}${snapshot.dirty ? " (dirty working tree)" : " (clean)"}`,
+						`Commit: ${snapshot.commit ?? "unknown"}${snapshot.dirty === true ? " (dirty working tree)" : snapshot.dirty === false ? " (clean)" : " (working tree status unknown)"}`,
 					]
 				: []),
 			`Timeout: ${timeoutSec}s`,
@@ -1913,7 +1928,13 @@ export class BgTaskManager {
 						const delta = cmp.diverged ? "diverged" : `+${cmp.ahead ?? "?"} commits`;
 						gitNote = ` · verified ${task.startCommit} (stale: HEAD ${live.commit}, ${delta})`;
 					} else {
-						gitNote = ` · verified ${task.startCommit}${task.startDirty ? " (dirty)" : " (current)"}`;
+						const dirtySuffix =
+							task.startDirty === true
+								? " (dirty)"
+								: task.startDirty === false
+									? " (current)"
+									: " (status unknown)";
+						gitNote = ` · verified ${task.startCommit}${dirtySuffix}`;
 					}
 				}
 			}

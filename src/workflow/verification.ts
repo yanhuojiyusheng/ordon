@@ -20,6 +20,7 @@ import {
 } from "./shell-lex.ts";
 
 export type VerificationSource = "worker" | "reviewer" | "host" | "bg";
+export type VerificationScope = "git_tree" | "working_dir";
 
 export interface WorktreeVerificationEntry {
 	/** Original M13-redacted command string as executed. */
@@ -34,6 +35,12 @@ export interface WorktreeVerificationEntry {
 	exitCode: number | null;
 	durationMs: number;
 	source: VerificationSource;
+	/**
+	 * Scope of what the verification actually proved:
+	 * - `"git_tree"`: working tree was confirmed clean at both start and end and matched the recorded Git tree SHA.
+	 * - `"working_dir"`: working directory contained uncommitted changes or cleanliness could not be confirmed; never attributed to a clean Git tree.
+	 */
+	verificationScope?: VerificationScope;
 	actor?: string;
 	summary?: AcceptanceCheckSummaryEntry[];
 	errorSnippet?: string;
@@ -1038,6 +1045,9 @@ export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId:
 			exitCode: typeof e.exitCode === "number" || e.exitCode === null ? e.exitCode : null,
 			durationMs: typeof e.durationMs === "number" && Number.isFinite(e.durationMs) && e.durationMs >= 0 ? e.durationMs : 0,
 			source,
+			...(e.verificationScope === "git_tree" || e.verificationScope === "working_dir"
+				? { verificationScope: e.verificationScope }
+				: {}),
 			...(typeof e.actor === "string" && e.actor.trim() ? { actor: e.actor.trim() } : {}),
 			...(summary?.length ? { summary } : {}),
 			...(typeof e.errorSnippet === "string" && e.errorSnippet.trim() ? { errorSnippet: e.errorSnippet.trim() } : {}),
