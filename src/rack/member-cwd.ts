@@ -197,24 +197,41 @@ function normalizeDisplayCwd(cwd: string | undefined): string {
 /**
  * Inject the member session's real current `cwd` into the `[CWD]` section of the trailing `[STEWARD ACTIVE]` status block,
  * and fold it into the strictly consistent `scope` — any working-directory change forces the next turn's `LiveContext.apply()` to re-anchor immediately.
+ * Only the real top-level `[CWD]` section anchored directly after the header counts: a literal `[CWD]` line inside `[BOARD]` / `[NOTES]` payloads
+ * must never short-circuit the real cwd injection. The operation is idempotent and updates the anchored section when the cwd changes.
  * If the current session has no Steward status block (`fresh === null`), return `null` and do not invent a block.
  */
 export function attachMemberCwdBlock(fresh: FreshBlock | null, cwd: string | undefined): FreshBlock | null {
 	if (!fresh) return null;
 	const normalizedCwd = normalizeDisplayCwd(cwd);
 	if (!normalizedCwd) return fresh;
-	const cwdSection = `[CWD]\n${normalizedCwd}`;
-	const hasCwdSection = /(?:^|\n)\[CWD\]\n/.test(fresh.state);
+	const nl = fresh.state.indexOf("\n");
+	const headerLine = nl >= 0 ? fresh.state.slice(0, nl) : fresh.state;
+	const body = nl >= 0 ? fresh.state.slice(nl + 1) : "";
 	let state = fresh.state;
-	if (!hasCwdSection) {
-		const nl = state.indexOf("\n");
-		state = nl >= 0 ? `${state.slice(0, nl)}\n${cwdSection}${state.slice(nl)}` : `${state}\n${cwdSection}`;
+	if (body === "[CWD]") {
+		state = `${headerLine}\n[CWD]\n${normalizedCwd}`;
+	} else if (body.startsWith("[CWD]\n")) {
+		const afterHeading = body.slice("[CWD]\n".length);
+		const nextNl = afterHeading.indexOf("\n");
+		const cwdLine = nextNl >= 0 ? afterHeading.slice(0, nextNl) : afterHeading;
+		const remainder = nextNl >= 0 ? afterHeading.slice(nextNl) : "";
+		if (/^\[[A-Z][A-Z0-9 _-]*\]$/.test(cwdLine)) {
+			// An empty [CWD] heading followed directly by another top-level section: keep that section and fill in the cwd line.
+			state = `${headerLine}\n[CWD]\n${normalizedCwd}\n${afterHeading}`;
+		} else if (cwdLine !== normalizedCwd) {
+			state = `${headerLine}\n[CWD]\n${normalizedCwd}${remainder}`;
+		}
+	} else {
+		const cwdSection = `[CWD]\n${normalizedCwd}`;
+		state = body ? `${headerLine}\n${cwdSection}\n${body}` : `${headerLine}\n${cwdSection}`;
 	}
+	const appendCwd = (value: string): string => (value.endsWith(`|cwd=${normalizedCwd}`) ? value : `${value}|cwd=${normalizedCwd}`);
 	return {
 		state,
-		scope: `${fresh.scope}|cwd=${normalizedCwd}`,
+		scope: appendCwd(fresh.scope),
 		...(fresh.lazyScope !== undefined ? { lazyScope: fresh.lazyScope } : {}),
-		...(fresh.taskScopeBase !== undefined ? { taskScopeBase: `${fresh.taskScopeBase}|cwd=${normalizedCwd}` } : {}),
+		...(fresh.taskScopeBase !== undefined ? { taskScopeBase: appendCwd(fresh.taskScopeBase) } : {}),
 		...(fresh.taskScopeEntries !== undefined ? { taskScopeEntries: fresh.taskScopeEntries } : {}),
 		...(fresh.notesSig !== undefined ? { notesSig: fresh.notesSig } : {}),
 		...(fresh.reanchor ? { reanchor: true } : {}),
