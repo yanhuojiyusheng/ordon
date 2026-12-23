@@ -55,7 +55,10 @@ it("rack-host: late stdout bytes from a dead generation cannot pollute the respa
 		oldStdout.emit("data", '{"id":"late-stale","type":"reply"');
 		expect(rackState(rack).buffer, "old-generation stdout bytes must not enter the new generation's buffer").toBe("");
 
-		const next = await rack.send({ type: "hello" }, 10_000);
+		// The respawned generation is a fresh `node --experimental-strip-types rack.ts` cold start, exactly like the first hello above
+		// (measured 1.5-2.0s idle and 4-5s+ with concurrent forks under load). Use the same 20s handshake budget as the first hello
+		// and the other respawn cases (`_rack-routing-fixture.ts` RACK_HANDSHAKE_MS, `rack-protocol-bounds.test.ts`), so a loaded host cannot fake a hang.
+		const next = await rack.send({ type: "hello" }, 20_000);
 		expect(typeof next.pid, `the new generation must answer hello: ${JSON.stringify(next)}`).toBe("number");
 		expect(next.pid, "hello must come from the new generation").toBe(secondPid);
 		expect(next.pid).not.toBe(firstPid);
