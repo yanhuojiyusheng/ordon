@@ -1482,3 +1482,26 @@ it("skips a demoted former manager still listed on dept.manager and routes inter
 	expect(routed.find((r) => r.member === "pmgr")?.text).toContain("bg-1");
 	rt.stop();
 });
+
+it("status log fallback reports the actual tail line count instead of the requested limit", () => {
+	const dir = freshGitRepo("bg-tail-fallback-count");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const manager = new BgTaskManager(paths, () => {});
+	const started = manager.start({ owner: "boss", command: "node -e 'setTimeout(() => {}, 5000)'", dir, dirLabel: "." });
+	expect(started.ok).toBe(true);
+	const id = started.task!.id;
+	try {
+		writeFileSync(started.task!.logFile, "line one\nline two\n", "utf8");
+		const res = manager.status("boss", id, 40);
+		expect(res.ok).toBe(true);
+		const match = /\[tail (\d+) line\(s\)\]\n([\s\S]*?)\nLog: /.exec(res.text);
+		expect(match).toBeTruthy();
+		const reported = Number(match![1]);
+		const shownLines = match![2]!.split("\n").length;
+		expect(reported).toBe(2);
+		expect(reported).toBe(shownLines);
+	} finally {
+		manager.cancel("boss", id, "test cleanup");
+	}
+});

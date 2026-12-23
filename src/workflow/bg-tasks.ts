@@ -1962,7 +1962,7 @@ export class BgTaskManager {
 		}
 		if (tail) {
 			lines.push("");
-			lines.push(`[tail ${Math.min(tailLimit, task.tailLines.length || tailLimit)} line(s)]`);
+			lines.push(`[tail ${tail.split("\n").length} line(s)]`);
 			lines.push(clipText(tail, 4_000, "\n… (truncated; read full log)"));
 		}
 		lines.push(`Log: ${this.displayPath(task.logFile)}`);
