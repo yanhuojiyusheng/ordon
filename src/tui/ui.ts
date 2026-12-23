@@ -683,7 +683,7 @@ export class StewardPanel implements Component {
 		return this.line([...deco, ...core], width);
 	}
 
-	/** The bottom row: steward status row with target, plan progress, member count, running count, task name, alert count and the esc hint. */
+	/** The bottom row: steward status row with target, plan progress, member count, running count, active bg count, task name, alert count and the esc hint. */
 	private statusBar(
 		rows: PanelRow[],
 		focused: PanelRow | undefined,
@@ -692,6 +692,7 @@ export class StewardPanel implements Component {
 		boxed: boolean,
 	): string {
 		const running = rows.filter((row) => row.state === "running").length;
+		const bgRunning = this.runtime.bgTasks?.runningCountAll?.() ?? 0;
 		const lang = this.lang();
 		const alerts = rows.filter((row) => row.state === "stuck" || row.state === "dead").length;
 		const counts = bossPlan ? planCounts(bossPlan) : undefined;
@@ -723,15 +724,25 @@ export class StewardPanel implements Component {
 			["dim", " · "],
 			[running > 0 ? "accent" : "muted", pickLang(lang, { en: `${running} running`, zh: `${running} 运行` })],
 		];
+		const bgSegs: Seg[] =
+			bgRunning > 0
+				? [
+						["dim", " · "],
+						["accent", pickLang(lang, { en: `${bgRunning} bg`, zh: `${bgRunning} 后台` })],
+					]
+				: [];
+		const headWithBg: Seg[] = [...head, ...bgSegs];
 		const taskSegs: Seg[] = task ? [["dim", " · "], ["muted", task]] : [];
 		// The right-hand hint follows behavior: while boss is working esc means "interrupt this round", not "exit".
 		const escape: Seg[] = [["muted", pickLang(lang, this.bossBusy() ? TEXT.escInterrupt : TEXT.escExit)]];
 		const alert: Seg[] = alerts > 0 ? [["warning", pickLang(lang, { en: `⚠ ${alerts} alerts`, zh: `⚠ ${alerts} 异常` })], ["dim", " · "]] : [];
-		// When it does not fit, yield in priority order: drop the task name first, then the alert count, then the right-hand hint; the left-hand counts always stay.
+		// When it does not fit, yield in priority order: drop the task name first, then the alert count, then the bg count/hint; the left-hand counts always stay.
 		const candidates: Array<[Seg[], Seg[]]> = [
-			[[...head, ...taskSegs], [...alert, ...escape]],
-			[head, [...alert, ...escape]],
+			[[...headWithBg, ...taskSegs], [...alert, ...escape]],
+			[headWithBg, [...alert, ...escape]],
+			[headWithBg, escape],
 			[head, escape],
+			[headWithBg, []],
 			[head, []],
 		];
 		for (const [left, right] of candidates) {

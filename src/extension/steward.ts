@@ -32,6 +32,7 @@ import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt, buildTaskStaffingPrompt } from "
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { writeTextAtomicIfAbsent } from "../team/team.js";
 import { isThinkingLevel, type BossDelivery, type Role, type StewardLanguage, type ThinkingLevel } from "../team/types.js";
+import { BgOverlayController, type BgOverlayHostBridge } from "../tui/bg-overlay.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
 import { buildCostGoalRows, buildCostSnapshot, CostOverlayController, parseCostArgs, renderActivityPlain, renderBossSchedulingPlain, renderGoalTreePlain, type CostHostBridge, type CostTab } from "../tui/cost/index.js";
 import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab, type ViewConfig } from "../tui/view/index.js";
@@ -168,6 +169,7 @@ const SUBCOMMANDS = new Set([
 	"worktree",
 	"view",
 	"logs",
+	"bg",
 	"team",
 	"help",
 ]);
@@ -450,6 +452,10 @@ export interface StewardCommandDeps {
 		recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }>;
 		directMembers(): string[];
 		codenameOf(name: string): string;
+		bgTasks?: Pick<
+			import("../workflow/bg-tasks.js").BgTaskManager,
+			"runningCountAll" | "allTasks" | "readOutputLines" | "listAllPlain" | "statusAny"
+		>;
 		stopAndWait(): Promise<void>;
 		// Isolated checkouts for parallel write tasks (list / show / merge / drop / prune).
 		inFlightTasks?(): import("../workflow/task-history.js").InFlightTaskRecord[];
@@ -517,6 +523,8 @@ export interface StewardCommandDeps {
 	openView?(initialTab?: TasksTab): boolean | void;
 	/** Open the terminal full-screen cost analysis window; returns false in a non-interactive environment so it can fall back to the plain-text report. */
 	openCost?(tab?: CostTab): boolean;
+	/** Open the half-screen background task output overlay (optionally pre-selecting one bg task id); returns false when no TUI is available. */
+	openBg?(initialTaskId?: string): boolean;
 	/** Record plan state onto the current session branch. */
 	writePlanEntry?(entry: PlanEntry): void;
 	/** Notify the Boss to re-anchor immediately next turn when the user rewrites external state via a `/steward` subcommand. */
@@ -924,6 +932,32 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			);
 			return;
 		}
+		case "bg": {
+			const bgTasks = runtime.bgTasks;
+			if (!bgTasks) {
+				notifyReport(ctx, t("Background tasks are unavailable in this runtime.", "当前运行时不支持后台任务查看。"), "warning");
+				return;
+			}
+			const ownerLabel = (owner: string) => (owner === "boss" ? "boss" : runtime.codenameOf(owner));
+			const plainFlags = new Set(["--plain", "-p", "plain", "list"]);
+			const wantPlain = rest.some((tok) => plainFlags.has(tok.toLowerCase()));
+			const positional = rest.filter((tok) => !plainFlags.has(tok.toLowerCase()));
+			const firstArg = positional[0];
+			const secondArg = positional[1];
+			if (!wantPlain && !secondArg) {
+				if (deps.openBg?.(firstArg)) return;
+			}
+			if (!firstArg) {
+				notifyReport(ctx, bgTasks.listAllPlain(ownerLabel), "info");
+				return;
+			}
+			const parsedLines = secondArg ? Number.parseInt(secondArg, 10) : undefined;
+			const tailLines =
+				parsedLines !== undefined && Number.isFinite(parsedLines) && parsedLines > 0 ? parsedLines : undefined;
+			const res = bgTasks.statusAny(firstArg, tailLines, ownerLabel);
+			notifyReport(ctx, res.text, res.ok ? "info" : "warning");
+			return;
+		}
 		case "pause": {
 			if (!runtime.pauseWork) {
 				notify(ctx, t("Current runtime does not support pause", "当前运行时不支持 pause"), "error");
@@ -1111,6 +1145,8 @@ export default function (pi: ExtensionAPI) {
 	let unregisterDialogGuard: (() => void) | undefined;
 	let costController: CostOverlayController | undefined;
 	let unregisterCostDialogGuard: (() => void) | undefined;
+	let bgController: BgOverlayController | undefined;
+	let unregisterBgDialogGuard: (() => void) | undefined;
 	const bossTrace = new SessionTraceTracker();
 	const bossPlanReminder = new PlanReminderTracker();
 	let bossTraceSessionKey: string | undefined;
@@ -1299,6 +1335,27 @@ export default function (pi: ExtensionAPI) {
 		return costController;
 	};
 
+	const ensureBg = (): BgOverlayController => {
+		if (!bgController) {
+			const bridge: BgOverlayHostBridge = {
+				getCtx: () => lastCtx,
+				getTasks: () => runtime?.bgTasks.allTasks() ?? [],
+				readOutput: (id, maxLines) =>
+					runtime?.bgTasks.readOutputLines(id, maxLines) ?? { lines: [], totalLines: 0, truncated: false },
+				ownerLabel: (owner) => (owner === "boss" ? "boss" : runtime?.codenameOf(owner) ?? owner),
+				getViewConfig: () => runtime?.config.view,
+				getLanguage: () => currentLang(runtime?.config),
+				subscribe: (onChange) => viewFeed.onUpdate(onChange),
+			};
+			bgController = new BgOverlayController(bridge);
+			unregisterBgDialogGuard = registerDialogGuard({
+				before: () => bgController?.suspend(),
+				after: () => bgController?.resume(),
+			});
+		}
+		return bgController;
+	};
+
 	/** Activate codemode for the foreground boss when entering steward mode and the config allows it; restore the previous active set on exit or shutdown. */
 	const syncBossCodemode = (wantActive: boolean): void => {
 		try {
@@ -1338,10 +1395,12 @@ export default function (pi: ExtensionAPI) {
 		syncBossCodemode(false);
 		const previousView = viewController;
 		const previousCost = costController;
+		const previousBg = bgController;
 		const previousUi = ui;
 		// Release references before tearing down the UI: if UI cleanup throws, later handoff must never hit the old instance (otherwise it would bind the wrong identity and skip shutdown).
 		viewController = undefined;
 		costController = undefined;
+		bgController = undefined;
 		ui = undefined;
 		runtime = undefined;
 		runtimeSessionId = undefined;
@@ -1349,6 +1408,8 @@ export default function (pi: ExtensionAPI) {
 		unregisterDialogGuard = undefined;
 		unregisterCostDialogGuard?.();
 		unregisterCostDialogGuard = undefined;
+		unregisterBgDialogGuard?.();
+		unregisterBgDialogGuard = undefined;
 		// This function does only two things: release references, tear down the UI. A UI teardown failure only affects display, so leave an independent diagnostic and return
 		// previous as usual; shutdown is done by the caller next (its success or failure is judged by the caller's diagnostics), and must never be announced here.
 		const uiFailures: unknown[] = [];
@@ -1359,6 +1420,11 @@ export default function (pi: ExtensionAPI) {
 		}
 		try {
 			previousCost?.close();
+		} catch (error) {
+			uiFailures.push(error);
+		}
+		try {
+			previousBg?.close();
 		} catch (error) {
 			uiFailures.push(error);
 		}
@@ -1907,13 +1973,20 @@ export default function (pi: ExtensionAPI) {
 					},
 					openView: (initialTab) => {
 						costController?.close();
+						bgController?.close();
 						const bossModel = bossModelOf(ctx);
 						viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
 						return ensureView().open(ctx, initialTab);
 					},
 					openCost: (tab) => {
 						viewController?.close();
+						bgController?.close();
 						return ensureCost().open(ctx, tab);
+					},
+					openBg: (initialTaskId) => {
+						viewController?.close();
+						costController?.close();
+						return ensureBg().open(ctx, initialTaskId);
 					},
 					writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: entry.teamName ?? resolveSessionTeam(ctx.cwd) }),
 					onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),

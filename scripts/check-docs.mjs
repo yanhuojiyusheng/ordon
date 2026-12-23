@@ -2070,6 +2070,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/team/roster-message-zh.test.ts",
 		"test/team/suspend-recall.test.ts",
 		"test/tools/tool-cards-i18n.test.ts",
+		"test/tui/bg-overlay.test.ts",
 		"test/tui/canvas-wide-grapheme-width.test.ts",
 		"test/tui/cost-tab-copy.test.ts",
 		"test/tui/cost-tab-mark-overlap.test.ts",

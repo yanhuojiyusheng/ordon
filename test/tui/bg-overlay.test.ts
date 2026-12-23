@@ -1,0 +1,395 @@
+import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { describe, expect, it } from "vitest";
+import { runStewardCommand, type StewardCommandDeps } from "../../src/extension/steward.js";
+import { BgOverlayComponent, BgOverlayController, bgOverlayHeight, renderBgOverlayLines, type BgOverlayHostBridge } from "../../src/tui/bg-overlay.js";
+import { StewardPanel } from "../../src/tui/ui.js";
+import { createPalette } from "../../src/tui/view/palette.js";
+import { BgTaskManager, type BgTaskView } from "../../src/workflow/bg-tasks.js";
+import type { StewardRuntime } from "../../src/workflow/runtime.js";
+import { freshProject } from "../helpers/fixture.js";
+import { fakeTheme } from "./_view-helpers.js";
+
+function makeBgTask(overrides: Partial<BgTaskView> & Pick<BgTaskView, "id" | "owner" | "command" | "status">): BgTaskView {
+	return {
+		dir: "/tmp/demo",
+		dirLabel: "root",
+		startedAt: 100_000,
+		lastOutputAt: 105_000,
+		taintedByMerge: false,
+		taintReasons: [],
+		logFile: "/tmp/demo/bg.log",
+		logTruncated: false,
+		...overrides,
+	};
+}
+
+function makeFakeTui(rows = 30): { tui: TUI; renders: number } {
+	const box = { renders: 0 };
+	const tui = {
+		terminal: { rows, columns: 120 },
+		requestRender: () => {
+			box.renders += 1;
+		},
+	} as unknown as TUI;
+	return {
+		tui,
+		get renders() {
+			return box.renders;
+		},
+	};
+}
+
+describe("tui/ui statusBar background count", () => {
+	function makePanel(bgRunning: number, lang: "en" | "zh"): StewardPanel {
+		const fakeRuntime = {
+			lines: () => [
+				{ name: "w1", codename: "W1", role: "worker", department: "", state: "idle" },
+				{ name: "w2", codename: "W2", role: "worker", department: "", state: "idle" },
+			],
+			focus: undefined,
+			currentTask: undefined,
+			paths: { teamName: "1222" },
+			bossActivePlan: () => undefined,
+			bgTasks: { runningCountAll: () => bgRunning },
+		} as unknown as StewardRuntime;
+		const theme = fakeTheme("dark") as unknown as Theme;
+		return new StewardPanel(fakeRuntime, theme, () => false, () => lang);
+	}
+
+	it("hides background task count when 0 and displays it right after running count when > 0", () => {
+		const zeroZh = stripTerminalSequences(makePanel(0, "zh").render(90).join("\n"));
+		expect(zeroZh).toContain("0 运行");
+		expect(zeroZh).not.toContain("后台");
+
+		const activeZh = stripTerminalSequences(makePanel(2, "zh").render(90).join("\n"));
+		expect(activeZh).toContain("0 运行 · 2 后台");
+
+		const zeroEn = stripTerminalSequences(makePanel(0, "en").render(90).join("\n"));
+		expect(zeroEn).toContain("0 running");
+		expect(zeroEn).not.toContain(" bg");
+
+		const activeEn = stripTerminalSequences(makePanel(3, "en").render(90).join("\n"));
+		expect(activeEn).toContain("0 running · 3 bg");
+	});
+});
+
+describe("tui/bg-overlay half-screen renderer and keyboard interaction", () => {
+	const tasks: BgTaskView[] = [
+		makeBgTask({
+			id: "bg-2",
+			owner: "boss",
+			command: "pnpm vitest run test/tui/bg-overlay.test.ts --reporter=verbose",
+			label: "tui tests",
+			status: "running",
+			startedAt: 100_000,
+			dirLabel: "root",
+		}),
+		makeBgTask({
+			id: "bg-1",
+			owner: "m1",
+			command: "npm run build",
+			status: "passed",
+			startedAt: 90_000,
+			finishedAt: 98_000,
+			exitCode: 0,
+			dirLabel: "dept:eng",
+		}),
+	];
+
+	it("renders split left task list and right full-command header + live output within exact dimensions", () => {
+		const palette = createPalette(fakeTheme("dark"), false, "zh");
+		const lines = renderBgOverlayLines(100, bgOverlayHeight(36), palette, {
+			tasks,
+			selectedId: "bg-2",
+			focus: "list",
+			listScroll: 0,
+			outputScroll: 0,
+			followBottom: true,
+			output: {
+				lines: ["RUN v4.1.12", "Authorization: Bearer sk-secret-token-1234567890", "✓ 1 passed"],
+				totalLines: 3,
+				truncated: false,
+			},
+			ownerLabel: (o) => (o === "boss" ? "boss" : "阿离"),
+			now: 112_000,
+			lang: "zh",
+		});
+
+		expect(lines).toHaveLength(18);
+		for (const line of lines) {
+			expect(visibleWidth(line)).toBe(100);
+		}
+		const plain = stripTerminalSequences(lines.join("\n"));
+		expect(plain.startsWith("┌")).toBe(true);
+		expect(plain).not.toContain("╭");
+		expect(plain).toContain("后台任务 · 1 运行中 · 共 2 项");
+		expect(plain).toContain("bg-2 · boss");
+		expect(plain).toContain("bg-1 · 阿离");
+		expect(plain).toContain("$ pnpm vitest run test/tui/bg-overlay.test.ts --reporter=verbose");
+		expect(plain).toContain("✓ 1 passed");
+		expect(plain).toContain("↑↓ 切换任务 · Enter/→ 查看输出 · Esc 关闭");
+		// M13 redaction: never leak secrets onto canvas.
+		expect(plain).not.toContain("sk-secret-token-1234567890");
+	});
+
+	it("renders empty state cleanly and falls back to single-pane on narrow terminals", () => {
+		const palette = createPalette(fakeTheme("dark"), false, "en");
+		const emptyLines = renderBgOverlayLines(80, 12, palette, {
+			tasks: [],
+			selectedId: undefined,
+			focus: "list",
+			listScroll: 0,
+			outputScroll: 0,
+			followBottom: true,
+			output: { lines: [], totalLines: 0, truncated: false },
+			ownerLabel: (o) => o,
+			now: 112_000,
+			lang: "en",
+		});
+		expect(emptyLines).toHaveLength(12);
+		expect(stripTerminalSequences(emptyLines.join("\n"))).toContain("No running or recent background tasks.");
+
+		// Narrow width (< 60 cols): list focus shows tasks; output focus shows full command + output.
+		const narrowList = stripTerminalSequences(
+			renderBgOverlayLines(50, 12, palette, {
+				tasks,
+				selectedId: "bg-2",
+				focus: "list",
+				listScroll: 0,
+				outputScroll: 0,
+				followBottom: true,
+				output: { lines: ["hello narrow"], totalLines: 1, truncated: false },
+				ownerLabel: (o) => o,
+				now: 112_000,
+				lang: "en",
+			}).join("\n"),
+		);
+		expect(narrowList).toContain("bg-2 · boss");
+		expect(narrowList).not.toContain("hello narrow");
+
+		const narrowOut = stripTerminalSequences(
+			renderBgOverlayLines(50, 12, palette, {
+				tasks,
+				selectedId: "bg-2",
+				focus: "output",
+				listScroll: 0,
+				outputScroll: 0,
+				followBottom: true,
+				output: { lines: ["hello narrow"], totalLines: 1, truncated: false },
+				ownerLabel: (o) => o,
+				now: 112_000,
+				lang: "en",
+			}).join("\n"),
+		);
+		expect(narrowOut).toContain("$ pnpm vitest");
+		expect(narrowOut).toContain("hello narrow");
+	});
+
+	it("supports ↑/↓ task switch, Enter/→ output focus, ↑/↓/g/G scrolling, ←/Esc back to list, and Esc close", () => {
+		const fake = makeFakeTui(24);
+		let closed = 0;
+		const outputById: Record<string, string[]> = {
+			"bg-2": Array.from({ length: 30 }, (_, i) => `line-${i + 1}`),
+			"bg-1": ["build ok"],
+		};
+		const bridge: BgOverlayHostBridge = {
+			getCtx: () => undefined,
+			getTasks: () => tasks,
+			readOutput: (id) => {
+				const lines = outputById[id] ?? [];
+				return { lines, totalLines: lines.length, truncated: false };
+			},
+			ownerLabel: (o) => (o === "boss" ? "boss" : "Ali"),
+			getViewConfig: () => ({ language: "en" }),
+			getLanguage: () => "en",
+		};
+
+		const comp = new BgOverlayComponent(fake.tui, fakeTheme("dark"), bridge, () => {
+			closed += 1;
+		});
+		try {
+			// Initial render: list focus on bg-2, auto-followed to bottom (line-30 visible).
+			let plain = stripTerminalSequences(comp.render(100).join("\n"));
+			expect(comp.currentFocus).toBe("list");
+			expect(comp.currentSelectedId).toBe("bg-2");
+			expect(plain).toContain("line-30");
+
+			// Down arrow switches to bg-1.
+			comp.handleInput("\x1b[B");
+			expect(comp.currentSelectedId).toBe("bg-1");
+			plain = stripTerminalSequences(comp.render(100).join("\n"));
+			expect(plain).toContain("$ npm run build");
+			expect(plain).toContain("build ok");
+
+			// Up arrow switches back to bg-2.
+			comp.handleInput("\x1b[A");
+			expect(comp.currentSelectedId).toBe("bg-2");
+			comp.render(100);
+
+			// Right arrow enters output focus.
+			comp.handleInput("\x1b[C");
+			expect(comp.currentFocus).toBe("output");
+			plain = stripTerminalSequences(comp.render(100).join("\n"));
+			expect(plain).toContain("←/Esc back to list");
+
+			// `g` scrolls to top (line-1 visible, line-30 scrolled out).
+			comp.handleInput("g");
+			plain = stripTerminalSequences(comp.render(100).join("\n"));
+			expect(plain).toContain("line-1");
+			expect(plain).not.toContain("line-30");
+
+			// `G` scrolls back to bottom.
+			comp.handleInput("G");
+			plain = stripTerminalSequences(comp.render(100).join("\n"));
+			expect(plain).toContain("line-30");
+
+			// Left arrow returns to task list without closing.
+			comp.handleInput("\x1b[D");
+			expect(comp.currentFocus).toBe("list");
+			expect(closed).toBe(0);
+
+			// Enter also enters output focus, and Esc returns to task list first (does NOT close yet).
+			comp.handleInput("\r");
+			expect(comp.currentFocus).toBe("output");
+			comp.handleInput("\x1b");
+			expect(comp.currentFocus).toBe("list");
+			expect(closed).toBe(0);
+
+			// Esc while in list focus closes the overlay.
+			comp.handleInput("\x1b");
+			expect(closed).toBe(1);
+		} finally {
+			comp.dispose();
+		}
+	});
+
+	it("BgOverlayController mounts a 50% bottom-anchored overlay and suspends/resumes cleanly", () => {
+		let mountedOptions: Record<string, unknown> | undefined;
+		let mountedDone: (() => void) | undefined;
+		let openCalls = 0;
+		const fakeCtx = {
+			hasUI: true,
+			mode: "tui",
+			ui: {
+				custom: (
+					factory: (tui: TUI, theme: unknown, kb: unknown, done: () => void) => BgOverlayComponent,
+					opts: { overlay?: boolean; overlayOptions?: () => Record<string, unknown> },
+				) => {
+					openCalls += 1;
+					mountedOptions = opts.overlayOptions?.();
+					return new Promise<void>((resolve) => {
+						mountedDone = resolve;
+						const comp = factory(makeFakeTui(30).tui, fakeTheme("dark"), {}, resolve);
+						comp.render(100);
+					});
+				},
+			},
+		} as unknown as ExtensionContext;
+
+		const bridge: BgOverlayHostBridge = {
+			getCtx: () => fakeCtx,
+			getTasks: () => tasks,
+			readOutput: () => ({ lines: ["ok"], totalLines: 1, truncated: false }),
+			ownerLabel: (o) => o,
+			getViewConfig: () => ({ language: "en" }),
+		};
+
+		const ctrl = new BgOverlayController(bridge);
+		expect(ctrl.open(fakeCtx, "bg-1")).toBe(true);
+		expect(openCalls).toBe(1);
+		expect(mountedOptions).toEqual({
+			width: "100%",
+			maxHeight: "50%",
+			anchor: "bottom-center",
+			margin: 0,
+		});
+
+		ctrl.suspend();
+		expect(ctrl.isOpen).toBe(true);
+		ctrl.resume();
+		expect(openCalls).toBe(2);
+		ctrl.close();
+		mountedDone?.();
+
+		// Non-TUI context returns false so caller falls back to plain text.
+		const nonTuiCtx = { hasUI: false, mode: "print", ui: {} } as unknown as ExtensionContext;
+		expect(ctrl.open(nonTuiCtx)).toBe(false);
+	});
+});
+
+describe("BgTaskManager team-wide read APIs and /steward bg command", () => {
+	it("lists all owners' tasks, reads redacted live output, and routes /steward bg to overlay or plain text", async () => {
+		const { dir, paths } = freshProject("bg-overlay-cli-");
+		let completed: string | undefined;
+		const mgr = new BgTaskManager(paths, (ev) => {
+			completed = ev.task.id;
+		});
+
+		const started = mgr.start({
+			owner: "boss",
+			command: `node -e "console.log('step-one'); console.log('Authorization: Bearer secret-tok-9999999999'); console.log('step-two')"`,
+			label: "demo check",
+			dir,
+			dirLabel: "root",
+		});
+		expect(started.ok).toBe(true);
+		const id = started.task!.id;
+
+		// Wait for short command to finish.
+		const deadline = Date.now() + 5_000;
+		while (!completed && Date.now() < deadline) {
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		expect(completed).toBe(id);
+		expect(mgr.runningCountAll()).toBe(0);
+		expect(mgr.allTasks().map((t) => t.id)).toEqual([id]);
+
+		const out = mgr.readOutputLines(id, 100);
+		expect(out.lines.join("\n")).toContain("step-one");
+		expect(out.lines.join("\n")).toContain("step-two");
+		expect(out.lines.join("\n")).not.toContain("secret-tok-9999999999");
+
+		// /steward bg opens overlay when openBg returns true, and prints plain text on --plain or when id + lines are given.
+		const openedIds: Array<string | undefined> = [];
+		const notes: string[] = [];
+		const deps = {
+			runtime: {
+				config: { language: "en" },
+				codenameOf: (name: string) => name,
+				bgTasks: mgr,
+			},
+			ui: { enter: () => {}, attach: () => {}, exit: () => {}, refresh: () => {} },
+			ctx: {
+				cwd: dir,
+				hasUI: true,
+				ui: {
+					notify: (text: string) => notes.push(text),
+					confirm: async () => true,
+				},
+			},
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+			openBg: (initialId?: string) => {
+				openedIds.push(initialId);
+				return true;
+			},
+		} as unknown as StewardCommandDeps;
+
+		await runStewardCommand("bg", deps);
+		expect(openedIds).toEqual([undefined]);
+
+		await runStewardCommand(`bg ${id}`, deps);
+		expect(openedIds).toEqual([undefined, id]);
+
+		await runStewardCommand("bg --plain", deps);
+		expect(notes[0]).toContain("[BG TASKS 1 · 0 running]");
+		expect(notes[0]).toContain(id);
+
+		await runStewardCommand(`bg ${id} 20`, deps);
+		expect(notes[1]).toContain(`[BG TASK ${id}]`);
+		expect(notes[1]).toContain("Owner: boss");
+		expect(notes[1]).toContain("step-two");
+		expect(notes[1]).not.toContain("secret-tok-9999999999");
+	});
+});

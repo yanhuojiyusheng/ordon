@@ -1229,6 +1229,72 @@ export class BgTaskManager {
 		return this.runningFor(owner).map((t) => t.id);
 	}
 
+	/** Count of currently running background tasks across all owners (boss + sitting managers). */
+	runningCountAll(): number {
+		let count = 0;
+		for (const task of this.tasks.values()) {
+			if (task.status === "running") count += 1;
+		}
+		return count;
+	}
+
+	/** Read-only views of all running and retained background tasks across all owners (running first, then newest first). */
+	allTasks(): BgTaskView[] {
+		return [...this.tasks.values()]
+			.sort((a, b) => {
+				if (a.status === "running" && b.status !== "running") return -1;
+				if (a.status !== "running" && b.status === "running") return 1;
+				return b.startedAt - a.startedAt;
+			})
+			.map(toView);
+	}
+
+	/**
+	 * Read redacted, ANSI-stripped output lines for any background task (for user-facing live inspection).
+	 * Combines the persisted log tail (up to 256 KiB) with any in-flight partial stdout/stderr lines while running.
+	 */
+	readOutputLines(
+		idRaw: string,
+		maxLines = 2_000,
+	): { lines: string[]; totalLines: number; truncated: boolean } {
+		const id = idRaw.trim();
+		const task = this.tasks.get(id);
+		if (!task) return { lines: [], totalLines: 0, truncated: false };
+		const limit = Math.max(1, Math.min(10_000, Math.floor(maxLines)));
+		let rawLines: string[] = [];
+		let fileTruncated = false;
+		if (task.logFile && existsSync(task.logFile)) {
+			const tailRead = readRegularFileTailSync(task.logFile, 256 * 1024);
+			if (tailRead) {
+				fileTruncated = tailRead.truncated;
+				let text = tailRead.text;
+				if (tailRead.truncated) {
+					const nl = text.indexOf("\n");
+					text = nl >= 0 ? text.slice(nl + 1) : "";
+				}
+				const safe = redactCommandSecrets(stripAnsi(text));
+				rawLines = safe.split(/\r?\n/);
+				if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
+					rawLines.pop();
+				}
+			}
+		} else {
+			rawLines = task.tailLines.slice();
+		}
+		if (task.status === "running") {
+			const pushPartial = (raw: string): void => {
+				const clean = redactCommandSecrets(stripAnsi(raw)).replace(/\r/g, "");
+				if (clean.length > 0) rawLines.push(clean);
+			};
+			if (task.partialStdout) pushPartial(task.partialStdout);
+			if (task.partialStderr) pushPartial(task.partialStderr);
+		}
+		const totalLines = rawLines.length;
+		const truncated = fileTruncated || task.logTruncated || totalLines > limit;
+		const lines = totalLines > limit ? rawLines.slice(-limit) : rawLines;
+		return { lines, totalLines, truncated };
+	}
+
 	hasRunning(owner: string): boolean {
 		for (const task of this.tasks.values()) {
 			if (task.owner === owner && task.status === "running") return true;
@@ -1690,6 +1756,54 @@ export class BgTaskManager {
 		for (let i = 0; i < toDrop; i += 1) {
 			this.tasks.delete(completed[i]!.id);
 		}
+	}
+
+	/** User-facing plain-text summary of all owners' background tasks (boss + managers). */
+	listAllPlain(ownerLabel: (owner: string) => string = (o) => o): string {
+		const all = this.allTasks();
+		const runningCount = this.runningCountAll();
+		if (all.length === 0) {
+			return "[BG TASKS]\nNo running or recent background tasks.";
+		}
+		const now = Date.now();
+		const lines = [`[BG TASKS ${all.length} · ${runningCount} running]`];
+		for (const task of all) {
+			const elapsed = formatDuration(Math.max(0, (task.finishedAt ?? now) - task.startedAt));
+			const who = ownerLabel(task.owner);
+			const name = task.label ? `${task.label} (${clipText(task.command, 44, "…")})` : clipText(task.command, 56, "…");
+			const exitPart =
+				task.status === "running"
+					? ""
+					: task.status === "cancelled" && task.cancelledReason
+						? ` · ${task.cancelledReason}`
+						: task.exitCode !== null && task.exitCode !== undefined
+							? ` exit=${task.exitCode}`
+							: "";
+			lines.push(`- ${task.id} [${task.status}${exitPart} · ${elapsed}] ${who} · ${task.dirLabel} · ${name}`);
+		}
+		return lines.join("\n");
+	}
+
+	/** User-facing status + redacted output tail for any team background task regardless of owner. */
+	statusAny(
+		idRaw: string,
+		tailLinesRaw?: number,
+		ownerLabel: (owner: string) => string = (o) => o,
+	): BgTaskActionResult {
+		const id = idRaw.trim();
+		const task = this.tasks.get(id);
+		if (!task) {
+			return {
+				ok: false,
+				text: `Background task not found: "${id}" (run /steward bg --plain to list tasks).`,
+			};
+		}
+		const res = this.status(task.owner, id, tailLinesRaw);
+		if (!res.ok) return res;
+		const who = ownerLabel(task.owner);
+		const lines = res.text.split("\n");
+		lines.splice(1, 0, `Owner: ${who}`);
+		return { ...res, text: lines.join("\n") };
 	}
 
 	/** List running and recent background tasks scoped strictly to `owner`, refreshing live HEAD drift. */

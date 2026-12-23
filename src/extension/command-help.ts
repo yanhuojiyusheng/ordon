@@ -479,6 +479,30 @@ const HELP_ENTRIES = {
 			),
 		],
 	},
+	bg: {
+		group: "insights",
+		summary: h("Inspect running and recent background commands and their live output", "查看运行中及近期的后台任务与实时命令输出"),
+		usage: [
+			h("/steward bg                 open the half-screen split viewer (left: task list, right: full command & live output)", "/steward bg                 打开半屏分栏面板（左：任务列表，右：完整命令与实时输出）"),
+			h("/steward bg --plain         print a plain-text list of all background tasks (aliases -p / plain / list)", "/steward bg --plain         纯文本列出全部后台任务（别名 -p / plain / list）"),
+			h("/steward bg <id> [lines]    inspect one task (e.g. bg-1) in the viewer, or print its last N lines when lines/--plain is given", "/steward bg <id> [行数]      打开并定位到指定任务（如 bg-1），给定行数或 --plain 时纯文本打印末尾输出"),
+		],
+		details: [
+			h(
+				"Shows all background commands started by boss or any department manager via `bg_task`, with M13-redacted live output.",
+				"聚合展示 boss 与各部门部长通过 `bg_task` 启动的全部后台命令，输出全程经 M13 脱敏。",
+			),
+			h(
+				"Inside the half-screen viewer: `↑`/`↓` switches tasks in the left list; `Enter` or `→` focuses the right output pane to scroll (`↑`/`↓`/`PgUp`/`PgDn`/`g`/`G`); `←` or `Esc` returns to the list; `Esc` in the list closes the viewer.",
+				"半屏面板内：`↑`/`↓` 切换左侧任务列表；`Enter` 或 `→` 进入右侧命令输出区滚动（`↑`/`↓`/`PgUp`/`PgDn`/`g`/`G`）；`←` 或 `Esc` 返回列表；在列表中按 `Esc` 退出面板。",
+			),
+		],
+		examples: [
+			h("/steward bg", "/steward bg"),
+			h("/steward bg --plain", "/steward bg --plain"),
+			h("/steward bg bg-1 100", "/steward bg bg-1 100"),
+		],
+	},
 	team: {
 		group: "cleanup",
 		summary: h("Manage multiple independent teams (list, create, switch, clear, delete — transparent to boss)", "管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明）"),
