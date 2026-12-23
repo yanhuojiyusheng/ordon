@@ -266,6 +266,123 @@ it("barrier receipt: the flush settles the markers of every receipt it carried, 
 	}
 });
 
+// ---------------------------------------------------------------- Member flushes keep the batch header when stale receipts drop
+it("member barrier flush: dropping a stale receipt from a manager's report flush keeps the batch header and counts", async () => {
+	// Red/green: `deliverReportForHost` rebuilt a member-side flush that had dropped stale receipts as bare surviving bodies,
+	// losing the `formatBarrierBatch` header (wait outcome and receipt counts) unlike the boss/release paths.
+	const f = harness("member-flush-report");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-mfr-a", target: "w1", assigner: "m1" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-mfr-b", target: "w2", assigner: "m1" }).taskId;
+		const rt = f.make("sess-mfr-1");
+		try {
+			barriers(rt).arm("m1", [a, b]);
+			const first = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A stale body"), requestId: "r-mfr-1" });
+			expect(first.ok, first.text).toBe(true);
+			expect(barriers(rt).get("m1")?.collected.length, "the first receipt is buffered").toBe(1);
+			// The buffered receipt becomes stale before the flush: task A left pending_review.
+			const ledger = readTaskLedger(f.paths);
+			const recA = ledger.get(a);
+			expect(recA, "precondition: task A exists in the ledger").toBeDefined();
+			recA!.state = "active";
+			writeTaskLedger(f.paths, ledger);
+			(rt as unknown as { tasks: { reloadAssignedTasks(force?: boolean): void } }).tasks.reloadAssignedTasks(true);
+			const second = await rt.handleMemberRpc("w2", { ...deliverPayload(b, "B live body"), requestId: "r-mfr-2" });
+			expect(second.ok, second.text).toBe(true);
+			expect(f.inserts.length, `the flush routes one batch: ${JSON.stringify(f.inserts)}`).toBe(1);
+			const sent = f.inserts[0]!.text;
+			expect(sent, "the batch header survives the stale drop").toContain("[steward batch receipt] all 2 awaited tasks completed");
+			expect(sent, "the merged count survives the stale drop").toContain("merged 2 receipts");
+			expect(sent, "the surviving body is delivered").toContain("B live body");
+			expect(sent, "the stale body is filtered out").not.toContain("A stale body");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("member barrier flush: dropping a stale receipt from routeReceipt keeps the early-wake header and still-in-flight list", async () => {
+	// Red/green: `routeReceipt`'s member flush branch rebuilt the payload from surviving bodies only whenever a stale receipt was filtered.
+	const f = harness("member-flush-route");
+	try {
+		const a = seedTask(f.paths, { taskId: "t-mfrr-a", target: "w1", assigner: "m1" }).taskId;
+		const b = seedTask(f.paths, { taskId: "t-mfrr-b", target: "w2", assigner: "m1" }).taskId;
+		const rt = f.make("sess-mfrr-1");
+		try {
+			barriers(rt).arm("m1", [a, b]);
+			barriers(rt).get("m1")!.collected.push({
+				taskId: "t-mfrr-stale",
+				from: "w2",
+				department: "docs",
+				text: "STALE body",
+				urgent: false,
+				receiptVersion: 1,
+				guard: { category: "deliver", taskId: "t-mfrr-stale", deliverableVersion: 1, reworkCount: 0, emittedAt: 1 },
+			});
+			rt.deliverReceipt("m1", "FRESH body", {
+				taskId: a,
+				from: "steward",
+				department: "docs",
+				urgent: true,
+				settlesTask: true,
+				eventType: "delivery",
+			});
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(f.inserts.length, `the flush routes one batch: ${JSON.stringify(f.inserts)}`).toBe(1);
+			const sent = f.inserts[0]!.text;
+			expect(sent, "the early-wake header survives the stale drop").toContain("[steward batch receipt · early wake]");
+			expect(sent, "the still-in-flight list survives the stale drop").toContain(`still in flight: ${b}`);
+			expect(sent, "the surviving body is delivered").toContain("FRESH body");
+			expect(sent, "the stale body is filtered out").not.toContain("STALE body");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("member barrier flush: deliverSuperiorFollowUp keeps the wait-wake header after dropping a stale receipt", async () => {
+	// Red/green: `deliverSuperiorFollowUp`'s member flush branch dropped the `formatBarrierBatch` header on a stale receipt drop too.
+	const f = harness("member-flush-followup");
+	try {
+		const rt = f.make("sess-mfrf-1");
+		try {
+			barriers(rt).arm("m1", [], { mode: "any", events: ["talk"] });
+			barriers(rt).get("m1")!.collected.push({
+				taskId: "t-mfrf-stale",
+				from: "w1",
+				department: "docs",
+				text: "STALE body",
+				urgent: false,
+				receiptVersion: 1,
+				guard: { category: "deliver", taskId: "t-mfrf-stale", deliverableVersion: 1, reworkCount: 0, emittedAt: 1 },
+			});
+			(
+				rt as unknown as { delivery: { deliverSuperiorFollowUp(owner: string, item: Record<string, unknown>): void } }
+			).delivery.deliverSuperiorFollowUp("m1", {
+				text: "TALK body",
+				kind: "receipt",
+				from: "Alex",
+				department: "docs",
+				guard: { category: "talk", emittedAt: 1 },
+			});
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(f.inserts.length, `the flush routes one batch: ${JSON.stringify(f.inserts)}`).toBe(1);
+			const sent = f.inserts[0]!.text;
+			expect(sent, "the wait-wake header survives the stale drop").toContain("[steward wait wake]");
+			expect(sent, "the surviving body is delivered").toContain("TALK body");
+			expect(sent, "the stale body is filtered out").not.toContain("STALE body");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
 // ---------------------------------------------------------------- A replay while the barrier still holds the receipt must not add a copy
 it("barrier receipt: an identical replay while the barrier still holds the receipt neither duplicates nor clears the marker", async () => {
 	// Red/green: the replay path delivered straight to the manager although the barrier already held that receipt, so the manager got two copies.

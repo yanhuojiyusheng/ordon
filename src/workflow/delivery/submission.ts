@@ -55,6 +55,7 @@ import { autoCompleteFinalPlanStep, renderPlanMarkdownSection, stampPlanEpoch, t
 import { bumpTaskStateRevision } from "../task-store.js";
 import { readTaskVerification } from "../verification-store.js";
 import type { BufferedReceipt, WaitEventType } from "../wait-barrier.js";
+import { replaceBarrierBodies } from "./wait-barriers.js";
 import {
 	formatDeliverWorktreeDiffDetailed,
 	isDepartmentWorktree,
@@ -1734,9 +1735,7 @@ export function deliverReportForHost(
 			payload =
 				filtered.dropped.length === 0
 					? intercepted.text
-					: filtered.live.length === 1
-						? filtered.live[0]!.text
-						: filtered.live.map((entry) => entry.text).join("\n\n---\n\n");
+					: replaceBarrierBodies(intercepted.text, intercepted.collected, filtered.live);
 			flushedReceipts = hooks.barrierReceiptsDone(filtered.live);
 			if (filtered.live.length > 1) {
 				flushedMergedItems = filtered.live.map((entry) => ({

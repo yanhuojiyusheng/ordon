@@ -504,12 +504,12 @@ export function handoverWaitBarrierForHost(
 }
 
 /**
- * Rebuild a barrier release text after `filterLiveBarrierReceipts` dropped stale receipts: keep the `formatBarrierBatch` header
- * (wait outcome, counts, still-in-flight list) and the trailing `[IN-FLIGHT PROGRESS]` appendix — both belong to no single
- * receipt — and replace only the merged receipt-body segment with the surviving bodies (mirrors `deliverBarrierBatch` in
- * runtime-delivery.ts). Dropping them outright sent the boss bare bodies with no wait context.
+ * Rebuild a barrier batch text after `filterLiveBarrierReceipts` dropped stale receipts: keep the `formatBarrierBatch` header
+ * (wait outcome, counts, still-in-flight list) and any trailing appendix — both belong to no single receipt — and replace only
+ * the merged receipt-body segment with the surviving bodies (mirrors `deliverBarrierBatch` in runtime-delivery.ts). Dropping
+ * them outright sent the waiter bare bodies with no wait context.
  */
-function replaceBarrierBodies(
+export function replaceBarrierBodies(
 	text: string,
 	original: readonly BufferedReceipt[],
 	surviving: readonly BufferedReceipt[],

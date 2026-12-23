@@ -54,6 +54,7 @@ import {
 	notifyStuckForHost,
 	preserveWaitBarriersForHost,
 	releaseWaitBarrierForHost,
+	replaceBarrierBodies,
 	type StalledTargetDiagnostic,
 	type WaitBarrierHooks,
 } from "./delivery/wait-barriers.js";
@@ -1436,9 +1437,7 @@ export class DeliveryController {
 				const payload =
 					filteredFlush.dropped.length === 0
 						? intercepted.text
-						: filteredFlush.live.length === 1
-							? filteredFlush.live[0]!.text
-							: filteredFlush.live.map((entry) => entry.text).join("\n\n---\n\n");
+						: replaceBarrierBodies(intercepted.text, intercepted.collected, filteredFlush.live);
 				const flushedDone = this.barrierReceiptsDone(filteredFlush.live);
 				const flushedMerged =
 					filteredFlush.live.length > 1
@@ -1711,9 +1710,7 @@ export class DeliveryController {
 			const payload =
 				filtered.dropped.length === 0
 					? intercepted.text
-					: filtered.live.length === 1
-						? filtered.live[0]!.text
-						: filtered.live.map((entry) => entry.text).join("\n\n---\n\n");
+					: replaceBarrierBodies(intercepted.text, intercepted.collected, filtered.live);
 			const flushedDone = this.barrierReceiptsDone(filtered.live);
 			const mergedParts: QueuedFollowUp[] | undefined =
 				filtered.live.length > 1
