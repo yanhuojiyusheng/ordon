@@ -36,6 +36,8 @@ Node.js >= 22.19.0 is required. The rack sources inside the extension run throug
 /steward stop all               # stop all member tasks, keeping members and sessions
 /steward compact w1 [note]      # compact one idle member's session (or all) and reset the shared snapshot dedupe cache
 /steward cost                   # open the full-screen 6-tab cost & efficiency window (1 overview / 2 efficiency / 3 members / 4 goal tree / 5 diagnostics / 6 turns; Tab/1-6 switch tabs, Enter opens details, /steward cost goals --plain prints the goal tree as text)
+/steward bg                     # open the half-screen split viewer for live background bg_task output; /steward bg --plain prints the task list
+/steward bg bg-1 100            # print the last 100 lines of task bg-1 in plain text
 /steward delivery auto|steer|queue  # how member receipts are delivered: auto (default: normal completions queue, failures and blockers jump the queue), steer, queue
                                  # a bad argument only prints the current value and usage, never a half-written config
 /steward clear                  # clean only the project temp dir .pi/steward/tmp/ (never touches team data; the background sweeps it on a 24h TTL / 200 MiB cap while sparing entries with live Steward locks)

@@ -36,6 +36,8 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward stop all               # 停止所有成员的任务，保留成员与会话
 /steward compact w1 [说明]      # 压缩单个空闲成员（或 all）会话上下文并重置共享快照去重缓存
 /steward cost                   # 打开全屏 6 页签成本分析窗口（1 总览/2 效能/3 成员/4 目标树/5 诊断/6 流水；支持 Tab/1-6 切页、Enter 看详情、/steward cost goals --plain 输出目标树纯文本）
+/steward bg                     # 打开半屏分栏面板查看后台实时输出；/steward bg --plain 打印任务列表
+/steward bg bg-1 100            # 纯文本打印 bg-1 的最后 100 行输出
 /steward delivery auto|steer|queue  # 成员回执投递方式：auto（默认，正常完工排队 / 失败阻塞插队）、steer、queue
                                  # 参数写错只提示当前值与用法，不会把半截词写进配置
 /steward clear                  # 纯粹清理项目临时目录 .pi/steward/tmp/（不碰任何团队数据；后台也会按 24h TTL / 200 MiB 上限自动清扫并跳过持有活跃 Steward 锁的条目）
