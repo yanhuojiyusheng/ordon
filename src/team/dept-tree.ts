@@ -69,6 +69,14 @@ function activeManagerInMap(
 	return lead && lead.role === "manager" && (lead.department ?? "").trim() === deptName ? dept.manager : undefined;
 }
 
+/** Return the on-duty manager name heading `deptName` (`role === "manager"` and `department === deptName`), or `undefined` if vacant. */
+export function activeManagerOfDepartmentLike(team: TeamLike, deptName: string): string | undefined {
+	const clean = deptName.trim();
+	if (!clean) return undefined;
+	const deptMap = new Map(normalizeDepts(team).map((d) => [d.name, d] as const));
+	return activeManagerInMap(deptMap, team.members ?? {}, clean);
+}
+
 /**
  * If a department currently has a vacant manager seat, return its temporary acting superior
  * (the nearest on-duty manager along the ancestor chain, or `"boss"` when all ancestors are vacant

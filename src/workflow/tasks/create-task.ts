@@ -126,7 +126,8 @@ export async function createTaskForHost(
 	hooks.reload();
 	hooks.reloadAssignedTasks();
 	const teamSnap = hooks.getTeam();
-	const callerScopeDept = assigner && assigner !== "boss" ? departmentOf(teamSnap.members[assigner]!) : "";
+	const assignerMember = assigner && assigner !== "boss" ? teamSnap.members[assigner] : undefined;
+	const callerScopeDept = assignerMember ? departmentOf(assignerMember) : "";
 	const matchedPool = resolvePoolInScope(teamSnap, target, callerScopeDept);
 	const deptTarget = resolveDepartmentManagerTarget(teamSnap, target);
 	const locatedMember = locate(teamSnap, target);

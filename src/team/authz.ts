@@ -278,10 +278,12 @@ export function authorize(team: Team, request: Request): Verdict {
 			return { ok: false, reason: `Refused: ${caller.codename} is not the serving department manager; only the assigner or boss may ${actionLabel}` };
 		}
 		if (request.assigner && request.assigner !== caller.name) {
+			const assignerDept = request.assignerDepartment?.trim() ?? "";
+			const inheritedSameDept = Boolean(assignerDept && assignerDept === dept);
 			const actingForVacantDept = Boolean(
-				request.assignerDepartment && actingSuperiorOfDepartment(team, request.assignerDepartment) === caller.name,
+				assignerDept && actingSuperiorOfDepartment(team, assignerDept) === caller.name,
 			);
-			if (!actingForVacantDept) {
+			if (!inheritedSameDept && !actingForVacantDept) {
 				return { ok: false, reason: `Refused: this task was assigned by ${request.assigner}; only the original assigner or boss may ${actionLabel}` };
 			}
 		}

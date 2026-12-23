@@ -1,7 +1,7 @@
 import { reviveDepartment, TeamError } from "./team.js";
 import type { StewardPaths } from "../project/paths.js";
 import type { StewardLanguage } from "../i18n/index.js";
-import { actingSuperiorOfDepartmentLike } from "./dept-tree.js";
+import { actingSuperiorOfDepartmentLike, activeManagerOfDepartmentLike } from "./dept-tree.js";
 import { poolsInScope } from "./pool.js";
 import { DEFAULT_CONFIG, type Department, type Member, type Role, type Team } from "./types.js";
 
@@ -278,6 +278,11 @@ export function ancestorManagersOf(
  * If a department currently has a **vacant manager**, return its temporary acting superior (the nearest on-duty manager along the ancestor chain, or `"boss"` when all are vacant or it is first-level);
  * if the department already has a valid on-duty manager (not vacant), return `undefined` (no acting penetration is triggered).
  */
+/** Return the sitting manager of `deptName` (verifying `role === "manager"` and current department match), or `undefined` if vacant. */
+export function activeManagerOfDepartment(team: Team, deptName: string): string | undefined {
+	return activeManagerOfDepartmentLike(team, deptName);
+}
+
 export function actingSuperiorOfDepartment(team: Team, deptName: string): string | undefined {
 	return actingSuperiorOfDepartmentLike(team, deptName);
 }

@@ -27,7 +27,7 @@ import {
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 } from "../rack/worktree-guard.js";
 import { authorize, checkBossDirectCommandGate, checkBossDirectPoolGate, locate, verifyActorGeneration } from "../team/authz.js";
-import { departmentBy, resolveDepartmentManagerTarget } from "../team/department.js";
+import { actingSuperiorOfDepartment, activeManagerOfDepartment, departmentBy, resolveDepartmentManagerTarget } from "../team/department.js";
 import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../team/pool.js";
 import { findMember } from "../team/team.js";
 import type { Member, Role, Team } from "../team/types.js";
@@ -1257,6 +1257,26 @@ function formatBlockedCard(host: RuntimeHost, wf: GraphWorkflowRecord, node: Gra
 	return lines.join("\n");
 }
 
+/**
+ * Resolve the effective ledger actor for workflow dispatch/cancel operations when no explicit caller
+ * is provided (async step advancement, stranded dispatch cleanup, notification routing).
+ *
+ * Preserves `wf.owner` when valid; falls back to the department's sitting manager, then its Option A
+ * acting superior, then `"boss"` so a fired or demoted former owner never crashes `create-task` or
+ * fails `authorize()`.
+ */
+function resolveWorkflowEffectiveActor(team: Team, wf: Pick<GraphWorkflowRecord, "owner" | "ownerDepartment">): string {
+	if (wf.owner === "boss") return "boss";
+	const ownerDept = (wf.ownerDepartment ?? "").trim();
+	if (ownerDept) {
+		const sitting = activeManagerOfDepartment(team, ownerDept);
+		if (sitting) return sitting;
+		const acting = actingSuperiorOfDepartment(team, ownerDept);
+		if (acting) return acting;
+	}
+	return team.members[wf.owner] ? wf.owner : "boss";
+}
+
 function notifyWorkflowOwner(
 	host: RuntimeHost,
 	hooks: Pick<WorkflowEngineHooks, "announceToBoss" | "deliverReceipt">,
@@ -1273,11 +1293,27 @@ function notifyWorkflowOwner(
 		});
 		return;
 	}
-	let route = wf.owner;
-	if (wf.ownerDepartment) {
-		const dept = departmentBy(host.team, wf.ownerDepartment);
-		if (dept?.manager && host.team.members[dept.manager] && !host.stoppingMembers.has(dept.manager)) {
-			route = dept.manager;
+	const route = resolveWorkflowEffectiveActor(host.team, wf);
+	if (route === "boss" || !host.team.members[route]) {
+		hooks.announceToBoss(text, options.urgent, {
+			taskId: wf.id,
+			settlesTask: true,
+			deferrable: !options.urgent,
+			eventType: options.eventType,
+		});
+		return;
+	}
+	if (host.stoppingMembers.has(route)) {
+		const ownerDept = (wf.ownerDepartment ?? "").trim();
+		const acting = ownerDept ? actingSuperiorOfDepartment(host.team, ownerDept) : undefined;
+		if (acting === "boss") {
+			hooks.announceToBoss(text, options.urgent, {
+				taskId: wf.id,
+				settlesTask: true,
+				deferrable: !options.urgent,
+				eventType: options.eventType,
+			});
+			return;
 		}
 	}
 	hooks.deliverReceipt(route, text, {
@@ -1488,7 +1524,8 @@ async function cancelStrandedDispatchTask(
 	if (!isTaskLive(host, taskId)) return;
 	const summary = `Cancelled: workflow ${wf.id} node "${nodeId}" was cancelled or rebound while dispatch was in flight.`;
 	try {
-		const res = await hooks.finishTask(wf.owner, taskId, "cancelled", { summary });
+		const actor = resolveWorkflowEffectiveActor(host.reload(), wf);
+		const res = await hooks.finishTask(actor, taskId, "cancelled", { summary });
 		if (res.ok) return;
 	} catch (error) {
 		appendCrashLog({
@@ -1506,16 +1543,18 @@ async function cancelLoopReentryTask(
 	wfId: string,
 	nodeId: string,
 	taskId: string,
-	actorGeneration?: number,
+	options?: { actor?: string; actorGeneration?: number },
 ): Promise<{ ok: boolean; reason?: string }> {
 	if (!isTaskLive(host, taskId)) return { ok: true };
 	const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
 	if (!wf) return { ok: true };
 	const summary = `Cancelled: workflow ${wf.id} re-entered the loop and replaced in-flight node "${nodeId}" task.`;
+	const effectiveActor = options?.actor ?? resolveWorkflowEffectiveActor(host.reload(), wf);
+	const effectiveGeneration = options?.actor !== undefined ? options.actorGeneration : undefined;
 	try {
-		const res = await hooks.finishTask(wf.owner, taskId, "cancelled", {
+		const res = await hooks.finishTask(effectiveActor, taskId, "cancelled", {
 			summary,
-			...(actorGeneration !== undefined ? { actorGeneration } : {}),
+			...(effectiveGeneration !== undefined ? { actorGeneration: effectiveGeneration } : {}),
 		});
 		if (res.ok) return { ok: true };
 		return { ok: false, reason: res.message };
@@ -1535,7 +1574,7 @@ async function dispatchAgent(
 	hooks: WorkflowEngineHooks,
 	wfId: string,
 	item: Effects["dispatch"][number],
-	actorGeneration?: number,
+	options?: { actor?: string; actorGeneration?: number },
 ): Promise<{
 	failure?: { nodeId: string; reason: string };
 	warnings?: string[];
@@ -1596,10 +1635,12 @@ async function dispatchAgent(
 		const goal = requireVerdict
 			? `${node.goal ?? ""}\n\nFinish with deliver({ verdict: "pass" | "fail" }) and concise evidence.`.trim()
 			: (node.goal ?? "");
+		const effectiveActor = options?.actor ?? resolveWorkflowEffectiveActor(host.reload(), refreshedWf);
+		const effectiveGeneration = options?.actor !== undefined ? options.actorGeneration : undefined;
 		const res = await hooks.dispatchWorkflowTask({
 			taskId: preallocatedTaskId,
-			actor: wf.owner,
-			...(actorGeneration !== undefined ? { actorGeneration } : {}),
+			actor: effectiveActor,
+			...(effectiveGeneration !== undefined ? { actorGeneration: effectiveGeneration } : {}),
 			target: node.target!,
 			goal,
 			...(node.title ? { title: node.title } : {}),
@@ -1869,12 +1910,12 @@ async function executeEffects(
 	hooks: WorkflowEngineHooks,
 	wfId: string,
 	fx: Effects,
-	options: { inline?: boolean; actorGeneration?: number } = {},
+	options: { inline?: boolean; actor?: string; actorGeneration?: number } = {},
 ): Promise<{ notes: string[]; warnings: string[]; parallelNotes: string[] }> {
 	for (const id of fx.abortRuns) hooks.acceptanceRunner.cancel(runKey(wfId, id));
 	const cancelFailures: Array<{ nodeId: string; taskId: string; reason: string }> = [];
 	for (const item of fx.cancelTasks) {
-		const cancelled = await cancelLoopReentryTask(host, hooks, wfId, item.nodeId, item.taskId, options.actorGeneration);
+		const cancelled = await cancelLoopReentryTask(host, hooks, wfId, item.nodeId, item.taskId, options);
 		if (!cancelled.ok) cancelFailures.push({ ...item, reason: cancelled.reason ?? "cancellation refused" });
 	}
 	const blocked = [...fx.blocked];
@@ -1934,7 +1975,7 @@ async function executeEffects(
 			if (launched.failure) blocked.push(launched.failure);
 		}
 		for (const item of fx.dispatch) {
-			const dispatched = await dispatchAgent(host, hooks, wfId, item, options.actorGeneration);
+			const dispatched = await dispatchAgent(host, hooks, wfId, item, options);
 			if (dispatched.failure) blocked.push(dispatched.failure);
 			if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
 			if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
@@ -3349,7 +3390,8 @@ export async function createWfForHost(
 			}
 			return { ok: false, message: `Refused: workflow "${req.wfId}" not found.` };
 		}
-		if (existing.owner !== scope.owner && actor !== "boss") {
+		const actorReadScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : findMember(team, actor)?.role);
+		if (!actorReadScope.canOwnWorkflow(existing)) {
 			return { ok: false, message: `Refused: workflow "${req.wfId}" belongs to ${existing.owner}.` };
 		}
 		if (existing.status === "running") {
@@ -3443,6 +3485,7 @@ export async function createWfForHost(
 
 		const fxOut = await executeEffects(host, hooks, req.wfId, fx, {
 			inline: true,
+			actor,
 			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 		});
 		const snap = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
@@ -3545,6 +3588,7 @@ export async function createWfForHost(
 		clearAutoReleasePendingForWorkflow(host, wf);
 		const fxOut = await executeEffects(host, hooks, wfId, fx, {
 			inline: true,
+			actor,
 			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 		});
 		if (fxOut.warnings.length) allWarnings.push(...fxOut.warnings);
