@@ -821,7 +821,7 @@ function drawPoolHubCard(
 	}
 
 	canvas.drawBox(x, y, w, h, borderStyle, {
-		kind: "rounded",
+		kind: "single",
 		title: ` ${hubTitle} `,
 		titleStyle: { ...deptBorder, bold: true },
 		fill: true,
