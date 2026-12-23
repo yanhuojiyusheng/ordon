@@ -1554,6 +1554,7 @@ export class DeliveryController {
 			taskId?: string;
 			settlesTask?: boolean;
 			deferrable?: boolean;
+			bypassCoalesce?: boolean;
 			receiptVersion?: number;
 			guard?: NotificationGuard;
 			eventType?: WaitEventType;
@@ -1565,6 +1566,7 @@ export class DeliveryController {
 		const meta: ReceiptMeta = {
 			...(opts.taskId ? { taskId: opts.taskId } : {}),
 			...(opts.deferrable !== undefined ? { deferrable: opts.deferrable } : {}),
+			...(opts.bypassCoalesce !== undefined ? { bypassCoalesce: opts.bypassCoalesce } : {}),
 			...(opts.eventType ? { eventType: opts.eventType } : {}),
 			...(opts.receiptVersion !== undefined ? { receiptVersion: opts.receiptVersion } : {}),
 			...(opts.guard ? { guard: opts.guard } : {}),

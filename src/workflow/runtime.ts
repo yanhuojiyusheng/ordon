@@ -1038,7 +1038,7 @@ export class StewardRuntime {
 		for (const [owner, ownerTasks] of grouped) {
 			if (ownerTasks.length === 0) continue;
 			if (owner === "boss") {
-				if (this.announceToBoss(formatNotice(ownerTasks), false, { deferrable: true })) {
+				if (this.announceToBoss(formatNotice(ownerTasks), false, { deferrable: true, bypassCoalesce: true })) {
 					pushAck(ownerTasks);
 				}
 				continue;
@@ -2590,6 +2590,7 @@ export class StewardRuntime {
 			taskId?: string;
 			settlesTask?: boolean;
 			deferrable?: boolean;
+			bypassCoalesce?: boolean;
 			receiptVersion?: number;
 			guard?: NotificationGuard;
 			eventType?: WaitEventType;

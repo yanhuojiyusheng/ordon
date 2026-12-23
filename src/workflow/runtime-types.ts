@@ -593,6 +593,7 @@ export interface RuntimeHost {
 			taskId?: string;
 			settlesTask?: boolean;
 			deferrable?: boolean;
+			bypassCoalesce?: boolean;
 			receiptVersion?: number;
 			guard?: NotificationGuard;
 			eventType?: WaitEventType;

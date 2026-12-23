@@ -272,3 +272,7 @@ Command routing: the `SUBCOMMANDS` allowlist in `src/extension/steward.ts`; a fi
 ## Out of scope for this round
 
 Drawing left/right vertical lines around every chat message (it would break markdown, and `chatContainer` is a private field), `/steward log`, `/steward tell`, and making reviewer mandatory.
+
+## Background task restart notices
+
+Persisted `bg_task` terminal records survive a runtime restart: orphaned `running` rows are reconciled to `cancelled` with `interruptedPending`, and the next runtime startup emits one `[INTERRUPTED]` notice. For Boss delivery this notice bypasses `notifyCoalesceMs`, so a successful startup delivery immediately acknowledges and clears `interruptedPending` instead of staying queued behind coalescing and re-notifying on every subsequent restart; a refused delivery keeps the marker set for retry.
