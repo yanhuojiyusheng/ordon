@@ -524,8 +524,10 @@ function createMemberContextExtension(
 	projectRoot?: string,
 	role?: string,
 	listOwnOpenTasks?: () => Array<{ taskId: string; state?: string; plan?: TaskPlanSnapshot }>,
+	onExtensionApi?: (pi: ExtensionAPI) => void,
 ) {
 	return (pi: ExtensionAPI): void => {
+		onExtensionApi?.(pi);
 		const trace = traceFor(name, generation);
 		const planReminder = new PlanReminderTracker();
 		const pendingBashVerifications = new Map<string, { command: string; startedAt: number }>();
@@ -1834,8 +1836,11 @@ async function openMemberSession(
 		sessionFile && /(?:^|[\\/])members[\\/][^\\/]+[\\/]session\.jsonl$/i.test(sessionFile)
 			? join(dirname(sessionFile), "worktrees")
 			: undefined;
+	let sessionPi: ExtensionAPI | undefined;
 	const extensionFactories = [
-		createMemberContextExtension(name, generation, cwd, projectRoot, role, listOwnOpenTasks),
+		createMemberContextExtension(name, generation, cwd, projectRoot, role, listOwnOpenTasks, (pi) => {
+			sessionPi = pi;
+		}),
 		createRoleToolGateExtension(role),
 		createWorktreeGuardExtension(name, generation, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox, listOwnOpenTasks, ownWorktreesDir),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),
@@ -2031,8 +2036,32 @@ async function openMemberSession(
 			}
 			return undefined;
 		},
-		(taskId, section, filter, format, include, wfIds) =>
-			readMemberTasksFromDisk(
+		(taskId, section, filter, format, include, wfIds) => {
+			const entry = sessions.get(name);
+			let liveRegistry:
+				| {
+						allTools: Array<{ name: string; exposure: "direct" | "model-only" | "codemode" | "deferred" | "hidden" }>;
+						activeTools: string[];
+						codemodeMode?: "on" | "only";
+				  }
+				| undefined;
+			if (entry) {
+				try {
+					const all = entry.session.getAllTools?.();
+					const active = entry.session.getActiveToolNames?.();
+					if (Array.isArray(all) && Array.isArray(active) && (all.length > 0 || active.length > 0)) {
+						const rawMode = sessionPi?.getSettings?.()?.codemode?.mode;
+						liveRegistry = {
+							allTools: all.map((tool) => ({ name: tool.name, exposure: tool.exposure })),
+							activeTools: [...active],
+							...(rawMode === "on" || rawMode === "only" ? { codemodeMode: rawMode } : {}),
+						};
+					}
+				} catch {
+					// Fall back to unknown registry when session tool inspection is unavailable.
+				}
+			}
+			return readMemberTasksFromDisk(
 				stewardRoot,
 				name,
 				role,
@@ -2047,7 +2076,10 @@ async function openMemberSession(
 				format,
 				include,
 				wfIds,
-			),
+				liveRegistry,
+				entry?.codemode ?? enableCodemode,
+			);
+		},
 		listOwnOpenTasks,
 		parentDepartment,
 		(request) => callHostRpc(name, generation, request),

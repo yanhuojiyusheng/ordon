@@ -93,6 +93,7 @@ function buildHostCapabilities(host: RuntimeHost, actor: string, team: ReturnTyp
 					.worktreeList()
 					.filter((wt) => !isScratchWorktree(wt) && !isSnapshotWorktree(wt))
 					.map((wt) => wt.taskId);
+		const liveRegistry = host.options.getLiveToolRegistry?.();
 		return buildCapabilitiesSnapshot({
 			role: "boss",
 			department: "",
@@ -100,6 +101,7 @@ function buildHostCapabilities(host: RuntimeHost, actor: string, team: ReturnTyp
 			paused,
 			emptyTeamBootstrap,
 			activeIsolatedWorktrees,
+			...(liveRegistry ? { liveRegistry } : {}),
 		});
 	}
 

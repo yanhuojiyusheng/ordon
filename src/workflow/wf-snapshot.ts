@@ -8,6 +8,7 @@
  */
 
 import { isAbsolute, relative } from "node:path";
+import { isBiliToolName, isMcpToolName } from "../rack/rack-protocol.ts";
 import type { WriteScopeEntry } from "./brief.ts";
 import {
 	readContainedDeliverableBody,
@@ -54,10 +55,27 @@ export type StewardErrorCode =
 	| "SNAPSHOT_CONFLICT"
 	| "CODEMODE_DISABLED";
 
+/** Pi's tool exposure classification from `pi.getAllTools()`. */
+export type PiToolExposure = "direct" | "model-only" | "codemode" | "deferred" | "hidden";
+
+/** Minimal registered tool entry captured from Pi's live `getAllTools()`. */
+export interface LiveToolRegistryEntry {
+	name: string;
+	exposure: PiToolExposure;
+}
+
+/** Live host/session tool registry snapshot (`getAllTools()` + `getActiveTools()`). */
+export interface LiveToolRegistrySnapshot {
+	allTools: readonly LiveToolRegistryEntry[];
+	activeTools: readonly string[];
+	/** Effective Pi codemode loadout mode (`"on"` default vs `"only"` which hides direct declarations from the model). */
+	codemodeMode?: "on" | "only";
+}
+
 export interface GetWfJsonCapabilityTool {
 	name: string;
-	status: "available" | "restricted" | "unavailable";
-	exposure: "model-only" | "model + codemode";
+	status: "available" | "restricted" | "unavailable" | "unknown";
+	exposure: "model-only" | "model + codemode" | "codemode-only" | "none" | "unknown";
 	code?: StewardErrorCode;
 	reason?: string;
 	related?: string[];
@@ -66,6 +84,8 @@ export interface GetWfJsonCapabilityTool {
 export interface GetWfJsonCapabilities {
 	role: string;
 	department: string;
+	/** `"live"` when intersected with Pi's real tool registry; `"unavailable"` when no live registry could be queried. */
+	registrySource: "live" | "unavailable";
 	codemode: boolean;
 	paused: boolean;
 	restrictions: Array<{
@@ -340,6 +360,41 @@ export function serializeIntegrationPreviewForJson(preview: {
 	};
 }
 
+/**
+ * Strict allowlist for the first team build on an empty roster: only read-only investigation, Steward team control,
+ * `codemode` (its inner sub-calls still re-enter `tool_call`) and strictly non-writing context-management tools are let
+ * through; any unlisted external/third-party tool is blocked before the first members are on the roster.
+ * Shared as a single source of truth between `draftToolGate` and `buildCapabilitiesSnapshot`.
+ */
+export const FIRST_BATCH_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"codemode",
+	"create_wf",
+	"update_wf",
+	"get_wf",
+	"finish_wf",
+	"plan",
+	"hire",
+	"fire",
+	"dept",
+	"pool",
+	"talk",
+	"wait",
+	"pause",
+	"resume",
+	"board",
+	"note",
+	"worktree",
+	"compress",
+	"search_context",
+	"acp_status",
+	"acp_cache",
+	"acp_rule",
+]);
+
 export interface CapabilitiesSnapshotInput {
 	role: string;
 	department: string;
@@ -350,6 +405,8 @@ export interface CapabilitiesSnapshotInput {
 	departmentWorktreeRequired?: boolean;
 	readOnlyTask?: boolean;
 	deliveredFrozenTaskId?: string;
+	/** Live Pi tool registry (`getAllTools()` + `getActiveTools()`); when omitted, unverified tools report `"unknown"`. */
+	liveRegistry?: LiveToolRegistrySnapshot;
 }
 
 const STEWARD_TOOLS_BY_ROLE: Readonly<Record<string, readonly string[]>> = {
@@ -398,11 +455,129 @@ const STEWARD_TOOLS_BY_ROLE: Readonly<Record<string, readonly string[]>> = {
 
 const BASE_READ_TOOLS = ["read", "grep", "find", "ls"] as const;
 const BASE_WRITE_TOOLS = ["write", "edit"] as const;
+const CORE_HOST_TOOLS = ["read", "grep", "find", "ls", "write", "edit", "bash", "powershell", "codemode"] as const;
+
+function applyStewardToolPolicy(
+	name: string,
+	baseExposure: GetWfJsonCapabilityTool["exposure"],
+	ctx: {
+		role: string;
+		isReadOnlyRole: boolean;
+		paused: boolean;
+		emptyTeamBootstrap: boolean;
+		activeWts: readonly string[];
+		departmentWorktreeRequired: boolean;
+		deliveredFrozenTaskId?: string;
+		readOnlyTask: boolean;
+	},
+): Omit<GetWfJsonCapabilityTool, "name"> | undefined {
+	if (ctx.isReadOnlyRole) {
+		if (name === "write" || name === "edit") {
+			return { status: "unavailable", exposure: "none", code: "READ_ONLY_ROLE", reason: `${ctx.role} is read-only` };
+		}
+		if (isMcpToolName(name)) {
+			return { status: "unavailable", exposure: "none", code: "READ_ONLY_ROLE", reason: `${ctx.role} cannot call external MCP tools` };
+		}
+		if (ctx.role === "explorer" && isBiliToolName(name)) {
+			return { status: "unavailable", exposure: "none", code: "READ_ONLY_ROLE", reason: "explorer disables bili tools" };
+		}
+		if (name === "bash" || name === "powershell") {
+			return { status: "restricted", exposure: baseExposure, code: "READ_ONLY_ROLE", reason: "read-only sandbox" };
+		}
+	}
+
+	if (ctx.paused && (name === "create_wf" || name === "bg_task")) {
+		return { status: "restricted", exposure: baseExposure, code: "PAUSED", reason: "team paused" };
+	}
+
+	if (ctx.emptyTeamBootstrap) {
+		if (name === "create_wf") {
+			return {
+				status: "restricted",
+				exposure: baseExposure,
+				code: "EMPTY_TEAM_BOOTSTRAP",
+				reason: 'only target="boss" root creation allowed before hire',
+			};
+		}
+		if (name === "talk" || name === "worktree" || name === "bg_task") {
+			return { status: "restricted", exposure: baseExposure, code: "EMPTY_TEAM_BOOTSTRAP", reason: "blocked before first hire" };
+		}
+		if (name === "write" || name === "edit") {
+			return { status: "restricted", exposure: baseExposure, code: "EMPTY_TEAM_BOOTSTRAP", reason: "team is empty" };
+		}
+		if (name === "bash" || name === "powershell") {
+			return { status: "restricted", exposure: baseExposure, code: "EMPTY_TEAM_BOOTSTRAP", reason: "read-only sandbox before hire" };
+		}
+		if (!FIRST_BATCH_ALLOWED_TOOLS.has(name)) {
+			return { status: "restricted", exposure: baseExposure, code: "EMPTY_TEAM_BOOTSTRAP", reason: "blocked before first hire" };
+		}
+	}
+
+	if (ctx.role === "boss" && ctx.activeWts.length > 0 && (name === "write" || name === "edit")) {
+		return {
+			status: "restricted",
+			exposure: baseExposure,
+			code: "ACTIVE_ISOLATED_WORKTREES",
+			reason: `${ctx.activeWts.length} active isolated worktree(s) exist`,
+			related: [...ctx.activeWts],
+		};
+	}
+
+	if (ctx.role === "manager" && ctx.departmentWorktreeRequired) {
+		if (name === "write" || name === "edit") {
+			return {
+				status: "restricted",
+				exposure: baseExposure,
+				code: "DEPARTMENT_WORKTREE_REQUIRED",
+				reason: "department worktree not initialized",
+			};
+		}
+		if (name === "bash" || name === "powershell") {
+			return {
+				status: "restricted",
+				exposure: baseExposure,
+				code: "DEPARTMENT_WORKTREE_REQUIRED",
+				reason: "read-only on root until worktree init",
+			};
+		}
+	}
+
+	if (ctx.deliveredFrozenTaskId) {
+		if (name === "write" || name === "edit") {
+			return {
+				status: "restricted",
+				exposure: baseExposure,
+				code: "WORKTREE_FROZEN_DELIVERED",
+				reason: "worktree frozen after deliver",
+				related: [ctx.deliveredFrozenTaskId],
+			};
+		}
+		if (name === "bash" || name === "powershell") {
+			return {
+				status: "restricted",
+				exposure: baseExposure,
+				code: "WORKTREE_FROZEN_DELIVERED",
+				reason: "read-only after deliver",
+				related: [ctx.deliveredFrozenTaskId],
+			};
+		}
+	}
+
+	if (ctx.readOnlyTask) {
+		if (name === "write" || name === "edit") {
+			return { status: "restricted", exposure: baseExposure, code: "READ_ONLY_TASK", reason: "active task is read-only" };
+		}
+		if (name === "bash" || name === "powershell") {
+			return { status: "restricted", exposure: baseExposure, code: "READ_ONLY_TASK", reason: "read-only task" };
+		}
+	}
+
+	return undefined;
+}
 
 export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): GetWfJsonCapabilities {
 	const role = input.role || "worker";
 	const department = input.department.trim();
-	const codemode = input.codemode !== false;
 	const paused = input.paused === true;
 	const isReadOnlyRole = role === "reviewer" || role === "explorer";
 	const activeWts = [...(input.activeIsolatedWorktrees ?? [])];
@@ -454,105 +629,150 @@ export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): Get
 	}
 
 	const stewardNames = STEWARD_TOOLS_BY_ROLE[role] ?? STEWARD_TOOLS_BY_ROLE.worker!;
+	const policyCtx = {
+		role,
+		isReadOnlyRole,
+		paused,
+		emptyTeamBootstrap: input.emptyTeamBootstrap === true,
+		activeWts,
+		departmentWorktreeRequired: input.departmentWorktreeRequired === true,
+		...(input.deliveredFrozenTaskId ? { deliveredFrozenTaskId: input.deliveredFrozenTaskId } : {}),
+		readOnlyTask: input.readOnlyTask === true,
+	};
+
 	const tools: GetWfJsonCapabilityTool[] = [];
 
-	for (const name of stewardNames) {
-		const exposure: GetWfJsonCapabilityTool["exposure"] =
-			name === "get_wf" && codemode ? "model + codemode" : "model-only";
-		if (paused && (name === "create_wf" || name === "bg_task")) {
-			tools.push({ name, status: "restricted", exposure, code: "PAUSED", reason: "team paused" });
-			continue;
+	if (input.liveRegistry) {
+		// Authoritative path: intersect Pi's live registered tool table (`getAllTools`) + active set (`getActiveTools`)
+		// with Pi's codemode reachability rules and Steward's role/dynamic guards.
+		const registered = new Map<string, LiveToolRegistryEntry>();
+		for (const entry of input.liveRegistry.allTools) {
+			if (entry && typeof entry.name === "string" && entry.name.trim()) {
+				registered.set(entry.name, entry);
+			}
 		}
-		if (input.emptyTeamBootstrap && (name === "create_wf" || name === "talk" || name === "worktree" || name === "bg_task")) {
-			tools.push({
-				name,
-				status: "restricted",
-				exposure,
-				code: "EMPTY_TEAM_BOOTSTRAP",
-				reason: name === "create_wf" ? 'only target="boss" root creation allowed before hire' : "blocked before first hire",
-			});
-			continue;
+		const activeSet = new Set(input.liveRegistry.activeTools);
+		const cmEntry = registered.get("codemode");
+		const effectiveCodemode = Boolean(cmEntry && cmEntry.exposure !== "hidden" && activeSet.has("codemode"));
+		const codemodeOnlyMode = effectiveCodemode && input.liveRegistry.codemodeMode === "only";
+
+		const orderedNames: string[] = [];
+		const seen = new Set<string>();
+		const pushIfRegistered = (name: string) => {
+			if (!seen.has(name) && registered.has(name)) {
+				seen.add(name);
+				orderedNames.push(name);
+			}
+		};
+		for (const name of stewardNames) pushIfRegistered(name);
+		for (const name of CORE_HOST_TOOLS) pushIfRegistered(name);
+		const extraNames = [...registered.keys()].filter((n) => !seen.has(n)).sort();
+		for (const name of extraNames) pushIfRegistered(name);
+
+		for (const name of orderedNames) {
+			const entry = registered.get(name)!;
+			const isActive = activeSet.has(name);
+			const rawExp = entry.exposure;
+			// Exact Pi AgentSession._getCallableTools + prepareCodemodeLoadout semantics:
+			// - codemode calls active `direct` tools plus registered `codemode`/`deferred` tools (never `codemode` itself).
+			// - model calls active non-`hidden` tools, except `direct` tools hidden under `codemode.mode === "only"`.
+			const callableInCodemode =
+				effectiveCodemode &&
+				name !== "codemode" &&
+				(rawExp === "codemode" || rawExp === "deferred" || (rawExp === "direct" && isActive));
+			const declaredToModel =
+				isActive && rawExp !== "hidden" && !(codemodeOnlyMode && rawExp === "direct" && callableInCodemode);
+
+			const exposure: GetWfJsonCapabilityTool["exposure"] =
+				declaredToModel && callableInCodemode
+					? "model + codemode"
+					: declaredToModel
+						? "model-only"
+						: callableInCodemode
+							? "codemode-only"
+							: "none";
+
+			if (exposure === "none") {
+				const roleBlock = isReadOnlyRole ? applyStewardToolPolicy(name, "none", policyCtx) : undefined;
+				if (roleBlock?.status === "unavailable") {
+					tools.push({ name, ...roleBlock });
+				} else if (rawExp === "hidden") {
+					tools.push({ name, status: "unavailable", exposure: "none", reason: "hidden in host session" });
+				} else if ((rawExp === "codemode" || rawExp === "deferred") && !effectiveCodemode) {
+					tools.push({
+						name,
+						status: "unavailable",
+						exposure: "none",
+						code: "CODEMODE_DISABLED",
+						reason: "codemode inactive",
+					});
+				} else {
+					tools.push({ name, status: "unavailable", exposure: "none", reason: "not active in current session" });
+				}
+				continue;
+			}
+
+			const policy = applyStewardToolPolicy(name, exposure, policyCtx);
+			if (policy) {
+				tools.push({ name, ...policy });
+			} else {
+				tools.push({ name, status: "available", exposure });
+			}
 		}
-		tools.push({ name, status: "available", exposure });
+
+		return {
+			role,
+			department,
+			registrySource: "live",
+			codemode: effectiveCodemode,
+			paused,
+			restrictions,
+			tools,
+		};
 	}
 
-	const baseExposure: GetWfJsonCapabilityTool["exposure"] = codemode ? "model + codemode" : "model-only";
-	for (const name of BASE_READ_TOOLS) {
-		tools.push({ name, status: "available", exposure: baseExposure });
-	}
-	for (const name of BASE_WRITE_TOOLS) {
-		if (isReadOnlyRole) {
-			tools.push({ name, status: "unavailable", exposure: baseExposure, code: "READ_ONLY_ROLE", reason: `${role} is read-only` });
-		} else if (input.emptyTeamBootstrap) {
-			tools.push({ name, status: "restricted", exposure: baseExposure, code: "EMPTY_TEAM_BOOTSTRAP", reason: "team is empty" });
-		} else if (role === "boss" && activeWts.length > 0) {
-			tools.push({
-				name,
-				status: "restricted",
-				exposure: baseExposure,
-				code: "ACTIVE_ISOLATED_WORKTREES",
-				reason: `${activeWts.length} active isolated worktree(s) exist`,
-				related: activeWts,
-			});
-		} else if (role === "manager" && input.departmentWorktreeRequired) {
-			tools.push({
-				name,
-				status: "restricted",
-				exposure: baseExposure,
-				code: "DEPARTMENT_WORKTREE_REQUIRED",
-				reason: "department worktree not initialized",
-			});
-		} else if (input.deliveredFrozenTaskId) {
-			tools.push({
-				name,
-				status: "restricted",
-				exposure: baseExposure,
-				code: "WORKTREE_FROZEN_DELIVERED",
-				reason: "worktree frozen after deliver",
-				related: [input.deliveredFrozenTaskId],
-			});
-		} else if (input.readOnlyTask) {
-			tools.push({ name, status: "restricted", exposure: baseExposure, code: "READ_ONLY_TASK", reason: "active task is read-only" });
+	// Fallback when no live Pi tool registry is reachable (e.g., headless runtime or host querying a remote member):
+	// never claim `"available"` for tools whose registration/activation cannot be verified; report `"unknown"` honestly
+	// while still surfacing Steward's known role and dynamic restrictions.
+	const codemode = input.codemode !== false;
+	const stewardSet = new Set(stewardNames);
+	const fallbackNames = [...stewardNames, ...BASE_READ_TOOLS, ...BASE_WRITE_TOOLS, "bash"];
+
+	for (const name of fallbackNames) {
+		const isStewardModelOnly = stewardSet.has(name) && name !== "get_wf";
+		const fallbackExposure: GetWfJsonCapabilityTool["exposure"] = isStewardModelOnly
+			? "model-only"
+			: name === "get_wf" && !codemode
+				? "model-only"
+				: "unknown";
+		const policy = applyStewardToolPolicy(name, fallbackExposure, policyCtx);
+		if (policy) {
+			tools.push({ name, ...policy });
 		} else {
-			tools.push({ name, status: "available", exposure: baseExposure });
+			tools.push({
+				name,
+				status: "unknown",
+				exposure: fallbackExposure,
+				reason: "host tool registry unavailable",
+			});
 		}
 	}
 
-	// bash
-	if (isReadOnlyRole) {
-		tools.push({ name: "bash", status: "restricted", exposure: baseExposure, code: "READ_ONLY_ROLE", reason: "read-only sandbox" });
-	} else if (input.emptyTeamBootstrap) {
-		tools.push({ name: "bash", status: "restricted", exposure: baseExposure, code: "EMPTY_TEAM_BOOTSTRAP", reason: "read-only sandbox before hire" });
-	} else if (role === "manager" && input.departmentWorktreeRequired) {
-		tools.push({
-			name: "bash",
-			status: "restricted",
-			exposure: baseExposure,
-			code: "DEPARTMENT_WORKTREE_REQUIRED",
-			reason: "read-only on root until worktree init",
-		});
-	} else if (input.deliveredFrozenTaskId) {
-		tools.push({
-			name: "bash",
-			status: "restricted",
-			exposure: baseExposure,
-			code: "WORKTREE_FROZEN_DELIVERED",
-			reason: "read-only after deliver",
-			related: [input.deliveredFrozenTaskId],
-		});
-	} else if (input.readOnlyTask) {
-		tools.push({ name: "bash", status: "restricted", exposure: baseExposure, code: "READ_ONLY_TASK", reason: "read-only task" });
-	} else {
-		tools.push({ name: "bash", status: "available", exposure: baseExposure });
-	}
-
-	return { role, department, codemode, paused, restrictions, tools };
+	return {
+		role,
+		department,
+		registrySource: "unavailable",
+		codemode,
+		paused,
+		restrictions,
+		tools,
+	};
 }
 
 export function formatCapabilitiesText(cap: GetWfJsonCapabilities): string {
 	const lines: string[] = [
 		"[CAPABILITIES]",
-		`Role: ${cap.role} · Dept: ${cap.department || "(root)"} · Codemode: ${cap.codemode ? "on" : "off"} · Paused: ${cap.paused ? "yes" : "no"}`,
+		`Role: ${cap.role} · Dept: ${cap.department || "(root)"} · Codemode: ${cap.codemode ? "on" : "off"} · Paused: ${cap.paused ? "yes" : "no"} · Registry: ${cap.registrySource}`,
 	];
 	if (cap.restrictions.length > 0) {
 		lines.push("", "Active restrictions:");
@@ -566,9 +786,12 @@ export function formatCapabilitiesText(cap: GetWfJsonCapabilities): string {
 		const nameCol = tool.name.padEnd(11);
 		const statusCol = tool.status.padEnd(11);
 		const expCol = tool.exposure.padEnd(16);
-		const detail = tool.code
-			? `  [${tool.code}]${tool.reason ? ` ${tool.reason}` : ""}${tool.related?.length ? ` (${tool.related.slice(0, 4).join(", ")}${tool.related.length > 4 ? ` +${tool.related.length - 4}` : ""})` : ""}`
+		const codePart = tool.code ? `[${tool.code}]` : "";
+		const reasonPart = tool.reason ? (codePart ? ` ${tool.reason}` : tool.reason) : "";
+		const relPart = tool.related?.length
+			? ` (${tool.related.slice(0, 4).join(", ")}${tool.related.length > 4 ? ` +${tool.related.length - 4}` : ""})`
 			: "";
+		const detail = codePart || reasonPart || relPart ? `  ${codePart}${reasonPart}${relPart}` : "";
 		lines.push(`- ${nameCol} ${statusCol} ${expCol}${detail}`);
 	}
 	return lines.join("\n");

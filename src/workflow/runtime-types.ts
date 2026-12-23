@@ -35,6 +35,7 @@ import type { SnapshotMemory } from "./report.js";
 import type { StatusTracker } from "./status.js";
 import type { PendingTask, StoredTask } from "./task-journal.js";
 import type { WfChangesTracker } from "./wf-changes.js";
+import type { LiveToolRegistrySnapshot } from "./wf-snapshot.js";
 import type { TaskRunSnapshot, TaskStore, TaskStoreMutateOptions, TaskStoreMutation, UnifiedTaskRecord } from "./task-store.js";
 import type { BufferedReceipt, NotificationGuard, WaitBarrierManager, WaitEventType } from "./wait-barrier.js";
 import type { WorktreeMergeStrategy, WorktreeRecord, WorktreeShowOptions } from "./worktree.js";
@@ -263,6 +264,8 @@ export interface StewardRuntimeOptions {
 	getBossSessionFile?: () => string | undefined;
 	/** /** Optional: read cumulative foreground Boss usage and cost (used to record Boss root-task metrics into `metrics.jsonl`). */
 	getBossUsage?: () => { usage: MemberUsage; cost: number; model?: string } | undefined;
+	/** Optional: probe the foreground Boss Pi session's live registered & active tool table (`getAllTools()` + `getActiveTools()`). */
+	getLiveToolRegistry?: () => LiveToolRegistrySnapshot | undefined;
 	/** /** The model and thinking level the foreground boss currently uses: members without their own model/thinking config follow this value by default. */
 	defaultModel?: { model?: string; thinkingLevel?: ThinkingLevel };
 	/**

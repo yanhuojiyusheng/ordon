@@ -44,6 +44,7 @@ import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type Re
 import { IDLE_COALESCE_MAX_MS, IDLE_COALESCE_MS, type QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { appendTextToToolResultContent, PlanReminderTracker, selectUnfinishedPlanTask } from "../workflow/task-plan.js";
+import { FIRST_BATCH_ALLOWED_TOOLS, type LiveToolRegistrySnapshot } from "../workflow/wf-snapshot.js";
 import { hasActiveGitMergeConflict, isScratchWorktree, isSnapshotWorktree } from "../workflow/worktree.js";
 import { registerBossTools } from "../tools/boss/index.js";
 import {
@@ -179,38 +180,26 @@ const SHELL_TOOLS = new Set(["bash", "powershell"]);
 const SELF_EDIT_TOOLS = new Set(["write", "edit", "bash", "powershell"]);
 
 /**
- * Strict allowlist for the first team build on an empty roster: only read-only investigation, Steward team control, `codemode` (its inner sub-calls still re-enter `tool_call`)
- * and strictly non-writing context-management tools are let through; any unlisted external/third-party tool (whether or not it is named `mcp__…`, e.g. `apply_patch`, `github_push`)
- * as well as context tools that can write to disk (`decompress` with `toFile`, `acp_read_original_image`) are blocked before the first members are on the roster.
+ * Probe Pi's live registered & active tool tables for the foreground Boss session so `get_wf({ section: "capabilities" })`
+ * shares the exact same ground truth as Pi's runtime and Codemode. Returns `undefined` when running under a minimal test double
+ * that does not implement `getAllTools()` / `getActiveTools()`.
  */
-const FIRST_BATCH_ALLOWED_TOOLS = new Set([
-	"read",
-	"grep",
-	"find",
-	"ls",
-	"codemode",
-	"create_wf",
-	"update_wf",
-	"get_wf",
-	"finish_wf",
-	"plan",
-	"hire",
-	"fire",
-	"dept",
-	"pool",
-	"talk",
-	"wait",
-	"pause",
-	"resume",
-	"board",
-	"note",
-	"worktree",
-	"compress",
-	"search_context",
-	"acp_status",
-	"acp_cache",
-	"acp_rule",
-]);
+function readPiToolRegistry(pi: ExtensionAPI): LiveToolRegistrySnapshot | undefined {
+	try {
+		const all = pi.getAllTools?.();
+		const active = pi.getActiveTools?.();
+		if (!Array.isArray(all) || !Array.isArray(active)) return undefined;
+		if (all.length === 0 && active.length === 0) return undefined;
+		const rawMode = pi.getSettings?.()?.codemode?.mode;
+		return {
+			allTools: all.map((tool) => ({ name: tool.name, exposure: tool.exposure })),
+			activeTools: [...active],
+			...(rawMode === "on" || rawMode === "only" ? { codemodeMode: rawMode } : {}),
+		};
+	} catch {
+		return undefined;
+	}
+}
 
 /** The minimal shape we use from the `tool_call` event (pi's input is mutable, and the hook rewrites commands in place). */
 export interface ToolCallRecord {
@@ -1513,6 +1502,7 @@ export default function (pi: ExtensionAPI) {
 				teamName,
 				sessionId: runtimeSessionId,
 				defaultModel: bossModelOf(ctx),
+				getLiveToolRegistry: () => readPiToolRegistry(pi),
 				requestHireApproval: (request, signal) =>
 					hireApprovalDialog(lastCtx ?? ctx, request, signal, runtime?.config.language ?? "en"),
 				idleCoalesceMs: IDLE_COALESCE_MS,

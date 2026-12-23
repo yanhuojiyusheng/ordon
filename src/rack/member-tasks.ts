@@ -59,6 +59,7 @@ import {
 	type GetWfJsonSnapshot,
 	type GetWfJsonTask,
 	type GetWfJsonWorkflow,
+	type LiveToolRegistrySnapshot,
 } from "../workflow/wf-snapshot.ts";
 import { previewWorktreeIntegration } from "../workflow/worktree-integration-preview.ts";
 import type { GetWfIncludeItem } from "../tools/wf-schema.ts";
@@ -2384,6 +2385,8 @@ function formatDiskWfJsonSnapshot(input: {
 	includeDeliverables?: boolean;
 	includeDiff?: boolean;
 	includeIntegration?: boolean;
+	liveRegistry?: LiveToolRegistrySnapshot;
+	codemodeEnabled?: boolean;
 }): string {
 	const {
 		stewardRoot,
@@ -2403,6 +2406,8 @@ function formatDiskWfJsonSnapshot(input: {
 		includeDeliverables,
 		includeDiff,
 		includeIntegration,
+		liveRegistry,
+		codemodeEnabled,
 	} = input;
 	const now = Date.now();
 	const projectRoot = projectRootFromStewardRoot(stewardRoot);
@@ -2514,11 +2519,12 @@ function formatDiskWfJsonSnapshot(input: {
 		const capabilities: GetWfJsonCapabilities = buildCapabilitiesSnapshot({
 			role: role ?? "worker",
 			department: dept,
-			codemode: true,
+			codemode: codemodeEnabled ?? true,
 			paused,
 			departmentWorktreeRequired,
 			readOnlyTask,
 			...(deliveredFrozen ? { deliveredFrozenTaskId: deliveredFrozen.taskId } : {}),
+			...(liveRegistry ? { liveRegistry } : {}),
 		});
 		const snapshot: GetWfJsonSnapshot = {
 			schemaVersion: 1,
@@ -2661,6 +2667,8 @@ export function readMemberTasksFromDisk(
 	format?: "text" | "json" | "definition",
 	include?: readonly GetWfIncludeItem[],
 	wfIdsRaw?: readonly string[],
+	liveRegistry?: LiveToolRegistrySnapshot,
+	codemodeEnabled?: boolean,
 ): string {
 	const wfIds = wfIdsRaw ? [...new Set(wfIdsRaw.map((id) => String(id ?? "").trim()).filter(Boolean))] : undefined;
 	if (taskId?.trim() && wfIds !== undefined) {
@@ -2758,6 +2766,8 @@ export function readMemberTasksFromDisk(
 			includeDeliverables,
 			includeDiff,
 			includeIntegration,
+			...(liveRegistry ? { liveRegistry } : {}),
+			...(codemodeEnabled !== undefined ? { codemodeEnabled } : {}),
 		});
 	}
 
@@ -2995,11 +3005,12 @@ export function readMemberTasksFromDisk(
 				buildCapabilitiesSnapshot({
 					role: role ?? "worker",
 					department: dept,
-					codemode: true,
+					codemode: codemodeEnabled ?? true,
 					paused,
 					departmentWorktreeRequired,
 					readOnlyTask,
 					...(deliveredFrozen ? { deliveredFrozenTaskId: deliveredFrozen.taskId } : {}),
+					...(liveRegistry ? { liveRegistry } : {}),
 				}),
 			),
 		);
