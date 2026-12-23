@@ -1,0 +1,140 @@
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { BgTaskManager } from "../../src/workflow/bg-tasks.ts";
+import { trackTempDir } from "../helpers/fixture.ts";
+
+async function waitForReal(predicate: () => boolean, timeoutMs = 4_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((r) => setImmediate(r));
+	}
+	throw new Error(`waitForReal timed out after ${timeoutMs}ms`);
+}
+
+function readPid(pidFile: string): number {
+	if (!existsSync(pidFile)) return 0;
+	const raw = readFileSync(pidFile, "utf8").trim();
+	const pid = Number(raw);
+	return Number.isInteger(pid) && pid > 0 ? pid : 0;
+}
+
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+function killGroup(pid: number): void {
+	if (pid <= 0) return;
+	try {
+		process.kill(-pid, "SIGKILL");
+	} catch {
+		// Already gone.
+	}
+}
+
+it("bg_task cancel SIGKILLs a SIGTERM-ignoring descendant after the close fallback settles", async () => {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-bg-sigkill-descendant-")));
+	const paths = stewardPaths(dir);
+	const manager = new BgTaskManager(paths, () => {});
+	const leaderPidFile = join(dir, "leader.pid");
+	const descendantPidFile = join(dir, "descendant.pid");
+	// The outer shell exits on SIGTERM (so the 300ms close fallback settles the record), while the bash descendant
+	// keeps the process group and its inherited stdout pipe alive by ignoring SIGTERM.
+	const command =
+		`echo $$ > ${JSON.stringify(leaderPidFile)}; ` +
+		`bash -c 'echo $$ > ${JSON.stringify(descendantPidFile)}; trap "" TERM; sleep 20' & wait`;
+	const res = manager.start({ owner: "boss", command, dir, dirLabel: "." });
+	let leaderPid = 0;
+	let descendantPid = 0;
+	try {
+		expect(res.ok, res.text).toBe(true);
+		const id = res.task!.id;
+		await waitForReal(() => readPid(descendantPidFile) > 0 && readPid(leaderPidFile) > 0);
+		leaderPid = readPid(leaderPidFile);
+		descendantPid = readPid(descendantPidFile);
+		expect(descendantPid).not.toBe(leaderPid);
+		manager.cancel("boss", id, "test sigterm ignored by descendant");
+		await waitForReal(() => Boolean(manager.status("boss", id).task?.finishedAt), 3_000);
+		expect(manager.status("boss", id).task?.status).toBe("cancelled");
+		expect(pidAlive(descendantPid)).toBe(true);
+		await waitForReal(() => !pidAlive(descendantPid), 4_000);
+		expect(pidAlive(descendantPid)).toBe(false);
+	} finally {
+		killGroup(leaderPid);
+		if (descendantPid > 0) {
+			try {
+				process.kill(descendantPid, "SIGKILL");
+			} catch {
+				// Already gone.
+			}
+		}
+		manager.cancelAll("test cleanup");
+	}
+});
+
+it("bg_task timeout SIGKILLs a process group that ignores SIGTERM without exiting", async () => {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-bg-sigkill-timeout-")));
+	const paths = stewardPaths(dir);
+	const manager = new BgTaskManager(paths, () => {});
+	const pidFile = join(dir, "leader.pid");
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	let pid = 0;
+	try {
+		const res = manager.start({
+			owner: "boss",
+			command: `echo $$ > ${JSON.stringify(pidFile)}; trap '' TERM; while :; do sleep 1; done`,
+			dir,
+			dirLabel: ".",
+			timeoutSeconds: 10,
+		});
+		expect(res.ok, res.text).toBe(true);
+		const id = res.task!.id;
+		await waitForReal(() => readPid(pidFile) > 0);
+		pid = readPid(pidFile);
+		await vi.advanceTimersByTimeAsync(10_000);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(manager.status("boss", id).task?.status).toBe("timed_out");
+		expect(pidAlive(pid)).toBe(true);
+		await vi.advanceTimersByTimeAsync(1_500);
+		await waitForReal(() => !pidAlive(pid), 2_000);
+		expect(pidAlive(pid)).toBe(false);
+	} finally {
+		vi.useRealTimers();
+		killGroup(pid);
+		manager.cancelAll("test cleanup");
+	}
+});
+
+it("bg_task cancel drops the SIGKILL escalation once the process group exits on SIGTERM", async () => {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-bg-sigkill-clean-")));
+	const paths = stewardPaths(dir);
+	const manager = new BgTaskManager(paths, () => {});
+	const pidFile = join(dir, "leader.pid");
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		const res = manager.start({
+			owner: "boss",
+			command: `echo $$ > ${JSON.stringify(pidFile)}; sleep 20`,
+			dir,
+			dirLabel: ".",
+		});
+		expect(res.ok, res.text).toBe(true);
+		const id = res.task!.id;
+		await waitForReal(() => readPid(pidFile) > 0);
+		manager.cancel("boss", id, "test clean cancel");
+		await waitForReal(() => manager.status("boss", id).task?.finishedAt !== undefined, 4_000);
+		expect(manager.status("boss", id).task?.status).toBe("cancelled");
+		expect(vi.getTimerCount()).toBe(0);
+	} finally {
+		vi.useRealTimers();
+		manager.cancelAll("test cleanup");
+	}
+});

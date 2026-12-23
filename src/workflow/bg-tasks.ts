@@ -924,6 +924,18 @@ function formatCommitVerificationLines(
 	return lines;
 }
 
+/** Whether the detached process group led by `pid` (or its child handle on Windows) still has a live member. */
+function killTargetStillAlive(pid: number | undefined, child: ChildProcess | undefined): boolean {
+	if (process.platform === "win32") return child !== undefined && child.exitCode === null && child.signalCode === null;
+	if (!pid || pid <= 0) return false;
+	try {
+		process.kill(-pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
 function killProcessGroup(pid: number | undefined, child: ChildProcess | undefined): void {
 	if (pid && process.platform !== "win32") {
 		try {
@@ -1510,9 +1522,14 @@ export class BgTaskManager {
 			if (task.settled || task.status !== "running") return;
 			task.status = "timed_out";
 			this.recordOutputLine(task, `[steward] bg_task timed out after ${timeoutSec}s — terminating process group.`);
-			killProcessGroup(task.pid, task.child);
+			const pid = task.pid;
+			const child = task.child;
+			killProcessGroup(pid, child);
+			// The 300ms stdio close fallback can settle the record while the process group is still alive (a child that
+			// ignores SIGTERM), so this escalation must outlive `finishTask()` and still SIGKILL the group after 2s.
 			task.killFallbackTimer = setTimeout(() => {
-				if (!task.settled) forceKillProcessGroup(task.pid, task.child);
+				task.killFallbackTimer = undefined;
+				if (killTargetStillAlive(pid, child)) forceKillProcessGroup(pid, child);
 			}, 2_000);
 			task.killFallbackTimer.unref();
 			this.scheduleCloseFallback(task);
@@ -1630,8 +1647,13 @@ export class BgTaskManager {
 			task.timeoutTimer = undefined;
 		}
 		if (task.killFallbackTimer) {
-			clearTimeout(task.killFallbackTimer);
-			task.killFallbackTimer = undefined;
+			// Cancel/timeout arm a 2s SIGKILL escalation for a group that ignores SIGTERM, and the 300ms stdio close
+			// fallback can settle the record first: keep the escalation while the group is alive, but drop it once the
+			// group has exited so a delayed `kill(-pgid)` can never land on a recycled PID.
+			if (!killTargetStillAlive(task.pid, task.child)) {
+				clearTimeout(task.killFallbackTimer);
+				task.killFallbackTimer = undefined;
+			}
 		}
 		if (task.closeFallbackTimer) {
 			clearTimeout(task.closeFallbackTimer);
@@ -2005,7 +2027,8 @@ export class BgTaskManager {
 		const child = task.child;
 		killProcessGroup(pid, child);
 		task.killFallbackTimer = setTimeout(() => {
-			if (!task.settled) forceKillProcessGroup(pid, child);
+			task.killFallbackTimer = undefined;
+			if (killTargetStillAlive(pid, child)) forceKillProcessGroup(pid, child);
 		}, 2_000);
 		task.killFallbackTimer.unref();
 		this.scheduleCloseFallback(task);
