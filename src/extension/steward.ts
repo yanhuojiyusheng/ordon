@@ -34,7 +34,7 @@ import { writeTextAtomicIfAbsent } from "../team/team.js";
 import { isThinkingLevel, type BossDelivery, type Role, type StewardLanguage, type ThinkingLevel } from "../team/types.js";
 import { BgOverlayController, type BgOverlayHostBridge } from "../tui/bg-overlay.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
-import { buildCostGoalRows, buildCostSnapshot, CostOverlayController, parseCostArgs, renderActivityPlain, renderBossSchedulingPlain, renderGoalTreePlain, type CostHostBridge, type CostTab } from "../tui/cost/index.js";
+import { buildCostGoalRows, buildCostSnapshot, CostOverlayController, parseCostArgs, renderActivityPlain, renderBossSchedulingPlain, renderGoalTreePlain, renderMemberFactsPlain, type CostHostBridge, type CostTab } from "../tui/cost/index.js";
 import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab, type ViewConfig } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
@@ -400,6 +400,8 @@ export interface StewardCommandDeps {
 		taskMetrics?(): TaskMetricRecord[];
 		tokenTraces?(): TokenTraceRecord[];
 		taskVerifications?(): import("../workflow/verification.js").WorktreeVerificationLedger[];
+		opsCounters?(): import("../workflow/ops-counters.js").TeamOpsCounters;
+		memberProfiles?(): Record<string, import("../workflow/member-profile.js").MemberProfileRecord>;
 		liveWorkflows?(): import("../workflow/graph-model.js").GraphWorkflowRecord[];
 		workflowHistory?(): import("../workflow/graph-model.js").GraphWorkflowHistoryRecord[];
 		focus: string | undefined;
@@ -866,7 +868,27 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const verifications = runtime.taskVerifications?.() ?? [];
 			const workflows = runtime.liveWorkflows?.() ?? [];
 			const workflowHistory = runtime.workflowHistory?.() ?? [];
-			if (traces.length > 0 || metrics.length > 0 || verifications.length > 0 || workflows.length > 0 || workflowHistory.length > 0) {
+			const profiles = runtime.memberProfiles?.() ?? {};
+			const opsCounters = runtime.opsCounters?.();
+			const hasOps = Boolean(
+				opsCounters &&
+					(opsCounters.notificationsEmitted > 0 ||
+						opsCounters.notificationsDelivered > 0 ||
+						opsCounters.notificationsSuppressed > 0 ||
+						opsCounters.worktreeSyncs > 0 ||
+						opsCounters.integrationConflicts > 0 ||
+						opsCounters.snapshotsCreated > 0 ||
+						opsCounters.snapshotsCleaned > 0 ||
+						opsCounters.verificationsExpired > 0),
+			);
+			if (
+				traces.length > 0 ||
+				metrics.length > 0 ||
+				verifications.length > 0 ||
+				workflows.length > 0 ||
+				workflowHistory.length > 0 ||
+				hasOps
+			) {
 				const snap = buildCostSnapshot({
 					...(boss ? { boss } : {}),
 					members: rows,
@@ -878,11 +900,17 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					workflowHistory,
 					roster,
 					verifications,
+					profiles,
+					...(opsCounters ? { opsCounters } : {}),
 				});
 				const actLines = renderActivityPlain(snap.activity, lang);
 				if (actLines.length > 0) lines.push("", ...actLines);
 				const schedLines = renderBossSchedulingPlain(snap.scheduling, lang);
 				if (schedLines.length > 0) lines.push("", ...schedLines);
+				if (parsed.detail) {
+					const factLines = renderMemberFactsPlain(snap.agents, lang);
+					if (factLines.length > 0) lines.push("", ...factLines);
+				}
 			}
 			if (parsed.detail) {
 				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
@@ -1313,6 +1341,8 @@ export default function (pi: ExtensionAPI) {
 						workflowHistory: runtime?.workflowHistory?.() ?? [],
 						roster: runtime?.costRoster?.() ?? [],
 						verifications: runtime?.taskVerifications?.() ?? [],
+						profiles: runtime?.memberProfiles?.() ?? {},
+						...(runtime?.opsCounters ? { opsCounters: runtime.opsCounters() } : {}),
 					};
 				},
 				getViewConfig: () =>

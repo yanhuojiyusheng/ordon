@@ -11,6 +11,7 @@ import { withFileLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { safeTaskVerificationSegment, VERIFICATION_DIR_NAME } from "../project/state-paths.js";
 import { writeJsonAtomic } from "../team/team.js";
+import { incrementOpsCounters } from "./ops-counters.js";
 import { redactCommandSecrets } from "./report.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 import {
@@ -159,12 +160,20 @@ export function clearTaskVerification(
 	taskId: string,
 ): void {
 	const file = verificationFileOf(paths.root, taskId);
+	let expiredEntries = 0;
 	try {
 		withFileLock(verificationLockPath(paths), () => {
-			if (existsSync(file)) rmSync(file, { force: true });
+			if (existsSync(file)) {
+				const existing = readTaskVerification(paths, taskId);
+				if (existing.entries.length > 0) expiredEntries = 1;
+				rmSync(file, { force: true });
+			}
 		});
 	} catch {
 		// Best-effort cleanup.
+	}
+	if (expiredEntries > 0) {
+		incrementOpsCounters(paths, { verificationsExpired: expiredEntries });
 	}
 }
 

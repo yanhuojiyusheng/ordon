@@ -2,6 +2,8 @@ import type { Role } from "../../team/types.js";
 import type { ActivityRosterEntry, TeamActivitySnapshot } from "../../workflow/activity.js";
 import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../workflow/graph-model.js";
 import type { CostReportRow, MetricsSummary, TaskMetricRecord } from "../../workflow/metrics.js";
+import type { MemberProfileRecord } from "../../workflow/member-profile.js";
+import type { TeamOpsCounters } from "../../workflow/ops-counters.js";
 import type { SchedulingCostAnalysis } from "../../workflow/scheduling-cost.js";
 import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-history.js";
 import type { TokenTraceRecord, TokenTraceSummary, TraceUsageTotals } from "../../workflow/token-trace.js";
@@ -37,6 +39,12 @@ export interface CostAgentRow {
 	runs?: number;
 	failed?: number;
 	cancelled?: number;
+	/** Objective member execution counters (no scoring/ranking). */
+	tasksReceived?: number;
+	tasksCompleted?: number;
+	reworkRounds?: number;
+	contextResets?: number;
+	toolCalls?: number;
 	/** Reconstructed per-agent activity breakdown (running = llm + tool). */
 	runningRate?: number;
 	waitingRate?: number;
@@ -93,6 +101,8 @@ export interface CostSnapshotInput {
 	workflowHistory?: readonly GraphWorkflowHistoryRecord[];
 	roster?: readonly ActivityRosterEntry[];
 	verifications?: readonly WorktreeVerificationLedger[];
+	profiles?: Readonly<Record<string, MemberProfileRecord>>;
+	opsCounters?: TeamOpsCounters;
 	silentGapMs?: number;
 	now?: number;
 }

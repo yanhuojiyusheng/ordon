@@ -1,11 +1,12 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { pickLang, type StewardLanguage } from "../../i18n/index.js";
 import { formatDuration } from "../../workflow/metrics.js";
+import { hasAnyOpsCounters } from "../../workflow/ops-counters.js";
 import type { CacheMissCause } from "../../workflow/token-trace.js";
 import type { Canvas, CellStyle } from "../view/canvas.js";
 import { formatClock } from "../view/messages.js";
 import type { ViewPalette } from "../view/palette.js";
-import { bossSchedulingCategoryLabel } from "./model.js";
+import { bossSchedulingCategoryLabel, formatWorkflowTimeBreakdown } from "./model.js";
 import {
 	bi,
 	causeLabel,
@@ -58,7 +59,8 @@ export function renderDiagTab(
 				orch.queuedTasks > 0 ||
 				orch.idleWithAssignableMs > 0 ||
 				orch.stalledForSuperiorNodes > 0 ||
-				orch.workflows.length > 0),
+				orch.workflows.length > 0 ||
+				hasAnyOpsCounters(orch.opsCounters)),
 	);
 
 	if (!snapshot.hasTraces && scheduling.kpis.totalVerifyRuns === 0 && !hasOrch) {
@@ -274,14 +276,64 @@ export function renderDiagTab(
 		}
 		const wfRows = orch.workflows.slice(0, 6);
 		if (wfRows.length > 0) {
-			const labelW = Math.min(28, Math.max(14, ...wfRows.map((r) => visibleWidth(r.label))));
+			const labelW = Math.min(24, Math.max(12, ...wfRows.map((r) => visibleWidth(r.label))));
 			for (const wf of wfRows) {
 				const lbl = padCols(clipByWidth(wf.label, labelW, palette.ascii), labelW);
-				const workPart = wf.workMs > 0 ? pickLang(lang, bi(` work ${formatDuration(wf.workMs)}`, ` 执行 ${formatDuration(wf.workMs)}`)) : "";
+				const breakdown = formatWorkflowTimeBreakdown(wf, lang);
+				const breakdownPart = breakdown ? `  (${breakdown})` : "";
 				const autoPart = wf.autoTransitions > 0 ? pickLang(lang, bi(` auto ${wf.autoTransitions}`, ` 跳${wf.autoTransitions}`)) : "";
 				lines.push({
-					text: `  ${lbl}  ${wf.status.padEnd(10)}  ${fmtTok(wf.tokens).padStart(7)}  ${fmtUsd(wf.cost).padStart(7)}  wall ${formatDuration(wf.wallMs)}${workPart}${autoPart}`,
+					text: `  ${lbl}  ${wf.status.padEnd(10)}  ${fmtTok(wf.tokens).padStart(7)}  ${fmtUsd(wf.cost).padStart(7)}  wall ${formatDuration(wf.wallMs)}${breakdownPart}${autoPart}`,
 					style: palette.style("text"),
+				});
+			}
+		}
+		const ops = orch.opsCounters;
+		if (ops && hasAnyOpsCounters(ops)) {
+			lines.push({ text: "", style: palette.style("dim") });
+			lines.push(
+				sectionHeader(
+					pickLang(lang, bi("Team operational counters (objective)", "团队运行事件计数（客观事实）")),
+					palette,
+				),
+			);
+			if (ops.notificationsEmitted > 0 || ops.notificationsDelivered > 0 || ops.notificationsSuppressed > 0) {
+				lines.push({
+					text: pickLang(
+						lang,
+						bi(
+							`  Notifications: emitted ${ops.notificationsEmitted} · delivered ${ops.notificationsDelivered} · stale suppressed ${ops.notificationsSuppressed}`,
+							`  通知：产生 ${ops.notificationsEmitted} · 实际投递 ${ops.notificationsDelivered} · 过期抑制 ${ops.notificationsSuppressed}`,
+						),
+					),
+					style: palette.style("text"),
+				});
+			}
+			const wtParts: string[] = [];
+			if (ops.worktreeSyncs > 0) {
+				wtParts.push(pickLang(lang, bi(`syncs ${ops.worktreeSyncs}`, `工作树同步 ${ops.worktreeSyncs}`)));
+			}
+			if (ops.integrationConflicts > 0) {
+				wtParts.push(pickLang(lang, bi(`conflicts ${ops.integrationConflicts}`, `集成冲突 ${ops.integrationConflicts}`)));
+			}
+			if (ops.snapshotsCreated > 0 || ops.snapshotsCleaned > 0) {
+				wtParts.push(
+					pickLang(
+						lang,
+						bi(
+							`snapshots ${ops.snapshotsCreated} created / ${ops.snapshotsCleaned} cleaned`,
+							`快照 建 ${ops.snapshotsCreated} / 清 ${ops.snapshotsCleaned}`,
+						),
+					),
+				);
+			}
+			if (ops.verificationsExpired > 0) {
+				wtParts.push(pickLang(lang, bi(`verifications expired ${ops.verificationsExpired}`, `验证过期 ${ops.verificationsExpired}`)));
+			}
+			if (wtParts.length > 0) {
+				lines.push({
+					text: `  ${wtParts.join(" · ")}`,
+					style: palette.style("muted"),
 				});
 			}
 		}

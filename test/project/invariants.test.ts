@@ -30,6 +30,7 @@ const REGISTERED_LOCK_CALL_SITES: Readonly<Record<string, number>> = {
 	"workflow/handover.ts": 6,
 	"workflow/member-profile.ts": 7,
 	"workflow/metrics.ts": 2,
+	"workflow/ops-counters.ts": 1,
 	"workflow/report.ts": 1,
 	"workflow/roster/hiring.ts": 3,
 	"workflow/roster/recall.ts": 2,

@@ -9,6 +9,7 @@
 import type { TeamActivitySnapshot } from "./activity.js";
 import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "./graph-model.js";
 import { cacheHitRate, type TaskMetricRecord } from "./metrics.js";
+import { hasAnyOpsCounters, type TeamOpsCounters } from "./ops-counters.js";
 import { redactCommandSecrets } from "./report.js";
 import type { InFlightTaskRecord, TaskHistoryRecord } from "./task-history.js";
 import type { TokenTraceRecord, TokenTraceToolCall } from "./token-trace.js";
@@ -135,6 +136,18 @@ export interface WorkflowCostSummaryRow {
 	cost: number;
 	wallMs: number;
 	workMs: number;
+	/** Time spent waiting in member/pool queues before step execution started (ms). */
+	queueMs: number;
+	/** Time spent waiting on upstream dependencies before step execution started (ms). */
+	upstreamWaitMs: number;
+	/** LLM inference duration reconstructed from turn traces (ms). */
+	llmMs: number;
+	/** Tool execution duration reconstructed between consecutive tool-calling turns (ms). */
+	toolMs: number;
+	/** Time spent waiting in `awaiting_settlement` for superior merge/settlement (ms). */
+	settlementWaitMs: number;
+	/** Time spent waiting in `blocked` for superior/human decision (ms). */
+	blockedWaitMs: number;
 }
 
 /**
@@ -169,6 +182,8 @@ export interface OrchestrationDiagnostics {
 	avgSuperiorWaitMs: number | undefined;
 	/** Per-workflow token & runtime rollups (ordered by tokens descending). */
 	workflows: WorkflowCostSummaryRow[];
+	/** Durable team-level operational event counters (notifications, syncs, conflicts, snapshots, verification expirations). */
+	opsCounters?: TeamOpsCounters;
 }
 
 export interface SchedulingCostAnalysis {
@@ -187,6 +202,7 @@ export interface SchedulingCostInput {
 	workflowHistory?: readonly GraphWorkflowHistoryRecord[];
 	activity?: TeamActivitySnapshot;
 	verifications?: readonly WorktreeVerificationLedger[];
+	opsCounters?: TeamOpsCounters;
 	now?: number;
 }
 
@@ -852,7 +868,7 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			isLive: false,
 			state: h.outcome,
 			waitingPool: false,
-			waitingDependency: false,
+			waitingDependency: Boolean(h.dependsOn && h.dependsOn.length > 0),
 			...(h.reviewOf ? { reviewOf: h.reviewOf } : {}),
 			...(h.targetRole ? { targetRole: h.targetRole } : {}),
 		});
@@ -945,15 +961,43 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			: undefined;
 
 	// 4 & 8) Workflow automatic transitions, manual reworks, live settlement stalls, and per-workflow token/runtime rollups
-	const traceByTask = new Map<string, { tokens: number; cost: number; durationMs: number }>();
+	const MAX_TOOL_GAP_MS = 30 * 60_000;
+	const traceByTask = new Map<string, { tokens: number; cost: number; durationMs: number; llmMs: number; toolMs: number }>();
+	const tracesByTaskAgent = new Map<string, TokenTraceRecord[]>();
 	for (const rec of input.traces) {
 		const tid = rec.taskId?.trim();
 		if (!tid) continue;
-		const prev = traceByTask.get(tid) ?? { tokens: 0, cost: 0, durationMs: 0 };
+		const prev = traceByTask.get(tid) ?? { tokens: 0, cost: 0, durationMs: 0, llmMs: 0, toolMs: 0 };
+		const dur = Math.max(0, rec.durationMs ?? 0);
 		prev.tokens += Math.max(0, rec.usage.total);
 		prev.cost += Math.max(0, rec.usage.cost);
-		prev.durationMs += Math.max(0, rec.durationMs ?? 0);
+		prev.durationMs += dur;
+		if (rec.kind === "turn") prev.llmMs += dur;
 		traceByTask.set(tid, prev);
+		if (rec.kind === "turn") {
+			const key = `${tid}\0${rec.agent.name}`;
+			const arr = tracesByTaskAgent.get(key) ?? [];
+			arr.push(rec);
+			tracesByTaskAgent.set(key, arr);
+		}
+	}
+	for (const [key, list] of tracesByTaskAgent) {
+		if (list.length < 2) continue;
+		const tid = key.slice(0, key.indexOf("\0"));
+		const bucket = traceByTask.get(tid);
+		if (!bucket) continue;
+		list.sort((a, b) => a.ts - b.ts);
+		for (let i = 0; i < list.length - 1; i++) {
+			const cur = list[i]!;
+			const next = list[i + 1]!;
+			const hasRealTool = cur.action.toolCalls.some((tc) => tc.name !== "wait");
+			if (!hasRealTool) continue;
+			const nextStart = next.ts - Math.max(0, next.durationMs ?? 0);
+			const gap = nextStart - cur.ts;
+			if (gap > 0 && gap <= MAX_TOOL_GAP_MS) {
+				bucket.toolMs += gap;
+			}
+		}
 	}
 	const metricByTask = new Map<string, { tokens: number; cost: number; durationMs: number }>();
 	for (const m of input.metrics) {
@@ -993,26 +1037,51 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 	let manualReworks = 0;
 	const workflows: WorkflowCostSummaryRow[] = [];
 
-	const sumWorkflowUsage = (wfId: string): { tokens: number; cost: number; workMs: number } => {
+	const sumWorkflowUsage = (
+		wfId: string,
+	): { tokens: number; cost: number; workMs: number; queueMs: number; upstreamWaitMs: number; llmMs: number; toolMs: number } => {
 		const ids = taskIdsByWf.get(wfId);
-		if (!ids || ids.size === 0) return { tokens: 0, cost: 0, workMs: 0 };
+		if (!ids || ids.size === 0) {
+			return { tokens: 0, cost: 0, workMs: 0, queueMs: 0, upstreamWaitMs: 0, llmMs: 0, toolMs: 0 };
+		}
 		let tokens = 0;
 		let cost = 0;
 		let workMs = 0;
+		let queueMs = 0;
+		let upstreamWaitMs = 0;
+		let llmMs = 0;
+		let toolMs = 0;
 		for (const tid of ids) {
 			const tr = traceByTask.get(tid);
 			const met = metricByTask.get(tid);
 			if (tr) {
 				tokens += tr.tokens;
 				cost += tr.cost;
-				workMs += met && met.durationMs > tr.durationMs ? met.durationMs : tr.durationMs;
+				llmMs += tr.llmMs;
+				toolMs += tr.toolMs;
+				const activeSpan = tr.llmMs + tr.toolMs;
+				workMs += Math.max(met?.durationMs ?? 0, tr.durationMs, activeSpan);
 			} else if (met) {
 				tokens += met.tokens;
 				cost += met.cost;
 				workMs += met.durationMs;
 			}
+			const t = taskById.get(tid);
+			if (t && t.createdAt > 0) {
+				let waitEnd: number | undefined;
+				if (t.startedAt !== undefined && t.startedAt > t.createdAt) {
+					waitEnd = t.startedAt;
+				} else if (t.isLive && t.startedAt === undefined && (t.state === "queued" || t.waitingPool || t.waitingDependency)) {
+					waitEnd = Math.max(t.createdAt, now);
+				}
+				if (waitEnd !== undefined && waitEnd > t.createdAt) {
+					const waitDelta = waitEnd - t.createdAt;
+					if (t.waitingDependency) upstreamWaitMs += waitDelta;
+					else queueMs += waitDelta;
+				}
+			}
 		}
-		return { tokens, cost, workMs };
+		return { tokens, cost, workMs, queueMs, upstreamWaitMs, llmMs, toolMs };
 	};
 
 	for (const wf of liveById.values()) {
@@ -1043,11 +1112,21 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 		autoTransitions += wfAuto;
 		manualReworks += Math.max(0, wf.reworkCount);
 
-		if (wf.status === "awaiting_settlement" || wf.status === "blocked") {
-			const waitStart = wf.status === "awaiting_settlement" ? (wf.enteredSettlementAt ?? wf.updatedAt) : wf.updatedAt;
+		let settlementWaitMs = 0;
+		let blockedWaitMs = 0;
+		if (wf.status === "awaiting_settlement") {
+			const waitStart = wf.enteredSettlementAt ?? wf.updatedAt;
 			if (waitStart > 0 && now > waitStart) {
+				settlementWaitMs = now - waitStart;
 				stalledForSuperiorNodes += 1;
-				totalSuperiorWaitMs += now - waitStart;
+				totalSuperiorWaitMs += settlementWaitMs;
+			}
+		} else if (wf.status === "blocked") {
+			const waitStart = wf.updatedAt;
+			if (waitStart > 0 && now > waitStart) {
+				blockedWaitMs = now - waitStart;
+				stalledForSuperiorNodes += 1;
+				totalSuperiorWaitMs += blockedWaitMs;
 			}
 		}
 
@@ -1063,6 +1142,12 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			cost: usage.cost,
 			wallMs: Math.max(0, now - wf.createdAt),
 			workMs: usage.workMs,
+			queueMs: usage.queueMs,
+			upstreamWaitMs: usage.upstreamWaitMs,
+			llmMs: usage.llmMs,
+			toolMs: usage.toolMs,
+			settlementWaitMs,
+			blockedWaitMs,
 		});
 	}
 
@@ -1097,9 +1182,11 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 		autoTransitions += wfAuto;
 		manualReworks += Math.max(0, h.reworkCount);
 
+		let settlementWaitMs = 0;
 		if (h.enteredSettlementAt !== undefined && h.enteredSettlementAt > 0 && h.finishedAt > h.enteredSettlementAt) {
+			settlementWaitMs = h.finishedAt - h.enteredSettlementAt;
 			stalledForSuperiorNodes += 1;
-			totalSuperiorWaitMs += h.finishedAt - h.enteredSettlementAt;
+			totalSuperiorWaitMs += settlementWaitMs;
 		}
 
 		const usage = sumWorkflowUsage(h.id);
@@ -1114,6 +1201,12 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			cost: usage.cost,
 			wallMs: Math.max(0, h.finishedAt - h.createdAt),
 			workMs: usage.workMs,
+			queueMs: usage.queueMs,
+			upstreamWaitMs: usage.upstreamWaitMs,
+			llmMs: usage.llmMs,
+			toolMs: usage.toolMs,
+			settlementWaitMs,
+			blockedWaitMs: 0,
 		});
 	}
 
@@ -1138,5 +1231,6 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 		totalSuperiorWaitMs,
 		avgSuperiorWaitMs: stalledForSuperiorNodes > 0 ? totalSuperiorWaitMs / stalledForSuperiorNodes : undefined,
 		workflows,
+		...(hasAnyOpsCounters(input.opsCounters) ? { opsCounters: input.opsCounters } : {}),
 	};
 }

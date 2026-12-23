@@ -94,6 +94,8 @@ import {
 } from "./bg-tasks.js";
 import { formatVerificationBlock, isTrustworthyVerificationCommand } from "./verification.js";
 import { readAllTaskVerifications, readTaskVerification, recordTaskVerification } from "./verification-store.js";
+import { readMemberProfiles } from "./member-profile.js";
+import { incrementOpsCounters, readOpsCounters, type TeamOpsCounters } from "./ops-counters.js";
 import { applyBoardMutation, type BoardMutationInput } from "./board-edit.js";
 import { deriveTaskTitle, resolveTaskGoal, type DismissedFinding, type TaskBrief, type TaskPatchInput, type WriteScopeEntry } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
@@ -3278,6 +3280,7 @@ export class StewardRuntime {
 					);
 				} else if (fp && task.startFingerprint && (!commitMatches || !fingerprintMatches || !treeMatches)) {
 					notifiedReceipt = `${notifiedReceipt}\n[steward] Verification not recorded: snapshot content changed while ${task.id} was running.`;
+					incrementOpsCounters(this.paths, { verificationsExpired: 1 });
 				}
 			}
 		} else if (
@@ -3307,6 +3310,7 @@ export class StewardRuntime {
 			} else if (fp && task.startFingerprint && (!commitMatches || !fingerprintMatches)) {
 				// The worktree content changed mid-run: never record a PASS/FAIL for content the command did not execute.
 				notifiedReceipt = `${receiptText}\n[steward] Verification not recorded: worktree content changed while ${task.id} was running.`;
+				incrementOpsCounters(this.paths, { verificationsExpired: 1 });
 			}
 		}
 		if (this.completedBgReceiptIds.has(task.id) || this.acknowledgedBgTasks.has(task.id)) return;
@@ -4551,8 +4555,21 @@ export class StewardRuntime {
 				result.aborted ||
 				(!result.ok && record?.path && Boolean(pendingGitState(record.path))),
 		);
-		if (record?.path && mutated) {
-			this.bgTasks.markDirectoryMutated(record.path, result.aborted ? `aborted sync ${taskId}` : `synced ${taskId}`);
+		const taintedBySync =
+			record?.path && mutated
+				? this.bgTasks.markDirectoryMutated(record.path, result.aborted ? `aborted sync ${taskId}` : `synced ${taskId}`)
+				: 0;
+		const hasSyncConflict = Boolean(
+			result.conflictKept ||
+				result.conflictAborted ||
+				(!result.ok && ((result.conflicting?.length ?? 0) > 0 || /conflict/i.test(result.message))),
+		);
+		if (result.ok || hasSyncConflict || mutated || taintedBySync > 0) {
+			incrementOpsCounters(this.paths, {
+				...(result.ok || mutated || hasSyncConflict ? { worktreeSyncs: 1 } : {}),
+				...(hasSyncConflict ? { integrationConflicts: 1 } : {}),
+				...(taintedBySync > 0 ? { verificationsExpired: taintedBySync } : {}),
+			});
 		}
 		if ((!record || !isDepartmentWorktree(record)) && mutated) {
 			let verIdsToClear: string[] = [];
@@ -4812,7 +4829,11 @@ export class StewardRuntime {
 			errors?: ReadonlyMap<string, string>;
 		},
 	): ReturnType<WorktreeCoordinator["previewIntegration"]> {
-		return this.worktrees.previewIntegration(ids, options);
+		const res = this.worktrees.previewIntegration(ids, options);
+		if (res.verdict === "conflict") {
+			incrementOpsCounters(this.paths, { integrationConflicts: 1 });
+		}
+		return res;
 	}
 
 	private runningSnapshotIds(): Set<string> {
@@ -4836,10 +4857,19 @@ export class StewardRuntime {
 			errors?: ReadonlyMap<string, string>;
 		},
 	): ReturnType<WorktreeCoordinator["createIntegrationSnapshot"]> {
-		return this.worktrees.createIntegrationSnapshot(ids, {
+		const res = this.worktrees.createIntegrationSnapshot(ids, {
 			...options,
 			busySnapshotIds: this.runningSnapshotIds(),
 		});
+		if (res.ok) {
+			incrementOpsCounters(this.paths, {
+				snapshotsCreated: 1,
+				...(res.evictedSnapshotId ? { snapshotsCleaned: 1 } : {}),
+			});
+		} else if (res.preview?.verdict === "conflict") {
+			incrementOpsCounters(this.paths, { integrationConflicts: 1 });
+		}
+		return res;
 	}
 
 	listDepartmentDeliveryReports(options?: { ownerDepartment?: string }): ReturnType<WorktreeCoordinator["listDepartmentDeliveryReports"]> {
@@ -4859,6 +4889,9 @@ export class StewardRuntime {
 	}> {
 		const res = this.worktrees.linearMergeDepartmentWorktree(taskId, options);
 		if (!res.ok) {
+			if (/conflict/i.test(res.message)) {
+				incrementOpsCounters(this.paths, { integrationConflicts: 1 });
+			}
 			return {
 				ok: false,
 				landedUnits: res.landedUnits,
@@ -4869,7 +4902,8 @@ export class StewardRuntime {
 			};
 		}
 		if (res.targetDir && res.landedUnits.length > 0) {
-			this.bgTasks.markDirectoryMutated(res.targetDir, `linear merge ${taskId}`);
+			const tainted = this.bgTasks.markDirectoryMutated(res.targetDir, `linear merge ${taskId}`);
+			if (tainted > 0) incrementOpsCounters(this.paths, { verificationsExpired: tainted });
 		}
 		// Only tear down the department worktree when the caller did NOT request keepWorktree, zero units were
 		// held back, zero unlanded project diff remains against base, and no active residents/child worktrees exist.
@@ -4989,7 +5023,8 @@ export class StewardRuntime {
 			...(options?.abortOnConflict ? { abortOnConflict: true } : {}),
 		});
 		if (result.ok) {
-			this.bgTasks.markDirectoryMutated(resolved.plan.targetDir, `merged ${taskId}`);
+			const tainted = this.bgTasks.markDirectoryMutated(resolved.plan.targetDir, `merged ${taskId}`);
+			if (tainted > 0) incrementOpsCounters(this.paths, { verificationsExpired: tainted });
 			try {
 				markFactMerged(this.paths, taskId);
 			} catch {
@@ -5008,9 +5043,15 @@ export class StewardRuntime {
 					this.onWorkflowTaskSettled(taskId, "done");
 				}
 			}
-		} else if (pendingGitState(resolved.plan.targetDir)) {
+		} else if (pendingGitState(resolved.plan.targetDir) || /conflict/i.test(result.message)) {
 			// A merge conflict still mutates the target checkout with conflict markers; mark any running bg_task tainted.
-			this.bgTasks.markDirectoryMutated(resolved.plan.targetDir, `merge conflict ${taskId}`);
+			const tainted = pendingGitState(resolved.plan.targetDir)
+				? this.bgTasks.markDirectoryMutated(resolved.plan.targetDir, `merge conflict ${taskId}`)
+				: 0;
+			incrementOpsCounters(this.paths, {
+				integrationConflicts: 1,
+				...(tainted > 0 ? { verificationsExpired: tainted } : {}),
+			});
 		}
 		return result;
 	}
@@ -5019,8 +5060,13 @@ export class StewardRuntime {
 		taskId: string,
 		options?: { force?: boolean; allowLinearLandedDrop?: boolean },
 	): { ok: boolean; message: string; messageZh?: string } {
+		const prior = this.worktrees.worktreeOf(taskId);
+		const wasSnapshot = Boolean(prior && isSnapshotWorktree(prior));
 		const result = this.worktrees.discardWorktree(taskId, options);
 		if (result.ok) {
+			if (wasSnapshot) {
+				incrementOpsCounters(this.paths, { snapshotsCleaned: 1 });
+			}
 			try {
 				removeFact(this.paths, taskId);
 			} catch {
@@ -5103,7 +5149,9 @@ export class StewardRuntime {
 			busySnapshotIds: options?.busySnapshotIds ?? this.runningSnapshotIds(),
 		});
 		if (!result.dryRun) {
+			let prunedSnapshots = 0;
 			for (const taskId of result.prunedIds) {
+				if (taskId.startsWith("snap-")) prunedSnapshots += 1;
 				try {
 					removeFact(this.paths, taskId);
 				} catch {
@@ -5112,6 +5160,9 @@ export class StewardRuntime {
 				if (!this.closing) {
 					this.onWorkflowTaskSettled(taskId, "done");
 				}
+			}
+			if (prunedSnapshots > 0) {
+				incrementOpsCounters(this.paths, { snapshotsCleaned: prunedSnapshots });
 			}
 		}
 		return result;
@@ -6081,6 +6132,20 @@ export class StewardRuntime {
 	/** Return all persisted per-task worktree verification ledgers (read-only, used for duplicate verification stats). */
 	taskVerifications(): import("./verification.js").WorktreeVerificationLedger[] {
 		return readAllTaskVerifications(this.paths);
+	}
+
+	/** Return durable team-level operational event counters (read-only, for `/steward cost`). */
+	opsCounters(): TeamOpsCounters {
+		return readOpsCounters(this.paths);
+	}
+
+	/** Return durable per-member profiles (read-only, for `/steward cost` objective execution facts). */
+	memberProfiles(): Record<string, import("./member-profile.js").MemberProfileRecord> {
+		try {
+			return readMemberProfiles(this.paths.root).profiles;
+		} catch {
+			return {};
+		}
 	}
 
 	/** Return all live v3 workflows from `workflows.json` (read-only, for `/steward cost` orchestration diagnostics). */

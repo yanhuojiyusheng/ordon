@@ -27,6 +27,7 @@ import {
 import { departmentOfVacated, loadHandover, push as pushHandover } from "./handover.js";
 import { isWorkflowQuiescent } from "./graph-model.js";
 import { readWorkflowLedger } from "./graph-store.js";
+import { incrementOpsCounters } from "./ops-counters.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 import { classifyWorkflowStepRow } from "./wf-read-model.js";
 import {
@@ -320,6 +321,7 @@ export class DeliveryController {
 			this.host.acknowledgePersistedBossBuffer(dropped);
 		}
 		this.markReceiptsDoneFor(dropped);
+		incrementOpsCounters(this.host.paths, { notificationsSuppressed: dropped.length });
 	}
 
 	/**
@@ -472,6 +474,7 @@ export class DeliveryController {
 					...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
 				})),
 			);
+			incrementOpsCounters(this.host.paths, { notificationsSuppressed: droppedBarrier.length });
 		}
 		return evicted;
 	}
@@ -525,7 +528,10 @@ export class DeliveryController {
 			}
 		}
 		const droppedBarrier = this.host.waitBarriers.evictCollected((receipt) => matchesBg(receipt.guard));
-		evicted += droppedBarrier.length;
+		if (droppedBarrier.length > 0) {
+			evicted += droppedBarrier.length;
+			incrementOpsCounters(this.host.paths, { notificationsSuppressed: droppedBarrier.length });
+		}
 		return evicted;
 	}
 
@@ -784,12 +790,14 @@ export class DeliveryController {
 			return false;
 		}
 		decorated.commit();
+		incrementOpsCounters(this.host.paths, { notificationsDelivered: Math.max(1, options.mergedCount ?? 1) });
 		return true;
 	}
 
 	private insertFollowUps(owner: string, items: readonly QueuedFollowUp[], mode: "steer" | "followUp", department?: string): void {
 		const { live } = this.filterLiveNotifications(owner, items);
 		if (live.length === 0) return;
+		incrementOpsCounters(this.host.paths, { notificationsDelivered: live.length });
 		const decorated = this.decorateOutboundPayload(owner, this.mergeCleanFollowUpTexts(live), {
 			mergedCount: live.length,
 		});
@@ -1594,6 +1602,7 @@ export class DeliveryController {
 		} = {},
 	): boolean {
 		const barriers = this.host.waitBarriers;
+		incrementOpsCounters(this.host.paths, { notificationsEmitted: 1 });
 		// The marker must travel on every route: handing the text to a bare `deliverBossDirect` dropped taskId/receiptVersion, so a same-version replay after this
 		// notice had been parked looked unknown and enqueued a second identical copy (exactly the real-RPC path the barrier-batched tests missed).
 		const meta: ReceiptMeta = {
@@ -1813,6 +1822,7 @@ export class DeliveryController {
 			...(meta.guard ? { guard: meta.guard } : {}),
 			...(meta.mergedItems?.length ? { mergedItems: meta.mergedItems } : {}),
 		};
+		incrementOpsCounters(this.host.paths, { notificationsEmitted: 1 });
 		const filtered = this.filterLiveNotifications(effectiveRoute || route, [rawItem]);
 		if (filtered.live.length === 0) return "delivered";
 		const liveItem = filtered.live[0]!;

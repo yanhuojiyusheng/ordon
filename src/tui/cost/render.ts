@@ -699,6 +699,23 @@ function buildAgentDetailLines(snapshot: CostSnapshot, agent: CostAgentRow, lang
 			),
 		);
 	}
+	if (
+		(agent.tasksReceived ?? 0) > 0 ||
+		(agent.tasksCompleted ?? 0) > 0 ||
+		(agent.reworkRounds ?? 0) > 0 ||
+		(agent.contextResets ?? 0) > 0 ||
+		(agent.toolCalls ?? 0) > 0
+	) {
+		lines.push(
+			pickLang(
+				lang,
+				bi(
+					`Execution facts: ${agent.tasksReceived ?? 0} received · ${agent.tasksCompleted ?? 0} completed · ${agent.reworkRounds ?? 0} rework · ${agent.contextResets ?? 0} resets · ${agent.toolCalls ?? 0} tool calls`,
+					`执行统计: 收到 ${agent.tasksReceived ?? 0} · 完成 ${agent.tasksCompleted ?? 0} · 返工 ${agent.reworkRounds ?? 0} 轮 · 上下文重置 ${agent.contextResets ?? 0} 次 · 工具调用 ${agent.toolCalls ?? 0} 次`,
+				),
+			),
+		);
+	}
 	const agentTurns = snapshot.allTraces
 		.filter((r) => r.agent.name === agent.name)
 		.sort((a, b) => b.ts - a.ts)

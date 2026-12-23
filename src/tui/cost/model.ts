@@ -12,7 +12,9 @@ import {
 	analyzeSchedulingCost,
 	type BossSchedulingCategoryKey,
 	type SchedulingCostAnalysis,
+	type WorkflowCostSummaryRow,
 } from "../../workflow/scheduling-cost.js";
+import { hasAnyOpsCounters } from "../../workflow/ops-counters.js";
 import {
 	summarizeTokenTrace,
 	type AgentTraceSummary,
@@ -193,8 +195,15 @@ function buildAgentRow(params: {
 	liveModel?: string;
 	tr?: AgentTraceSummary;
 	taskStat?: { runs: number; failed: number; cancelled: number };
+	execFacts?: {
+		tasksReceived: number;
+		tasksCompleted: number;
+		reworkRounds: number;
+		contextResets: number;
+		toolCalls: number;
+	};
 }): CostAgentRow {
-	const { tr, taskStat } = params;
+	const { tr, taskStat, execFacts } = params;
 	const usage = mergeUsageWithTrace(params.liveUsage, tr);
 	const cost = Math.max(params.liveCost ?? 0, tr?.cost ?? 0);
 	const topModel = tr?.topModel ?? params.liveModel;
@@ -222,6 +231,15 @@ function buildAgentRow(params: {
 					...(taskStat.cancelled > 0 ? { cancelled: taskStat.cancelled } : {}),
 				}
 			: {}),
+		...(execFacts
+			? {
+					tasksReceived: execFacts.tasksReceived,
+					tasksCompleted: execFacts.tasksCompleted,
+					reworkRounds: execFacts.reworkRounds,
+					contextResets: execFacts.contextResets,
+					toolCalls: execFacts.toolCalls,
+				}
+			: {}),
 	};
 }
 
@@ -244,6 +262,81 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		taskByMember.set(task.member, prev);
 	}
 
+	// Objective per-member execution facts aggregated across tasks, taskHistory, metrics, traces, and profiles.
+	const memberTaskMap = new Map<string, Map<string, { status: string; reworks: number }>>();
+	const recordMemberTask = (member: string, taskId: string, status: string, reworks: number): void => {
+		if (!member || !taskId) return;
+		let map = memberTaskMap.get(member);
+		if (!map) {
+			map = new Map();
+			memberTaskMap.set(member, map);
+		}
+		const prev = map.get(taskId);
+		const bestReworks = Math.max(prev?.reworks ?? 0, Math.max(0, reworks));
+		const nextStatus = status === "done" || !prev ? status : prev.status;
+		map.set(taskId, { status: nextStatus, reworks: bestReworks });
+	};
+	for (const m of input.metrics) {
+		recordMemberTask(m.member, m.taskId, m.status, 0);
+	}
+	for (const h of input.taskHistory ?? []) {
+		const reworks = Math.max(h.reworkCount ?? 0, h.deliverableVersion && h.deliverableVersion > 1 ? h.deliverableVersion - 1 : 0);
+		recordMemberTask(h.target, h.taskId, h.outcome, reworks);
+	}
+	for (const t of input.tasks ?? []) {
+		const reworks = t.deliverableVersion && t.deliverableVersion > 1 ? t.deliverableVersion - 1 : 0;
+		recordMemberTask(t.target, t.taskId, t.state, reworks);
+	}
+
+	const toolCallsByAgent = new Map<string, number>();
+	const resetsByAgent = new Map<string, number>();
+	for (const rec of input.traces) {
+		const name = rec.agent.name;
+		if (!name) continue;
+		const calls = rec.action.toolCalls.length;
+		if (calls > 0) toolCallsByAgent.set(name, (toolCallsByAgent.get(name) ?? 0) + calls);
+		if (rec.kind === "compaction" || rec.compression.kind === "pi_compact") {
+			resetsByAgent.set(name, (resetsByAgent.get(name) ?? 0) + 1);
+		}
+	}
+
+	const profileByMember = new Map<string, { completed: number; reworks: number; resets: number }>();
+	for (const [key, prof] of Object.entries(input.profiles ?? {})) {
+		if (!prof) continue;
+		const memberName = (prof.name || key.split("#")[0] || "").trim();
+		if (!memberName) continue;
+		const prev = profileByMember.get(memberName) ?? { completed: 0, reworks: 0, resets: 0 };
+		prev.completed += Math.max(0, prof.doneCount ?? 0);
+		prev.reworks += Math.max(0, prof.reworkCount ?? 0);
+		prev.resets += Math.max(0, prof.explorerStats?.resetCount ?? 0);
+		profileByMember.set(memberName, prev);
+	}
+
+	const execFactsOf = (memberName: string) => {
+		const taskMap = memberTaskMap.get(memberName);
+		const prof = profileByMember.get(memberName);
+		let tasksReceived = taskMap?.size ?? 0;
+		let tasksCompleted = 0;
+		let reworkRounds = 0;
+		if (taskMap) {
+			for (const t of taskMap.values()) {
+				if (t.status === "done") tasksCompleted += 1;
+				reworkRounds += t.reworks;
+			}
+		}
+		if (prof) {
+			tasksCompleted = Math.max(tasksCompleted, prof.completed);
+			tasksReceived = Math.max(tasksReceived, tasksCompleted);
+			reworkRounds = Math.max(reworkRounds, prof.reworks);
+		}
+		const contextResets = Math.max(resetsByAgent.get(memberName) ?? 0, prof?.resets ?? 0);
+		const toolCalls = toolCallsByAgent.get(memberName) ?? 0;
+		if (tasksReceived === 0 && tasksCompleted === 0 && reworkRounds === 0 && contextResets === 0 && toolCalls === 0) {
+			return undefined;
+		}
+		return { tasksReceived, tasksCompleted, reworkRounds, contextResets, toolCalls };
+	};
+
 	const traceByAgent = new Map(traceSummary.byAgent.map((a) => [a.name, a]));
 	const agentMap = new Map<string, CostAgentRow>();
 
@@ -260,6 +353,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 				liveUsage: input.boss?.usage,
 				liveCost: input.boss?.cost,
 				tr: bossTrace,
+				execFacts: execFactsOf("boss"),
 			}),
 		);
 	}
@@ -291,6 +385,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 				liveModel: row.model,
 				tr,
 				taskStat: taskByMember.get(name),
+				execFacts: execFactsOf(name),
 			}),
 		);
 		if (!rosterMerged.has(name) && row.hiredAt !== undefined) {
@@ -317,6 +412,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 				isBoss: tr.name === "boss",
 				tr,
 				taskStat: taskByMember.get(tr.name),
+				execFacts: execFactsOf(tr.name),
 			}),
 		);
 	}
@@ -378,12 +474,18 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		workflowHistory: input.workflowHistory,
 		activity,
 		verifications: input.verifications,
+		...(input.opsCounters ? { opsCounters: input.opsCounters } : {}),
 		now,
 	});
 
 	return {
 		generatedAt: now,
-		hasData: agents.length > 0 || input.metrics.length > 0 || input.traces.length > 0 || goalRows.length > 0,
+		hasData:
+			agents.length > 0 ||
+			input.metrics.length > 0 ||
+			input.traces.length > 0 ||
+			goalRows.length > 0 ||
+			hasAnyOpsCounters(input.opsCounters),
 		hasTraces: input.traces.length > 0,
 		totalTokens: totalUsage.total,
 		totalCost,
@@ -892,6 +994,66 @@ function fmtCompactUsd(cost: number): string {
 	return `$${cost.toFixed(4)}`;
 }
 
+export function formatWorkflowTimeBreakdown(wf: WorkflowCostSummaryRow, lang: StewardLanguage = "en"): string {
+	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
+	const parts: string[] = [];
+	if (wf.queueMs > 0) parts.push(t(`queue ${formatDuration(wf.queueMs)}`, `排队 ${formatDuration(wf.queueMs)}`));
+	if (wf.upstreamWaitMs > 0) {
+		parts.push(t(`upstream ${formatDuration(wf.upstreamWaitMs)}`, `等上游 ${formatDuration(wf.upstreamWaitMs)}`));
+	}
+	if (wf.llmMs > 0 || wf.toolMs > 0) {
+		const activeMs = wf.llmMs + wf.toolMs;
+		const toolSuffix =
+			wf.toolMs > 0 ? t(` (tool ${formatDuration(wf.toolMs)})`, `（工具 ${formatDuration(wf.toolMs)}）`) : "";
+		parts.push(t(`run ${formatDuration(activeMs)}${toolSuffix}`, `运行 ${formatDuration(activeMs)}${toolSuffix}`));
+	} else if (wf.workMs > 0) {
+		parts.push(t(`run ${formatDuration(wf.workMs)}`, `运行 ${formatDuration(wf.workMs)}`));
+	}
+	if (wf.blockedWaitMs > 0) {
+		parts.push(t(`decision ${formatDuration(wf.blockedWaitMs)}`, `等决策 ${formatDuration(wf.blockedWaitMs)}`));
+	}
+	if (wf.settlementWaitMs > 0) {
+		parts.push(t(`settle ${formatDuration(wf.settlementWaitMs)}`, `等结算 ${formatDuration(wf.settlementWaitMs)}`));
+	}
+	return parts.join(" · ");
+}
+
+/** Render objective per-member execution facts for `/steward cost --plain -d`. */
+export function renderMemberFactsPlain(agents: readonly CostAgentRow[], lang: StewardLanguage = "en"): string[] {
+	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
+	const rows = agents.filter(
+		(a) =>
+			!a.isBoss &&
+			((a.tasksReceived ?? 0) > 0 ||
+				(a.tasksCompleted ?? 0) > 0 ||
+				(a.reworkRounds ?? 0) > 0 ||
+				(a.contextResets ?? 0) > 0 ||
+				(a.toolCalls ?? 0) > 0),
+	);
+	if (rows.length === 0) return [];
+	const lines: string[] = [t("Member execution facts (objective):", "成员执行统计（客观事实）：")];
+	for (const a of rows) {
+		const parts: string[] = [];
+		parts.push(
+			t(
+				`tasks ${a.tasksReceived ?? 0} recv / ${a.tasksCompleted ?? 0} done`,
+				`任务 收到 ${a.tasksReceived ?? 0} / 完成 ${a.tasksCompleted ?? 0}`,
+			),
+		);
+		if ((a.reworkRounds ?? 0) > 0) parts.push(t(`rework ${a.reworkRounds}`, `返工 ${a.reworkRounds} 轮`));
+		if ((a.contextResets ?? 0) > 0) parts.push(t(`resets ${a.contextResets}`, `上下文重置 ${a.contextResets} 次`));
+		if ((a.toolCalls ?? 0) > 0) parts.push(t(`tools ${a.toolCalls}`, `工具调用 ${a.toolCalls} 次`));
+		parts.push(
+			t(
+				`in ${fmtCompactTok(a.usage.input + a.usage.cacheRead + a.usage.cacheWrite)} / out ${fmtCompactTok(a.usage.output)}`,
+				`输入 ${fmtCompactTok(a.usage.input + a.usage.cacheRead + a.usage.cacheWrite)} / 输出 ${fmtCompactTok(a.usage.output)}`,
+			),
+		);
+		lines.push(`  ${sanitizeCellText(a.codename)}: ${parts.join(" · ")}`);
+	}
+	return lines;
+}
+
 /** Render a concise plain-text Boss scheduling cost breakdown & objective orchestration diagnostics appended to `/steward cost --plain`. */
 export function renderBossSchedulingPlain(analysis: SchedulingCostAnalysis, lang: StewardLanguage = "en"): string[] {
 	const { kpis, orchestration: orch } = analysis;
@@ -903,7 +1065,8 @@ export function renderBossSchedulingPlain(analysis: SchedulingCostAnalysis, lang
 				orch.queuedTasks > 0 ||
 				orch.idleWithAssignableMs > 0 ||
 				orch.stalledForSuperiorNodes > 0 ||
-				orch.workflows.length > 0),
+				orch.workflows.length > 0 ||
+				hasAnyOpsCounters(orch.opsCounters)),
 	);
 	if (!analysis.hasBossTurns && kpis.totalVerifyRuns === 0 && !hasOrch) return [];
 	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
@@ -1026,13 +1189,41 @@ export function renderBossSchedulingPlain(analysis: SchedulingCostAnalysis, lang
 		}
 		const wfRows = orch.workflows.slice(0, 8);
 		if (wfRows.length > 0) {
-			lines.push(t(`  Per-workflow tokens & runtime (${orch.workflows.length}):`, `  工作流 Token 与运行耗时（共 ${orch.workflows.length} 条）：`));
+			lines.push(t(`  Per-workflow tokens & runtime (${orch.workflows.length}):`, `  工作流 Token 与耗时拆解（共 ${orch.workflows.length} 条）：`));
 			for (const wf of wfRows) {
-				const workText = wf.workMs > 0 ? t(` work ${formatDuration(wf.workMs)}`, ` 执行 ${formatDuration(wf.workMs)}`) : "";
-				const autoText = wf.autoTransitions > 0 ? t(` auto ${wf.autoTransitions}`, ` 自动跳 ${wf.autoTransitions}`) : "";
+				const breakdown = formatWorkflowTimeBreakdown(wf, lang);
+				const breakdownPart = breakdown ? ` (${breakdown})` : "";
+				const autoText = wf.autoTransitions > 0 ? t(` · auto ${wf.autoTransitions}`, ` · 自动跳 ${wf.autoTransitions}`) : "";
 				lines.push(
-					`    ${sanitizeCellText(wf.label)} [${wf.status}]  ${fmtCompactTok(wf.tokens)} tok · ${fmtCompactUsd(wf.cost)} · wall ${formatDuration(wf.wallMs)}${workText}${autoText}`,
+					`    ${sanitizeCellText(wf.label)} [${wf.status}]  ${fmtCompactTok(wf.tokens)} tok · ${fmtCompactUsd(wf.cost)} · wall ${formatDuration(wf.wallMs)}${breakdownPart}${autoText}`,
 				);
+			}
+		}
+		const ops = orch.opsCounters;
+		if (ops && hasAnyOpsCounters(ops)) {
+			lines.push(t("  Team operational counters (objective):", "  团队运行事件计数（客观事实）："));
+			if (ops.notificationsEmitted > 0 || ops.notificationsDelivered > 0 || ops.notificationsSuppressed > 0) {
+				lines.push(
+					t(
+						`    Notifications: emitted ${ops.notificationsEmitted} · delivered ${ops.notificationsDelivered} · stale suppressed ${ops.notificationsSuppressed}`,
+						`    通知：产生 ${ops.notificationsEmitted} · 实际投递 ${ops.notificationsDelivered} · 过期抑制 ${ops.notificationsSuppressed}`,
+					),
+				);
+			}
+			const wtParts: string[] = [];
+			if (ops.worktreeSyncs > 0) wtParts.push(t(`worktree syncs ${ops.worktreeSyncs}`, `工作树同步 ${ops.worktreeSyncs}`));
+			if (ops.integrationConflicts > 0) wtParts.push(t(`integration conflicts ${ops.integrationConflicts}`, `集成冲突 ${ops.integrationConflicts}`));
+			if (ops.snapshotsCreated > 0 || ops.snapshotsCleaned > 0) {
+				wtParts.push(
+					t(
+						`snapshots ${ops.snapshotsCreated} created / ${ops.snapshotsCleaned} cleaned`,
+						`快照 创建 ${ops.snapshotsCreated} / 清理 ${ops.snapshotsCleaned}`,
+					),
+				);
+			}
+			if (ops.verificationsExpired > 0) wtParts.push(t(`verifications expired ${ops.verificationsExpired}`, `验证过期 ${ops.verificationsExpired}`));
+			if (wtParts.length > 0) {
+				lines.push(`    ${wtParts.join(" · ")}`);
 			}
 		}
 	}

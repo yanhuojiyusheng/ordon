@@ -13,9 +13,11 @@ import * as costRenderMod from "../../src/tui/cost/render.ts";
 import * as viewMod from "../../src/tui/view/index.ts";
 import type { ViewThemeLike } from "../../src/tui/view/palette.ts";
 import type { TaskMetricRecord } from "../../src/workflow/metrics.ts";
+import { emptyOpsCounters, incrementOpsCounters, readOpsCounters } from "../../src/workflow/ops-counters.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { TokenTraceRecord } from "../../src/workflow/token-trace.ts";
-import { freshProject } from "../helpers/fixture.ts";
+import { clearTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.ts";
+import { freshProject, freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
 /** Minimal TUI host: the cost window only needs `terminal.rows` and `requestRender`. */
 function tuiHost(rows: number, onRender: () => void = () => {}): TUI {
@@ -2419,4 +2421,283 @@ it("cost view: wide grapheme clusters (width-3/4) keep every row exactly w colum
 			}
 		}
 	}
+});
+
+it("cost view: computes objective per-workflow time breakdown, per-member execution facts, and team ops counters across TUI & plain output", () => {
+	const t0 = 1_700_000_000_000;
+	const opsCounters = {
+		...emptyOpsCounters(),
+		notificationsEmitted: 14,
+		notificationsDelivered: 10,
+		notificationsSuppressed: 4,
+		worktreeSyncs: 3,
+		integrationConflicts: 2,
+		snapshotsCreated: 5,
+		snapshotsCleaned: 4,
+		verificationsExpired: 2,
+		updatedAt: t0 + 120_000,
+	};
+
+	const snap = buildCostSnapshot({
+		now: t0 + 20 * 60_000,
+		members: [
+			{
+				who: "Ada(w1)",
+				name: "w1",
+				role: "worker",
+				department: "eng",
+				tokens: 50_000,
+				cost: 0.25,
+				usage: { input: 20_000, cacheRead: 25_000, cacheWrite: 0, output: 5_000, total: 50_000 },
+			},
+		],
+		metrics: [
+			{
+				version: 1,
+				taskId: "t-wf-step1",
+				member: "w1",
+				codename: "Ada",
+				role: "worker",
+				department: "eng",
+				status: "done",
+				worktree: false,
+				retries: 0,
+				durationMs: 10 * 60_000,
+				usage: { input: 20_000, cacheRead: 25_000, cacheWrite: 0, output: 5_000, total: 50_000 },
+				cost: 0.25,
+				startedAt: t0 + 2 * 60_000,
+				finishedAt: t0 + 12 * 60_000,
+			},
+		],
+		taskHistory: [
+			{
+				version: 1,
+				taskId: "t-wf-step1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "Ada",
+				targetRole: "worker",
+				department: "eng",
+				outcome: "done",
+				text: "Implement step 1",
+				createdAt: t0,
+				startedAt: t0 + 2 * 60_000,
+				finishedAt: t0 + 12 * 60_000,
+				durationMs: 10 * 60_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+				reworkCount: 2,
+				deliverableVersion: 3,
+			},
+			{
+				version: 1,
+				taskId: "t-wf-step2",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "Ada",
+				targetRole: "worker",
+				department: "eng",
+				outcome: "done",
+				text: "Implement step 2",
+				dependsOn: [{ taskId: "t-wf-step1", condition: "delivered" }],
+				createdAt: t0 + 12 * 60_000,
+				startedAt: t0 + 13 * 60_000,
+				finishedAt: t0 + 16 * 60_000,
+				durationMs: 3 * 60_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			},
+		],
+		workflowHistory: [
+			{
+				version: 3,
+				id: "wf-main",
+				name: "Release pipeline",
+				owner: "boss",
+				ownerDepartment: "",
+				contributors: ["w1"],
+				status: "completed",
+				round: 3,
+				reworkCount: 2,
+				nodeCount: 2,
+				edgeCount: 1,
+				createdAt: t0,
+				enteredSettlementAt: t0 + 16 * 60_000,
+				finishedAt: t0 + 20 * 60_000,
+				nodeSummary: [
+					{ id: "a", kind: "agent", state: "done", taskId: "t-wf-step1", activations: 1 },
+					{ id: "b", kind: "agent", state: "done", taskId: "t-wf-step2", activations: 1 },
+				],
+			},
+		],
+		traces: [
+			{
+				version: 1,
+				ts: t0 + 6 * 60_000,
+				kind: "turn",
+				agent: { name: "w1", codename: "Ada", role: "worker", department: "eng" },
+				taskId: "t-wf-step1",
+				durationMs: 4 * 60_000,
+				trigger: { kind: "task_assign" },
+				action: {
+					textChars: 120,
+					thinkingChars: 0,
+					toolCalls: [
+						{ name: "read", argsChars: 20 },
+						{ name: "bash", argsChars: 40 },
+					],
+				},
+				compression: { kind: "none" },
+				usage: { input: 10_000, cacheRead: 10_000, cacheWrite: 0, cacheWrite1h: 0, output: 2_000, reasoning: 0, total: 22_000, cost: 0.11 },
+			},
+			{
+				version: 1,
+				ts: t0 + 12 * 60_000,
+				kind: "turn",
+				agent: { name: "w1", codename: "Ada", role: "worker", department: "eng" },
+				taskId: "t-wf-step1",
+				durationMs: 4 * 60_000,
+				trigger: { kind: "tool_result" },
+				action: {
+					textChars: 80,
+					thinkingChars: 0,
+					toolCalls: [{ name: "deliver", argsChars: 30 }],
+				},
+				compression: { kind: "pi_compact" },
+				usage: { input: 10_000, cacheRead: 15_000, cacheWrite: 0, cacheWrite1h: 0, output: 3_000, reasoning: 0, total: 28_000, cost: 0.14 },
+			},
+		],
+		profiles: {
+			"w1#1": {
+				name: "w1",
+				generation: 1,
+				doneCount: 2,
+				firstPassCount: 1,
+				reworkCount: 3,
+				modules: {},
+				recentTasks: [],
+				updatedAt: t0 + 20 * 60_000,
+				explorerStats: {
+					independentCount: 0,
+					confirmedFindingsCount: 0,
+					highPriorityFirstCount: 0,
+					uniqueFindingsCount: 0,
+					crossConfirmedCount: 0,
+					reproVerifiedCount: 0,
+					reproTotalCount: 0,
+					adoptedCount: 0,
+					resetCount: 2,
+				},
+			},
+		},
+		opsCounters,
+	});
+
+	// 1) Workflow time breakdown
+	const wf = snap.scheduling.orchestration?.workflows.find((w) => w.wfId === "wf-main")!;
+	expect(wf).toBeDefined();
+	expect(wf.queueMs).toBe(2 * 60_000);
+	expect(wf.upstreamWaitMs).toBe(1 * 60_000);
+	expect(wf.llmMs).toBe(8 * 60_000);
+	expect(wf.toolMs).toBe(2 * 60_000);
+	expect(wf.settlementWaitMs).toBe(4 * 60_000);
+
+	// 2) Per-member objective execution facts
+	const ada = snap.agents.find((a) => a.name === "w1")!;
+	expect(ada.tasksReceived).toBe(2);
+	expect(ada.tasksCompleted).toBe(2);
+	expect(ada.reworkRounds).toBe(3);
+	expect(ada.contextResets).toBe(2);
+	expect(ada.toolCalls).toBe(3);
+
+	// 3) Plain-text outputs (EN + ZH)
+	const plainSchedEn = costMod.renderBossSchedulingPlain(snap.scheduling, "en").join("\n");
+	expect(plainSchedEn).toContain("queue 2m0s");
+	expect(plainSchedEn).toContain("upstream 1m0s");
+	expect(plainSchedEn).toContain("run 10m0s (tool 2m0s)");
+	expect(plainSchedEn).toContain("settle 4m0s");
+	expect(plainSchedEn).toContain("Notifications: emitted 14 · delivered 10 · stale suppressed 4");
+	expect(plainSchedEn).toContain("worktree syncs 3 · integration conflicts 2 · snapshots 5 created / 4 cleaned · verifications expired 2");
+
+	const plainFactsZh = costMod.renderMemberFactsPlain(snap.agents, "zh").join("\n");
+	expect(plainFactsZh).toContain("Ada:");
+	expect(plainFactsZh).toContain("收到 2 / 完成 2");
+	expect(plainFactsZh).toContain("返工 3 轮");
+	expect(plainFactsZh).toContain("上下文重置 2 次");
+	expect(plainFactsZh).toContain("工具调用 3 次");
+
+	// 4) TUI Diagnostics tab & Member detail dialog render cleanly without subjective judgments
+	const palette = createPalette(fakeTheme("dark"), false);
+	const diagText = stripTerminalSequences(
+		renderCostView(
+			snap,
+			{ tab: "diag", sortKey: "total", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false },
+			130,
+			40,
+			palette,
+			undefined,
+			"en",
+		).join("\n"),
+	);
+	expect(diagText).toContain("Team operational counters (objective)");
+	expect(diagText).toContain("emitted 14");
+	expect(diagText).toContain("stale suppressed 4");
+	expect(diagText).toContain("queue 2m");
+	expect(diagText).toContain("settle 4m");
+
+	const detailText = stripTerminalSequences(
+		renderCostView(
+			snap,
+			{ tab: "agents", sortKey: "total", cursor: 0, scroll: 0, detailKind: "agent", detailId: "w1", detailScroll: 0, showHelp: false },
+			110,
+			35,
+			palette,
+			undefined,
+			"en",
+		).join("\n"),
+	);
+	expect(detailText).toContain("Execution facts: 2 received · 2 completed · 3 rework · 2 resets · 3 tool calls");
+});
+
+it("ops-counters: persists durably and increments from live runtime notification, snapshot, and verification events", () => {
+	const dir = freshTemplateRepo("ops-counters-live", {
+		branch: "master",
+		files: { "a.txt": "base\n" },
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => true,
+		idleCoalesceMs: 0,
+	});
+	trackRuntime(rt);
+
+	// Direct atomic increments survive reload.
+	incrementOpsCounters(rt.paths, { worktreeSyncs: 2, integrationConflicts: 1 });
+	expect(readOpsCounters(rt.paths).worktreeSyncs).toBe(2);
+	expect(readOpsCounters(rt.paths).integrationConflicts).toBe(1);
+
+	// Boss notification emission + delivery increments emitted & delivered.
+	expect(rt.announceToBoss("hello objective notice", true)).toBe(true);
+	const afterNotice = rt.opsCounters();
+	expect(afterNotice.notificationsEmitted).toBeGreaterThanOrEqual(1);
+	expect(afterNotice.notificationsDelivered).toBeGreaterThanOrEqual(1);
+
+	// Clearing a non-empty verification ledger increments verificationsExpired.
+	recordTaskVerification(rt.paths, "wf-exp-1", {
+		command: "pnpm test",
+		relCwd: ".",
+		fingerprint: "fp-1",
+		ok: true,
+		exitCode: 0,
+		durationMs: 100,
+		source: "bg",
+		at: Date.now(),
+	});
+	clearTaskVerification(rt.paths, "wf-exp-1");
+	expect(rt.opsCounters().verificationsExpired).toBe(1);
 });
