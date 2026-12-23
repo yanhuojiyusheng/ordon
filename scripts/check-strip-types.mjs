@@ -17,6 +17,7 @@ export const STRIP_TYPES_MODULES = [
 	"src/project/git-env.ts",
 	"src/project/lock.ts",
 	"src/project/state-paths.ts",
+	"src/project/tmp-owner.ts",
 	"src/rack/bounded-close.ts",
 	"src/rack/guard/cross-worktree-guard.ts",
 	"src/rack/guard/exec-policy.ts",

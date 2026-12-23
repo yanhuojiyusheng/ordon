@@ -1,19 +1,14 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { acquireProjectLock, ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE, withWorktreeLockRegistry } from "./lock.js";
 import { LEGACY_STEWARD_DIR, STEWARD_LOCK_DIR, TEAMS_DIR } from "./paths.js";
+import { MANAGED_TMP_MARKER, MANAGED_TMP_PREFIXES, markManagedTempDir, type TempOwnerMarker } from "./tmp-owner.js";
+
+export { MANAGED_TMP_MARKER, MANAGED_TMP_PREFIXES, markManagedTempDir };
 
 /** Default idle threshold: a directory may be cleaned only after 30 minutes without any file change. */
 export const DEFAULT_STALE_TMP_MS = 30 * 60 * 1000;
-/**
- * Ownership marker file name. The JSON written into the directory is the only proof that it "belongs to this project":
- * relying on the name prefix alone would delete a foreign program's or user's directory that merely happens to be called
- * `steward-unrelated-project`.
- */
-export const MANAGED_TMP_MARKER = ".steward-tmp-owner.json";
-/** The name prefix is only a cheap scan prefilter; whether something may be cleaned is always decided by the marker file. */
-export const MANAGED_TMP_PREFIXES = ["steward-", "pi-steward-"] as const;
 
 const DEFAULT_MAX_DELETE = 200;
 const DEFAULT_MAX_DURATION_MS = 100;
@@ -21,13 +16,6 @@ const STALE_SCAN_MAX_DEPTH = 4;
 const STALE_SCAN_BUDGET = 200;
 /** The ownership marker is at most a few dozen bytes of JSON; anything larger is not ours and is never read into memory. */
 const MAX_MARKER_BYTES = 4096;
-
-interface TempOwnerMarker {
-	version: 1;
-	tool: "pi-steward";
-	pid: number;
-	createdAt: string;
-}
 
 export interface SweepStaleTempOptions {
 	/** Temp directory root to scan (defaults to the system `tmpdir()`). */
@@ -64,24 +52,6 @@ function isExcludedPath(candidate: string, excludedResolved: readonly string[]):
 		}
 	}
 	return false;
-}
-
-/** Write the ownership marker; only marked temp directories are ever swept automatically. */
-export function markManagedTempDir(dir: string): void {
-	// A relative path would silently create/stamp the directory under process.cwd() instead of /tmp, leaving an
-	// unmanaged stray behind and failing to reclaim what the caller created. Require an absolute path explicitly.
-	if (!isAbsolute(dir)) throw new Error(`markManagedTempDir requires an absolute path, got: ${dir}`);
-	const marker: TempOwnerMarker = {
-		version: 1,
-		tool: "pi-steward",
-		pid: process.pid,
-		createdAt: new Date().toISOString(),
-	};
-	const target = join(dir, MANAGED_TMP_MARKER);
-	const tmp = `${target}.tmp`;
-	mkdirSync(dir, { recursive: true });
-	writeFileSync(tmp, `${JSON.stringify(marker)}\n`, "utf8");
-	renameSync(tmp, target);
 }
 
 /**

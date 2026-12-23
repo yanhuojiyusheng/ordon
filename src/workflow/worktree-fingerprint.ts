@@ -12,6 +12,7 @@ import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
+import { markManagedTempDir } from "../project/tmp-owner.ts";
 
 const GIT_EXEC_TIMEOUT_MS = 10_000;
 const FINGERPRINT_HASH_CHUNK_BYTES = 64 * 1024;
@@ -95,6 +96,14 @@ function hashGitOutputInto(cwd: string, args: string[], hash: ReturnType<typeof 
 	let outFd: number | undefined;
 	try {
 		tempDir = mkdtempSync(join(tmpdir(), "steward-git-hash-"));
+		// Stamp the ownership marker right after creation so a crash/SIGKILL leftover is reclaimable by
+		// `sweepStaleTempDirs` once idle; an unmarked same-prefix directory is never swept. Best-effort:
+		// a marker failure must not break fingerprinting (the unmarked leftover is kept, never mis-deleted).
+		try {
+			markManagedTempDir(tempDir);
+		} catch {
+			// Only automatic reclaim is forfeited.
+		}
 		const outPath = join(tempDir, "output");
 		outFd = openSync(outPath, "w");
 		const result = spawnSync("git", ["-c", "core.quotePath=false", ...args], {
