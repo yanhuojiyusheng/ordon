@@ -1,9 +1,13 @@
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { expect, it, vi } from "vitest";
 import { runStewardCommand } from "../../src/index.ts";
-import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type {
 	CostSnapshotInput,
 	CostViewState,
@@ -17,6 +21,7 @@ import { emptyOpsCounters, incrementOpsCounters, readOpsCounters } from "../../s
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { TokenTraceRecord } from "../../src/workflow/token-trace.ts";
 import { clearTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.ts";
+import { createWorktree } from "../../src/workflow/worktree.ts";
 import { freshProject, freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
 /** Minimal TUI host: the cost window only needs `terminal.rows` and `requestRender`. */
@@ -2701,3 +2706,45 @@ it("ops-counters: persists durably and increments from live runtime notification
 	clearTaskVerification(rt.paths, "wf-exp-1");
 	expect(rt.opsCounters().verificationsExpired).toBe(1);
 });
+
+it("ops-counters: read-only integration previews never increment integrationConflicts, while real snapshot conflicts do", () => {
+	const dir = freshTemplateRepo("ops-preview-readonly", {
+		branch: "master",
+		files: { "shared.txt": "line-1\nline-2\nline-3\n" },
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+
+	const wtA = createWorktree({ root: dir, taskId: "wf-prev-a", owner: "w1" });
+	const wtB = createWorktree({ root: dir, taskId: "wf-prev-b", owner: "w1" });
+	writeFileSync(join(wtA.path, "shared.txt"), "line-1\nconflict-A\nline-3\n", "utf8");
+	execFileSync("git", ["add", "shared.txt"], { cwd: wtA.path });
+	execFileSync("git", ["commit", "-m", "a"], { cwd: wtA.path });
+	writeFileSync(join(wtB.path, "shared.txt"), "line-1\nconflict-B\nline-3\n", "utf8");
+	execFileSync("git", ["add", "shared.txt"], { cwd: wtB.path });
+	execFileSync("git", ["commit", "-m", "b"], { cwd: wtB.path });
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => true,
+		idleCoalesceMs: 0,
+	});
+	trackRuntime(rt);
+
+	// Repeated read-only integration previews must remain side-effect-free even when verdict === "conflict".
+	for (let i = 0; i < 5; i += 1) {
+		const preview = rt.previewWorktreeIntegration(["wf-prev-a", "wf-prev-b"]);
+		expect(preview.verdict).toBe("conflict");
+	}
+	expect(readOpsCounters(rt.paths).integrationConflicts).toBe(0);
+
+	// An actual integration action (materializing a snapshot) DOES record the conflict once.
+	const snap = rt.createIntegrationSnapshot(["wf-prev-a", "wf-prev-b"], { owner: "boss" });
+	expect(snap.ok).toBe(false);
+	expect(readOpsCounters(rt.paths).integrationConflicts).toBe(1);

@@ -4849,11 +4849,7 @@ export class StewardRuntime {
 			errors?: ReadonlyMap<string, string>;
 		},
 	): ReturnType<WorktreeCoordinator["previewIntegration"]> {
-		const res = this.worktrees.previewIntegration(ids, options);
-		if (res.verdict === "conflict") {
-			incrementOpsCounters(this.paths, { integrationConflicts: 1 });
-		}
-		return res;
+		return this.worktrees.previewIntegration(ids, options);
 	}
 
 	private runningSnapshotIds(): Set<string> {
