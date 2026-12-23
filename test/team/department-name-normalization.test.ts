@@ -2,7 +2,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { alignDepartments, departmentBy, departmentOf, membersOf, parentOf } from "../../src/team/department.js";
+import {
+	alignDepartments,
+	assertDepartmentName,
+	departmentBy,
+	departmentOf,
+	membersOf,
+	parentOf,
+	resolveDepartmentManagerTarget,
+} from "../../src/team/department.js";
 import { ensureDirs, loadTeam } from "../../src/team/team.js";
 import { stewardPaths } from "../../src/project/paths.js";
 
@@ -66,4 +74,43 @@ it("duplicate department names that collide after trim keep only the first occur
 	expect(team.departments.map((dept) => dept.name)).toEqual(["研发部"]);
 	expect(warnings.some((text) => text.includes("duplicate"))).toBe(true);
 	expect(departmentBy(team, "研发部")?.manager).toBe("lead");
+});
+
+it('assertDepartmentName still allows colons, including the "dept:"/"department:" forms handled by exact-name-first target resolution', () => {
+	// Removing the prefix ban keeps existing departments movable/attachable; `dept:eng` stays addressable by exact name.
+	expect(assertDepartmentName("dept:eng")).toBe("dept:eng");
+	expect(assertDepartmentName("department:eng")).toBe("department:eng");
+	expect(assertDepartmentName("Dept:Eng")).toBe("Dept:Eng");
+	expect(assertDepartmentName("eng:core")).toBe("eng:core");
+});
+
+it("resolveDepartmentManagerTarget reads dept:/department: as prefix syntax, but an exact existing department name wins", () => {
+	const paths = rawTeamFile({
+		members: {
+			leadEng: member("leadEng", "manager", "eng"),
+			leadLegacy: member("leadLegacy", "manager", "dept:eng"),
+		},
+		departments: [
+			{ name: "eng", manager: "leadEng" },
+			{ name: "dept:eng", manager: "leadLegacy" },
+		],
+	});
+	const team = loadTeam(paths, []);
+	alignDepartments(team);
+
+	const prefixed = resolveDepartmentManagerTarget(team, "department:eng");
+	if (!prefixed?.ok) throw new Error(`expected department:eng to resolve, got ${JSON.stringify(prefixed)}`);
+	expect(prefixed.manager.name).toBe("leadEng");
+	// A legacy roster can still hold a department literally named `dept:eng`: exact name match wins, so it stays addressable.
+	const legacy = resolveDepartmentManagerTarget(team, "dept:eng");
+	if (!legacy?.ok) throw new Error(`expected dept:eng to resolve the literal department, got ${JSON.stringify(legacy)}`);
+	expect(legacy.manager.name).toBe("leadLegacy");
+	// Prefix syntax still reports the legacy not-found error for a missing department.
+	expect(resolveDepartmentManagerTarget(team, "dept:nope")).toMatchObject({
+		ok: false,
+		explicitPrefix: true,
+		reason: 'Department "nope" not found.',
+	});
+	// A bare unknown target still returns undefined so callers fall through to member lookup.
+	expect(resolveDepartmentManagerTarget(team, "unknown")).toBeUndefined();
 });

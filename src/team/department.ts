@@ -56,6 +56,12 @@ const PROTOTYPE_KEYS = new Set([
 	"__lookupSetter__",
 ]);
 
+/**
+ * Target prefix (`dept:<name>` / `department:<name>`, case-insensitive) stripped by `stripDepartmentPrefix()`.
+ * Department names may still contain these forms; target resolution matches an exact existing department name first.
+ */
+const DEPARTMENT_TARGET_PREFIX_RE = /^(?:dept|department):/i;
+
 /** A member's department name (empty string = reports directly to boss). */
 export function departmentOf(member: Pick<Member, "department">): string {
 	return (member.department ?? "").trim();
@@ -337,7 +343,7 @@ export function permanentDirectSpan(
 /** Strip optional `"dept:"` or `"department:"` prefix from a target string and trim whitespace. */
 export function stripDepartmentPrefix(raw: string): { name: string; explicitPrefix: boolean } {
 	const trimmed = raw.trim();
-	const match = /^(?:dept|department):/i.exec(trimmed);
+	const match = DEPARTMENT_TARGET_PREFIX_RE.exec(trimmed);
 	if (match) {
 		return { name: trimmed.slice(match[0].length).trim(), explicitPrefix: true };
 	}
@@ -352,12 +358,19 @@ export type ResolvedDepartmentTarget =
  * Resolve a target string naming a department (`"<dept>"` or `"dept:<dept>"`) to its sitting manager.
  * Returns `undefined` when a bare target does not match any department name (so callers fall through to member lookup).
  * Returns `{ ok: false, ... }` when an explicit `dept:` prefix misses or when a matched department has a vacant manager seat.
+ *
+ * An exact existing department name wins over the `dept:`/`department:` prefix syntax: a roster may hold a department
+ * literally named `dept:eng`, and that department stays addressable under its own name (the prefix still resolves
+ * `dept:<name>` for every department whose exact name does not exist).
  */
 export function resolveDepartmentManagerTarget(
 	team: Team,
 	rawTarget: string,
 ): ResolvedDepartmentTarget | undefined {
-	const { name, explicitPrefix } = stripDepartmentPrefix(rawTarget);
+	const trimmed = rawTarget.trim();
+	const { name, explicitPrefix } = departmentBy(team, trimmed)
+		? { name: trimmed, explicitPrefix: false }
+		: stripDepartmentPrefix(rawTarget);
 	if (!name) {
 		return explicitPrefix
 			? { ok: false, department: "", explicitPrefix: true, reason: "Refused: department target name cannot be empty." }

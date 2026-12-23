@@ -177,6 +177,7 @@ Current: t-abc1 [active] from=user
 - `name`: a stable ASCII id (file/directory name, session file name), such as `w1` / `docs`.
 - `codename`: the name users and boss actually say out loud (A-Yan / Xiao Man / Old Chen). It must look like a person's name; job titles (worker/docs/fixer/dev) are bounced outright.
 - Panels and conversations always use the codename; the filesystem always uses the `name`.
+- Target resolution matches an exact existing department name before reading the `dept:` / `department:` prefix syntax, so a roster holding a department literally named `dept:eng` stays addressable under its own name while `dept:<name>` still routes to department `<name>`.
 
 ## Batch hiring/firing
 
