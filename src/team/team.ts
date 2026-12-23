@@ -220,6 +220,8 @@ function emptyTeam(root: string): Team {
  * (`src/rack/rack-protocol.ts`) silently degrades to worker — and worker has write / edit. A typo like `role: "review"`
  * then **gains write access**, while the role-rules section assembled by `rolePrompt()` is empty. This is a
  * security-facing hole and must be stopped at read time, which is why there is exactly one role whitelist (`ROLES`).
+ * `ROLES` also lists `boss` for prompts and metrics, but `boss` is the foreground session, never a roster member:
+ * a legacy roster member carrying `role: "boss"` is downgraded to worker (see `checkMember`) rather than kept.
  */
 
 function parseUsage(value: unknown): MemberUsage | undefined {
@@ -260,6 +262,13 @@ function checkMember(
 		// Fill it in as worker, but **not silently**: that default is exactly where "a typo still gains write access" comes from.
 		role = "worker";
 		warn = "missing role; treated as worker (legacy data)";
+	} else if (value.role === "boss") {
+		// Old hire paths accepted `role: "boss"` and persisted it verbatim. `boss` is the foreground session itself, never a
+		// roster member: keeping it let the member slip past `checkBossDirectCommandGate()` (which passes any target whose
+		// role is "boss") and mis-assigned its reporting line / notifications. Skipping the member would lose the person, so
+		// it still loads — as a worker, with a warning so the downgrade is never silent.
+		role = "worker";
+		warn = 'role "boss" is the foreground session, not a roster member; treated as worker (legacy data)';
 	} else if (isRole(value.role)) {
 		role = value.role;
 	} else {

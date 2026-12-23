@@ -31,6 +31,7 @@ The foreground pi session is boss. Boss must build and manage a team, delegates 
    - `wait` and `bg_task` eliminate polling waste, while dynamic status blocks and decision cards surface only **objective runtime facts** (capacity, pool queues, wave convergence, blockers, drift, stalls, and hard-constraint refusals) — never domain-biased process nudges or redundant verbosity knobs.
 5. **Deterministic durable local state and crash recoverability (`.pi/steward/`)**:
    - Roster (`team.json`), task ledger (`tasks.json`), active workflows (`workflows.json`), worktree index, boards, deliverables, usage metrics, and archives (`logs/`) persist atomically under synchronous locks with M13 secret redaction so long-running sessions survive interruptions and restarts cleanly.
+   - Roster loading (`loadTeam`) never silently shrinks or mis-privileges a legacy member: a member missing `role` loads as `worker` with a warning, and a legacy member carrying `role: "boss"` (old hire paths persisted it verbatim) also loads as `worker` with a warning — `boss` is the foreground session, never a roster member, and keeping it let that member pass `checkBossDirectCommandGate()` and skewed reporting lines and notifications.
 
 ### Evolution Gate: Three Litmus Tests & Red Lines
 

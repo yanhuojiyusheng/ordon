@@ -1,5 +1,6 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
+import { checkBossDirectCommandGate } from "../../src/team/authz.ts";
 import { CodenameError, TeamError, assertCodename, loadTeam, restoreMember, validateHireMembers } from "../../src/team/team.ts";
 import type { RecallEntry } from "../../src/team/types.ts";
 import { isUserDirectDispatch, isUserOriginLabel } from "../../src/workflow/user-origin.ts";
@@ -73,6 +74,31 @@ it("reserved-member-label: a legacy roster carrying user/you loads with a warnin
 	expect(warnings.find((line) => line.includes('"user"')), "the reserved id must be reported").toMatch(/user-origin sender label/);
 	expect(warnings.find((line) => line.includes('"w2"')), "the reserved codename must be reported").toMatch(/user-origin sender label/);
 	expect(warnings.some((line) => line.includes('"w3"')), "an ordinary member must not be reported").toBe(false);
+});
+
+it("reserved-member-label: a legacy roster member with role=boss loads as worker with a warning and cannot bypass the Boss direct-report gate", () => {
+	const { paths } = freshProject("legacy-boss-role");
+	const legacy = {
+		revision: 1,
+		departments: [{ name: "eng", manager: "m1", members: ["m1", "w1", "w2"] }],
+		members: {
+			m1: { name: "m1", codename: "Mia", role: "manager", department: "eng", generation: 1 },
+			// Old hire paths persisted `role: "boss"` verbatim: the loader must downgrade it instead of dropping the member.
+			w1: { name: "w1", codename: "Bo", role: "boss", department: "eng", generation: 1 },
+			w2: { name: "w2", codename: "Cy", role: "worker", department: "eng", generation: 1 },
+		},
+	};
+	writeFileSync(paths.team, JSON.stringify(legacy), "utf8");
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	expect(team.members.w1, "the legacy member must stay on the roster (no silent data loss)").toBeTruthy();
+	expect(team.members.w1?.role, "role=boss is reserved for the foreground session and must load as worker").toBe("worker");
+	expect(warnings.find((line) => line.includes('"w1"')), "the downgrade must be reported, not silent").toMatch(/role "boss"/);
+	expect(warnings.some((line) => line.includes('"w2"')), "an ordinary member must not be reported").toBe(false);
+	const w1Gate = checkBossDirectCommandGate(team, "w1", "create_wf");
+	expect(w1Gate, "the downgraded member must no longer slip through the Boss direct-report gate").toBeTruthy();
+	expect(w1Gate, "the refusal must name the serving manager").toContain("Mia(m1)");
+	expect(checkBossDirectCommandGate(team, "w2", "create_wf"), "baseline: an ordinary department worker is gated the same way").toContain("Mia(m1)");
 });
 
 it("reserved-member-label: recalling an archived user/you member is refused until the entry is renamed", () => {
