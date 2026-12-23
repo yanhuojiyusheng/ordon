@@ -20,6 +20,7 @@ function cleanEnv(): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...process.env };
 	delete env.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
 	delete env.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
+	env.PI_CHECK_DOCS_ONLY = "Prompts: src/prompts/*.md";
 	return env;
 }
 

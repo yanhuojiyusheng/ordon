@@ -579,7 +579,7 @@ describe("check:docs guards are fail-closed", () => {
 	});
 
 	it("the real check:docs team-state gate scans the root AGENTS.md and reports an injected stale copy", () => {
-		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+		const cleanEnv: NodeJS.ProcessEnv = { ...process.env, PI_CHECK_DOCS_ONLY: "Team state:" };
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
 		const run = (env: NodeJS.ProcessEnv = cleanEnv) => {
@@ -634,7 +634,7 @@ describe("check:docs guards are fail-closed", () => {
 	});
 
 	it("the real check:docs prompt scan catches Chinese nested inside an outside-checkout template probe", () => {
-		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+		const cleanEnv: NodeJS.ProcessEnv = { ...process.env, PI_CHECK_DOCS_ONLY: "Prompts: src/prompts/*.md" };
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
 		const run = (env: NodeJS.ProcessEnv = cleanEnv) => {
 			try {
@@ -688,7 +688,7 @@ describe("check:docs guards are fail-closed", () => {
 	});
 
 	it("the real check:docs prompt scan treats a regex after a control-statement header as a regex, not division", () => {
-		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+		const cleanEnv: NodeJS.ProcessEnv = { ...process.env, PI_CHECK_DOCS_ONLY: "Prompts: src/prompts/*.md" };
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
 		const run = (env: NodeJS.ProcessEnv = cleanEnv) => {
@@ -754,7 +754,7 @@ describe("check:docs guards are fail-closed", () => {
 	});
 
 	it("the real check:docs prompt scan treats a `/` after postfix `++`/`--` as division while keeping genuine regex literals", () => {
-		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+		const cleanEnv: NodeJS.ProcessEnv = { ...process.env, PI_CHECK_DOCS_ONLY: "Prompts: src/prompts/*.md" };
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
 		const run = (env: NodeJS.ProcessEnv = cleanEnv) => {
@@ -818,7 +818,7 @@ describe("check:docs guards are fail-closed", () => {
 	});
 
 	it("the real check:docs git scans ignore inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE", () => {
-		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+		const cleanEnv: NodeJS.ProcessEnv = { ...process.env, PI_CHECK_DOCS_ONLY: "Consistency: standing departments" };
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
 		for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX"]) {

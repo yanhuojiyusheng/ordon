@@ -56,7 +56,10 @@ const sanitizedGitEnv = () => {
 	for (const key of GIT_ENV_KEYS) delete env[key];
 	return env;
 };
+const trackedFilesCache = new Map();
 const trackedFiles = (repoRoot = root) => {
+	const cached = trackedFilesCache.get(repoRoot);
+	if (cached) return cached;
 	let listed;
 	try {
 		listed = execFileSync("git", ["ls-files", "-z"], {
@@ -67,7 +70,9 @@ const trackedFiles = (repoRoot = root) => {
 	} catch (error) {
 		throw new Error(`cannot list tracked files (must run inside a git repository): ${error.message}`);
 	}
-	return listed.split("\0").filter(Boolean);
+	const files = listed.split("\0").filter(Boolean);
+	trackedFilesCache.set(repoRoot, files);
+	return files;
 };
 const listTsFiles = (relDir) => {
 	const abs = join(root, relDir);
@@ -139,10 +144,12 @@ Notes:
 	process.exit(0);
 }
 const verbose = cliArgs.includes("--verbose") || cliArgs.includes("-v") || process.env.PI_UNIT_VERBOSE === "1";
+const onlyFilter = process.env.PI_CHECK_DOCS_ONLY?.trim() || "";
 
 let passed = 0;
 let failed = 0;
 const check = (name, fn) => {
+	if (onlyFilter && !name.includes(onlyFilter)) return;
 	try {
 		fn();
 		passed++;
@@ -2455,6 +2462,10 @@ check("Self-check: every counted check:docs registration executed exactly once",
 
 if (verbose || failed > 0) console.log();
 const total = passed + failed;
+if (onlyFilter && total === 0) {
+	console.log(`check:docs: PI_CHECK_DOCS_ONLY=${JSON.stringify(onlyFilter)} matched 0 checks`);
+	process.exit(1);
+}
 if (failed > 0) {
 	console.log(`check:docs: ${passed} passed, ${failed} failed`);
 	process.exit(1);

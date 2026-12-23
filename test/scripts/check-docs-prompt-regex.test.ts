@@ -7,11 +7,14 @@ import { describe, expect, it } from "vitest";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 
-const cleanEnv = (): NodeJS.ProcessEnv => {
+const cleanEnv = (only?: string): NodeJS.ProcessEnv => {
 	const env: NodeJS.ProcessEnv = { ...process.env };
 	delete env.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
+	if (only) env.PI_CHECK_DOCS_ONLY = only;
+	else delete env.PI_CHECK_DOCS_ONLY;
 	return env;
 };
+const PROMPT_GATE = "Prompts: src/prompts/*.md";
 
 const run = (env: NodeJS.ProcessEnv) => {
 	try {
@@ -43,7 +46,7 @@ describe("check:docs prompt English gate is fail-closed after comments before a 
 		try {
 			const file = join(sandbox, "probe-block.ts");
 			writeFileSync(file, probe);
-			const result = run({ ...cleanEnv(), PI_CHECK_DOCS_EXTRA_PROMPT_FILE: file });
+			const result = run({ ...cleanEnv(PROMPT_GATE), PI_CHECK_DOCS_EXTRA_PROMPT_FILE: file });
 			expect(result.ok, "the gate must fail on the Chinese prompt literal").toBe(false);
 			expect(result.output).toContain("Chinese inside prompt literals");
 			expect(result.output).toContain(`${file}:3`);
@@ -65,7 +68,7 @@ describe("check:docs prompt English gate is fail-closed after comments before a 
 		try {
 			const file = join(sandbox, "probe-line.ts");
 			writeFileSync(file, probe);
-			const result = run({ ...cleanEnv(), PI_CHECK_DOCS_EXTRA_PROMPT_FILE: file });
+			const result = run({ ...cleanEnv(PROMPT_GATE), PI_CHECK_DOCS_EXTRA_PROMPT_FILE: file });
 			expect(result.ok, "the gate must fail on the Chinese prompt literal").toBe(false);
 			expect(result.output).toContain("Chinese inside prompt literals");
 			expect(result.output).toContain(`${file}:4`);
@@ -86,7 +89,7 @@ describe("check:docs prompt English gate is fail-closed after comments before a 
 		try {
 			const file = join(sandbox, "probe-ok.ts");
 			writeFileSync(file, probe);
-			const result = run({ ...cleanEnv(), PI_CHECK_DOCS_EXTRA_PROMPT_FILE: file });
+			const result = run({ ...cleanEnv(PROMPT_GATE), PI_CHECK_DOCS_EXTRA_PROMPT_FILE: file });
 			expect(result.ok, `unexpected failure: ${result.output}`).toBe(true);
 			expect(result.output).toMatch(/check:docs: (\d+) of \1 checks passed/);
 		} finally {

@@ -12,6 +12,7 @@ const cleanEnv = (): NodeJS.ProcessEnv => {
 	delete env.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
 	delete env.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
 	delete env.PI_CHECK_DOCS_IMPORT_CASES;
+	env.PI_CHECK_DOCS_ONLY = "strip-types: package.json";
 	return env;
 };
 
