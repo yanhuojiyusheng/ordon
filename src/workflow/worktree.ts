@@ -83,6 +83,7 @@ export interface WorktreeSnapshotMeta {
 	mode: "squash" | "no-ff" | "linear";
 	inputs: WorktreeSnapshotInput[];
 	subjectId?: string;
+	subjectCommit?: string;
 }
 
 export interface WorktreeRecord {
@@ -1027,6 +1028,7 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 							mode: sm.mode,
 							inputs,
 							...(typeof sm.subjectId === "string" && sm.subjectId ? { subjectId: sm.subjectId } : {}),
+							...(typeof sm.subjectCommit === "string" && sm.subjectCommit ? { subjectCommit: sm.subjectCommit } : {}),
 						};
 					}
 				}
@@ -3360,6 +3362,7 @@ export function createSnapshotWorktree(options: {
 	owner: string;
 	department?: string;
 	subjectId?: string;
+	subjectCommit?: string;
 }): WorktreeRecord {
 	const repo = repoRoot(options.root);
 	if (!repo) {
@@ -3410,6 +3413,7 @@ export function createSnapshotWorktree(options: {
 			mode: options.mode,
 			inputs: options.inputs.map((item) => ({ id: item.id, commit: item.commit })),
 			...(options.subjectId ? { subjectId: options.subjectId } : {}),
+			...(options.subjectCommit ? { subjectCommit: options.subjectCommit } : {}),
 		},
 	};
 	try {
@@ -3426,38 +3430,82 @@ export function createSnapshotWorktree(options: {
 	return record;
 }
 
+export type SnapshotBaseState = "same" | "ahead" | "behind" | "diverged" | "unknown";
+
 export interface SnapshotDriftReport {
 	exact: boolean;
+	baseMatches: boolean;
+	baseState: SnapshotBaseState;
 	baseAheadCommits: number;
+	baseBehindCommits: number;
+	currentBaseCommit?: string;
 	driftedInputs: string[];
+	unknownProbes: string[];
 	summary: string;
 }
 
 /**
  * Compare a materialized integration snapshot against live `base` and its recorded source inputs so callers know
  * objectively whether a verification run on `snap-*` still matches the exact tree that `finish_wf` would land.
+ *
+ * Strictly fail-closed:
+ * - base identity compares full commit OIDs directly (`currentBaseCommit === record.baseCommit`), never relying on
+ *   one-directional `rev-list --count A..B` (which returns 0 when the base branch moved backwards);
+ * - any failed Git probe (`rev-parse`, `headCommitOf`, `dirtyProjectFiles`, or missing snapshot metadata) is recorded
+ *   in `unknownProbes` and prevents `exact` from returning `true`.
  */
 export function inspectSnapshotDrift(
 	record: WorktreeRecord,
 	lookupWorktree: (id: string) => WorktreeRecord | undefined,
 ): SnapshotDriftReport {
 	const meta = record.snapshotMeta;
+	let baseMatches = false;
+	let baseState: SnapshotBaseState = "unknown";
 	let baseAheadCommits = 0;
-	let baseUnknown = false;
-	if (record.base && record.baseCommit) {
+	let baseBehindCommits = 0;
+	let currentBaseCommit: string | undefined;
+	const unknownProbes: string[] = [];
+
+	if (!record.base || !record.baseCommit) {
+		unknownProbes.push("base branch/commit metadata missing");
+	} else {
 		const ref = `refs/heads/${record.base}`;
-		if (probeRef(record.root, ref) === "present") {
-			const countRes = git(record.root, ["rev-list", "--count", `${record.baseCommit}..${ref}`]);
-			const n = countRes.ok ? Number(countRes.stdout.trim()) : Number.NaN;
-			if (Number.isFinite(n) && n >= 0) baseAheadCommits = n;
-			else baseUnknown = true;
+		const revRes = git(record.root, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+		const liveBase = revRes.ok ? revRes.stdout.trim() : "";
+		if (!liveBase) {
+			unknownProbes.push(`base ${record.base} ref unknown`);
 		} else {
-			baseUnknown = true;
+			currentBaseCommit = liveBase;
+			if (liveBase === record.baseCommit) {
+				baseMatches = true;
+				baseState = "same";
+			} else {
+				const lrRes = git(record.root, ["rev-list", "--left-right", "--count", `${record.baseCommit}...${liveBase}`]);
+				const parts = lrRes.ok ? lrRes.stdout.trim().split(/\s+/) : [];
+				const behind = parts.length === 2 ? Number(parts[0]) : Number.NaN;
+				const ahead = parts.length === 2 ? Number(parts[1]) : Number.NaN;
+				if (Number.isFinite(behind) && behind >= 0 && Number.isFinite(ahead) && ahead >= 0) {
+					baseBehindCommits = behind;
+					baseAheadCommits = ahead;
+					if (ahead > 0 && behind === 0) baseState = "ahead";
+					else if (ahead === 0 && behind > 0) baseState = "behind";
+					else if (ahead > 0 && behind > 0) baseState = "diverged";
+					else {
+						baseState = "unknown";
+						unknownProbes.push(`base ${record.base} distance unknown`);
+					}
+				} else {
+					baseState = "unknown";
+					unknownProbes.push(`base ${record.base} distance unknown`);
+				}
+			}
 		}
 	}
 
 	const driftedInputs: string[] = [];
-	if (meta && meta.mode !== "linear") {
+	if (!meta) {
+		unknownProbes.push("snapshot metadata missing");
+	} else if (meta.mode !== "linear") {
 		for (const input of meta.inputs) {
 			const live = lookupWorktree(input.id);
 			if (!live || !existsSync(live.path)) {
@@ -3466,33 +3514,85 @@ export function inspectSnapshotDrift(
 			}
 			const liveHead = headCommitOf(live.path);
 			const dirty = dirtyProjectFiles(live.path);
-			if (liveHead && liveHead !== input.commit) {
+			if (!liveHead) {
+				unknownProbes.push(`${input.id} (head commit unknown)`);
+			} else if (liveHead !== input.commit) {
 				driftedInputs.push(`${input.id} (${input.commit.slice(0, 8)} → ${liveHead.slice(0, 8)})`);
-			} else if (dirty.ok && dirty.files.length > 0) {
+			}
+			if (!dirty.ok) {
+				unknownProbes.push(`${input.id} (working tree status unknown)`);
+			} else if (dirty.files.length > 0) {
 				driftedInputs.push(`${input.id} (${dirty.files.length + dirty.more} uncommitted)`);
 			}
 		}
-	} else if (meta?.mode === "linear" && meta.subjectId) {
-		const deptLive = lookupWorktree(meta.subjectId);
-		if (!deptLive || !existsSync(deptLive.path)) {
-			driftedInputs.push(`${meta.subjectId} (removed/settled)`);
+	} else {
+		if (!meta.subjectId) {
+			unknownProbes.push("linear snapshot subjectId missing");
 		} else {
-			const dirty = dirtyProjectFiles(deptLive.path);
-			if (dirty.ok && dirty.files.length > 0) {
-				driftedInputs.push(`${meta.subjectId} (${dirty.files.length + dirty.more} uncommitted)`);
+			const deptLive = lookupWorktree(meta.subjectId);
+			if (!deptLive || !existsSync(deptLive.path)) {
+				driftedInputs.push(`${meta.subjectId} (removed/settled)`);
+			} else {
+				const liveHead = headCommitOf(deptLive.path);
+				const dirty = dirtyProjectFiles(deptLive.path);
+				if (!liveHead) {
+					unknownProbes.push(`${meta.subjectId} (head commit unknown)`);
+				} else if (!meta.subjectCommit) {
+					unknownProbes.push(`${meta.subjectId} (recorded head commit missing)`);
+				} else if (liveHead !== meta.subjectCommit) {
+					driftedInputs.push(`${meta.subjectId} (${meta.subjectCommit.slice(0, 8)} → ${liveHead.slice(0, 8)})`);
+				}
+				if (!dirty.ok) {
+					unknownProbes.push(`${meta.subjectId} (working tree status unknown)`);
+				} else if (dirty.files.length > 0) {
+					driftedInputs.push(`${meta.subjectId} (${dirty.files.length + dirty.more} uncommitted)`);
+				}
 			}
 		}
 	}
 
-	const exact = !baseUnknown && baseAheadCommits === 0 && driftedInputs.length === 0;
+	const exact = baseMatches && driftedInputs.length === 0 && unknownProbes.length === 0;
 	const parts: string[] = [];
-	if (baseUnknown) parts.push(`base ${record.base || "?"} status unknown`);
-	else if (baseAheadCommits > 0) parts.push(`base ${record.base} moved (+${baseAheadCommits} ${baseAheadCommits === 1 ? "commit" : "commits"})`);
+	if (!baseMatches) {
+		if (baseState === "ahead") {
+			parts.push(`base ${record.base} moved (+${baseAheadCommits} ${baseAheadCommits === 1 ? "commit" : "commits"})`);
+		} else if (baseState === "behind") {
+			parts.push(
+				`base ${record.base} rewound (-${baseBehindCommits} ${baseBehindCommits === 1 ? "commit" : "commits"}, ${record.baseCommit?.slice(0, 8) ?? "?"} → ${currentBaseCommit?.slice(0, 8) ?? "?"})`,
+			);
+		} else if (baseState === "diverged") {
+			parts.push(
+				`base ${record.base} diverged (+${baseAheadCommits}/-${baseBehindCommits}, ${record.baseCommit?.slice(0, 8) ?? "?"} → ${currentBaseCommit?.slice(0, 8) ?? "?"})`,
+			);
+		} else if (currentBaseCommit) {
+			parts.push(
+				`base ${record.base} moved (${record.baseCommit?.slice(0, 8) ?? "?"} → ${currentBaseCommit.slice(0, 8)}, distance unknown)`,
+			);
+		} else {
+			parts.push(`base ${record.base || "?"} status unknown`);
+		}
+	}
 	if (driftedInputs.length > 0) parts.push(`inputs changed: ${driftedInputs.join(", ")}`);
+	if (unknownProbes.length > 0) parts.push(`probes failed: ${unknownProbes.join(", ")}`);
+
+	const hasObservedDrift =
+		(!baseMatches && (baseState !== "unknown" || Boolean(currentBaseCommit))) || driftedInputs.length > 0;
 	const summary = exact
 		? `exact match (base ${record.base}@${record.baseCommit?.slice(0, 8) ?? "?"} + ${meta?.inputs.length ?? 0} input(s) unchanged)`
-		: `drifted (${parts.join("; ")})`;
-	return { exact, baseAheadCommits, driftedInputs, summary };
+		: hasObservedDrift
+			? `drifted (${parts.join("; ")})`
+			: `unknown (${parts.join("; ")})`;
+	return {
+		exact,
+		baseMatches,
+		baseState,
+		baseAheadCommits,
+		baseBehindCommits,
+		...(currentBaseCommit ? { currentBaseCommit } : {}),
+		driftedInputs,
+		unknownProbes,
+		summary,
+	};
 }
 
 export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidity {

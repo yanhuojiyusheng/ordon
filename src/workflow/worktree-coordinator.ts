@@ -36,6 +36,7 @@ import {
 	departmentWorktreeId,
 	dirtyProjectFiles,
 	findBrokenNodeModulesSymlinks,
+	headCommitOf,
 	ignoredArtifacts,
 	inspectSnapshotDrift,
 	inspectWorktreeValidity,
@@ -2095,6 +2096,8 @@ export class WorktreeCoordinator {
 		}
 
 		const snapshotId = makeSnapshotWorktreeId();
+		const subjectWorktree = preview.subjectId ? this.worktreeOf(preview.subjectId) : undefined;
+		const subjectCommit = subjectWorktree ? headCommitOf(subjectWorktree.path) : undefined;
 		try {
 			const record = createSnapshotWorktree({
 				root: this.cwd,
@@ -2110,6 +2113,7 @@ export class WorktreeCoordinator {
 				owner,
 				...(options.department !== undefined ? { department: options.department } : {}),
 				...(preview.subjectId ? { subjectId: preview.subjectId } : {}),
+				...(subjectCommit ? { subjectCommit } : {}),
 			});
 			const inputList = preview.resolvedInputs.map((item) => `${item.id}@${item.commit.slice(0, 8)}`).join(", ");
 			const evictedNote = evictedSnapshotId ? `\nevicted oldest idle snapshot: ${evictedSnapshotId}` : "";

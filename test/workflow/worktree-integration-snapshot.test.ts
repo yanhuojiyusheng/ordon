@@ -551,4 +551,113 @@ describe("worktree integration snapshots (action: snapshot + bg_task snapshotId)
 		// Boss snapshot remains untouched by manager.
 		expect(rt.worktreeOf(bossSnapId)).toBeDefined();
 	});
+
+	it("detects base rewind (behind), divergence, failed input probes, missing metadata, and linear subject HEAD drift without falsely claiming exact match", () => {
+		const dir = initRepo();
+		// Add a second commit on master so we can rewind master backwards to HEAD~1!
+		writeFileSync(join(dir, "base2.txt"), "second base commit\n");
+		git(dir, ["add", "base2.txt"]);
+		git(dir, ["commit", "-m", "base-2"]);
+		const base2Commit = git(dir, ["rev-parse", "HEAD"]);
+
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+
+		const wtA = createWorktree({ root: dir, taskId: "wf-a", owner: "alice" });
+		writeFileSync(join(wtA.path, "a.txt"), "alpha\n");
+		git(wtA.path, ["add", "a.txt"]);
+		git(wtA.path, ["commit", "-m", "wf-a"]);
+
+		const rt = createRuntime(dir);
+		const snap = rt.createIntegrationSnapshot(["wf-a"], { owner: "boss" });
+		expect(snap.ok).toBe(true);
+		const snapRec = snap.record!;
+
+		// 1) Initial exact match
+		const exactDrift = inspectSnapshotDrift(snapRec, (id) => rt.worktreeOf(id));
+		expect(exactDrift.exact).toBe(true);
+		expect(exactDrift.baseMatches).toBe(true);
+		expect(exactDrift.baseState).toBe("same");
+		expect(exactDrift.baseAheadCommits).toBe(0);
+		expect(exactDrift.baseBehindCommits).toBe(0);
+		expect(exactDrift.currentBaseCommit).toBe(base2Commit);
+		expect(exactDrift.unknownProbes).toEqual([]);
+
+		// 2) Rewind base branch backwards (git reset --hard HEAD~1):
+		// `rev-list --count A..B` is 0, yet base OID changed -> MUST NOT be exact!
+		git(dir, ["reset", "--hard", "HEAD~1"]);
+		const rewoundCommit = git(dir, ["rev-parse", "HEAD"]);
+		expect(rewoundCommit).not.toBe(base2Commit);
+
+		const behindDrift = inspectSnapshotDrift(snapRec, (id) => rt.worktreeOf(id));
+		expect(behindDrift.exact).toBe(false);
+		expect(behindDrift.baseMatches).toBe(false);
+		expect(behindDrift.baseState).toBe("behind");
+		expect(behindDrift.baseAheadCommits).toBe(0);
+		expect(behindDrift.baseBehindCommits).toBe(1);
+		expect(behindDrift.currentBaseCommit).toBe(rewoundCommit);
+		expect(behindDrift.summary).toContain("drifted");
+		expect(behindDrift.summary).toContain("rewound (-1 commit");
+
+		// 3) Add a new commit from HEAD~1 -> base diverged (+1/-1)
+		writeFileSync(join(dir, "diverged.txt"), "diverged\n");
+		git(dir, ["add", "diverged.txt"]);
+		git(dir, ["commit", "-m", "diverged"]);
+		const divergedDrift = inspectSnapshotDrift(snapRec, (id) => rt.worktreeOf(id));
+		expect(divergedDrift.exact).toBe(false);
+		expect(divergedDrift.baseMatches).toBe(false);
+		expect(divergedDrift.baseState).toBe("diverged");
+		expect(divergedDrift.baseAheadCommits).toBe(1);
+		expect(divergedDrift.baseBehindCommits).toBe(1);
+		expect(divergedDrift.summary).toContain("diverged (+1/-1");
+
+		// Restore master to base2Commit for subsequent probe tests
+		git(dir, ["reset", "--hard", base2Commit]);
+
+		// 4) Failed input probes (non-git directory -> headCommitOf undefined & dirtyProjectFiles fails) MUST fail closed!
+		const notGitDir = mkdtempSync(join(tmpdir(), "steward-not-git-"));
+		tempDirs.push(notGitDir);
+		const probeFailDrift = inspectSnapshotDrift(snapRec, (id) =>
+			id === "wf-a" ? { ...wtA, path: notGitDir } : undefined,
+		);
+		expect(probeFailDrift.exact).toBe(false);
+		expect(probeFailDrift.unknownProbes.some((p) => p.includes("head commit unknown"))).toBe(true);
+		expect(probeFailDrift.unknownProbes.some((p) => p.includes("working tree status unknown"))).toBe(true);
+		expect(probeFailDrift.summary).toMatch(/^unknown \(/);
+
+		// 5) Missing baseCommit or snapshotMeta MUST fail closed (never exact)
+		const missingBaseDrift = inspectSnapshotDrift({ ...snapRec, baseCommit: undefined }, (id) => rt.worktreeOf(id));
+		expect(missingBaseDrift.exact).toBe(false);
+		expect(missingBaseDrift.baseMatches).toBe(false);
+		expect(missingBaseDrift.baseState).toBe("unknown");
+		expect(missingBaseDrift.unknownProbes.length).toBeGreaterThan(0);
+
+		const missingMetaDrift = inspectSnapshotDrift({ ...snapRec, snapshotMeta: undefined }, (id) => rt.worktreeOf(id));
+		expect(missingMetaDrift.exact).toBe(false);
+		expect(missingMetaDrift.unknownProbes).toContain("snapshot metadata missing");
+
+		// 6) Linear mode snapshot detects department worktree HEAD movement even when working tree is clean
+		const deptHead1 = git(wtA.path, ["rev-parse", "HEAD"]);
+		const linearSnap = {
+			...snapRec,
+			snapshotMeta: {
+				treeSha: snapRec.snapshotMeta!.treeSha,
+				mode: "linear" as const,
+				inputs: snapRec.snapshotMeta!.inputs,
+				subjectId: "dept-eng",
+				subjectCommit: deptHead1,
+			},
+		};
+		expect(inspectSnapshotDrift(linearSnap, (id) => (id === "dept-eng" ? wtA : undefined)).exact).toBe(true);
+
+		writeFileSync(join(wtA.path, "a2.txt"), "new clean commit on dept\n");
+		git(wtA.path, ["add", "a2.txt"]);
+		git(wtA.path, ["commit", "-m", "dept commit 2"]);
+		const linearMoved = inspectSnapshotDrift(linearSnap, (id) => (id === "dept-eng" ? wtA : undefined));
+		expect(linearMoved.exact).toBe(false);
+		expect(linearMoved.driftedInputs.some((d) => d.startsWith("dept-eng"))).toBe(true);
+	});
 });
