@@ -189,7 +189,8 @@ export function mergeRawConfigs(
 			const spec = ranges[field];
 			if (!spec) continue;
 			if (value === null) {
-				delete combinedGq[field];
+				// Keep the explicit null sentinel: `pickGateQueue` starts from the already-picked upper layer and only clears an inherited value when the merged raw layer still carries `null` here.
+				combinedGq[field] = null;
 			} else if (typeof value === "number" && Number.isFinite(value) && value >= spec[0] && value <= spec[1]) {
 				combinedGq[field] = spec[2] ? Math.floor(value) : value;
 			}
