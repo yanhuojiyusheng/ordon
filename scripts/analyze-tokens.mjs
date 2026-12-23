@@ -281,6 +281,15 @@ function classifyInboundText(text) {
 	if (trimmed.startsWith("[steward batch receipt") || trimmed.startsWith("[steward 批量回执")) {
 		return { kind: "receipt", from: "system" };
 	}
+	// Runtime-generated wake heads (`wait-barrier.ts`, `runtime.ts`, `settlement.ts`) are system receipts, not user input.
+	if (
+		trimmed.startsWith("[steward wait wake]") ||
+		trimmed.startsWith("[steward WAIT OVER]") ||
+		trimmed.startsWith("[steward DEADLOCK WARNING]") ||
+		trimmed.startsWith("[steward] Task ")
+	) {
+		return { kind: "receipt", from: "system" };
+	}
 	if (
 		trimmed.startsWith("[Capacity]") ||
 		trimmed.startsWith("[Tail-alert]") ||

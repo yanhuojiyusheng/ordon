@@ -193,4 +193,19 @@ describe("analyze-tokens offline trigger attribution", () => {
 		);
 		expect(summary.byTrigger).toHaveLength(2);
 	});
+
+	it("attributes runtime system wake heads to receipt:system instead of user input", () => {
+		const summary = scanSummary(
+			{ lead1: { codename: "Leah", role: "boss" } },
+			{
+				"Leah-lead1": [
+					...userTurn("[steward wait wake] awaited event arrived (delivering 1 receipts including buffered updates):\n\n[deliver v1 from w1] done"),
+					...userTurn("[steward WAIT OVER] The tasks or conversation partners you were waiting for are no longer in flight."),
+					...userTurn("[steward DEADLOCK WARNING] Circular wait detected (boss → w1 → boss); all parties are waiting."),
+					...userTurn("[steward] Task t-1 was settled by boss. No tasks remain; you may stay idle."),
+				],
+			},
+		);
+		expect(summary.byTrigger).toEqual([expect.objectContaining({ triggerKey: "receipt:system", turns: 4 })]);
+	});
 });
