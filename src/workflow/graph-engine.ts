@@ -27,7 +27,7 @@ import {
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 } from "../rack/worktree-guard.js";
 import { authorize, checkBossDirectCommandGate, checkBossDirectPoolGate, locate, verifyActorGeneration } from "../team/authz.js";
-import { actingSuperiorOfDepartment, activeManagerOfDepartment, departmentBy, resolveDepartmentManagerTarget } from "../team/department.js";
+import { actingSuperiorOfDepartment, activeManagerOfDepartment, ancestorManagersOf, departmentBy, resolveDepartmentManagerTarget } from "../team/department.js";
 import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../team/pool.js";
 import { findMember } from "../team/team.js";
 import type { Member, Role, Team } from "../team/types.js";
@@ -1283,6 +1283,27 @@ function resolveWorkflowEffectiveActor(team: Team, wf: Pick<GraphWorkflowRecord,
 	return team.members[wf.owner] ? wf.owner : "boss";
 }
 
+function resolveWorkflowNotificationRecipient(
+	host: RuntimeHost,
+	wf: Pick<GraphWorkflowRecord, "owner" | "ownerDepartment">,
+): string {
+	const route = resolveWorkflowEffectiveActor(host.team, wf);
+	if (route === "boss" || !host.team.members[route]) return "boss";
+	if (!host.stoppingMembers.has(route)) return route;
+	// The effective owner is in the middle of a stop/fire: hand the notice to the nearest on-duty
+	// ancestor manager (Option A acting superior) instead of routing into the stopping member's inbox.
+	const member = host.team.members[route];
+	if (member) {
+		for (const ancestor of ancestorManagersOf(host.team, member)) {
+			const candidate = ancestor.manager;
+			if (candidate && candidate.name !== route && !host.stoppingMembers.has(candidate.name)) {
+				return candidate.name;
+			}
+		}
+	}
+	return "boss";
+}
+
 function notifyWorkflowOwner(
 	host: RuntimeHost,
 	hooks: Pick<WorkflowEngineHooks, "announceToBoss" | "deliverReceipt">,
@@ -1299,8 +1320,8 @@ function notifyWorkflowOwner(
 		});
 		return;
 	}
-	const route = resolveWorkflowEffectiveActor(host.team, wf);
-	if (route === "boss" || !host.team.members[route]) {
+	const route = resolveWorkflowNotificationRecipient(host, wf);
+	if (route === "boss") {
 		hooks.announceToBoss(text, options.urgent, {
 			taskId: wf.id,
 			settlesTask: true,
@@ -1308,19 +1329,6 @@ function notifyWorkflowOwner(
 			eventType: options.eventType,
 		});
 		return;
-	}
-	if (host.stoppingMembers.has(route)) {
-		const ownerDept = (wf.ownerDepartment ?? "").trim();
-		const acting = ownerDept ? actingSuperiorOfDepartment(host.team, ownerDept) : undefined;
-		if (acting === "boss") {
-			hooks.announceToBoss(text, options.urgent, {
-				taskId: wf.id,
-				settlesTask: true,
-				deferrable: !options.urgent,
-				eventType: options.eventType,
-			});
-			return;
-		}
 	}
 	hooks.deliverReceipt(route, text, {
 		taskId: wf.id,
