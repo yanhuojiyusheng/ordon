@@ -567,3 +567,63 @@ it("/steward worktree echo across five commands: zh echoes the backend messageZh
 		}
 	}
 });
+
+
+it("command: worktree show/list reject extra arguments instead of silently dropping them", async () => {
+	const { parseWorktreeShowArgs, parseWorktreeListArgs } = __load8;
+	expect(parseWorktreeShowArgs(["t-1"])).toEqual({ taskId: "t-1" });
+	expect(parseWorktreeListArgs([])).toEqual({});
+	expect(parseWorktreeShowArgs(["t-1", "extra"]).error, "a second task id must be rejected").toContain("只能显示一个任务编号");
+	expect(parseWorktreeShowArgs(["t-1", "--bogus"]).error, "an unknown show option must be rejected").toContain("不认识的显示选项");
+	expect(parseWorktreeListArgs(["t-1"]).error, "list must reject extra arguments").toContain("不接受任何参数");
+
+	const inspected: string[] = [];
+	let listed = 0;
+	const notes: Notice[] = [];
+	const deps = {
+		runtime: {
+			members: () => [],
+			lines: () => [],
+			costReport: () => [],
+			focus: undefined,
+			focusOn: () => ({ ok: true, who: "boss" }),
+			config: { bossDelivery: "auto", language: "zh" },
+			paths: stewardPaths(root),
+			blockedByDraft: () => undefined,
+			getTaskText: () => "",
+			setTask: () => {},
+			hire: async () => ({ ok: true, message: "" }),
+			fire: async () => ({ ok: true, message: "" }),
+			worktreeList: () => {
+				listed += 1;
+				return [];
+			},
+			inspectWorktree: (taskId: string) => {
+				inspected.push(taskId);
+				return { ok: false, message: `inspected ${taskId}` };
+			},
+			mergeWorktree: () => ({ ok: false, message: "" }),
+			discardWorktree: () => ({ ok: false, message: "" }),
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: root, ui: { notify: (text: string, level?: string) => notes.push({ text, level }), confirm: async () => true } },
+		resetAll: () => {},
+		reviewPendingHire: async () => {},
+	};
+	await runCmd("worktree show t-1 extra", deps);
+	expect(inspected.length === 0, `show with extra args must not inspect anything: ${JSON.stringify(inspected)}`).toBeTruthy();
+	expect(notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("只能显示一个任务编号"), `show extra args must warn with usage: ${JSON.stringify(notes)}`).toBeTruthy();
+
+	notes.length = 0;
+	await runCmd("worktree list --bogus", deps);
+	expect(listed === 0, `list with extra args must not list anything: ${listed}`).toBeTruthy();
+	expect(notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("不接受任何参数"), `list extra args must warn with usage: ${JSON.stringify(notes)}`).toBeTruthy();
+
+	// Existing legal forms still work.
+	notes.length = 0;
+	await runCmd("worktree show t-1", deps);
+	expect(inspected.length === 1 && inspected[0] === "t-1", `show <taskId> must still inspect the task: ${JSON.stringify(inspected)}`).toBeTruthy();
+	notes.length = 0;
+	await runCmd("worktree list", deps);
+	expect(listed === 1, `list with no args must still list: ${listed}`).toBeTruthy();
+});

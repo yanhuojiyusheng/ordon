@@ -1758,6 +1758,47 @@ export function parseWorktreeDropArgs(args: readonly string[], lang: StewardLang
 	return { taskId, all, force };
 }
 
+export function parseWorktreeShowArgs(args: readonly string[], lang: StewardLanguage = "zh"): {
+	taskId?: string;
+	error?: string;
+} {
+	let taskId: string | undefined;
+	for (const token of args) {
+		if (token.startsWith("-")) {
+			return {
+				error: tr(
+					lang,
+					`Usage: show <taskId>; unknown show option: ${token}`,
+					`用法：show <taskId>；不认识的显示选项：${token}`,
+				),
+			};
+		}
+		if (taskId) {
+			return {
+				error: tr(
+					lang,
+					`Usage: show handles one task id at a time (got ${taskId} and ${token})`,
+					`用法：show 一次只能显示一个任务编号（收到 ${taskId} 与 ${token}）`,
+				),
+			};
+		}
+		taskId = token;
+	}
+	return taskId ? { taskId } : {};
+}
+
+export function parseWorktreeListArgs(args: readonly string[], lang: StewardLanguage = "zh"): { error?: string } {
+	const extra = args[0];
+	if (extra === undefined) return {};
+	return {
+		error: tr(
+			lang,
+			`Usage: /steward worktree list takes no arguments; unexpected argument: ${extra}`,
+			`用法：/steward worktree list 不接受任何参数；收到多余参数：${extra}`,
+		),
+	};
+}
+
 export function parseWorktreePruneArgs(args: readonly string[], lang: StewardLanguage = "zh"): {
 	allTeams: boolean;
 	includeSquashed: boolean;
@@ -1830,7 +1871,17 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		notify(ctx, pruneParsed.error, "warning");
 		return;
 	}
-	const taskId = action === "merge" ? mergeParsed?.taskId : action === "drop" ? dropParsed?.taskId : rest[1];
+	const showParsed = action === "show" ? parseWorktreeShowArgs(rest.slice(1), lang) : undefined;
+	if (showParsed?.error) {
+		notify(ctx, showParsed.error, "warning");
+		return;
+	}
+	const listParsed = action === "list" ? parseWorktreeListArgs(rest.slice(1), lang) : undefined;
+	if (listParsed?.error) {
+		notify(ctx, listParsed.error, "warning");
+		return;
+	}
+	const taskId = action === "merge" ? mergeParsed?.taskId : action === "drop" ? dropParsed?.taskId : action === "show" ? showParsed?.taskId : rest[1];
 	if (!action || action === "list") {
 		const records = runtime.worktreeList();
 		notify(ctx,
