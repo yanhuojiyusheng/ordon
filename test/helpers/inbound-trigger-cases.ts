@@ -132,6 +132,30 @@ export const INBOUND_TRIGGER_CASES: readonly InboundTriggerCase[] = [
 		kind: "receipt",
 		from: "system",
 	},
+	{
+		label: "bg task interrupted notice",
+		text: "[INTERRUPTED]\n1 background task was cancelled during runtime restart.\nbg-1 · check · log available",
+		kind: "receipt",
+		from: "system",
+	},
+	{
+		label: "temporary release notice",
+		text: "[temp released] Auto-released temporary member Ada(w1) (deliverables and history preserved).",
+		kind: "receipt",
+		from: "system",
+	},
+	{
+		label: "vacant department handover reminder",
+		text: "[vacant-department handover reminder · \"ops\"] Sub-department \"ops\" currently has no manager; a message from Ada was received and stored in the handover book.",
+		kind: "receipt",
+		from: "system",
+	},
+	{
+		label: "critical escalation cc",
+		text: "[cc · critical escalation from Alex] (escalated to boss · reason: blocked)\nneed a decision",
+		kind: "receipt",
+		from: "system",
+	},
 
 	// Workflow, stall and acceptance cards.
 	{ label: "workflow done card", text: "[WF DONE] wf-1 · Fix bug", kind: "receipt", from: "system" },
