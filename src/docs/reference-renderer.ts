@@ -13,7 +13,7 @@ import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-age
 import { listPrimarySubcommands } from "../extension/command-help.js";
 import type { StewardLanguage } from "../i18n/index.js";
 import { ROLE_TOOLS } from "../rack/rack-protocol.js";
-import { DEFAULT_CONFIG } from "../team/types.js";
+import { DEFAULT_CONFIG, ROLES, type Role } from "../team/types.js";
 import { registerBossTools } from "../tools/boss/index.js";
 import { createMemberTools } from "../tools/member/index.js";
 
@@ -37,7 +37,7 @@ export interface LiveToolParamSpec {
 
 export interface LiveToolSpec {
 	name: string;
-	scopes: Array<"boss" | "manager" | "worker" | "reviewer" | "explorer">;
+	scopes: Role[];
 	exposure: "model-only" | "model + codemode";
 	params: LiveToolParamSpec[];
 	snippet: string;
@@ -162,10 +162,9 @@ export function collectLiveToolSpecs(): LiveToolSpec[] {
 		explorer: collectMemberToolDefs("explorer"),
 	} as const;
 
-	const roleOrder = ["boss", "manager", "worker", "reviewer", "explorer"] as const;
 	const map = new Map<string, LiveToolSpec>();
 
-	for (const role of roleOrder) {
+	for (const role of ROLES) {
 		for (const def of byRole[role]) {
 			const exposure: LiveToolSpec["exposure"] = def.exposure === "model-only" ? "model-only" : "model + codemode";
 			const params = extractParamsFromSchema(def.parameters);
@@ -188,9 +187,7 @@ export function collectLiveToolSpecs(): LiveToolSpec[] {
 	return [...map.values()];
 }
 
-const ROLE_RESPONSIBILITY: Readonly<
-	Record<"boss" | "manager" | "worker" | "reviewer" | "explorer", { en: string; zh: string }>
-> = {
+const ROLE_RESPONSIBILITY: Readonly<Record<Role, { en: string; zh: string }>> = {
 	boss: {
 		en: "Global gatekeeping: read-only investigation, root workflow, forming the team, delegating by default to direct staff (personally only tiny edits & global checks), settling and merging linearly",
 		zh: "全局把关：只读调研、自建根工作流、组建团队、默认委派直属梯队（仅极简改动与全局验证亲自执行）、验收结算与线性合入",
@@ -215,8 +212,8 @@ const ROLE_RESPONSIBILITY: Readonly<
 
 function formatScopeLabel(scopes: LiveToolSpec["scopes"], lang: StewardLanguage): string {
 	const set = new Set(scopes);
-	if (set.size === 5) return lang === "zh" ? "全员" : "all";
-	if (set.size === 4 && !set.has("boss")) return lang === "zh" ? "全部成员" : "members";
+	if (set.size === ROLES.length) return lang === "zh" ? "全员" : "all";
+	if (set.size === ROLES.length - 1 && !set.has("boss")) return lang === "zh" ? "全部成员" : "members";
 	return scopes.join(", ");
 }
 
