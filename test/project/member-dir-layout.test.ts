@@ -28,6 +28,7 @@ import { ensureDirs, fireMembers, getStatus, hireMembers, loadTeam, saveTeam, se
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { StatusTracker } from "../../src/workflow/status.ts";
+import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import {
 	createWorktree,
 	departmentWorktreeId,
@@ -812,4 +813,335 @@ it("member-dir layout: a legacy recall snapshot with a default-department manage
 	expect(memberDir(paths, "gm1", 1), "derived path for a recall snapshot must follow the downgraded worker role").toBe(expected);
 	expect(reportFile(paths, "t-1", "gm1", 1)).toBe(join(expected, "deliverables", "t-1.md"));
 	expect(statusFile(paths, "gm1", 1)).toBe(join(expected, "status.json"));
+});
+
+it("member-dir layout: legacy missing role and role=boss rosters match loadTeam in derived paths and TaskStore v1 reportPath lift", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-role-lift-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [{ name: "eng", manager: "", members: [] }],
+			members: {
+				w1: { name: "w1", codename: "Bo", role: "boss", department: "eng", generation: 1, sessionFile: "sessions/w1.jsonl" },
+				w2: { name: "w2", codename: "Ada", department: "eng", generation: 1, sessionFile: "sessions/w2.jsonl" },
+				w3: { name: "w3", codename: "Solo", generation: 1, sessionFile: "sessions/w3.jsonl" },
+				w4: { name: "w4", codename: "Bad", role: "wizard", department: "eng", generation: 1, sessionFile: "sessions/w4.jsonl" },
+			},
+		})}\n`,
+		"utf8",
+	);
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	const expected = {
+		w1: join(paths.members, "eng-worker-Bo-w1"),
+		w2: join(paths.members, "eng-worker-Ada-w2"),
+		w3: join(paths.members, "worker-Solo-w3"),
+	};
+	expect(team.members.w1?.sessionFile, "loadTeam downgrades legacy role=boss with the roster metadata").toBe(join(expected.w1, "session.jsonl"));
+	expect(team.members.w2?.sessionFile, "loadTeam defaults a missing role to worker").toBe(join(expected.w2, "session.jsonl"));
+	expect(team.members.w3?.sessionFile, "loadTeam defaults missing role and department to worker boss-direct").toBe(join(expected.w3, "session.jsonl"));
+	expect(team.members.w4, "loadTeam skips an unknown-role roster member").toBeUndefined();
+	expect(warnings.find((line) => line.includes('"w1"')) ?? "", "the role=boss downgrade is warned").toMatch(/role "boss"/);
+	expect(warnings.find((line) => line.includes('"w2"')) ?? "", "the missing-role default is warned").toMatch(/missing role/);
+
+	expect(memberDir(paths, "w1", 1), "derived path for role=boss must follow the normalized worker role").toBe(expected.w1);
+	expect(memberDir(paths, "w2", 1), "derived path for missing role must follow the normalized worker role").toBe(expected.w2);
+	expect(memberDir(paths, "w3", 1), "derived path for missing role and department must omit both segments").toBe(expected.w3);
+	expect(statusFile(paths, "w1", 1)).toBe(join(expected.w1, "status.json"));
+	expect(reportFile(paths, "t-1", "w2", 1)).toBe(join(expected.w2, "deliverables", "t-1.md"));
+	expect(memberDir(paths, "w4", 1), "an invalid roster record is skipped like loadTeam and falls back to the deterministic path").toBe(
+		join(paths.members, "w4"),
+	);
+
+	writeFileSync(
+		paths.tasks,
+		`${JSON.stringify({
+			version: 1,
+			tasks: ["w1", "w2", "w3"].map((target, index) => ({
+				taskId: `t-lift-${index + 1}`,
+				target,
+				text: "legacy snapshot body",
+				sessionId: "sess-legacy",
+				sender: "boss",
+				generation: 1,
+				acceptedAt: 1,
+			})),
+		})}\n`,
+		"utf8",
+	);
+	const ledger = readTaskLedger(paths);
+	expect(ledger.get("t-lift-1")?.reportPath, "TaskStore v1 lift must derive the role=boss member's canonical reportPath").toBe(
+		join(expected.w1, "deliverables", "t-lift-1.md"),
+	);
+	expect(ledger.get("t-lift-2")?.reportPath, "TaskStore v1 lift must derive the missing-role member's canonical reportPath").toBe(
+		join(expected.w2, "deliverables", "t-lift-2.md"),
+	);
+	expect(ledger.get("t-lift-3")?.reportPath, "TaskStore v1 lift must derive the missing-role/department member's canonical reportPath").toBe(
+		join(expected.w3, "deliverables", "t-lift-3.md"),
+	);
+});
+
+it("member-dir layout: recall snapshots with missing role or role=boss normalize with warnings and matching derived paths", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-recall-role-warning-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const now = Date.now();
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [{ name: "eng", manager: "", members: [] }],
+			members: {},
+			recalls: [
+				{
+					name: "gm1",
+					member: { name: "gm1", codename: "Olaf", role: "boss", department: "eng", generation: 1, sessionFile: "sessions/gm1.jsonl" },
+					firedAt: now,
+					deadline: now + 30 * 60_000,
+					reason: "fire",
+				},
+				{
+					name: "gm2",
+					member: { name: "gm2", codename: "Ada", department: "eng", generation: 1, sessionFile: "sessions/gm2.jsonl" },
+					firedAt: now,
+					deadline: now + 30 * 60_000,
+					reason: "fire",
+				},
+			],
+		})}\n`,
+		"utf8",
+	);
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	const expectedBoss = join(paths.members, "eng-worker-Olaf-gm1");
+	const expectedMissing = join(paths.members, "eng-worker-Ada-gm2");
+	expect(team.recalls?.[0]?.member.role, "a recalled legacy role=boss manager normalizes to worker").toBe("worker");
+	expect(team.recalls?.[0]?.member.sessionFile).toBe(join(expectedBoss, "session.jsonl"));
+	expect(team.recalls?.[1]?.member.role, "a recalled missing-role manager defaults to worker").toBe("worker");
+	expect(team.recalls?.[1]?.member.sessionFile).toBe(join(expectedMissing, "session.jsonl"));
+	expect(warnings.find((line) => line.includes('"gm1"')) ?? "", "a recall snapshot's role=boss downgrade must be warned").toMatch(/role "boss"/);
+	expect(warnings.find((line) => line.includes('"gm2"')) ?? "", "a recall snapshot's missing role must be warned").toMatch(/missing role/);
+	expect(memberDir(paths, "gm1", 1)).toBe(expectedBoss);
+	expect(memberDir(paths, "gm2", 1)).toBe(expectedMissing);
+	expect(reportFile(paths, "t-1", "gm1", 1)).toBe(join(expectedBoss, "deliverables", "t-1.md"));
+	expect(statusFile(paths, "gm2", 1)).toBe(join(expectedMissing, "status.json"));
+});
+
+it("member-dir layout: a recorded retired-identity directory is rejected by derived paths and TaskStore v1 lift like loadTeam", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-retired-recorded-derived-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [],
+			members: {
+				"B-C-a": {
+					name: "B-C-a",
+					codename: "B-C-a",
+					role: "worker",
+					department: "",
+					generation: 1,
+					hiredAt: "2025-02-01T00:00:00.000Z",
+					sessionFile: "members/B-C-a/session.jsonl",
+				},
+			},
+			retired: { a: 1 },
+			tombstones: { a: Date.parse("2025-01-01T00:00:00.000Z") },
+		})}\n`,
+		"utf8",
+	);
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	const canonicalDir = join(paths.members, "worker-B-C-a--g1");
+	expect(team.members["B-C-a"]?.sessionFile, "loadTeam rejects a retired-identity folder").toBe(join(canonicalDir, "session.jsonl"));
+	expect(warnings.join("\n")).toContain("retired identity");
+	expect(memberDir(paths, "B-C-a", 1), "memberDir must reject the recorded retired-identity folder too").toBe(canonicalDir);
+	expect(memberDir(paths, "B-C-a", 1, "members/B-C-a/session.jsonl"), "an explicit retired recorded path is rejected as well").toBe(canonicalDir);
+	expect(statusFile(paths, "B-C-a", 1)).toBe(join(canonicalDir, "status.json"));
+	expect(reportFile(paths, "t-1", "B-C-a", 1)).toBe(join(canonicalDir, "deliverables", "t-1.md"));
+	writeFileSync(
+		paths.tasks,
+		`${JSON.stringify({
+			version: 1,
+			tasks: [{ taskId: "t-lift-retired", target: "B-C-a", text: "legacy body", sessionId: "sess-legacy", sender: "boss", generation: 1, acceptedAt: 1 }],
+		})}\n`,
+		"utf8",
+	);
+	expect(readTaskLedger(paths).get("t-lift-retired")?.reportPath, "v1 lift must not point into the retired identity's folder").toBe(
+		join(canonicalDir, "deliverables", "t-lift-retired.md"),
+	);
+});
+
+it("member-dir layout: contested recorded session folders are reallocated per member by derived paths and TaskStore v1 lift", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-contested-derived-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [],
+			members: {
+				w1: { name: "w1", codename: "Ada", role: "worker", department: "", generation: 1, sessionFile: "members/shared/session.jsonl" },
+				w2: { name: "w2", codename: "Bo", role: "worker", department: "", generation: 1, sessionFile: "members/shared/session.jsonl" },
+			},
+		})}\n`,
+		"utf8",
+	);
+	const team = loadTeam(paths);
+	const dirW1 = join(paths.members, "worker-Ada-w1");
+	const dirW2 = join(paths.members, "worker-Bo-w2");
+	expect(team.members.w1?.sessionFile).toBe(join(dirW1, "session.jsonl"));
+	expect(team.members.w2?.sessionFile).toBe(join(dirW2, "session.jsonl"));
+	expect(memberDir(paths, "w1", 1), "contested w1 must use its canonical folder").toBe(dirW1);
+	expect(memberDir(paths, "w2", 1), "contested w2 must use its canonical folder").toBe(dirW2);
+	expect(memberDir(paths, "w1", 1, "members/shared/session.jsonl"), "an explicit contested path is reallocated too").toBe(dirW1);
+	expect(reportFile(paths, "t-1", "w1", 1)).not.toBe(reportFile(paths, "t-1", "w2", 1));
+	expect(statusFile(paths, "w1", 1)).toBe(join(dirW1, "status.json"));
+	expect(notesFile(paths, "w2", 1)).toBe(join(dirW2, "notes.md"));
+	writeFileSync(
+		paths.tasks,
+		`${JSON.stringify({
+			version: 1,
+			tasks: ["w1", "w2"].map((target, index) => ({
+				taskId: `t-lift-shared-${index + 1}`,
+				target,
+				text: "legacy shared body",
+				sessionId: "sess-legacy",
+				sender: "boss",
+				generation: 1,
+				acceptedAt: 1,
+			})),
+		})}\n`,
+		"utf8",
+	);
+	const ledger = readTaskLedger(paths);
+	expect(ledger.get("t-lift-shared-1")?.reportPath).toBe(join(dirW1, "deliverables", "t-lift-shared-1.md"));
+	expect(ledger.get("t-lift-shared-2")?.reportPath).toBe(join(dirW2, "deliverables", "t-lift-shared-2.md"));
+});
+
+it("member-dir layout: collision and bare-name claim rosters follow loadTeam's sequential session normalization", () => {
+	// Fixture 1: w1 has no recorded session (mints worker-Ada-w1--g1), w2 already records worker-Ada-w1/session.jsonl;
+	// loadTeam keeps w2 pinned on worker-Ada-w1 instead of rejecting it against the freshly minted w1 dir.
+	const dirCollision = mkdtempSync(join(tmpdir(), "steward-layout-sequential-collision-"));
+	tmpDirs.push(dirCollision);
+	const pathsCollision = stewardPaths(dirCollision);
+	ensureDirs(pathsCollision);
+	writeFileSync(
+		pathsCollision.team,
+		`${JSON.stringify({
+			departments: [],
+			members: {
+				w1: { name: "w1", codename: "Ada", role: "worker", department: "", generation: 1 },
+				w2: { name: "w2", codename: "Bo", role: "worker", department: "", generation: 1, sessionFile: "members/worker-Ada-w1/session.jsonl" },
+			},
+		})}\n`,
+		"utf8",
+	);
+	const warningsCollision: string[] = [];
+	const teamCollision = loadTeam(pathsCollision, warningsCollision);
+	const w1Dir = join(pathsCollision.members, "worker-Ada-w1--g1");
+	const w2Dir = join(pathsCollision.members, "worker-Ada-w1");
+	expect(warningsCollision, "the collision roster is valid and loads without warnings").toEqual([]);
+	expect(teamCollision.members.w1?.sessionFile).toBe(join(w1Dir, "session.jsonl"));
+	expect(teamCollision.members.w2?.sessionFile).toBe(join(w2Dir, "session.jsonl"));
+	expect(memberDir(pathsCollision, "w1", 1), "w1 must use its canonical disambiguated folder").toBe(w1Dir);
+	expect(memberDir(pathsCollision, "w2", 1), "w2 must keep the recorded worker-Ada-w1 folder like loadTeam").toBe(w2Dir);
+	expect(memberDirOf(pathsCollision, teamCollision.members.w2!), "memberDirOf must agree with loadTeam's pinned session").toBe(w2Dir);
+	expect(memberDir(pathsCollision, "w2", 1, teamCollision.members.w2!.sessionFile), "an explicit loadTeam session path must stay pinned").toBe(w2Dir);
+	expect(statusFile(pathsCollision, "w2", 1)).toBe(join(w2Dir, "status.json"));
+	expect(notesFile(pathsCollision, "w2", 1)).toBe(join(w2Dir, "notes.md"));
+	expect(reportFile(pathsCollision, "t-1", "w2", 1)).toBe(join(w2Dir, "deliverables", "t-1.md"));
+
+	// Fixture 2: a bare-name member `worker-Ada-w2` with a legacy flat session must not claim `worker-Ada-w2`
+	// after its own session normalizes, so w2's canonical folder stays `worker-Ada-w2` (no --g1 suffix).
+	const dirBare = mkdtempSync(join(tmpdir(), "steward-layout-sequential-bare-claim-"));
+	tmpDirs.push(dirBare);
+	const pathsBare = stewardPaths(dirBare);
+	ensureDirs(pathsBare);
+	writeFileSync(
+		pathsBare.team,
+		`${JSON.stringify({
+			departments: [],
+			members: {
+				"worker-Ada-w2": { name: "worker-Ada-w2", codename: "Bo", role: "worker", department: "", generation: 1, sessionFile: "sessions/worker-Ada-w2.jsonl" },
+				w2: { name: "w2", codename: "Ada", role: "worker", department: "", generation: 1, sessionFile: "sessions/w2.jsonl" },
+			},
+		})}\n`,
+		"utf8",
+	);
+	const teamBare = loadTeam(pathsBare);
+	const bareW2Dir = join(pathsBare.members, "worker-Ada-w2");
+	expect(teamBare.members.w2?.sessionFile).toBe(join(bareW2Dir, "session.jsonl"));
+	expect(memberDir(pathsBare, "w2", 1), "w2 must match loadTeam's worker-Ada-w2 directory").toBe(bareW2Dir);
+	expect(memberDirOf(pathsBare, teamBare.members.w2!)).toBe(bareW2Dir);
+	expect(reportFile(pathsBare, "t-bare", "w2", 1)).toBe(join(bareW2Dir, "deliverables", "t-bare.md"));
+
+	writeFileSync(
+		pathsCollision.tasks,
+		`${JSON.stringify({
+			version: 1,
+			tasks: [{ taskId: "t-lift-pinned", target: "w2", text: "legacy body", sessionId: "sess-legacy", sender: "boss", generation: 1, acceptedAt: 1 }],
+		})}\n`,
+		"utf8",
+	);
+	expect(readTaskLedger(pathsCollision).get("t-lift-pinned")?.reportPath, "v1 lift must follow the pinned w2 directory").toBe(
+		join(w2Dir, "deliverables", "t-lift-pinned.md"),
+	);
+	writeFileSync(
+		pathsBare.tasks,
+		`${JSON.stringify({
+			version: 1,
+			tasks: [{ taskId: "t-lift-bare", target: "w2", text: "legacy body", sessionId: "sess-legacy", sender: "boss", generation: 1, acceptedAt: 1 }],
+		})}\n`,
+		"utf8",
+	);
+	expect(readTaskLedger(pathsBare).get("t-lift-bare")?.reportPath, "v1 lift must follow the bare-name collision resolution").toBe(
+		join(bareW2Dir, "deliverables", "t-lift-bare.md"),
+	);
+});
+
+it("member-dir layout: Object.prototype keys are not mistaken for roster members while recall-only prototype names derive canonical paths", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-prototype-keys-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const now = Date.now();
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [{ name: "eng", manager: "", members: [] }],
+			members: { w1: { name: "w1", codename: "Ada", role: "worker", department: "eng", generation: 1, sessionFile: "sessions/w1.jsonl" } },
+			recalls: [
+				{
+					name: "toString",
+					member: { name: "toString", codename: "Ada", role: "worker", department: "eng", generation: 1, sessionFile: "sessions/toString.jsonl" },
+					firedAt: now,
+					deadline: now + 30 * 60_000,
+					reason: "fire",
+				},
+			],
+		})}\n`,
+		"utf8",
+	);
+	const team = loadTeam(paths);
+	const recallDir = join(paths.members, "eng-worker-Ada-toString");
+	expect(team.recalls?.[0]?.member.sessionFile, "loadTeam normalizes the recall-only prototype-named member").toBe(
+		join(recallDir, "session.jsonl"),
+	);
+	expect(memberDir(paths, "toString", 1), "a recall-only prototype-named member must use its canonical directory, not a phantom prototype entry").toBe(
+		recallDir,
+	);
+	expect(memberDirOf(paths, team.recalls![0]!.member)).toBe(recallDir);
+	expect(reportFile(paths, "t-proto", "toString", 1)).toBe(join(recallDir, "deliverables", "t-proto.md"));
+	for (const ghost of ["constructor", "valueOf", "hasOwnProperty", "toLocaleString"]) {
+		expect(memberDir(paths, ghost, 1), `ghost prototype key ${ghost} must fall back to members/${ghost}, not a worker- prefixed phantom directory`).toBe(
+			join(paths.members, ghost),
+		);
+	}
 });

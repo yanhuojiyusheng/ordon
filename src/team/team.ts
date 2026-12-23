@@ -333,12 +333,13 @@ function checkMember(
 }
 
 /** Validate one temporary-departure record (internal members take the same validation: same entry path, so skipping it would blow up anyway). */
-function checkRecall(value: unknown): RecallEntry | undefined {
+function checkRecall(value: unknown, warnings?: string[]): RecallEntry | undefined {
 	if (!isRecord(value)) return undefined;
 	if (typeof value.name !== "string" || !value.name) return undefined;
 	const checked = checkMember(value.name, value.member);
 	if (!checked.ok) return undefined;
 	if (typeof value.firedAt !== "number" || typeof value.deadline !== "number") return undefined;
+	if (checked.warn) warnings?.push(`roster suspension record "${value.name}": ${checked.warn}`);
 	const reason = value.reason === "suspend" ? "suspend" : "fire";
 	const department = typeof value.department === "string" ? value.department.trim() : "";
 	return {
@@ -495,7 +496,7 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 	if (Array.isArray(raw.recalls)) {
 		const recalls: RecallEntry[] = [];
 		raw.recalls.forEach((value, index) => {
-			const parsed = checkRecall(value);
+			const parsed = checkRecall(value, warnings);
 			if (parsed) recalls.push(parsed);
 			else warnings.push(`unusable roster suspension record #${index + 1}, skipped`);
 		});

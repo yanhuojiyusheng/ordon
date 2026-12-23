@@ -2,8 +2,8 @@ import { afterEach, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { memberDeliverableFile, memberSessionFile, MemberPathEscapeError, notesFile, SessionFileEscapeError, statusFile, stewardPaths } from "../../src/project/paths.ts";
-import { ensureDirs, loadTeam } from "../../src/team/team.ts";
+import { memberDeliverableFile, memberDir, memberDirOf, memberSessionFile, MemberPathEscapeError, notesFile, reportFile, SessionFileEscapeError, statusFile, stewardPaths } from "../../src/project/paths.ts";
+import { ensureDirs, loadTeam, setStatus } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { StatusTracker } from "../../src/workflow/status.ts";
@@ -302,4 +302,41 @@ it("member path boundary: member-scoped status/notes/deliverables refuse an outs
 	// Normal layout is untouched: the file still lands inside `members/<dir>`.
 	mkdirSync(join(paths.members, "w2"), { recursive: true });
 	expect(statusFile(paths, "w2", 1)).toBe(join(paths.members, "w2", "status.json"));
+});
+
+it("member path boundary: a roster member's canonical directory symlinked outside or dangling is rejected by all derived paths", () => {
+	for (const mode of ["outside", "dangling"] as const) {
+		const dir = mkdtempSync(join(tmpdir(), `steward-member-boundary-canonical-${mode}-`));
+		dirs.push(dir);
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const canonicalDir = join(paths.members, "eng-worker-Ada-w1");
+		if (mode === "outside") {
+			const outsideDir = join(dir, "outside-canonical");
+			mkdirSync(outsideDir, { recursive: true });
+			symlinkSync(outsideDir, canonicalDir);
+		} else {
+			symlinkSync(join(dir, "missing-target"), canonicalDir);
+		}
+		writeFileSync(
+			paths.team,
+			`${JSON.stringify({
+				departments: [{ name: "eng", manager: "", members: [] }],
+				members: { w1: { name: "w1", codename: "Ada", role: "worker", department: "eng", generation: 1, sessionFile: "members/eng-worker-Ada-w1/session.jsonl" } },
+			})}\n`,
+			"utf8",
+		);
+		const warnings: string[] = [];
+		const team = loadTeam(paths, warnings);
+		expect(team.members.w1?.sessionFile, `loadTeam marks the escaping canonical session unavailable (${mode})`).toBe("");
+		expect(warnings.join("\n"), `loadTeam reports the canonical escape (${mode})`).toContain("sessionFile");
+		expect(() => memberDir(paths, "w1", 1), `memberDir must reject the canonical symlink (${mode})`).toThrow(MemberPathEscapeError);
+		expect(() => statusFile(paths, "w1", 1), `statusFile must reject the canonical symlink (${mode})`).toThrow(MemberPathEscapeError);
+		expect(() => notesFile(paths, "w1", 1), `notesFile must reject the canonical symlink (${mode})`).toThrow(MemberPathEscapeError);
+		expect(() => reportFile(paths, "t-1", "w1", 1), `reportFile must reject the canonical symlink (${mode})`).toThrow(MemberPathEscapeError);
+		expect(() => memberDeliverableFile(paths, "w1", "t-1", 1, 1)).toThrow(MemberPathEscapeError);
+		expect(() => memberDirOf(paths, team.members.w1!), `memberDirOf must reject the canonical symlink (${mode})`).toThrow(MemberPathEscapeError);
+		expect(() => setStatus(paths, { name: "w1", state: "idle", lastEventAt: 0 }, 1), `setStatus must reject the canonical symlink (${mode})`).toThrow(MemberPathEscapeError);
+		expect(existsSync(join(paths.members, "w1")), `no shadow members/w1 directory is created (${mode})`).toBe(false);
+	}
 });
