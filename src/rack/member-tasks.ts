@@ -79,8 +79,12 @@ import {
 	validateWfIdSelection,
 	type WfIntegrationCandidate,
 } from "../workflow/wf-query-core.ts";
-import { computeIntegrationDrift } from "../workflow/integration-drift.ts";
-import { computeWorktreeContentFingerprint } from "../workflow/worktree-fingerprint.ts";
+import {
+	computeIntegrationDrift,
+	createSettlementDriftBatchCache,
+	type SettlementDriftBatchCache,
+} from "../workflow/integration-drift.ts";
+import { computeWorktreeContentFingerprint, probeWorktreeCleanState } from "../workflow/worktree-fingerprint.ts";
 import { fastWorktreeConflictMarker, PROJECT_PATHS } from "../workflow/worktree-git-state.ts";
 import {
 	classifyWorkflowStepRow,
@@ -941,12 +945,26 @@ function readDiskWorkflowHistoryMap(stewardRoot: string): Map<string, GraphWorkf
 	return map;
 }
 
+interface DiskSettlementQueryContext {
+	driftBatch: SettlementDriftBatchCache;
+	deptWtPathCache: Map<string, string | undefined>;
+}
+
+function createDiskSettlementQueryContext(): DiskSettlementQueryContext {
+	return {
+		driftBatch: createSettlementDriftBatchCache(),
+		deptWtPathCache: new Map(),
+	};
+}
+
 function buildDiskSettlementWorkflowInput(
 	stewardRoot: string,
 	wf: GraphWorkflowRecord,
 	diskTeam: DiskTeamJson,
 	allTasks: readonly DiskTaskRecord[] = [],
+	ctx?: DiskSettlementQueryContext,
 ): SettlementWorkflowInput {
+	const qctx = ctx ?? createDiskSettlementQueryContext();
 	const verEntries = readDiskWorkflowVerifications(stewardRoot, wf);
 	const wtId = wf.worktreeId ?? wf.id;
 	const wtEntry = readDiskWorktreeIndexEntry(stewardRoot, wtId);
@@ -954,11 +972,37 @@ function buildDiskSettlementWorkflowInput(
 		wtEntry?.path?.trim() && wtEntry.kind !== "department" && existsSync(wtEntry.path)
 			? wtEntry.path
 			: resolveDiskWorktreePath(stewardRoot, wtId);
-	const liveFingerprint = wtPath && verEntries.length > 0 ? computeWorktreeContentFingerprint(wtPath) : undefined;
+	const probe = wtPath ? probeWorktreeCleanState(wtPath) : undefined;
+	const liveFingerprint =
+		wtPath && verEntries.length > 0
+			? computeWorktreeContentFingerprint(wtPath, probe ? { headSha: probe.headSha, clean: probe.clean } : undefined)
+			: undefined;
+
+	const deptLookupKey = wtEntry?.department?.trim() || wf.ownerDepartment?.trim() || "";
+	const getDeptWtPath = (): string | undefined => {
+		if (!deptLookupKey) return undefined;
+		if (qctx.deptWtPathCache.has(deptLookupKey)) return qctx.deptWtPathCache.get(deptLookupKey);
+		const found = findDiskDeptWorktreePath(stewardRoot, deptLookupKey);
+		qctx.deptWtPathCache.set(deptLookupKey, found);
+		return found;
+	};
+	const driftTargetDir =
+		wtPath && wtEntry?.kind !== "department"
+			? (wtEntry?.parentPath?.trim() && existsSync(wtEntry.parentPath.trim())
+					? wtEntry.parentPath.trim()
+					: (getDeptWtPath() ??
+						(wtEntry?.root?.trim() && existsSync(wtEntry.root.trim()) ? wtEntry.root.trim() : undefined)))
+			: undefined;
+	const baseBranch = wtEntry?.base?.trim() || undefined;
+	const baseInfo = driftTargetDir ? qctx.driftBatch.resolveBase(driftTargetDir, baseBranch) : undefined;
+	const wtMergeBase =
+		driftTargetDir && probe?.headSha && baseInfo?.currentBaseSha
+			? qctx.driftBatch.mergeBase(driftTargetDir, probe.headSha, baseInfo.currentBaseSha)
+			: undefined;
 
 	let diff: SettlementWorkflowInput["diff"];
-	if (wtPath && wtEntry?.kind !== "department" && wtEntry?.base?.trim()) {
-		const numstat = runGit(wtPath, ["diff", "--numstat", "-z", wtEntry.base.trim(), "--", ...PROJECT_PATHS]);
+	if (wtPath && wtEntry?.kind !== "department" && (wtMergeBase || baseBranch)) {
+		const numstat = runGit(wtPath, ["diff", "--numstat", "-z", wtMergeBase || baseBranch!, "--", ...PROJECT_PATHS]);
 		if (numstat.status === 0) {
 			const stat = parseNumstatZ(numstat.stdout);
 			diff = {
@@ -984,20 +1028,20 @@ function buildDiskSettlementWorkflowInput(
 		}
 	}
 
-	const driftTargetDir =
-		wtPath && wtEntry?.kind !== "department"
-			? (wtEntry?.parentPath?.trim() && existsSync(wtEntry.parentPath.trim())
-					? wtEntry.parentPath.trim()
-					: (findDiskDeptWorktreePath(stewardRoot, wtEntry?.department?.trim() || wf.ownerDepartment?.trim() || "") ??
-						(wtEntry?.root?.trim() && existsSync(wtEntry.root.trim()) ? wtEntry.root.trim() : undefined)))
-			: undefined;
 	const drift =
 		wtPath && driftTargetDir
 			? computeIntegrationDrift({
 					worktreePath: wtPath,
 					targetDir: driftTargetDir,
-					...(wtEntry?.base?.trim() ? { baseBranch: wtEntry.base.trim() } : {}),
+					...(baseBranch ? { baseBranch } : {}),
 					...(diff?.touchedFiles ? { taskFiles: diff.touchedFiles } : {}),
+					precomputed: {
+						...(baseInfo?.resolvedBranch ? { resolvedBranch: baseInfo.resolvedBranch } : {}),
+						...(baseInfo?.currentBaseSha ? { currentBaseSha: baseInfo.currentBaseSha } : {}),
+						...(probe?.headSha ? { wtHead: probe.headSha } : {}),
+						...(wtMergeBase ? { wtMergeBase } : {}),
+						getBaseChangedFiles: (eff, curr) => qctx.driftBatch.getBaseChangedFiles(driftTargetDir, eff, curr),
+					},
 				})
 			: undefined;
 
@@ -1112,7 +1156,10 @@ function formatDiskWorkflowReadyOrDecisions(
 	if (awaiting.length > 0) {
 		lines.push(
 			...renderAwaitingSettlementWorkflowsBlock(
-				awaiting.map((wf) => buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks)),
+				(() => {
+					const diskSettlementCtx = createDiskSettlementQueryContext();
+					return awaiting.map((wf) => buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks, diskSettlementCtx));
+				})(),
 			),
 		);
 	}
@@ -2246,6 +2293,7 @@ function buildDiskOverviewJsonSnapshot(input: {
 		section === "ready" || section === "decisions"
 			? ownedWorkflows.filter((wf) => wf.status === "awaiting_settlement" || wf.status === "blocked")
 			: visibleWorkflows;
+	const diskSettlementCtx = createDiskSettlementQueryContext();
 	const workflows = filteredWfs.map((wf) =>
 		serializeLiveWorkflowForJson(wf, {
 			now,
@@ -2254,7 +2302,7 @@ function buildDiskOverviewJsonSnapshot(input: {
 			...(includeOutput ? { includeOutput: true } : {}),
 			...(includeDeliverableBodies ? { includeDeliverableBodies: true } : {}),
 			...((includeSettlementDetails && wf.status === "awaiting_settlement") || includeDiff
-				? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks) }
+				? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks, diskSettlementCtx) }
 				: {}),
 		}),
 	);
@@ -2466,6 +2514,7 @@ function formatDiskWfJsonSnapshot(input: {
 	// Ordered batch lookup (`wfIds` passed)
 	if (wfIds && wfIds.length > 0) {
 		const liveById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
+		const diskBatchCtx = createDiskSettlementQueryContext();
 		return executeBatchWfJsonQuery({
 			wfIds,
 			scope,
@@ -2479,7 +2528,7 @@ function formatDiskWfJsonSnapshot(input: {
 			notFoundPrefix: "Workflow not found:",
 			findLive: (targetId) => liveById.get(targetId),
 			findArchived: buildDiskArchivedLookup(stewardRoot),
-			buildSettlementInput: (wf) => buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks),
+			buildSettlementInput: (wf) => buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks, diskBatchCtx),
 			attachIntegrationPreview: (candidates, serialized, options) =>
 				attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, candidates, serialized, options),
 		});

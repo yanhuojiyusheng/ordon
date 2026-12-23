@@ -11,6 +11,7 @@ import { createGetWfTool } from "../../src/tools/boss/get-wf.js";
 import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
+import { computeWorktreeContentFingerprint, probeWorktreeCleanState } from "../../src/workflow/worktree-fingerprint.js";
 import { createWorktree } from "../../src/workflow/worktree.js";
 
 const tempDirs: string[] = [];
@@ -726,5 +727,104 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 			"json",
 		);
 		expect(otherSingle).toContain("outside your visibility scope");
+	});
+
+	it("clean-worktree probe/fingerprint fast-path and settlement cache stay bit-for-bit accurate and invalidate immediately on edits, commits, or base drift", () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+
+		const wt = createWorktree({ root: dir, taskId: "wf-cache", owner: "w1" });
+		writeFileSync(join(wt.path, "feat.ts"), "export const v = 1;\n", "utf8");
+		git(wt.path, ["add", "feat.ts"]);
+		git(wt.path, ["commit", "-m", "feat v1"]);
+
+		// 1) Clean probe + fast-path fingerprint matches fallback path and detects dirty edits/untracked files immediately.
+		const probeClean = probeWorktreeCleanState(wt.path);
+		expect(probeClean?.clean).toBe(true);
+		expect(probeClean?.headSha).toBe(git(wt.path, ["rev-parse", "HEAD"]));
+		const fpAuto = computeWorktreeContentFingerprint(wt.path);
+		const fpHint = computeWorktreeContentFingerprint(wt.path, { headSha: probeClean!.headSha, clean: true });
+		expect(fpAuto).toBeDefined();
+		expect(fpHint).toBe(fpAuto);
+
+		const now = Date.now();
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-cache"] = {
+				version: 3,
+				id: "wf-cache",
+				name: "Cache test",
+				owner: "boss",
+				ownerDepartment: "",
+				contributors: ["w1"],
+				status: "awaiting_settlement",
+				round: 1,
+				reworkCount: 0,
+				worktreeId: "wf-cache",
+				createdAt: now - 5_000,
+				roundStartedAt: now - 5_000,
+				updatedAt: now - 1_000,
+				entryNodes: ["step"],
+				outputNodes: ["step"],
+				nodeOrder: ["step"],
+				nodes: {
+					step: {
+						id: "step",
+						kind: "agent",
+						target: "w1",
+						goal: "Implement feat.ts",
+						pipe: "none",
+						state: "done",
+						activations: 1,
+						updatedAt: now - 1_000,
+					},
+				},
+				edges: [],
+				edgeStates: {},
+				edgeSeq: 0,
+				activitySeq: 0,
+			};
+			markDirty();
+		});
+
+		const rt = createRuntime(dir);
+		// Warm the clean settlement cache (call 1 + call 2 must match identically).
+		const snap1 = JSON.parse(rt.getWfText("boss", { section: "ready", format: "json" })) as GetWfJsonSnapshot;
+		const snap2 = JSON.parse(rt.getWfText("boss", { section: "ready", format: "json" })) as GetWfJsonSnapshot;
+		expect(snap1.workflows?.[0]?.settlement?.diff).toEqual({
+			provenance: "observed",
+			files: 1,
+			added: 1,
+			deleted: 0,
+			touchedFiles: ["feat.ts"],
+		});
+		expect(snap2.workflows?.[0]?.settlement?.diff).toEqual(snap1.workflows?.[0]?.settlement?.diff);
+		expect(snap2.workflows?.[0]?.settlement?.drift?.aheadCommits).toBe(0);
+
+		// 2) Uncommitted edit in worktree -> bypasses clean cache immediately and updates diff & fingerprint.
+		writeFileSync(join(wt.path, "extra.ts"), "export const e = 1;\nexport const e2 = 2;\n", "utf8");
+		expect(probeWorktreeCleanState(wt.path)?.clean).toBe(false);
+		expect(computeWorktreeContentFingerprint(wt.path)).not.toBe(fpAuto);
+		const snapDirty = JSON.parse(rt.getWfText("boss", { section: "ready", format: "json" })) as GetWfJsonSnapshot;
+		expect(snapDirty.workflows?.[0]?.settlement?.diff?.files).toBe(2);
+		expect(snapDirty.workflows?.[0]?.settlement?.diff?.added).toBe(3);
+
+		// 3) Commit the new file -> new headSha invalidates clean cache cleanly.
+		git(wt.path, ["add", "extra.ts"]);
+		git(wt.path, ["commit", "-m", "add extra"]);
+		expect(probeWorktreeCleanState(wt.path)?.clean).toBe(true);
+		const snapCommitted = JSON.parse(rt.getWfText("boss", { section: "ready", format: "json" })) as GetWfJsonSnapshot;
+		expect(snapCommitted.workflows?.[0]?.settlement?.diff?.files).toBe(2);
+		expect(snapCommitted.workflows?.[0]?.settlement?.diff?.added).toBe(3);
+
+		// 4) Advance base branch -> new currentBaseSha invalidates clean cache and surfaces drift immediately.
+		writeFileSync(join(dir, "base-adv.txt"), "moved\n", "utf8");
+		git(dir, ["add", "base-adv.txt"]);
+		git(dir, ["commit", "-m", "advance master"]);
+		const snapDrift = JSON.parse(rt.getWfText("boss", { section: "ready", format: "json" })) as GetWfJsonSnapshot;
+		expect(snapDrift.workflows?.[0]?.settlement?.drift?.aheadCommits).toBe(1);
 	});
 });

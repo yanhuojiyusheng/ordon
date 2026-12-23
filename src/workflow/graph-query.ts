@@ -12,6 +12,8 @@ import { poolsInScope } from "../team/pool.js";
 import type { Member } from "../team/types.js";
 import type { BossGetWfParams, MemberGetWfParams } from "../tools/wf-schema.js";
 import { computeIntegrationDrift, computeWorktreeContentFingerprint } from "./acceptance-runner.js";
+import { createSettlementDriftBatchCache, type SettlementDriftBatchCache } from "./integration-drift.js";
+import { probeWorktreeCleanState } from "./worktree-fingerprint.js";
 import { deriveTaskTitle } from "./brief.js";
 import { formatOrgOverviewTree } from "./capacity.js";
 import { readContainedDeliverableBody } from "./deliverable.js";
@@ -19,7 +21,6 @@ import { formatDepartmentOutputsForReady } from "./dept-delivery-units.js";
 import {
 	formatWorktreeSummaryLine,
 	renderGraph,
-	resolveWorkflowRunTarget,
 	runKey,
 	WF_NOT_FOUND_PREFIX,
 	type WorkflowEngineHooks,
@@ -82,12 +83,13 @@ import {
 	type GetWfJsonWorkflow,
 } from "./wf-snapshot.js";
 import {
-	formatDeliverWorktreeDiffDetailed,
 	hasActiveGitMergeConflict,
 	isDepartmentWorktree,
 	isScratchWorktree,
 	isSnapshotWorktree,
 	repoRoot,
+	summarizeDeliverWorktreeDiff,
+	type WorktreeRecord,
 } from "./worktree.js";
 
 function buildHostCapabilities(host: RuntimeHost, actor: string, team: ReturnType<RuntimeHost["reload"]>): GetWfJsonCapabilities {
@@ -138,51 +140,165 @@ function buildHostCapabilities(host: RuntimeHost, actor: string, team: ReturnTyp
 	});
 }
 
-function buildSettlementWorkflowInput(host: RuntimeHost, wf: GraphWorkflowRecord): SettlementWorkflowInput {
-	const wt = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : host.worktreeOf(wf.id);
+interface CleanSettlementCacheEntry {
+	diff?: SettlementWorkflowInput["diff"];
+	drift?: SettlementWorkflowInput["drift"];
+}
+
+const MAX_CLEAN_SETTLEMENT_CACHE = 256;
+/**
+ * Safe immutable cache for clean worktree settlement summaries (`diff` + `drift`), keyed by
+ * `(worktreePath, headSha, targetDir, resolvedBranch, currentBaseSha)`. Only populated when a live
+ * `probeWorktreeCleanState` confirms zero uncommitted/untracked changes; any edit, commit, or base
+ * branch advance changes the key or bypasses the cache immediately.
+ */
+const cleanSettlementCache = new Map<string, CleanSettlementCacheEntry>();
+
+function readCleanSettlementCache(key: string): CleanSettlementCacheEntry | undefined {
+	const hit = cleanSettlementCache.get(key);
+	if (!hit) return undefined;
+	// Refresh LRU order.
+	cleanSettlementCache.delete(key);
+	cleanSettlementCache.set(key, hit);
+	return hit;
+}
+
+function writeCleanSettlementCache(key: string, entry: CleanSettlementCacheEntry): void {
+	if (cleanSettlementCache.has(key)) cleanSettlementCache.delete(key);
+	cleanSettlementCache.set(key, entry);
+	while (cleanSettlementCache.size > MAX_CLEAN_SETTLEMENT_CACHE) {
+		const oldest = cleanSettlementCache.keys().next();
+		if (oldest.done) break;
+		cleanSettlementCache.delete(oldest.value);
+	}
+}
+
+interface HostSettlementQueryContext {
+	getWorktree(taskId: string): WorktreeRecord | undefined;
+	getDepartmentWorktree(dept: string): WorktreeRecord | undefined;
+	driftBatch: SettlementDriftBatchCache;
+}
+
+function createHostSettlementQueryContext(host: RuntimeHost): HostSettlementQueryContext {
+	let wtList: WorktreeRecord[] | undefined;
+	let wtByTaskId: Map<string, WorktreeRecord> | undefined;
+	let deptWtByName: Map<string, WorktreeRecord> | undefined;
+	const ensureLoaded = (): void => {
+		if (wtList) return;
+		wtList = host.worktreeList();
+		wtByTaskId = new Map();
+		deptWtByName = new Map();
+		for (const rec of wtList) {
+			wtByTaskId.set(rec.taskId, rec);
+			if (isDepartmentWorktree(rec) && rec.department) {
+				deptWtByName.set(rec.department.trim(), rec);
+			}
+		}
+	};
+	return {
+		getWorktree(taskId: string) {
+			ensureLoaded();
+			return wtByTaskId!.get(taskId);
+		},
+		getDepartmentWorktree(dept: string) {
+			const clean = dept.trim();
+			if (!clean) return undefined;
+			ensureLoaded();
+			return deptWtByName!.get(clean) ?? wtByTaskId!.get(`dept-${clean}`);
+		},
+		driftBatch: createSettlementDriftBatchCache(),
+	};
+}
+
+function buildSettlementWorkflowInput(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	ctx?: HostSettlementQueryContext,
+): SettlementWorkflowInput {
+	const qctx = ctx ?? createHostSettlementQueryContext(host);
+	const wt = wf.worktreeId ? qctx.getWorktree(wf.worktreeId) : qctx.getWorktree(wf.id);
 	const hasLiveWt = Boolean(wt && !isDepartmentWorktree(wt) && existsSync(wt.path));
-	const diffDetail = hasLiveWt && wt ? formatDeliverWorktreeDiffDetailed(wt) : undefined;
-	const targetInfo = hasLiveWt ? resolveWorkflowRunTarget(host, wf) : undefined;
-	const drift =
-		hasLiveWt && wt && targetInfo
-			? computeIntegrationDrift({
-					worktreePath: wt.path,
-					targetDir: targetInfo.targetDir,
-					...(targetInfo.baseBranch ? { baseBranch: targetInfo.baseBranch } : {}),
-					...(diffDetail?.touchedFiles ? { taskFiles: diffDetail.touchedFiles } : {}),
-				})
-			: undefined;
+
 	const verificationEntries = collectWorkflowVerificationIds(wf).flatMap(
 		(vid) => readTaskVerification(host.paths, vid).entries,
 	);
-	const liveFingerprint =
-		hasLiveWt && wt && verificationEntries.length > 0 ? computeWorktreeContentFingerprint(wt.path) : undefined;
+
+	let diff: SettlementWorkflowInput["diff"];
+	let drift: SettlementWorkflowInput["drift"];
+	let liveFingerprint: string | undefined;
+
+	if (hasLiveWt && wt) {
+		const deptName = host.resolveWorktreeDepartment(wt);
+		const deptWt = deptName ? qctx.getDepartmentWorktree(deptName) : undefined;
+		const targetDir = deptWt && existsSync(deptWt.path) ? deptWt.path : host.cwd;
+		const baseBranch = wt.base?.trim() || undefined;
+		const baseInfo = qctx.driftBatch.resolveBase(targetDir, baseBranch);
+		const probe = probeWorktreeCleanState(wt.path);
+		const cacheKey =
+			probe?.clean && baseInfo.currentBaseSha
+				? `${wt.path}\0${probe.headSha}\0${targetDir}\0${baseInfo.resolvedBranch ?? ""}\0${baseInfo.currentBaseSha}`
+				: undefined;
+		const cached = cacheKey ? readCleanSettlementCache(cacheKey) : undefined;
+
+		if (cached) {
+			diff = cached.diff;
+			drift = cached.drift;
+		} else {
+			const wtMergeBase =
+				probe?.headSha && baseInfo.currentBaseSha
+					? qctx.driftBatch.mergeBase(targetDir, probe.headSha, baseInfo.currentBaseSha)
+					: undefined;
+			const diffDetail = summarizeDeliverWorktreeDiff(wt, {
+				...(wtMergeBase ? { baseRef: wtMergeBase } : {}),
+				...(probe?.clean ? { cleanWorkingTree: true } : {}),
+			});
+			if (diffDetail?.stat) {
+				diff = {
+					files: diffDetail.stat.files,
+					added: diffDetail.stat.added,
+					deleted: diffDetail.stat.deleted,
+					...(diffDetail.stat.binary ? { binary: diffDetail.stat.binary } : {}),
+					...(diffDetail.touchedFiles?.length ? { touchedFiles: diffDetail.touchedFiles } : {}),
+				};
+			}
+			const driftReport = computeIntegrationDrift({
+				worktreePath: wt.path,
+				targetDir,
+				...(baseBranch ? { baseBranch } : {}),
+				...(diffDetail?.touchedFiles ? { taskFiles: diffDetail.touchedFiles } : {}),
+				precomputed: {
+					...(baseInfo.resolvedBranch ? { resolvedBranch: baseInfo.resolvedBranch } : {}),
+					...(baseInfo.currentBaseSha ? { currentBaseSha: baseInfo.currentBaseSha } : {}),
+					...(probe?.headSha ? { wtHead: probe.headSha } : {}),
+					...(wtMergeBase ? { wtMergeBase } : {}),
+					getBaseChangedFiles: (eff, curr) => qctx.driftBatch.getBaseChangedFiles(targetDir, eff, curr),
+				},
+			});
+			drift = {
+				aheadCommits: driftReport.aheadCommits,
+				diverged: driftReport.diverged,
+				overlappingFiles: driftReport.overlappingFiles,
+				summary: driftReport.summary,
+			};
+			if (cacheKey) {
+				writeCleanSettlementCache(cacheKey, { diff, drift });
+			}
+		}
+
+		if (verificationEntries.length > 0) {
+			liveFingerprint = computeWorktreeContentFingerprint(
+				wt.path,
+				probe ? { headSha: probe.headSha, clean: probe.clean } : undefined,
+			);
+		}
+	}
 
 	return {
 		wf,
 		formatMember: (name: string) => (name === "boss" ? "boss" : `${host.codenameOf(name)}(${name})`),
 		projectRoot: host.paths.projectRoot,
-		...(diffDetail?.stat
-			? {
-					diff: {
-						files: diffDetail.stat.files,
-						added: diffDetail.stat.added,
-						deleted: diffDetail.stat.deleted,
-						...(diffDetail.stat.binary ? { binary: diffDetail.stat.binary } : {}),
-						...(diffDetail.touchedFiles?.length ? { touchedFiles: diffDetail.touchedFiles } : {}),
-					},
-				}
-			: {}),
-		...(drift
-			? {
-					drift: {
-						aheadCommits: drift.aheadCommits,
-						diverged: drift.diverged,
-						overlappingFiles: drift.overlappingFiles,
-						summary: drift.summary,
-					},
-				}
-			: {}),
+		...(diff ? { diff } : {}),
+		...(drift ? { drift } : {}),
 		...(verificationEntries.length > 0 ? { verificationEntries } : {}),
 		...(liveFingerprint ? { liveFingerprint } : {}),
 	};
@@ -270,13 +386,14 @@ function attachHostIntegrationPreview(
 	ownerDept: string,
 	candidates: readonly WfIntegrationCandidate[],
 	serialized?: GetWfJsonWorkflow[],
-	options?: { emitWhenAllSkipped?: boolean },
+	options?: { emitWhenAllSkipped?: boolean; ctx?: HostSettlementQueryContext },
 ): { json: GetWfJsonIntegrationPreview; text: string } | undefined {
+	const qctx = options?.ctx ?? createHostSettlementQueryContext(host);
 	const { includedWfIds, includedWorktreeIds, wfIdByWorktreeId, skipped } = partitionIntegrationCandidates(
 		candidates,
 		(wf) => {
 			const wtId = wf.worktreeId ?? wf.id;
-			const wt = host.worktreeOf(wtId);
+			const wt = qctx.getWorktree(wtId);
 			if (!wt) return wf.worktreeId ? { kind: "worktree_missing" } : { kind: "no_worktree" };
 			if (isDepartmentWorktree(wt)) return { kind: "department_worktree" };
 			if (!existsSync(wt.path)) return { kind: "worktree_missing" };
@@ -284,7 +401,7 @@ function attachHostIntegrationPreview(
 		},
 	);
 	const isBoss = actor === "boss";
-	const deptWt = !isBoss && ownerDept ? host.departmentWorktreeOf(ownerDept) : undefined;
+	const deptWt = !isBoss && ownerDept ? qctx.getDepartmentWorktree(ownerDept) : undefined;
 	const hasDeptWt = Boolean(deptWt && existsSync(deptWt.path));
 	const targetDir = hasDeptWt && deptWt ? deptWt.path : host.cwd;
 	const strategy = hasDeptWt ? "no-ff" : "squash";
@@ -387,6 +504,7 @@ function buildHostOverviewJsonSnapshot(
 		section === "ready" || section === "decisions"
 			? visibleWfs.filter((wf) => actorScope.canOwnWorkflow(wf) && (wf.status === "awaiting_settlement" || wf.status === "blocked"))
 			: visibleWfs;
+	const settlementCtx = createHostSettlementQueryContext(host);
 	const workflows = filteredWfs.map((wf) =>
 		serializeLiveWorkflowForJson(wf, {
 			now,
@@ -395,7 +513,7 @@ function buildHostOverviewJsonSnapshot(
 			...(includeOutput ? { includeOutput: true } : {}),
 			...(includeDeliverableBodies ? { includeDeliverableBodies: true } : {}),
 			...((includeSettlementDetails && wf.status === "awaiting_settlement") || includeDiff
-				? { settlementInput: buildSettlementWorkflowInput(host, wf) }
+				? { settlementInput: buildSettlementWorkflowInput(host, wf, settlementCtx) }
 				: {}),
 		}),
 	);
@@ -406,6 +524,7 @@ function buildHostOverviewJsonSnapshot(
 				ownerDept,
 				filteredWfs.map((wf) => ({ kind: "live", workflow: wf })),
 				workflows,
+				{ ctx: settlementCtx },
 			)
 		: undefined;
 
@@ -618,6 +737,7 @@ function getWfJsonForHost(
 
 	// 0) Ordered batch lookup (`wfIds` passed)
 	if (wfIds) {
+		const batchCtx = createHostSettlementQueryContext(host);
 		return executeBatchWfJsonQuery({
 			wfIds,
 			scope,
@@ -631,9 +751,9 @@ function getWfJsonForHost(
 			notFoundPrefix: WF_NOT_FOUND_PREFIX,
 			findLive: (targetId) => ownWorkflow(ledger, targetId),
 			findArchived,
-			buildSettlementInput: (wf) => buildSettlementWorkflowInput(host, wf),
+			buildSettlementInput: (wf) => buildSettlementWorkflowInput(host, wf, batchCtx),
 			attachIntegrationPreview: (candidates, serialized, options) =>
-				attachHostIntegrationPreview(host, actor, ownerDept, candidates, serialized, options),
+				attachHostIntegrationPreview(host, actor, ownerDept, candidates, serialized, { ...options, ctx: batchCtx }),
 		});
 	}
 
@@ -1021,8 +1141,11 @@ export function getWfTextForHost(
 		if (bodyLines[0] === header) bodyLines.shift();
 		const taskQueue = bodyLines.join("\n").trim();
 		const wfLines: string[] = [];
+		const readyCtx = createHostSettlementQueryContext(host);
 		if (awaiting.length > 0) {
-			wfLines.push(...renderAwaitingSettlementWorkflowsBlock(awaiting.map((wf) => buildSettlementWorkflowInput(host, wf))));
+			wfLines.push(
+				...renderAwaitingSettlementWorkflowsBlock(awaiting.map((wf) => buildSettlementWorkflowInput(host, wf, readyCtx))),
+			);
 		}
 		if (blocked.length > 0) {
 			wfLines.push(`BLOCKED (${blocked.length})`);
@@ -1054,6 +1177,8 @@ export function getWfTextForHost(
 				actor,
 				actorScope.ownerDept,
 				awaiting.map((wf) => ({ kind: "live", workflow: wf })),
+				undefined,
+				{ ctx: readyCtx },
 			);
 			if (preview) wfLines.push("", preview.text);
 		}

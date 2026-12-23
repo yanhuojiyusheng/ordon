@@ -3979,6 +3979,7 @@ export {
 	diffWorkingTreeSnapshot,
 	formatDeliverWorktreeDiff,
 	formatDeliverWorktreeDiffDetailed,
+	summarizeDeliverWorktreeDiff,
 	listChangedFiles,
 	listStepChangedFilesForWriteScope,
 	mergeStat,

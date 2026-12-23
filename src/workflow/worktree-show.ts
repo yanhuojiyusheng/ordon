@@ -209,6 +209,41 @@ function summarizeWorktreeDiffStat(
 }
 
 /**
+ * Lightweight stat-only diff summary for settlement overview (`get_wf({ section: "ready" | "decisions" })`),
+ * skipping unused `symbolic-ref`, `--stat`, and full unified patch rendering.
+ */
+export function summarizeDeliverWorktreeDiff(
+	record: WorktreeRecord,
+	options?: {
+		/** Pre-resolved review base SHA/ref (e.g. shared merge-base) to skip redundant `show-ref` / `merge-base`. */
+		baseRef?: string;
+		/** Caller already confirmed zero untracked/unstaged changes; skips redundant `git status`. */
+		cleanWorkingTree?: boolean;
+	},
+): { stat: DeliverWorktreeDiffStat; touchedFiles: string[] } | undefined {
+	if (!record.path || !existsSync(record.path)) return undefined;
+	const ref = options?.baseRef || reviewBaseOf(record) || "HEAD";
+	let untracked: string[] = [];
+	if (options?.cleanWorkingTree !== true) {
+		const status = gitBounded(record.path, [
+			"status",
+			"--porcelain",
+			"-z",
+			"--no-renames",
+			"--untracked-files=all",
+			"--",
+			...PROJECT_PATHS,
+		]);
+		if (!status.ok) return summarizeWorktreeDiffStat(record.path, ref, []);
+		untracked = status.stdout
+			.split("\0")
+			.filter((item) => item.startsWith("?? "))
+			.map((item) => item.slice(3));
+	}
+	return summarizeWorktreeDiffStat(record.path, ref, untracked);
+}
+
+/**
  * Build a concise, M13-redacted git diff block plus a structured net diff stat for an isolated task worktree
  * (run strictly outside `withStateLock`). Always includes `--stat` (covering committed, staged, unstaged, and
  * untracked changes relative to creation baseline), and inlines the full unified diff when `<= maxInlineBytes` (4 KB).

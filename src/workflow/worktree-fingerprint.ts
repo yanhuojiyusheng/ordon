@@ -137,6 +137,53 @@ function hashGitOutputInto(cwd: string, args: string[], hash: ReturnType<typeof 
 	}
 }
 
+const HEX_OID_RE = /^[0-9a-f]{40,64}$/;
+
+export interface CleanWorktreeProbe {
+	headSha: string;
+	clean: boolean;
+}
+
+export interface WorktreeFingerprintOptions {
+	/** Pre-probed `HEAD` commit SHA from `probeWorktreeCleanState` (skips redundant `rev-parse HEAD`). */
+	headSha?: string;
+	/** When `true`, caller already confirmed zero staged/unstaged/untracked changes under `STATE_PATHSPECS`. */
+	clean?: boolean;
+}
+
+/**
+ * Single-subprocess probe (`git status --porcelain=v2 --branch --untracked-files=all -- ...STATE_PATHSPECS`)
+ * returning `{ headSha, clean: true }` when HEAD is a valid commit and zero project changes exist,
+ * `{ headSha, clean: false }` when dirty, or `undefined` on error / unborn HEAD.
+ */
+export function probeWorktreeCleanState(worktreePath: string): CleanWorktreeProbe | undefined {
+	if (!worktreePath || !existsSync(worktreePath)) return undefined;
+	const raw = runGitText(worktreePath, [
+		"status",
+		"--porcelain=v2",
+		"--branch",
+		"--untracked-files=all",
+		"--",
+		...STATE_PATHSPECS,
+	]);
+	if (raw === undefined) return undefined;
+	let headSha: string | undefined;
+	let clean = true;
+	for (const line of raw.split(/\r?\n/)) {
+		if (!line) continue;
+		if (line.startsWith("# ")) {
+			if (line.startsWith("# branch.oid ")) {
+				const oid = line.slice("# branch.oid ".length).trim();
+				if (HEX_OID_RE.test(oid)) headSha = oid;
+			}
+			continue;
+		}
+		clean = false;
+	}
+	if (!headSha) return undefined;
+	return { headSha, clean };
+}
+
 /**
  * Compute a deterministic SHA-256 fingerprint for a worktree binding:
  * 1) HEAD SHA
@@ -145,23 +192,53 @@ function hashGitOutputInto(cwd: string, args: string[], hash: ReturnType<typeof 
  * 4) Dependency lockfiles / package manifest present in the worktree
  * 5) Runtime environment signature (`node`, `platform`, `arch`)
  */
-export function computeWorktreeContentFingerprint(worktreePath: string): string | undefined {
+export function computeWorktreeContentFingerprint(
+	worktreePath: string,
+	options?: WorktreeFingerprintOptions,
+): string | undefined {
 	if (!existsSync(worktreePath)) return undefined;
-	const head = runGitText(worktreePath, ["rev-parse", "HEAD"])?.trim();
-	if (!head) return undefined;
-	const status = runGitText(worktreePath, ["status", "--porcelain=v1", "--untracked-files=all", "--", ...STATE_PATHSPECS]);
-	if (status === undefined) return undefined;
-	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...STATE_PATHSPECS]);
-	if (untrackedRaw === undefined) return undefined;
+	let head = options?.headSha && HEX_OID_RE.test(options.headSha) ? options.headSha : undefined;
+	let isKnownClean = options?.clean === true && head !== undefined;
+
+	if (!isKnownClean) {
+		const probe = probeWorktreeCleanState(worktreePath);
+		if (probe) {
+			head = probe.headSha;
+			isKnownClean = probe.clean;
+		}
+	}
+
+	let status: string;
+	let untrackedRaw: string;
+	if (isKnownClean && head) {
+		status = "";
+		untrackedRaw = "";
+	} else {
+		if (!head) {
+			head = runGitText(worktreePath, ["rev-parse", "HEAD"])?.trim();
+			if (!head) return undefined;
+		}
+		const statusRes = runGitText(worktreePath, ["status", "--porcelain=v1", "--untracked-files=all", "--", ...STATE_PATHSPECS]);
+		if (statusRes === undefined) return undefined;
+		status = statusRes;
+		if (status === "") {
+			isKnownClean = true;
+			untrackedRaw = "";
+		} else {
+			const untrackedRes = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...STATE_PATHSPECS]);
+			if (untrackedRes === undefined) return undefined;
+			untrackedRaw = untrackedRes;
+		}
+	}
 
 	const hash = createHash("sha256");
 	hash.update(`ENV:${process.version}:${process.platform}:${process.arch}\n`);
 	hash.update(`HEAD:${head}\n`);
 	hash.update(`STATUS:${status}\n`);
 	hash.update("STAGED:");
-	if (!hashGitOutputInto(worktreePath, ["diff", "--cached", "--", ...STATE_PATHSPECS], hash)) return undefined;
+	if (!isKnownClean && !hashGitOutputInto(worktreePath, ["diff", "--cached", "--", ...STATE_PATHSPECS], hash)) return undefined;
 	hash.update("\nUNSTAGED:");
-	if (!hashGitOutputInto(worktreePath, ["diff", "--", ...STATE_PATHSPECS], hash)) return undefined;
+	if (!isKnownClean && !hashGitOutputInto(worktreePath, ["diff", "--", ...STATE_PATHSPECS], hash)) return undefined;
 	hash.update("\n");
 
 	const canonicalRoot = resolve(worktreePath);

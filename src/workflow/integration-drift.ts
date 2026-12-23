@@ -308,6 +308,72 @@ export interface ComputeIntegrationDriftOptions {
 	writeScope?: readonly WriteScopeEntry[];
 	/** Hint that integrated verification has not run yet. */
 	integrationPending?: boolean;
+	/** Optional pre-probed git SHAs / changed-file list shared across a batch query to avoid redundant git subprocesses. */
+	precomputed?: {
+		resolvedBranch?: string;
+		currentBaseSha?: string;
+		wtHead?: string;
+		wtMergeBase?: string;
+		/** Optional callback/cache for `git diff --name-only <effectiveBaseSha>..currentBaseSha` shared across sibling workflows. */
+		getBaseChangedFiles?: (effectiveBaseSha: string, currentBaseSha: string) => readonly string[] | undefined;
+	};
+}
+
+export interface SettlementDriftBatchCache {
+	resolveBase(targetDir: string, baseBranch?: string): { resolvedBranch?: string; currentBaseSha?: string };
+	mergeBase(targetDir: string, wtHead: string, currentBaseSha: string): string | undefined;
+	getBaseChangedFiles(targetDir: string, effectiveBaseSha: string, currentBaseSha: string): readonly string[] | undefined;
+}
+
+/**
+ * Per-query git lookup cache shared across all workflows inspected in one `get_wf` call:
+ * resolves target branch HEAD once per `(targetDir, baseBranch)` and base changed files once per
+ * `(targetDir, effectiveBaseSha, currentBaseSha)` instead of repeating them per workflow.
+ */
+export function createSettlementDriftBatchCache(): SettlementDriftBatchCache {
+	const baseCache = new Map<string, { resolvedBranch?: string; currentBaseSha?: string }>();
+	const baseFilesCache = new Map<string, readonly string[] | undefined>();
+	return {
+		resolveBase(targetDir: string, baseBranch?: string) {
+			const cleanBranch = baseBranch?.trim() || "";
+			const key = `${targetDir}\0${cleanBranch}`;
+			const hit = baseCache.get(key);
+			if (hit) return hit;
+			const resolvedBranch =
+				cleanBranch ||
+				runGitText(targetDir, ["rev-parse", "--abbrev-ref", "HEAD"])?.trim() ||
+				undefined;
+			const baseRef = resolvedBranch && resolvedBranch !== "HEAD" ? resolvedBranch : "HEAD";
+			const currentBaseSha = runGitText(targetDir, ["rev-parse", "--verify", baseRef])?.trim() || undefined;
+			const val = {
+				...(resolvedBranch ? { resolvedBranch } : {}),
+				...(currentBaseSha ? { currentBaseSha } : {}),
+			};
+			baseCache.set(key, val);
+			return val;
+		},
+		mergeBase(targetDir: string, wtHead: string, currentBaseSha: string): string | undefined {
+			if (!wtHead || !currentBaseSha) return undefined;
+			if (wtHead === currentBaseSha) return wtHead;
+			return runGitText(targetDir, ["merge-base", wtHead, currentBaseSha])?.trim() || undefined;
+		},
+		getBaseChangedFiles(targetDir: string, effectiveBaseSha: string, currentBaseSha: string): readonly string[] | undefined {
+			const key = `${targetDir}\0${effectiveBaseSha}\0${currentBaseSha}`;
+			if (baseFilesCache.has(key)) return baseFilesCache.get(key);
+			const raw = runGitText(targetDir, [
+				"diff",
+				"--name-only",
+				"-z",
+				"--no-renames",
+				`${effectiveBaseSha}..${currentBaseSha}`,
+				"--",
+				...PROJECT_PATHS,
+			]);
+			const files = raw === undefined ? undefined : [...new Set(splitGitNulPaths(raw))].sort();
+			baseFilesCache.set(key, files);
+			return files;
+		},
+	};
 }
 
 function splitPathSegments(normalizedPath: string): string[] {
@@ -375,23 +441,27 @@ function hasFileDirectoryAncestorCollision(
  * - Verification status notes distinguishing old-base worker checks from latest-base candidate checks
  */
 export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions): IntegrationDriftReport {
-	const { worktreePath, targetDir, state } = options;
+	const { worktreePath, targetDir, state, precomputed } = options;
 	const resolvedBranch =
+		precomputed?.resolvedBranch?.trim() ||
 		state?.baseBranch?.trim() ||
 		options.baseBranch?.trim() ||
 		runGitText(targetDir, ["rev-parse", "--abbrev-ref", "HEAD"])?.trim() ||
 		undefined;
 	const baseRef = resolvedBranch && resolvedBranch !== "HEAD" ? resolvedBranch : "HEAD";
 	const baseLabel = resolvedBranch && resolvedBranch !== "HEAD" ? resolvedBranch : undefined;
-	const currentBaseSha = runGitText(targetDir, ["rev-parse", "--verify", baseRef])?.trim();
+	const currentBaseSha =
+		precomputed?.currentBaseSha?.trim() || runGitText(targetDir, ["rev-parse", "--verify", baseRef])?.trim();
 
 	let wtHead: string | undefined;
 	let wtMergeBase: string | undefined;
 	let diverged = false;
 	if (worktreePath && existsSync(worktreePath)) {
-		wtHead = runGitText(worktreePath, ["rev-parse", "HEAD"])?.trim();
+		wtHead = precomputed?.wtHead?.trim() || runGitText(worktreePath, ["rev-parse", "HEAD"])?.trim();
 		if (wtHead && currentBaseSha) {
-			wtMergeBase = runGitText(targetDir, ["merge-base", wtHead, currentBaseSha])?.trim();
+			wtMergeBase =
+				precomputed?.wtMergeBase?.trim() ||
+				runGitText(targetDir, ["merge-base", wtHead, currentBaseSha])?.trim();
 			if (!wtMergeBase) {
 				diverged = true;
 			}
@@ -435,16 +505,24 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 	const affectedSymbols: string[] = [];
 
 	if ((aheadCommits > 0 || diverged) && effectiveBaseSha && currentBaseSha) {
-		const baseChangedRaw = runGitText(targetDir, [
-			"diff",
-			"--name-only",
-			"-z",
-			"--no-renames",
-			`${effectiveBaseSha}..${currentBaseSha}`,
-			"--",
-			...PROJECT_PATHS,
-		]);
-		const baseChangedFiles = [...new Set(splitGitNulPaths(baseChangedRaw))].sort();
+		const cachedBaseFiles = precomputed?.getBaseChangedFiles?.(effectiveBaseSha, currentBaseSha);
+		const baseChangedFiles = cachedBaseFiles
+			? [...cachedBaseFiles]
+			: [
+					...new Set(
+						splitGitNulPaths(
+							runGitText(targetDir, [
+								"diff",
+								"--name-only",
+								"-z",
+								"--no-renames",
+								`${effectiveBaseSha}..${currentBaseSha}`,
+								"--",
+								...PROJECT_PATHS,
+							]),
+						),
+					),
+				].sort();
 
 		if (baseChangedFiles.length > 0) {
 			const taskTouched = new Set<string>();
