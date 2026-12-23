@@ -1,6 +1,4 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
@@ -21,6 +19,7 @@ import {
 	type PoolSchedulerHooks,
 } from "../../src/workflow/tasks/pool-scheduler.ts";
 import { validateTaskDependencyLinks } from "../../src/workflow/tasks/dispatch.ts";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -38,20 +37,14 @@ afterEach(async () => {
 	}
 });
 
-function git(cwd: string, args: string[]): string {
-	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
-
 function initGitRepo(prefix: string): string {
-	const dir = mkdtempSync(join(tmpdir(), prefix));
-	tmpDirs.push(dir);
-	git(dir, ["init", "-b", "master"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	writeFileSync(join(dir, "app.ts"), "export const v = 1;\n", "utf8");
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
-	return dir;
+	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-$/, ""), {
+		branch: "master",
+		files: { "app.ts": "export const v = 1;\n" },
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 }
 
 function deferred<T>() {

@@ -14,8 +14,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { notesFile, stewardPaths } from "../../src/project/paths.ts";
@@ -28,22 +27,23 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { recordTaskVerification, verificationFileOf } from "../../src/workflow/verification-store.ts";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/worktree-fingerprint.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
 function git(cwd: string, args: string[]): string {
 	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
 function initGitRepo(prefix: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
-	git(dir, ["init", "-b", "master"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-	writeFileSync(join(dir, "b.ts"), "export const b = 1;\n", "utf8");
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
-	return dir;
+	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-$/, ""), {
+		branch: "master",
+		files: {
+			"a.ts": "export const a = 1;\n",
+			"b.ts": "export const b = 1;\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -111,15 +111,31 @@ function makeHarness(
 
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
+	rt.pool.setContext = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
 	rt.pool.setMemberDir = async (member: string, targetDir: string) => {
 		runMemberDir.set(member, targetDir);
 	};
+	rt.pool.abort = async (member: string) => {
+		const gate = gates.get(member);
+		if (gate) {
+			gates.delete(member);
+			gate({ status: "failed", text: "aborted", error: "aborted" });
+		}
+	};
 	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
 	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
-	rt.pool.runTask = async (member: string, prompt: string) => {
+	rt.pool.runTask = async (member: string, prompt: string, _timeoutMs?: number, signal?: AbortSignal) => {
 		runPrompts.push({ member, prompt });
 		return await new Promise<{ status: "done" | "failed"; text: string; error?: string }>((resolve) => {
-			gates.set(member, resolve);
+			const gate = (outcome: { status: "done" | "failed"; text: string; error?: string }) => {
+				if (gates.get(member) === gate) gates.delete(member);
+				resolve(outcome);
+			};
+			gates.set(member, gate);
+			const onAbort = () => gate({ status: "failed", text: "aborted", error: "aborted" });
+			if (signal?.aborted) onAbort();
+			else signal?.addEventListener("abort", onAbort, { once: true });
 		});
 	};
 

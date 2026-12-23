@@ -1,5 +1,4 @@
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -22,29 +21,25 @@ import {
 	type WriteScopeEntry,
 } from "../../src/workflow/brief.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function fakeToolCtx(cwd: string): ExtensionToolContext {
 	return { cwd } as unknown as ExtensionToolContext;
 }
 
-function gitIn(dir: string, ...args: string[]): string {
-	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
-
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n", "utf8");
-	mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
-	writeFileSync(join(dir, ".github", "workflows", "ci.yml"), "name: CI\n", "utf8");
-	writeFileSync(join(dir, "runtime-tasks.ts"), "export const a = 1;\nexport const b = 2;\n", "utf8");
-	writeFileSync(join(dir, "other.ts"), "export const other = 1;\n", "utf8");
-	gitIn(dir, "add", ".gitignore", ".github/workflows/ci.yml", "runtime-tasks.ts", "other.ts");
-	gitIn(dir, "commit", "-m", "initial commit");
-	return dir;
+	return freshTemplateRepo(tag, {
+		branch: "master",
+		files: {
+			".gitignore": ".steward-tmp-owner.json\n",
+			".github/workflows/ci.yml": "name: CI\n",
+			"runtime-tasks.ts": "export const a = 1;\nexport const b = 2;\n",
+			"other.ts": "export const other = 1;\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "initial commit",
+	});
 }
 
 function setupRuntime(tag: string) {

@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
@@ -23,7 +22,7 @@ import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { formatDeliverWorktreeDiffDetailed } from "../../src/workflow/worktree-show.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function fakeToolCtx(cwd: string): ExtensionToolContext {
 	return { cwd } as unknown as ExtensionToolContext;
@@ -34,16 +33,17 @@ function gitIn(dir: string, ...args: string[]): string {
 }
 
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n", "utf8");
-	writeFileSync(join(dir, "app.ts"), "export const version = 1;\n", "utf8");
-	writeFileSync(join(dir, "other.ts"), "export const other = 1;\n", "utf8");
-	gitIn(dir, "add", ".gitignore", "app.ts", "other.ts");
-	gitIn(dir, "commit", "-m", "initial commit");
-	return dir;
+	return freshTemplateRepo(tag, {
+		branch: "master",
+		files: {
+			".gitignore": ".steward-tmp-owner.json\n",
+			"app.ts": "export const version = 1;\n",
+			"other.ts": "export const other = 1;\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "initial commit",
+	});
 }
 
 function setupRuntime(tag: string) {

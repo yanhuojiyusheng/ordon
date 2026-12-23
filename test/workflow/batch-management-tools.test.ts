@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
@@ -15,7 +14,7 @@ import { createMemberWorktreeTool } from "../../src/tools/member/worktree.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
-import { trackRuntime } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
 function runGit(cwd: string, args: string[]): string {
 	return execFileSync("git", args, {
@@ -32,18 +31,19 @@ function runGit(cwd: string, args: string[]): string {
 }
 
 function freshGitRepo(prefix: string): string {
-	const dir = mkdtempSync(join(tmpdir(), `steward-${prefix}-`));
-	runGit(dir, ["init", "-b", "master"]);
-	runGit(dir, ["config", "user.name", "Test"]);
-	runGit(dir, ["config", "user.email", "test@example.com"]);
-	writeFileSync(join(dir, ".gitignore"), ".pi/\n.steward-tmp-owner.json\n", "utf8");
-	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-	writeFileSync(join(dir, "b.ts"), "export const b = 1;\n", "utf8");
-	writeFileSync(join(dir, "c.ts"), "export const c = 1;\n", "utf8");
-	writeFileSync(join(dir, "shared.ts"), "export const shared = 'base';\n", "utf8");
-	runGit(dir, ["add", ".gitignore", "a.ts", "b.ts", "c.ts", "shared.ts"]);
-	runGit(dir, ["commit", "-m", "initial commit"]);
-	return dir;
+	return freshTemplateRepo(prefix, {
+		branch: "master",
+		files: {
+			".gitignore": ".pi/\n.steward-tmp-owner.json\n",
+			"a.ts": "export const a = 1;\n",
+			"b.ts": "export const b = 1;\n",
+			"c.ts": "export const c = 1;\n",
+			"shared.ts": "export const shared = 'base';\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "initial commit",
+	});
 }
 
 function textOf(res: { content: Array<{ type: string; text?: string }> }): string {
@@ -51,18 +51,13 @@ function textOf(res: { content: Array<{ type: string; text?: string }> }): strin
 }
 
 function stubIdlePool(rt: StewardRuntime): void {
-	const pool = rt.pool as unknown as {
-		runTask: (name: string, text: string) => Promise<{ status: "done"; text: string }>;
-		insert: () => Promise<void>;
-		setDir: () => Promise<void>;
-		releaseDir: () => Promise<void>;
-		syncContext: () => Promise<void>;
-	};
-	pool.runTask = async () => ({ status: "done", text: "done" });
-	pool.insert = async () => {};
-	pool.setDir = async () => {};
-	pool.releaseDir = async () => {};
-	pool.syncContext = async () => {};
+	rt.pool.runTask = async () => ({ status: "done", text: "done" });
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setContext = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.abort = async () => {};
 }
 
 function rpcCallerOf(rt: StewardRuntime): (member: string, payload: MemberRpcPayload) => Promise<MemberRpcReply> {

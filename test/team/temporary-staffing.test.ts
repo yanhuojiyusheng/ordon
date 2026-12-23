@@ -20,7 +20,7 @@ import { buildTaskStaffingPrompt } from "../../src/prompts/boss.ts";
 import { buildMemberState, buildStewardState } from "../../src/workflow/inject.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistoryAll } from "../../src/workflow/task-history.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 const dummyToolCtx = {} as ExtensionToolContext;
 
@@ -33,15 +33,16 @@ function gitIn(dir: string, ...args: string[]): string {
 }
 
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-temp-${tag}-`)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n.pi/\n", "utf8");
-	writeFileSync(join(dir, "app.ts"), "export const v = 1;\n", "utf8");
-	gitIn(dir, "add", ".gitignore", "app.ts");
-	gitIn(dir, "commit", "-m", "init");
-	return dir;
+	return freshTemplateRepo(`temp-${tag}`, {
+		branch: "master",
+		files: {
+			".gitignore": ".steward-tmp-owner.json\n.pi/\n",
+			"app.ts": "export const v = 1;\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 }
 
 function makeRuntime(

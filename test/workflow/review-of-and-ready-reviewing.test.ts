@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
@@ -23,6 +22,7 @@ import type { TaskUsageTracker, UsageSnapshot } from "../../src/workflow/task-us
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { activeLinkedReviewsForSubject } from "../../src/workflow/tasks/shared.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const cleanupDirs: string[] = [];
 const activeRuntimes: StewardRuntime[] = [];
@@ -45,16 +45,16 @@ function gitIn(dir: string, ...args: string[]): string {
 }
 
 function freshGitRepo(prefix: string): string {
-	const dir = mkdtempSync(join(tmpdir(), `pi-steward-${prefix}-`));
-	cleanupDirs.push(dir);
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.name", "Test");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	writeFileSync(join(dir, "README.md"), "# demo\n", "utf8");
-	writeFileSync(join(dir, "app.ts"), "export const v = 1;\n", "utf8");
-	gitIn(dir, "add", ".");
-	gitIn(dir, "commit", "-m", "init");
-	return dir;
+	return freshTemplateRepo(prefix, {
+		branch: "master",
+		files: {
+			"README.md": "# demo\n",
+			"app.ts": "export const v = 1;\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 8_000): Promise<void> {

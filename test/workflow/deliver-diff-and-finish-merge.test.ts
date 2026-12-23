@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { acquireProjectLock } from "../../src/project/lock.ts";
@@ -11,21 +10,20 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory, readPendingWorktreeMergeMarker, readTaskHistory, writePendingWorktreeMergeMarker } from "../../src/workflow/task-history.ts";
 import { readTaskLedger, writeTaskLedger } from "../../src/workflow/task-store.ts";
 import { DELIVER_INLINE_DIFF_MAX_BYTES, formatDeliverWorktreeDiff } from "../../src/workflow/worktree.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function gitIn(dir: string, ...args: string[]): string {
 	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n", "utf8");
-	gitIn(dir, "add", ".gitignore");
-	gitIn(dir, "commit", "-m", "ignore temp marker");
-	return dir;
+	return freshTemplateRepo(tag, {
+		branch: "master",
+		files: { ".gitignore": ".steward-tmp-owner.json\n" },
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "ignore temp marker",
+	});
 }
 
 function setupRuntime(tag: string, bossPayloads: string[]) {
