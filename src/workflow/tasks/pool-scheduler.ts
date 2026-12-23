@@ -591,7 +591,10 @@ export async function handlePoolActionForHost(
 				return;
 			}
 			const livePool = resolvePoolInScope(disk, existingPool.name, scopeDept);
-			if (!livePool) return;
+			if (!livePool) {
+				removeErr = `Pool "${existingPool.name}" no longer exists.`;
+				return;
+			}
 			const remaining = livePool.members.filter((m) => !toRemove.includes(m));
 			if (remaining.length === 0) {
 				const queuedCount = countWaitingPoolTasks(readTaskLedger(host.paths), livePool.name);
