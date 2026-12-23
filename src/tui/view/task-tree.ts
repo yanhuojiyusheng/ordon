@@ -391,12 +391,29 @@ export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLangua
 		return memberById.get(id)?.role === "manager" ? 1 : 2;
 	};
 
-	let roots = [...waiters].filter((id) => !waitedByOtherWaiter.has(id));
-	if (roots.length === 0) {
-		// Everyone is in a cycle (deadlock): pick the highest node by management level as the display root.
-		roots = [...waiters].sort((a, b) => rankOf(a) - rankOf(b) || a.localeCompare(b)).slice(0, 1);
-	} else {
-		roots.sort((a, b) => rankOf(a) - rankOf(b) || a.localeCompare(b));
+	const rankOrder = (a: string, b: string): number => rankOf(a) - rankOf(b) || a.localeCompare(b);
+	const roots = [...waiters].filter((id) => !waitedByOtherWaiter.has(id)).sort(rankOrder);
+	const rankedWaiters = [...waiters].sort(rankOrder);
+	// Waiting components not reachable from any root (e.g. a second deadlocked cycle `c↔d` next to a rooted chain,
+	// or two cycles with no entry node at all) must still be reported: pick each leftover component's highest-ranked
+	// waiter as its display root, the same rule as the single-cycle fallback, keeping the existing rank/name ordering.
+	const reachable = new Set<string>();
+	const markReachable = (start: string): void => {
+		const stack = [start];
+		while (stack.length > 0) {
+			const id = stack.pop()!;
+			if (reachable.has(id)) continue;
+			reachable.add(id);
+			if (!waiters.has(id)) continue;
+			for (const childId of targetsByOwner.get(id) ?? []) stack.push(childId);
+		}
+	};
+	for (const rootId of roots) markReachable(rootId);
+	const leftoverRoots: string[] = [];
+	for (const id of rankedWaiters) {
+		if (reachable.has(id)) continue;
+		leftoverRoots.push(id);
+		markReachable(id);
 	}
 
 	// Only tasks this owner actually dispatched may label an edge: a plain (non-dispatch) wait on a peer must not borrow
@@ -480,6 +497,9 @@ export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLangua
 
 	roots.forEach((rootId, idx) => {
 		expand(rootId, undefined, 0, [], idx === roots.length - 1, []);
+	});
+	leftoverRoots.forEach((rootId, idx) => {
+		expand(rootId, undefined, 0, [], idx === leftoverRoots.length - 1, []);
 	});
 	return rows;
 }

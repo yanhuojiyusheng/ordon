@@ -290,6 +290,7 @@ Persisted `bg_task` terminal records survive a runtime restart: orphaned `runnin
 ## Team visualization (`/steward view`) & background task viewer (`/steward bg`)
 
 - `/steward view` (`src/tui/view/`) opens a read-only full-screen terminal overlay (no port opened, footer/editor not taken over); messages & history persist to `.pi/steward/teams/<name>/logs/timeline.jsonl` under strict M13 redaction. Dispatches to a homogeneous `pool` fly to the `⊞ pool` hub card first and relay down to the claiming member; workflow 0-token `run` gates fly to the top-right `⚙ steward` system node and record `[<wfId>/<nodeId> PASS|FAIL]` in the timeline. Opening the task panel (`k`/`p`/`w`) or detail pages auto-hides the bottom timeline to maximize viewport space.
+- The task panel's Waiting tree (`buildWaitingTreeRows` in `src/tui/view/task-tree.ts`) roots at every waiting member nobody else waits on (ordered by management level, then name), expands shared DAG descendants only once, and renders any waiting component unreachable from those roots — disconnected deadlocked cycles (`a↔b` next to `c↔d`), or a cycle beside a rooted chain — from that component's own highest-ranked waiting member in the same order, so every waiting or deadlocked member stays visible.
 - `/steward bg` (`src/tui/bg-overlay.ts`) opens a read-only half-screen split overlay (left task list, right command header + live scrollable M13-redacted output; `Enter`/`→` focuses output, `←`/`Esc` returns/closes; `--plain` prints plain text).
 
 | Key / action | Effect |
