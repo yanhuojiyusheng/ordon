@@ -399,11 +399,15 @@ export function extractAssistantAction(message: unknown): TokenTraceAction {
 									.map((v) => v.trim());
 								if (ids.length > 0) entry.taskId = shortMetaString(ids.join(","));
 							}
-						} else if (name === "finish_wf" && Array.isArray(argsObj.items)) {
+						} else if ((name === "finish_wf" || name === "finish_task") && Array.isArray(argsObj.items)) {
+							// Batch finish calls carry their ids per item: `finish_wf({ items: [{ wfId }] })` and the legacy
+							// `finish_task({ items: [{ taskId }] })` payload; collect them in order like the `wfIds`/`taskIds` forms.
+							const itemIdKey = name === "finish_wf" ? "wfId" : "taskId";
 							const ids = (argsObj.items as unknown[])
 								.map((item) => {
 									const rec = asRecord(item);
-									return typeof rec?.wfId === "string" ? rec.wfId.trim() : "";
+									const value = rec?.[itemIdKey];
+									return typeof value === "string" ? value.trim() : "";
 								})
 								.filter(Boolean);
 							if (ids.length > 0) entry.taskId = shortMetaString(ids.join(","));
