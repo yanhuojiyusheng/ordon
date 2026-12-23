@@ -4087,10 +4087,18 @@ export async function finishWfForHost(
 			results.push({ wfId: entry.wfId, ok: false, outcome: entryOutcome, message: staleEntry });
 			continue;
 		}
+		// A previous entry's await can change the actor's same-generation authority (role/department/manager seat)
+		// without changing its generation: re-read the roster and re-authorize each item against the live team.
+		const liveTeam = host.reload();
+		const liveScope = resolveActorScope(liveTeam, actor);
+		if (!liveScope.ok) {
+			results.push({ wfId: entry.wfId, ok: false, outcome: entryOutcome, message: liveScope.message });
+			continue;
+		}
 		const wf = ownWorkflow(readWorkflowLedger(host.paths), entry.wfId);
 
 		if (wf) {
-			const actorReadScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : findMember(team, actor)?.role);
+			const actorReadScope = computeActorReadScope(liveTeam, actor, actor === "boss" ? "boss" : findMember(liveTeam, actor)?.role);
 			if (!actorReadScope.canOwnWorkflow(wf)) {
 				results.push({
 					wfId: entry.wfId,
