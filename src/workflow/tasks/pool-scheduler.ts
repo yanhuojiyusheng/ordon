@@ -738,10 +738,10 @@ export function enqueueWaitingPoolTaskForHost(
 		input.brief?.readOnly === true ||
 		input.brief?.independent === true ||
 		Boolean(reviewOf);
-	const effectiveIsolate = effectiveReadOnly ? false : input.brief?.isolate === true;
+	const effectiveIsolate = effectiveReadOnly ? false : input.brief?.isolate;
 	const dispatchSpec: TaskDispatchSpec = {
 		sender: input.sender,
-		...(effectiveIsolate ? { isolate: true } : {}),
+		...(effectiveIsolate !== undefined ? { isolate: effectiveIsolate } : {}),
 		...(effectiveReadOnly ? { readOnly: true } : {}),
 		...(input.brief?.independent ? { independent: true } : {}),
 		...(normalizedContextMode ? { contextMode: normalizedContextMode } : {}),
@@ -1064,7 +1064,7 @@ export function drainPoolQueueForHost(
 							sender: pendingTask.sender,
 							generation: pendingTask.generation,
 							acceptedAt: pendingTask.acceptedAt,
-							...(pendingTask.isolate ? { isolate: true } : {}),
+							...(pendingTask.isolate !== undefined ? { isolate: pendingTask.isolate } : {}),
 							...(pendingTask.worktreeId ? { worktreeId: pendingTask.worktreeId } : {}),
 							...(pendingTask.readOnly ? { readOnly: true } : {}),
 							...(pendingTask.contextMode ? { contextMode: pendingTask.contextMode } : {}),

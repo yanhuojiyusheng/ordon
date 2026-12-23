@@ -3644,7 +3644,7 @@ export class StewardRuntime {
 					...(opts.files?.length ? { files: opts.files } : {}),
 					...(opts.writeScope?.length ? { writeScope: opts.writeScope } : {}),
 					...(isReadOnly ? { readOnly: true } : {}),
-					...(effectiveIsolate ? { isolate: true } : {}),
+					...(!isReadOnly ? { isolate: effectiveIsolate } : {}),
 					...(opts.contextMode ? { contextMode: opts.contextMode } : {}),
 					...(opts.independent ? { independent: true } : {}),
 					...(opts.parentTaskId ? { parentTaskId: opts.parentTaskId } : {}),

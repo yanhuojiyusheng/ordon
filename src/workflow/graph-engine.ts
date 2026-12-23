@@ -109,6 +109,9 @@ import {
 	formatDeliverWorktreeDiffDetailed,
 	ignoredArtifacts,
 	isDepartmentWorktree,
+	isScratchWorktree,
+	isSnapshotWorktree,
+	repoRoot,
 	shouldKeepWorktree,
 	type WorktreeMergeStrategy,
 	worktreeChangeState,
@@ -2324,7 +2327,26 @@ function settleQuiescence(
 		}
 
 		// Reached clean completion! Check whether this pipeline holds an active git worktree.
-		const wt = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : undefined;
+		let wt = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : undefined;
+		// Defensive invariant: if any step task of this workflow unexpectedly holds a live non-department worktree
+		// on disk while `wf.worktreeId` is unset, NEVER auto-archive as `completed` and strand an orphan worktree.
+		if (!wt && !wf.worktreeId) {
+			const stepIds = new Set<string>();
+			for (const n of nodes) {
+				if (n.taskId) stepIds.add(n.taskId);
+				if (n.historyTaskIds) {
+					for (const hid of n.historyTaskIds) stepIds.add(hid);
+				}
+			}
+			for (const candidate of host.worktreeList()) {
+				if (isDepartmentWorktree(candidate) || isScratchWorktree(candidate) || isSnapshotWorktree(candidate)) continue;
+				if (stepIds.has(candidate.taskId) && existsSync(candidate.path)) {
+					wt = candidate;
+					wf.worktreeId = candidate.taskId;
+					break;
+				}
+			}
+		}
 		const hasLiveWt = Boolean(wt && !isDepartmentWorktree(wt) && existsSync(wt.path));
 		// A running workflow cannot legitimately have its live worktree record cleaned up from under it; if its
 		// pipeline worktree record or directory is missing, stop at awaiting_settlement instead of treating the
@@ -3463,6 +3485,103 @@ function formatWorkflowPreview(
 	return lines.join("\n");
 }
 
+/**
+ * Guard against unsafe `isolate: false` on writable workflow nodes inside a Git repository:
+ * - Rework on an existing workflow that already owns a pipeline worktree must stay on that worktree;
+ * - Parallel writable batches, pool targets, department-isolated members, or launches while other write tasks /
+ *   isolated worktrees are already active cannot safely bypass `wf-*` worktree isolation (doing so previously caused
+ *   `execution.ts` to silently allocate orphan step-level `t-*` worktrees while the workflow auto-archived on deliver).
+ */
+function validateWorkflowIsolateFalse(
+	host: RuntimeHost,
+	team: Team,
+	actor: string,
+	components: readonly CompiledComponent[],
+	existingReworkWf?: GraphWorkflowRecord,
+): { ok: true } | { ok: false; message: string } {
+	if (!repoRoot(host.cwd)) return { ok: true };
+	const writableComponents: Array<{ comp: CompiledComponent; noIsolateNodes: GraphNodeRecord[] }> = [];
+	for (const comp of components) {
+		const writableNodes = comp.nodeOrder
+			.map((id) => ownNode(comp, id))
+			.filter((n): n is GraphNodeRecord => {
+				if (!n || n.kind !== "agent" || n.readOnly) return false;
+				const targetMember = findMember(team, n.target ?? "");
+				return targetMember?.role !== "manager";
+			});
+		if (writableNodes.length > 0) {
+			writableComponents.push({
+				comp,
+				noIsolateNodes: writableNodes.filter((n) => n.isolate === false),
+			});
+		}
+	}
+	const allNoIsolate = writableComponents.flatMap((entry) => entry.noIsolateNodes);
+	if (allNoIsolate.length === 0) return { ok: true };
+
+	if (existingReworkWf?.worktreeId) {
+		return {
+			ok: false,
+			message: `Refused: workflow "${existingReworkWf.id}" already owns pipeline worktree "${existingReworkWf.worktreeId}"; omit isolate (or pass isolate: true) so rework stays on its worktree.`,
+		};
+	}
+
+	if (writableComponents.length > 1) {
+		const ids = allNoIsolate.map((n) => n.id).join(", ");
+		return {
+			ok: false,
+			message: `Refused: isolate: false cannot be used when launching multiple parallel writable workflows (${ids}); omit isolate so each workflow gets an isolated wf-* worktree (supports snapshot verification and finish_wf merge).`,
+		};
+	}
+
+	for (const node of allNoIsolate) {
+		const target = node.target ?? "";
+		if (poolBy(team, stripPoolPrefix(target).name)) {
+			return {
+				ok: false,
+				message: `Refused: isolate: false is not allowed on pool target "${target}" (node "${node.id}"); omit isolate so pool workflows use isolated wf-* worktrees.`,
+			};
+		}
+		if (host.requiresDepartmentIsolation(target, actor)) {
+			return {
+				ok: false,
+				message: `Refused: isolate: false is not allowed for department member "${target}" (node "${node.id}"); omit isolate so the workflow branches off the department worktree.`,
+			};
+		}
+	}
+
+	const activeWorktrees = host
+		.worktreeList()
+		.filter((wt) => !isScratchWorktree(wt) && !isSnapshotWorktree(wt) && !isDepartmentWorktree(wt));
+	if (activeWorktrees.length > 0) {
+		const preview = activeWorktrees.slice(0, 4).map((wt) => wt.taskId).join(", ");
+		const more = activeWorktrees.length > 4 ? ` +${activeWorktrees.length - 4} more` : "";
+		return {
+			ok: false,
+			message: `Refused: isolate: false cannot write directly to the main repository while ${activeWorktrees.length} active isolated worktree(s) exist (${preview}${more}); omit isolate so this workflow uses an isolated wf-* worktree.`,
+		};
+	}
+
+	const activeWriters: string[] = [];
+	for (const rec of host.assignedTasks.values()) {
+		if (rec.target === "boss" || rec.readOnly === true || rec.waitingDependency === true) continue;
+		if (rec.state !== "active" && rec.state !== "queued") continue;
+		if (!host.isWriteTask(rec.target)) continue;
+		activeWriters.push(rec.workflowId ?? rec.taskId);
+	}
+	if (activeWriters.length > 0) {
+		const unique = [...new Set(activeWriters)];
+		const preview = unique.slice(0, 4).join(", ");
+		const more = unique.length > 4 ? ` +${unique.length - 4} more` : "";
+		return {
+			ok: false,
+			message: `Refused: isolate: false cannot write directly to the main repository while other write task(s) are already in flight (${preview}${more}); omit isolate so this workflow uses an isolated wf-* worktree.`,
+		};
+	}
+
+	return { ok: true };
+}
+
 /** Unified `create_wf` entry point for Boss and sitting Managers. */
 export async function createWfForHost(
 	host: RuntimeHost,
@@ -3609,6 +3728,8 @@ export async function createWfForHost(
 			existing,
 		);
 		if (!guard.ok) return { ok: false, message: guard.message };
+		const isoGuard = validateWorkflowIsolateFalse(host, team, actor, [component], existing);
+		if (!isoGuard.ok) return { ok: false, message: isoGuard.message };
 
 		if (req.preview === true) {
 			const overlap = collectPreviewWriteScopeOverlaps(
@@ -3697,6 +3818,8 @@ export async function createWfForHost(
 	}
 
 	// 3b) New workflow(s): each disconnected component becomes its own independent wf-* pipeline!
+	const isoGuard = validateWorkflowIsolateFalse(host, team, actor, components);
+	if (!isoGuard.ok) return { ok: false, message: isoGuard.message };
 	const explicitParentWfId = req.parentWfId?.trim() || undefined;
 	if (explicitParentWfId) {
 		try {

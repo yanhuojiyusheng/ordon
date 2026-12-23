@@ -113,7 +113,7 @@ export function normalizeDependencyBlockLenient(raw: unknown): TaskDependencyBlo
 export function normalizeDispatchSpecLenient(raw: unknown): TaskDispatchSpec | undefined {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
 	const obj = raw as Record<string, unknown>;
-	const isolate = obj.isolate === true ? true : undefined;
+	const isolate = typeof obj.isolate === "boolean" ? obj.isolate : undefined;
 	const readOnly = obj.readOnly === true ? true : undefined;
 	const contextMode: ContextMode | undefined =
 		obj.contextMode === "continue" || obj.contextMode === "fresh" || obj.contextMode === "distilled"
@@ -124,9 +124,9 @@ export function normalizeDispatchSpecLenient(raw: unknown): TaskDispatchSpec | u
 		: undefined;
 	const writeScope = Array.isArray(obj.writeScope) ? normalizeWriteScopeList(obj.writeScope) : undefined;
 	const sender = typeof obj.sender === "string" && obj.sender.trim() ? obj.sender.trim() : undefined;
-	if (!isolate && !readOnly && !contextMode && !files?.length && !writeScope?.length && !sender) return undefined;
+	if (isolate === undefined && !readOnly && !contextMode && !files?.length && !writeScope?.length && !sender) return undefined;
 	return {
-		...(isolate ? { isolate: true } : {}),
+		...(isolate !== undefined ? { isolate } : {}),
 		...(readOnly ? { readOnly: true } : {}),
 		...(contextMode ? { contextMode } : {}),
 		...(files?.length ? { files } : {}),

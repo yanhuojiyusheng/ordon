@@ -423,7 +423,7 @@ export function newPendingTaskForHost(
 		assigner,
 		assignerGeneration: member?.generation,
 		assignerDepartment: member?.department,
-		...(isolate ? { isolate: true } : {}),
+		...(isolate !== undefined ? { isolate } : {}),
 		...(readOnly ? { readOnly: true } : {}),
 		...(cleanFiles?.length ? { files: cleanFiles } : {}),
 		...(cleanWriteScope.length > 0 ? { writeScope: cleanWriteScope } : {}),
@@ -930,7 +930,7 @@ export async function insertTaskForHost(
 			}
 			const dispatchSpec: TaskDispatchSpec | undefined = waitingDependency
 				? {
-						...(opts.isolate ? { isolate: true } : {}),
+						...(opts.isolate !== undefined ? { isolate: opts.isolate } : {}),
 						...(opts.readOnly ? { readOnly: true } : {}),
 						...(opts.independent ? { independent: true } : {}),
 						...(explicitContextMode ? { contextMode: explicitContextMode } : {}),

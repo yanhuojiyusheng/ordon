@@ -42,6 +42,7 @@ import {
 	headCommitOf,
 	listChangedFiles,
 	pendingGitState,
+	repoRoot,
 	reviewBaseOf,
 	snapshotWorkingTree,
 	type WorkingTreeSnapshot,
@@ -340,7 +341,13 @@ async function prepareTaskWorkspace(
 			};
 			stepStartCommit = headCommitOf(bound.record.path);
 		} else if (effectiveWriteTask || existing) {
-			const verdict = host.isolationVerdict(target, Boolean(pending.isolate || pending.reworkWorktree || departmentIsolate));
+			// When a workflow step explicitly opted out of worktree isolation (`pending.isolate === false`) without
+			// department isolation or rework worktree, serialize through `host.mainWriter` instead of silently spawning
+			// an orphan step-level `t-*` worktree that the workflow ledger does not track in `wf.worktreeId`.
+			const explicitNoIsolate = pending.isolate === false && !existing && !pending.reworkWorktree && !departmentIsolate;
+			const verdict = explicitNoIsolate
+				? { isolation: false as const, repo: repoRoot(host.cwd), reason: "explicit isolate: false (serial main-dir write)" }
+				: host.isolationVerdict(target, Boolean(pending.isolate || pending.reworkWorktree || departmentIsolate));
 			host.worktrees.writers.set(taskId, target);
 			if (existing || (!prior && verdict.isolation)) {
 				isolation = host.isolateFor(taskId, target, verdict, existing, pending.assigner ?? "boss");
