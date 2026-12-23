@@ -1961,7 +1961,7 @@ export class BgTaskManager {
 					const nl = rawText.indexOf("\n");
 					rawText = nl >= 0 ? rawText.slice(nl + 1) : "";
 				}
-				const raw = rawText.split(/\r?\n/);
+				const raw = stripBgLogFraming(rawText, task.startedAt);
 				tail = redactCommandSecrets(raw.slice(-tailLimit).join("\n")).trim();
 			}
 		}

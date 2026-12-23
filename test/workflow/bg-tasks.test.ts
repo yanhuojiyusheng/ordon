@@ -1505,3 +1505,48 @@ it("status log fallback reports the actual tail line count instead of the reques
 		manager.cancel("boss", id, "test cleanup");
 	}
 });
+
+it("status log fallback strips bg log framing so silent logs and tail=1 never report header/footer metadata as output", () => {
+	const dir = freshGitRepo("bg-tail-fallback-framing");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const manager = new BgTaskManager(paths, () => {});
+	const started = manager.start({ owner: "boss", command: "node -e 'setTimeout(() => {}, 5000)'", dir, dirLabel: "." });
+	expect(started.ok).toBe(true);
+	const id = started.task!.id;
+	try {
+		const header = [
+			`# bg_task ${id}`,
+			"# command: node -e 'setTimeout(() => {}, 5000)'",
+			"# dir: .",
+			`# started: ${new Date(started.task!.startedAt).toISOString()}`,
+			"",
+		];
+
+		// Silent task: only Steward framing in the log -> no tail block at all.
+		writeFileSync(started.task!.logFile, header.join("\n"), "utf8");
+		const silent = manager.status("boss", id);
+		expect(silent.ok).toBe(true);
+		expect(silent.text).not.toContain("[tail ");
+		expect(silent.text).not.toContain("# bg_task");
+		expect(silent.text).not.toContain("# started:");
+
+		// tail=1 must return the last real output line, not the `# finished:` footer.
+		writeFileSync(
+			started.task!.logFile,
+			[
+				...header,
+				"alpha output",
+				"omega output",
+				"# finished: 2026-12-23T00:00:00.000Z status=passed exit=0 signal=",
+			].join("\n"),
+			"utf8",
+		);
+		const one = manager.status("boss", id, 1);
+		expect(one.ok).toBe(true);
+		expect(one.text).toContain("[tail 1 line(s)]\nomega output\nLog: ");
+		expect(one.text).not.toContain("# finished:");
+	} finally {
+		manager.cancel("boss", id, "test cleanup");
+	}
+});
