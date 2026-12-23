@@ -392,4 +392,57 @@ describe("BgTaskManager team-wide read APIs and /steward bg command", () => {
 		expect(notes[1]).toContain("step-two");
 		expect(notes[1]).not.toContain("secret-tok-9999999999");
 	});
+
+	it("readOutputLines strips log framing so silent tasks stay empty and output starts at real stdout/stderr", async () => {
+		const { dir, paths } = freshProject("bg-overlay-framing-");
+		let completed: string | undefined;
+		const mgr = new BgTaskManager(paths, (ev) => {
+			completed = ev.task.id;
+		});
+		const waitFor = async (id: string): Promise<void> => {
+			const deadline = Date.now() + 5_000;
+			while (completed !== id && Date.now() < deadline) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			expect(completed).toBe(id);
+		};
+
+		const silent = mgr.start({ owner: "boss", command: "true", dir, dirLabel: "root" });
+		expect(silent.ok).toBe(true);
+		await waitFor(silent.task!.id);
+		const silentOut = mgr.readOutputLines(silent.task!.id, 100);
+		expect(silentOut.lines).toEqual([]);
+		expect(silentOut.totalLines).toBe(0);
+		expect(silentOut.truncated).toBe(false);
+
+		const noisy = mgr.start({ owner: "boss", command: "printf 'first\\nsecond\\n'", dir, dirLabel: "root" });
+		expect(noisy.ok).toBe(true);
+		await waitFor(noisy.task!.id);
+		const noisyOut = mgr.readOutputLines(noisy.task!.id, 100);
+		expect(noisyOut.lines).toEqual(["first", "second"]);
+		expect(noisyOut.totalLines).toBe(2);
+
+		// Multi-line commands write continuation lines into the header; only the exact `# started:` timestamp bounds it.
+		const multi = mgr.start({ owner: "boss", command: "echo alpha\necho beta\necho gamma", dir, dirLabel: "root" });
+		expect(multi.ok).toBe(true);
+		await waitFor(multi.task!.id);
+		expect(mgr.readOutputLines(multi.task!.id, 100).lines).toEqual(["alpha", "beta", "gamma"]);
+
+		// A running task whose last line merely looks like a footer must keep that real output.
+		const running = mgr.start({ owner: "boss", command: "echo '# finished: hello'; sleep 5", dir, dirLabel: "root" });
+		expect(running.ok).toBe(true);
+		const runningId = running.task!.id;
+		try {
+			const deadline = Date.now() + 5_000;
+			let runningLines: string[] = [];
+			while (Date.now() < deadline) {
+				runningLines = mgr.readOutputLines(runningId, 100).lines;
+				if (runningLines.includes("# finished: hello")) break;
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			expect(runningLines).toEqual(["# finished: hello"]);
+		} finally {
+			mgr.cancel("boss", runningId, "test cleanup");
+		}
+	});
 });

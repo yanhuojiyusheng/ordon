@@ -47,6 +47,10 @@
 - **Timeline** sits at the bottom and toggles between 2 lines, half screen and hidden.
 - **Bottom bar** is the shortcut hint (keys highlighted, descriptions dimmed); every hint is one phrase of the form "key + space + full label", and when space runs out items yield **whole** in priority order (paging / scrolling, `r replay`, `f filter`, `t timeline`, `Enter details`, `Tab select`, `k tasks`, `h help`), never cut in half; the current page's `Esc` (close or go back one level) always stays. On detail pages (member detail / task detail) `q` and `Esc` both go back one level, merged into one `Esc/q back` (`Esc/q back to list`) instead of taking two slots; `q` on the task list still closes the view. `h help` appears only when the help overlay can really be drawn (width ≥ 28 columns, height ≥ 7 rows); below that width the bottom bar does not advertise it, pressing `h` does not enter an invisible overlay and does not swallow the next keypress (an already open overlay auto-collapses when the window is narrowed until it cannot be drawn). Paging and scrolling hints appear only when there really are more pages or content to scroll.
 
+### Background task viewer (`/steward bg`)
+
+`/steward bg` opens a read-only half-screen bottom-anchored split overlay: the left list shows all owners' running and recent `bg_task`s (`↑`/`↓` switch tasks), and the right pane shows the full command header plus live scrollable M13-redacted output (`Enter`/`→` focuses output with `↑`/`↓`/`PgUp`/`PgDn`/`g`/`G`; `←`/`Esc` returns to the list; `Esc` in the list closes). Only Steward's own log framing is stripped before display: the `# bg_task ...` header ends at the exact `# started:` timestamp line, and the trailing `# finished:` footer must match the full `[ISO] status=... exit=... signal=...` shape, so multi-line commands and real output lines such as `# finished: hello` stay visible. `--plain` (or a non-interactive terminal) prints the plain task list/status text instead.
+
 ### Member card
 
 | Row | Content |

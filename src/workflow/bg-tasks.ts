@@ -652,17 +652,35 @@ function readRegularFileTailSync(filePath: string, maxBytes: number): { text: st
 	}
 }
 
-/** Strip Steward's `# bg_task ...` header block and trailing `# finished: ...` footer line from raw log output. */
-function stripBgLogFraming(text: string): string[] {
+/** Matches the exact footer Steward writes in `finishTask`; user output that merely starts with `# finished: ` must survive. */
+const BG_LOG_FOOTER_RE =
+	/^# finished: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z status=(?:passed|failed|timed_out|cancelled) exit=-?\d* signal=\S*$/;
+
+/** Strip Steward's own `# bg_task ...` header block (bounded by the exact `# started:` timestamp) and real `# finished:` footer from raw log output. */
+function stripBgLogFraming(text: string, startedAt: number): string[] {
 	const lines = text.split(/\r?\n/);
 	let start = 0;
 	if (lines[0]?.startsWith("# bg_task ")) {
-		while (start < lines.length && lines[start]!.startsWith("# ")) start += 1;
-		if (start < lines.length && lines[start] === "") start += 1;
+		let startedLine: string | undefined;
+		if (Number.isFinite(startedAt)) {
+			try {
+				startedLine = `# started: ${new Date(startedAt).toISOString()}`;
+			} catch {
+				// Out-of-range epoch values (finite but invalid Date) must not throw during log reading.
+			}
+		}
+		const startedIdx = startedLine ? lines.indexOf(startedLine) : -1;
+		if (startedIdx > 0) {
+			start = startedIdx + 1;
+			if (start < lines.length && lines[start] === "") start += 1;
+		}
 	}
 	let end = lines.length;
-	while (end > start && lines[end - 1] === "") end -= 1;
-	if (end > start && lines[end - 1]?.startsWith("# finished: ")) end -= 1;
+	if (end > start && lines[end - 1] === "") end -= 1;
+	if (end > start && BG_LOG_FOOTER_RE.test(lines[end - 1]!)) {
+		end -= 1;
+		if (end > start && lines[end - 1] === "") end -= 1;
+	}
 	return lines.slice(start, end);
 }
 
@@ -677,7 +695,7 @@ function backfillSettledLogTail(task: InternalBgTask): void {
 		const nl = rawText.indexOf("\n");
 		rawText = nl >= 0 ? rawText.slice(nl + 1) : "";
 	}
-	const bodyLines = stripBgLogFraming(rawText).map((line) => redactCommandSecrets(line));
+	const bodyLines = stripBgLogFraming(rawText, task.startedAt).map((line) => redactCommandSecrets(line));
 	if (bodyLines.length === 0) return;
 	task.summaryBuffer = `${bodyLines.join("\n")}\n`;
 	task.tailLines = bodyLines.slice(-ROLLING_MEMORY_LINES);
@@ -1285,10 +1303,7 @@ export class BgTaskManager {
 					text = nl >= 0 ? text.slice(nl + 1) : "";
 				}
 				const safe = redactCommandSecrets(stripAnsi(text));
-				rawLines = safe.split(/\r?\n/);
-				if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
-					rawLines.pop();
-				}
+				rawLines = stripBgLogFraming(safe, task.startedAt);
 			}
 		} else {
 			rawLines = task.tailLines.slice();

@@ -1224,12 +1224,14 @@ it("backfills summary table, failure list, and redacted tail from log on restart
 	mkdirSync(logDir, { recursive: true });
 	const logFile = join(logDir, "bg-1.log");
 	const padding = "x".repeat(80 * 1024);
+	const now = Date.now();
 	writeFileSync(
 		logFile,
 		[
 			"# bg_task bg-1",
 			"# command: pnpm exec tsc && vitest run",
 			"# dir: .",
+			`# started: ${new Date(now - 5_000).toISOString()}`,
 			"",
 			padding,
 			"FAIL test/example.test.ts > fails cleanly",
@@ -1244,11 +1246,16 @@ it("backfills summary table, failure list, and redacted tail from log on restart
 	const emptyLogFile = join(logDir, "bg-2.log");
 	writeFileSync(
 		emptyLogFile,
-		["# bg_task bg-2", "# command: pnpm exec tsc --noEmit", "# dir: .", "", "# finished: 2026-12-23T00:00:00.000Z status=passed exit=0 signal="].join("\n"),
+		[
+			"# bg_task bg-2",
+			"# command: pnpm exec tsc --noEmit",
+			"# dir: .",
+			`# started: ${new Date(now - 3_000).toISOString()}`,
+			"",
+			"# finished: 2026-12-23T00:00:00.000Z status=passed exit=0 signal=",
+		].join("\n"),
 		"utf8",
 	);
-
-	const now = Date.now();
 	writeFileSync(
 		join(paths.root, "bg-tasks.json"),
 		JSON.stringify({
@@ -1303,6 +1310,60 @@ it("backfills summary table, failure list, and redacted tail from log on restart
 	const emptyRes = manager.status("boss", "bg-2");
 	expect(emptyRes.ok).toBe(true);
 	expect(emptyRes.text).not.toContain("TypeScript");
+});
+
+it("tolerates finite but out-of-range startedAt when stripping bg log framing", () => {
+	const dir = freshGitRepo("bg-invalid-started");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const logDir = join(paths.logs, "bg-tasks");
+	mkdirSync(logDir, { recursive: true });
+	const logFile = join(logDir, "bg-1.log");
+	writeFileSync(
+		logFile,
+		[
+			"# bg_task bg-1",
+			"# command: echo hi",
+			"# dir: .",
+			"# started: invalid",
+			"",
+			"hi",
+			"",
+			"# finished: 2026-12-23T00:00:00.000Z status=passed exit=0 signal=",
+		].join("\n"),
+		"utf8",
+	);
+	writeFileSync(
+		join(paths.root, "bg-tasks.json"),
+		JSON.stringify({
+			version: 1,
+			nextSeq: 1,
+			tasks: [
+				{
+					id: "bg-1",
+					owner: "boss",
+					command: "echo hi",
+					dir,
+					dirLabel: ".",
+					status: "passed",
+					startedAt: 1e20,
+					lastOutputAt: 1e20,
+					finishedAt: 1e20,
+					exitCode: 0,
+					taintedByMerge: false,
+					taintReasons: [],
+					logFile,
+					logTruncated: false,
+				},
+			],
+		}),
+		"utf8",
+	);
+
+	const manager = new BgTaskManager(paths, () => {});
+	expect(() => manager.readOutputLines("bg-1", 100)).not.toThrow();
+	expect(manager.readOutputLines("bg-1", 100).lines).toContain("hi");
+	expect(() => manager.status("boss", "bg-1")).not.toThrow();
 });
 
 it("reconciles stale running bg_task when runnerPid is alive but Linux startTicks indicate PID reuse", async () => {
