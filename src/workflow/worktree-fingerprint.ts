@@ -187,7 +187,8 @@ export function probeWorktreeCleanState(worktreePath: string): CleanWorktreeProb
 /**
  * Compute a deterministic SHA-256 fingerprint for a worktree binding:
  * 1) HEAD SHA
- * 2) Staged diff (`git diff --cached`), unstaged diff (`git diff`), and `git status --porcelain=v1`
+ * 2) Staged diff (`git diff --cached --full-index`), unstaged diff (`git diff --full-index`), and
+ *    `git status --porcelain=v1`
  * 3) Untracked file contents (sorted, symlink-safe, streamed in full)
  * 4) Dependency lockfiles / package manifest present in the worktree
  * 5) Runtime environment signature (`node`, `platform`, `arch`)
@@ -236,9 +237,12 @@ export function computeWorktreeContentFingerprint(
 	hash.update(`HEAD:${head}\n`);
 	hash.update(`STATUS:${status}\n`);
 	hash.update("STAGED:");
-	if (!isKnownClean && !hashGitOutputInto(worktreePath, ["diff", "--cached", "--", ...STATE_PATHSPECS], hash)) return undefined;
+	// `--full-index` keeps full blob OIDs in the diff header: binary diffs carry no content patch, so a repo
+	// abbreviation (`core.abbrev`, or the 7-char default) is otherwise the only content signal they contribute.
+	if (!isKnownClean && !hashGitOutputInto(worktreePath, ["diff", "--cached", "--full-index", "--", ...STATE_PATHSPECS], hash))
+		return undefined;
 	hash.update("\nUNSTAGED:");
-	if (!isKnownClean && !hashGitOutputInto(worktreePath, ["diff", "--", ...STATE_PATHSPECS], hash)) return undefined;
+	if (!isKnownClean && !hashGitOutputInto(worktreePath, ["diff", "--full-index", "--", ...STATE_PATHSPECS], hash)) return undefined;
 	hash.update("\n");
 
 	const canonicalRoot = resolve(worktreePath);

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -71,6 +72,56 @@ it("worktree fingerprint hashes untracked files beyond the former shared 1 MiB b
 	expect(afterLargeEdit, "content changes past the first 1 MiB of a large untracked file must change the fingerprint").not.toBe(
 		afterSecondFileEdit,
 	);
+});
+
+it("worktree fingerprint distinguishes binary modifications that share an abbreviated blob id prefix", () => {
+	const dir = freshGitRepo("wt-fp-binary-blob-prefix");
+	// Git abbreviates blob ids in the diff header according to `core.abbrev`; binary diffs carry no
+	// content patch, so a short abbreviation is the only content signal unless full ids are hashed.
+	gitIn(dir, "config", "core.abbrev", "4");
+	const binaryPath = join(dir, "image.dat");
+	writeFileSync(binaryPath, Buffer.from([0x00, 0x01, 0x02, 0x62, 0x61, 0x73, 0x65]));
+	gitIn(dir, "add", "image.dat");
+	gitIn(dir, "commit", "-m", "add binary");
+
+	const blobPrefix = (content: Buffer): string =>
+		createHash("sha1")
+			.update(`blob ${content.length}\0`)
+			.update(content)
+			.digest("hex")
+			.slice(0, 4);
+	let first: Buffer | undefined;
+	let second: Buffer | undefined;
+	const seen = new Map<string, Buffer>();
+	for (let i = 0; first === undefined; i++) {
+		const candidate = Buffer.concat([Buffer.from([0x00, 0x01, 0x02]), Buffer.from(`variant-${i}`)]);
+		const prefix = blobPrefix(candidate);
+		const previous = seen.get(prefix);
+		if (previous) {
+			first = previous;
+			second = candidate;
+			break;
+		}
+		seen.set(prefix, candidate);
+	}
+	expect(blobPrefix(first!), "fixture must share the 4-hex blob prefix").toBe(blobPrefix(second!));
+	expect(first!.equals(second!), "fixture contents must differ").toBe(false);
+
+	writeFileSync(binaryPath, first!);
+	const fpFirst = computeWorktreeContentFingerprint(dir);
+	expect(fpFirst, "binary modification must produce a defined fingerprint").toBeTruthy();
+	writeFileSync(binaryPath, second!);
+	const fpSecond = computeWorktreeContentFingerprint(dir);
+	expect(fpSecond, "a second binary modification must not collapse to the same fingerprint").not.toBe(fpFirst);
+
+	// The same holds for staged binary content (index vs HEAD).
+	writeFileSync(binaryPath, first!);
+	gitIn(dir, "add", "image.dat");
+	const stagedFirst = computeWorktreeContentFingerprint(dir);
+	writeFileSync(binaryPath, second!);
+	gitIn(dir, "add", "image.dat");
+	const stagedSecond = computeWorktreeContentFingerprint(dir);
+	expect(stagedSecond, "different staged binary contents must not collapse to the same fingerprint").not.toBe(stagedFirst);
 });
 
 it("worktree fingerprint streams staged and unstaged tracked diffs larger than the execFileSync buffer and never reuses a stale PASS", () => {
