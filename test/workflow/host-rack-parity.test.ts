@@ -850,6 +850,20 @@ it("maintains exact Host <-> Rack parity across changes, capabilities, wfIds, de
 	expect(stripTiming(rackIntJson)).toEqual(stripTiming(hostIntJson));
 	expect(hostIntJson.integration?.verdict).toBe("clean");
 	expect(hostIntJson.integration?.sequence).toEqual(["wf-p2", "wf-p1"]);
+	expect(hostIntJson.integration?.included).toEqual(["wf-p2", "wf-p1"]);
+	expect(hostIntJson.integration?.skipped).toEqual([{ id: "wf-arch-ro", reason: "archived" }]);
+
+	// 4b) All-skipped integration query (archived only) stays identical on Host & Rack
+	const hostArchOnlyInt = JSON.parse(
+		rt.getWfText("m1", { wfIds: ["wf-arch-ro"], format: "json", include: ["integration"] }),
+	) as GetWfJsonSnapshot;
+	const rackArchOnlyInt = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "all", undefined, undefined, "json", ["integration"], ["wf-arch-ro"]),
+	) as GetWfJsonSnapshot;
+	expect(stripTiming(rackArchOnlyInt)).toEqual(stripTiming(hostArchOnlyInt));
+	expect(hostArchOnlyInt.integration?.verdict).toBe("none");
+	expect(hostArchOnlyInt.integration?.included).toEqual([]);
+	expect(hostArchOnlyInt.integration?.skipped).toEqual([{ id: "wf-arch-ro", reason: "archived" }]);
 
 	const hostIntDenied = rt.getWfText("m1", { wfIds: ["wf-p1", "wf-boss-hidden"], format: "json", include: ["integration"] });
 	const rackIntDenied = readMemberTasksFromDisk(

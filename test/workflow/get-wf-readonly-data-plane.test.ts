@@ -530,7 +530,7 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		expect(bossTextBatch).toContain("[MISSING]");
 		expect(bossTextBatch).toContain("wf-pruned  [NOT_FOUND]");
 
-		// 3) Mixing valid archived + live with include=["integration"] succeeds cleanly (live worktree previewed, archived kept)
+		// 3) Mixing valid archived + live (with real worktree) with include=["integration"] succeeds and reports exact included/skipped
 		const bossIntRes = await getWfTool.execute(
 			"gw-arch-int",
 			{ wfIds: ["wf-arch-ro", "wf-live-1"], format: "json", include: ["integration"] },
@@ -542,6 +542,123 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		const bossInt = bossIntRes.structuredContent as unknown as GetWfJsonSnapshot;
 		expect(bossInt.workflows?.map((w) => w.id)).toEqual(["wf-arch-ro", "wf-live-1"]);
 		expect(bossInt.missing).toBeUndefined();
+		expect(bossInt.integration?.verdict).toBe("clean");
+		expect(bossInt.integration?.included).toEqual(["wf-live-1"]);
+		expect(bossInt.integration?.skipped).toEqual([{ id: "wf-arch-ro", reason: "archived" }]);
+
+		// 3b) Mixing real integrable worktree + archived + missing-worktree + no-worktree reports exact included vs skipped in both JSON and text,
+		// and an all-skipped query reports verdict="none" with included=[].
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-wt-gone"] = {
+				version: 3,
+				id: "wf-wt-gone",
+				name: "Live wf with missing worktree",
+				owner: "boss",
+				ownerDepartment: "",
+				contributors: ["w1"],
+				status: "awaiting_settlement",
+				round: 1,
+				reworkCount: 0,
+				worktreeId: "wf-wt-gone",
+				createdAt: now - 3_000,
+				roundStartedAt: now - 3_000,
+				updatedAt: now - 1_000,
+				entryNodes: ["step"],
+				outputNodes: ["step"],
+				nodeOrder: ["step"],
+				nodes: {
+					step: {
+						id: "step",
+						kind: "agent",
+						target: "w1",
+						goal: "Write gone.txt",
+						pipe: "none",
+						state: "done",
+						activations: 1,
+						updatedAt: now - 1_000,
+					},
+				},
+				edges: [],
+				edgeStates: {},
+				edgeSeq: 0,
+				activitySeq: 0,
+			};
+			ledger.workflows["wf-no-wt"] = {
+				version: 3,
+				id: "wf-no-wt",
+				name: "Live read-only wf without worktree",
+				owner: "boss",
+				ownerDepartment: "",
+				contributors: [],
+				status: "running",
+				round: 1,
+				reworkCount: 0,
+				createdAt: now - 3_000,
+				roundStartedAt: now - 3_000,
+				updatedAt: now - 1_000,
+				entryNodes: ["step"],
+				outputNodes: ["step"],
+				nodeOrder: ["step"],
+				nodes: {
+					step: {
+						id: "step",
+						kind: "agent",
+						target: "w1",
+						goal: "Read-only inspection",
+						pipe: "none",
+						state: "running",
+						activations: 1,
+						updatedAt: now - 1_000,
+					},
+				},
+				edges: [],
+				edgeStates: {},
+				edgeSeq: 0,
+				activitySeq: 0,
+			};
+			markDirty();
+		});
+
+		const mixedCovRes = await getWfTool.execute(
+			"gw-mixed-cov",
+			{ wfIds: ["wf-live-1", "wf-arch-ro", "wf-wt-gone", "wf-no-wt"], format: "json", include: ["integration"] },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(mixedCovRes.isError).toBeFalsy();
+		const mixedCov = mixedCovRes.structuredContent as unknown as GetWfJsonSnapshot;
+		expect(mixedCov.integration?.verdict).toBe("clean");
+		expect(mixedCov.integration?.included).toEqual(["wf-live-1"]);
+		expect(mixedCov.integration?.skipped).toEqual([
+			{ id: "wf-arch-ro", reason: "archived" },
+			{ id: "wf-wt-gone", reason: "worktree_missing" },
+			{ id: "wf-no-wt", reason: "no_worktree" },
+		]);
+
+		const mixedCovText = rt.getWfText("boss", {
+			wfIds: ["wf-live-1", "wf-arch-ro", "wf-wt-gone", "wf-no-wt"],
+			include: ["integration"],
+		});
+		expect(mixedCovText).toContain(
+			"Coverage: included wf-live-1 · skipped wf-arch-ro (archived), wf-wt-gone (worktree_missing), wf-no-wt (no_worktree)",
+		);
+
+		const allSkippedRes = await getWfTool.execute(
+			"gw-all-skipped",
+			{ wfIds: ["wf-arch-ro", "wf-no-wt"], format: "json", include: ["integration"] },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(allSkippedRes.isError).toBeFalsy();
+		const allSkipped = allSkippedRes.structuredContent as unknown as GetWfJsonSnapshot;
+		expect(allSkipped.integration?.verdict).toBe("none");
+		expect(allSkipped.integration?.included).toEqual([]);
+		expect(allSkipped.integration?.skipped).toEqual([
+			{ id: "wf-arch-ro", reason: "archived" },
+			{ id: "wf-no-wt", reason: "no_worktree" },
+		]);
 
 		// 4) Rack disk-side owning manager (`m1`) can view archived workflow via both wfId and wfIds + deliverables
 		const mgrBatch = JSON.parse(

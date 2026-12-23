@@ -53,14 +53,18 @@ import {
 	formatWfChangesText,
 } from "./wf-changes.js";
 import {
+	buildNoIntegrableWorktreesAttachment,
 	executeBatchWfJsonQuery,
 	executeBatchWfTextQuery,
 	executeSingleWfJsonQuery,
 	executeWfChangesJsonQuery,
 	executeWfDefinitionQuery,
+	formatIntegrationCoverageNote,
 	normalizeRequestedWfIds,
+	partitionIntegrationCandidates,
 	renderArchivedWorkflowDetailText,
 	validateWfIdSelection,
+	type WfIntegrationCandidate,
 } from "./wf-query-core.js";
 import {
 	buildCapabilitiesSnapshot,
@@ -264,32 +268,41 @@ function attachHostIntegrationPreview(
 	host: RuntimeHost,
 	actor: string,
 	ownerDept: string,
-	wfs: readonly GraphWorkflowRecord[],
+	candidates: readonly WfIntegrationCandidate[],
 	serialized?: GetWfJsonWorkflow[],
+	options?: { emitWhenAllSkipped?: boolean },
 ): { json: GetWfJsonIntegrationPreview; text: string } | undefined {
-	const wtIds: string[] = [];
-	const wfIdByWtId = new Map<string, string>();
-	for (const wf of wfs) {
-		const wtId = wf.worktreeId ?? wf.id;
-		const wt = host.worktreeOf(wtId);
-		if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) continue;
-		if (!wfIdByWtId.has(wt.taskId)) {
-			wtIds.push(wt.taskId);
-			wfIdByWtId.set(wt.taskId, wf.id);
-		}
-	}
-	if (wtIds.length === 0) return undefined;
+	const { includedWfIds, includedWorktreeIds, wfIdByWorktreeId, skipped } = partitionIntegrationCandidates(
+		candidates,
+		(wf) => {
+			const wtId = wf.worktreeId ?? wf.id;
+			const wt = host.worktreeOf(wtId);
+			if (!wt) return wf.worktreeId ? { kind: "worktree_missing" } : { kind: "no_worktree" };
+			if (isDepartmentWorktree(wt)) return { kind: "department_worktree" };
+			if (!existsSync(wt.path)) return { kind: "worktree_missing" };
+			return { kind: "integrable", worktreeId: wt.taskId };
+		},
+	);
 	const isBoss = actor === "boss";
 	const deptWt = !isBoss && ownerDept ? host.departmentWorktreeOf(ownerDept) : undefined;
 	const hasDeptWt = Boolean(deptWt && existsSync(deptWt.path));
 	const targetDir = hasDeptWt && deptWt ? deptWt.path : host.cwd;
 	const strategy = hasDeptWt ? "no-ff" : "squash";
-	const preview = host.previewWorktreeIntegration(wtIds, { targetDir, strategy });
-	const json = serializeIntegrationPreviewForJson(preview);
+	if (includedWorktreeIds.length === 0) {
+		if (options?.emitWhenAllSkipped && skipped.length > 0) {
+			return buildNoIntegrableWorktreesAttachment(skipped, {
+				mode: strategy,
+				...(hasDeptWt && deptWt?.branch ? { baseBranch: deptWt.branch } : {}),
+			});
+		}
+		return undefined;
+	}
+	const preview = host.previewWorktreeIntegration(includedWorktreeIds, { targetDir, strategy });
+	const json = serializeIntegrationPreviewForJson(preview, { included: includedWfIds, skipped });
 	if (serialized && serialized.length > 0) {
 		const byWfId = new Map(serialized.map((w) => [w.id, w] as const));
 		for (const item of json.individual) {
-			const wfId = wfIdByWtId.get(item.id) ?? item.id;
+			const wfId = wfIdByWorktreeId.get(item.id) ?? item.id;
 			const target = byWfId.get(wfId);
 			if (target) {
 				target.integration = {
@@ -302,7 +315,8 @@ function attachHostIntegrationPreview(
 			}
 		}
 	}
-	return { json, text: preview.text };
+	const coverageNote = formatIntegrationCoverageNote(includedWfIds, skipped);
+	return { json, text: coverageNote ? `${preview.text}\n${coverageNote}` : preview.text };
 }
 
 function buildHostOverviewJsonSnapshot(
@@ -386,7 +400,13 @@ function buildHostOverviewJsonSnapshot(
 		}),
 	);
 	const integrationPreview = includeIntegration
-		? attachHostIntegrationPreview(host, actor, ownerDept, filteredWfs, workflows)
+		? attachHostIntegrationPreview(
+				host,
+				actor,
+				ownerDept,
+				filteredWfs.map((wf) => ({ kind: "live", workflow: wf })),
+				workflows,
+			)
 		: undefined;
 
 	// 3) Visible pools in scope (direct-tier for Boss; own department for Manager)
@@ -612,8 +632,8 @@ function getWfJsonForHost(
 			findLive: (targetId) => ownWorkflow(ledger, targetId),
 			findArchived,
 			buildSettlementInput: (wf) => buildSettlementWorkflowInput(host, wf),
-			attachIntegrationPreview: (liveWfs, serialized) =>
-				attachHostIntegrationPreview(host, actor, ownerDept, liveWfs, serialized),
+			attachIntegrationPreview: (candidates, serialized, options) =>
+				attachHostIntegrationPreview(host, actor, ownerDept, candidates, serialized, options),
 		});
 	}
 
@@ -633,8 +653,8 @@ function getWfJsonForHost(
 			findLive: (targetId) => ownWorkflow(ledger, targetId),
 			findArchived,
 			buildSettlementInput: (wf) => buildSettlementWorkflowInput(host, wf),
-			attachIntegrationPreview: (liveWfs, serialized) =>
-				attachHostIntegrationPreview(host, actor, ownerDept, liveWfs, serialized),
+			attachIntegrationPreview: (candidates, serialized, options) =>
+				attachHostIntegrationPreview(host, actor, ownerDept, candidates, serialized, options),
 		});
 		if (single.handled) return single.text;
 		const liveTask = host.assignedTasks.get(wfId);
@@ -814,7 +834,8 @@ export function getWfTextForHost(
 			notFoundPrefix: WF_NOT_FOUND_PREFIX,
 			findLive: (targetId) => ownWorkflow(ledger, targetId),
 			findArchived,
-			attachIntegrationPreview: (liveWfs) => attachHostIntegrationPreview(host, actor, actorScope.ownerDept, liveWfs),
+			attachIntegrationPreview: (candidates, options) =>
+				attachHostIntegrationPreview(host, actor, actorScope.ownerDept, candidates, undefined, options),
 		});
 	}
 
@@ -925,13 +946,32 @@ export function getWfTextForHost(
 				if (verBlock) lines.push("", verBlock);
 			}
 			if (includeIntegration) {
-				const preview = attachHostIntegrationPreview(host, actor, actorScope.ownerDept, [wf]);
+				const preview = attachHostIntegrationPreview(
+					host,
+					actor,
+					actorScope.ownerDept,
+					[{ kind: "live", workflow: wf }],
+					undefined,
+					{ emitWhenAllSkipped: true },
+				);
 				if (preview) lines.push("", preview.text);
 			}
 			return lines.join("\n");
 		}
 		if (resolved.kind === "archived") {
-			return renderArchivedWorkflowDetailText(resolved.workflow, host.paths.members, includeDeliverables);
+			const baseText = renderArchivedWorkflowDetailText(resolved.workflow, host.paths.members, includeDeliverables);
+			if (includeIntegration) {
+				const preview = attachHostIntegrationPreview(
+					host,
+					actor,
+					actorScope.ownerDept,
+					[{ kind: "archived", workflow: resolved.workflow }],
+					undefined,
+					{ emitWhenAllSkipped: true },
+				);
+				if (preview) return `${baseText}\n\n${preview.text}`;
+			}
+			return baseText;
 		}
 		// Fall back to direct task lookup (Boss root wf-* or individual live step task).
 		const taskText = hooks.getTaskText({ taskId: wfId });
@@ -1009,7 +1049,12 @@ export function getWfTextForHost(
 			}
 		}
 		if (includeIntegration && awaiting.length > 0) {
-			const preview = attachHostIntegrationPreview(host, actor, actorScope.ownerDept, awaiting);
+			const preview = attachHostIntegrationPreview(
+				host,
+				actor,
+				actorScope.ownerDept,
+				awaiting.map((wf) => ({ kind: "live", workflow: wf })),
+			);
 			if (preview) wfLines.push("", preview.text);
 		}
 		const blocks = [taskQueue, wfLines.join("\n"), deptOutputsBlock].filter(Boolean);

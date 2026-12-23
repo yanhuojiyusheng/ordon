@@ -66,14 +66,18 @@ import {
 	WfChangesTracker,
 } from "../workflow/wf-changes.ts";
 import {
+	buildNoIntegrableWorktreesAttachment,
 	executeBatchWfJsonQuery,
 	executeBatchWfTextQuery,
 	executeSingleWfJsonQuery,
 	executeWfChangesJsonQuery,
 	executeWfDefinitionQuery,
+	formatIntegrationCoverageNote,
 	normalizeRequestedWfIds,
+	partitionIntegrationCandidates,
 	renderArchivedWorkflowDetailText,
 	validateWfIdSelection,
+	type WfIntegrationCandidate,
 } from "../workflow/wf-query-core.ts";
 import { computeIntegrationDrift } from "../workflow/integration-drift.ts";
 import { computeWorktreeContentFingerprint } from "../workflow/worktree-fingerprint.ts";
@@ -881,7 +885,10 @@ function canonicalDiskPath(dir: string): string {
 	}
 }
 
-function findDiskDeptWorktreePath(stewardRoot: string, deptName: string): string | undefined {
+function findDiskDeptWorktreeInfo(
+	stewardRoot: string,
+	deptName: string,
+): { path: string; branch?: string } | undefined {
 	const clean = deptName.trim();
 	if (!clean) return undefined;
 	const indexDir = join(stewardRoot, WORKTREE_INDEX_DIR_NAME);
@@ -900,12 +907,19 @@ function findDiskDeptWorktreePath(stewardRoot: string, deptName: string): string
 			if (parsed.kind !== "department") continue;
 			const dept = typeof parsed.department === "string" ? parsed.department.trim() : "";
 			const wtPath = typeof parsed.path === "string" ? parsed.path.trim() : "";
-			if (dept === clean && wtPath && existsSync(wtPath)) return wtPath;
+			const branch = typeof parsed.branch === "string" ? parsed.branch.trim() : "";
+			if (dept === clean && wtPath && existsSync(wtPath)) {
+				return { path: wtPath, ...(branch ? { branch } : {}) };
+			}
 		} catch {
 			// Skip unreadable entries.
 		}
 	}
 	return undefined;
+}
+
+function findDiskDeptWorktreePath(stewardRoot: string, deptName: string): string | undefined {
+	return findDiskDeptWorktreeInfo(stewardRoot, deptName)?.path;
 }
 
 function readDiskWorkflowHistoryMap(stewardRoot: string): Map<string, GraphWorkflowHistoryRecord> {
@@ -2069,43 +2083,64 @@ function attachDiskIntegrationPreview(
 	stewardRoot: string,
 	projectRoot: string | undefined,
 	ownerDept: string,
-	wfs: readonly GraphWorkflowRecord[],
+	candidates: readonly WfIntegrationCandidate[],
 	serialized?: GetWfJsonWorkflow[],
+	options?: { emitWhenAllSkipped?: boolean },
 ): { json: GetWfJsonIntegrationPreview; text: string } | undefined {
 	if (!projectRoot) return undefined;
-	const items: Array<{ id: string; record: { taskId: string; path: string; branch: string; base: string; root: string; createdAt: number } }> = [];
-	const wfIdByWtId = new Map<string, string>();
-	for (const wf of wfs) {
-		const wtId = wf.worktreeId ?? wf.id;
-		const entry = readDiskWorktreeIndexEntry(stewardRoot, wtId);
-		if (!entry?.path || !entry.branch || entry.kind === "department" || !existsSync(entry.path)) continue;
-		const recId = entry.taskId ?? wtId;
-		if (!wfIdByWtId.has(recId)) {
-			wfIdByWtId.set(recId, wf.id);
-			items.push({
-				id: recId,
-				record: {
-					taskId: recId,
-					path: entry.path,
-					branch: entry.branch,
-					base: entry.base ?? "",
-					root: entry.root ?? projectRoot,
-					createdAt: 0,
-				},
+	const entriesByWtId = new Map<string, { taskId: string; path: string; branch: string; base: string; root: string }>();
+	const { includedWfIds, includedWorktreeIds, wfIdByWorktreeId, skipped } = partitionIntegrationCandidates(
+		candidates,
+		(wf) => {
+			const wtId = wf.worktreeId ?? wf.id;
+			const entry = readDiskWorktreeIndexEntry(stewardRoot, wtId);
+			if (!entry) return wf.worktreeId ? { kind: "worktree_missing" } : { kind: "no_worktree" };
+			if (entry.kind === "department") return { kind: "department_worktree" };
+			if (!entry.path || !entry.branch || !existsSync(entry.path)) return { kind: "worktree_missing" };
+			const recId = entry.taskId ?? wtId;
+			entriesByWtId.set(recId, {
+				taskId: recId,
+				path: entry.path,
+				branch: entry.branch,
+				base: entry.base ?? "",
+				root: entry.root ?? projectRoot,
+			});
+			return { kind: "integrable", worktreeId: recId };
+		},
+	);
+	const deptWtInfo = ownerDept ? findDiskDeptWorktreeInfo(stewardRoot, ownerDept) : undefined;
+	const hasDeptWt = Boolean(deptWtInfo && existsSync(deptWtInfo.path));
+	const targetDir = hasDeptWt && deptWtInfo ? deptWtInfo.path : projectRoot;
+	const strategy = hasDeptWt ? "no-ff" : "squash";
+	if (includedWorktreeIds.length === 0) {
+		if (options?.emitWhenAllSkipped && skipped.length > 0) {
+			return buildNoIntegrableWorktreesAttachment(skipped, {
+				mode: strategy,
+				...(hasDeptWt && deptWtInfo?.branch ? { baseBranch: deptWtInfo.branch } : {}),
 			});
 		}
+		return undefined;
 	}
-	if (items.length === 0) return undefined;
-	const deptWtPath = ownerDept ? findDiskDeptWorktreePath(stewardRoot, ownerDept) : undefined;
-	const hasDeptWt = Boolean(deptWtPath && existsSync(deptWtPath));
-	const targetDir = hasDeptWt && deptWtPath ? deptWtPath : projectRoot;
-	const strategy = hasDeptWt ? "no-ff" : "squash";
+	const items = includedWorktreeIds.map((recId) => {
+		const e = entriesByWtId.get(recId)!;
+		return {
+			id: recId,
+			record: {
+				taskId: e.taskId,
+				path: e.path,
+				branch: e.branch,
+				base: e.base,
+				root: e.root,
+				createdAt: 0,
+			},
+		};
+	});
 	const preview = previewWorktreeIntegration({ targetDir, items, strategy });
-	const json = serializeIntegrationPreviewForJson(preview);
+	const json = serializeIntegrationPreviewForJson(preview, { included: includedWfIds, skipped });
 	if (serialized && serialized.length > 0) {
 		const byWfId = new Map(serialized.map((w) => [w.id, w] as const));
 		for (const item of json.individual) {
-			const wfId = wfIdByWtId.get(item.id) ?? item.id;
+			const wfId = wfIdByWorktreeId.get(item.id) ?? item.id;
 			const target = byWfId.get(wfId);
 			if (target) {
 				target.integration = {
@@ -2118,7 +2153,8 @@ function attachDiskIntegrationPreview(
 			}
 		}
 	}
-	return { json, text: preview.text };
+	const coverageNote = formatIntegrationCoverageNote(includedWfIds, skipped);
+	return { json, text: coverageNote ? `${preview.text}\n${coverageNote}` : preview.text };
 }
 
 function buildDiskOverviewJsonSnapshot(input: {
@@ -2223,7 +2259,13 @@ function buildDiskOverviewJsonSnapshot(input: {
 		}),
 	);
 	const integrationPreview = includeIntegration
-		? attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, filteredWfs, workflows)
+		? attachDiskIntegrationPreview(
+				stewardRoot,
+				projectRoot,
+				myDept,
+				filteredWfs.map((wf) => ({ kind: "live", workflow: wf })),
+				workflows,
+			)
 		: undefined;
 
 	const directChildDepts = isManager && myDept ? actorScope.directChildDepts : [];
@@ -2438,8 +2480,8 @@ function formatDiskWfJsonSnapshot(input: {
 			findLive: (targetId) => liveById.get(targetId),
 			findArchived: buildDiskArchivedLookup(stewardRoot),
 			buildSettlementInput: (wf) => buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks),
-			attachIntegrationPreview: (liveWfs, serialized) =>
-				attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, liveWfs, serialized),
+			attachIntegrationPreview: (candidates, serialized, options) =>
+				attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, candidates, serialized, options),
 		});
 	}
 
@@ -2460,8 +2502,8 @@ function formatDiskWfJsonSnapshot(input: {
 			findLive: (targetId) => liveById.get(targetId),
 			findArchived: (targetId) => readDiskArchivedWorkflow(stewardRoot, targetId),
 			buildSettlementInput: (wf) => buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks),
-			attachIntegrationPreview: (liveWfs, serialized) =>
-				attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, liveWfs, serialized),
+			attachIntegrationPreview: (candidates, serialized, options) =>
+				attachDiskIntegrationPreview(stewardRoot, projectRoot, myDept, candidates, serialized, options),
 		});
 		if (single.handled) return single.text;
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
@@ -2752,8 +2794,8 @@ export function readMemberTasksFromDisk(
 				notFoundPrefix: "Workflow not found:",
 				findLive: (targetId) => liveById.get(targetId),
 				findArchived: buildDiskArchivedLookup(stewardRoot),
-				attachIntegrationPreview: (liveWfs) =>
-					attachDiskIntegrationPreview(stewardRoot, projectRoot, actorScope.ownerDept, liveWfs),
+				attachIntegrationPreview: (candidates, options) =>
+					attachDiskIntegrationPreview(stewardRoot, projectRoot, actorScope.ownerDept, candidates, undefined, options),
 			}),
 		);
 	}
@@ -2771,15 +2813,36 @@ export function readMemberTasksFromDisk(
 			const isOwner = actorScope.canOwnWorkflow(matchedWf);
 			const baseDetail = formatDiskWorkflowDetail(matchedWf, memberName, isOwner, stewardRoot, includeDeliverables);
 			if (includeIntegration) {
-				const preview = attachDiskIntegrationPreview(stewardRoot, projectRoot, actorScope.ownerDept, [matchedWf]);
+				const preview = attachDiskIntegrationPreview(
+					stewardRoot,
+					projectRoot,
+					actorScope.ownerDept,
+					[{ kind: "live", workflow: matchedWf }],
+					undefined,
+					{ emitWhenAllSkipped: true },
+				);
 				if (preview) return withDiagnostics(`${baseDetail}\n\n${preview.text}`);
 			}
 			return withDiagnostics(baseDetail);
 		}
 		if (resolved.kind === "archived") {
-			return withDiagnostics(
-				renderArchivedWorkflowDetailText(resolved.workflow, join(stewardRoot, "members"), includeDeliverables),
+			const baseDetail = renderArchivedWorkflowDetailText(
+				resolved.workflow,
+				join(stewardRoot, "members"),
+				includeDeliverables,
 			);
+			if (includeIntegration) {
+				const preview = attachDiskIntegrationPreview(
+					stewardRoot,
+					projectRoot,
+					actorScope.ownerDept,
+					[{ kind: "archived", workflow: resolved.workflow }],
+					undefined,
+					{ emitWhenAllSkipped: true },
+				);
+				if (preview) return withDiagnostics(`${baseDetail}\n\n${preview.text}`);
+			}
+			return withDiagnostics(baseDetail);
 		}
 		if (resolved.kind === "out_of_scope") {
 			return withDiagnostics(`${MEMBER_TASK_NOT_FOUND_PREFIX}${taskId}`);

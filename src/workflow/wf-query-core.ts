@@ -26,6 +26,7 @@ import {
 	serializeLiveWorkflowForJson,
 	WF_DEFINITION_REFUSED_PREFIX,
 	type GetWfJsonIntegrationPreview,
+	type GetWfJsonIntegrationSkippedItem,
 	type GetWfJsonMissingWorkflow,
 	type GetWfJsonSnapshot,
 	type GetWfJsonWorkflow,
@@ -40,6 +41,93 @@ export interface WfQueryScope {
 export interface WfIntegrationAttachment {
 	json: GetWfJsonIntegrationPreview;
 	text: string;
+}
+
+export type WfIntegrationCandidate =
+	| { kind: "live"; workflow: GraphWorkflowRecord }
+	| { kind: "archived"; workflow: GraphWorkflowHistoryRecord };
+
+export type WfWorktreeProbe =
+	| { kind: "integrable"; worktreeId: string }
+	| { kind: "no_worktree" }
+	| { kind: "worktree_missing" }
+	| { kind: "department_worktree" };
+
+/**
+ * Partition integration preview candidates into actually-integrable worktrees vs explicitly skipped workflows
+ * with objective reasons, shared verbatim by Host and Rack.
+ */
+export function partitionIntegrationCandidates(
+	candidates: readonly WfIntegrationCandidate[],
+	probeWorktree: (wf: GraphWorkflowRecord) => WfWorktreeProbe,
+): {
+	includedWfIds: string[];
+	includedWorktreeIds: string[];
+	wfIdByWorktreeId: Map<string, string>;
+	skipped: GetWfJsonIntegrationSkippedItem[];
+} {
+	const includedWfIds: string[] = [];
+	const includedWorktreeIds: string[] = [];
+	const wfIdByWorktreeId = new Map<string, string>();
+	const skipped: GetWfJsonIntegrationSkippedItem[] = [];
+
+	for (const cand of candidates) {
+		if (cand.kind === "archived") {
+			skipped.push({ id: cand.workflow.id, reason: "archived" });
+			continue;
+		}
+		const wf = cand.workflow;
+		const probe = probeWorktree(wf);
+		if (probe.kind !== "integrable") {
+			skipped.push({ id: wf.id, reason: probe.kind });
+			continue;
+		}
+		if (wfIdByWorktreeId.has(probe.worktreeId)) {
+			skipped.push({ id: wf.id, reason: "duplicate_worktree" });
+			continue;
+		}
+		wfIdByWorktreeId.set(probe.worktreeId, wf.id);
+		includedWfIds.push(wf.id);
+		includedWorktreeIds.push(probe.worktreeId);
+	}
+	return { includedWfIds, includedWorktreeIds, wfIdByWorktreeId, skipped };
+}
+
+/** One-line coverage summary appended to text `[INTEGRATION PREVIEW]` when any candidate was skipped. */
+export function formatIntegrationCoverageNote(
+	includedWfIds: readonly string[],
+	skipped: readonly GetWfJsonIntegrationSkippedItem[],
+): string | undefined {
+	if (skipped.length === 0) return undefined;
+	const incPart = includedWfIds.length > 0 ? includedWfIds.join(", ") : "none";
+	const skipPart = skipped.map((s) => `${s.id} (${s.reason})`).join(", ");
+	return `Coverage: included ${incPart} · skipped ${skipPart}`;
+}
+
+/** Build an explicit `verdict: "none"` integration attachment when an explicit query had zero integrable worktrees. */
+export function buildNoIntegrableWorktreesAttachment(
+	skipped: readonly GetWfJsonIntegrationSkippedItem[],
+	options: { mode: "squash" | "no-ff" | "linear"; baseBranch?: string },
+): WfIntegrationAttachment {
+	const skipList = skipped.map((s) => ({ id: s.id, reason: s.reason }));
+	const skipText = skipList.map((s) => `${s.id} (${s.reason})`).join(", ");
+	return {
+		json: {
+			ok: true,
+			verdict: "none",
+			mode: options.mode,
+			baseBranch: options.baseBranch ?? "",
+			baseDirty: false,
+			included: [],
+			skipped: skipList,
+			sequence: [],
+			cleanOrder: [],
+			heldBack: [],
+			individual: [],
+			combined: [],
+		},
+		text: `[INTEGRATION PREVIEW] no integrable worktrees\nSkipped: ${skipText}`,
+	};
 }
 
 /** Deduplicate and trim requested `wfIds` while preserving caller order. */
@@ -126,11 +214,12 @@ export function executeBatchWfJsonQuery(input: {
 	findArchived: (id: string) => GraphWorkflowHistoryRecord | undefined;
 	buildSettlementInput: (wf: GraphWorkflowRecord) => SettlementWorkflowInput;
 	attachIntegrationPreview?: (
-		liveWfs: readonly GraphWorkflowRecord[],
+		candidates: readonly WfIntegrationCandidate[],
 		serialized: GetWfJsonWorkflow[],
+		options?: { emitWhenAllSkipped?: boolean },
 	) => WfIntegrationAttachment | undefined;
 }): string {
-	const liveWfs: GraphWorkflowRecord[] = [];
+	const candidates: WfIntegrationCandidate[] = [];
 	const workflows: GetWfJsonWorkflow[] = [];
 	const missing: GetWfJsonMissingWorkflow[] = [];
 
@@ -143,7 +232,7 @@ export function executeBatchWfJsonQuery(input: {
 		});
 		if (resolved.kind === "live") {
 			const wf = resolved.workflow;
-			liveWfs.push(wf);
+			candidates.push({ kind: "live", workflow: wf });
 			workflows.push(
 				serializeLiveWorkflowForJson(wf, {
 					now: input.now,
@@ -158,6 +247,7 @@ export function executeBatchWfJsonQuery(input: {
 				}),
 			);
 		} else if (resolved.kind === "archived") {
+			candidates.push({ kind: "archived", workflow: resolved.workflow });
 			workflows.push(
 				serializeArchivedWorkflowForJson(resolved.workflow, {
 					now: input.now,
@@ -182,7 +272,7 @@ export function executeBatchWfJsonQuery(input: {
 
 	const integrationPreview =
 		input.includeIntegration && input.attachIntegrationPreview
-			? input.attachIntegrationPreview(liveWfs, workflows)
+			? input.attachIntegrationPreview(candidates, workflows, { emitWhenAllSkipped: true })
 			: undefined;
 	const snapshot: GetWfJsonSnapshot = {
 		schemaVersion: 1,
@@ -216,8 +306,9 @@ export function executeSingleWfJsonQuery(input: {
 	findArchived: (id: string) => GraphWorkflowHistoryRecord | undefined;
 	buildSettlementInput: (wf: GraphWorkflowRecord) => SettlementWorkflowInput;
 	attachIntegrationPreview?: (
-		liveWfs: readonly GraphWorkflowRecord[],
+		candidates: readonly WfIntegrationCandidate[],
 		serialized: GetWfJsonWorkflow[],
+		options?: { emitWhenAllSkipped?: boolean },
 	) => WfIntegrationAttachment | undefined;
 }): { handled: true; text: string } | { handled: false } {
 	const resolved = resolveVisibleWorkflow({
@@ -241,7 +332,7 @@ export function executeSingleWfJsonQuery(input: {
 		});
 		const integrationPreview =
 			input.includeIntegration && input.attachIntegrationPreview
-				? input.attachIntegrationPreview([wf], [serializedWf])
+				? input.attachIntegrationPreview([{ kind: "live", workflow: wf }], [serializedWf], { emitWhenAllSkipped: true })
 				: undefined;
 		const snapshot: GetWfJsonSnapshot = {
 			schemaVersion: 1,
@@ -254,18 +345,26 @@ export function executeSingleWfJsonQuery(input: {
 		return { handled: true, text: JSON.stringify(snapshot) };
 	}
 	if (resolved.kind === "archived") {
+		const serializedWf = serializeArchivedWorkflowForJson(resolved.workflow, {
+			now: input.now,
+			...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
+			membersRoot: input.membersRoot,
+			includeOutput: true,
+			...(input.includeDeliverables ? { includeDeliverableBodies: true } : {}),
+		});
+		const integrationPreview =
+			input.includeIntegration && input.attachIntegrationPreview
+				? input.attachIntegrationPreview([{ kind: "archived", workflow: resolved.workflow }], [serializedWf], {
+						emitWhenAllSkipped: true,
+					})
+				: undefined;
 		const snapshot: GetWfJsonSnapshot = {
 			schemaVersion: 1,
 			scope: input.scope,
 			section: "single",
 			generatedAt: input.now,
-			workflow: serializeArchivedWorkflowForJson(resolved.workflow, {
-				now: input.now,
-				...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
-				membersRoot: input.membersRoot,
-				includeOutput: true,
-				...(input.includeDeliverables ? { includeDeliverableBodies: true } : {}),
-			}),
+			workflow: serializedWf,
+			...(integrationPreview ? { integration: integrationPreview.json } : {}),
 		};
 		return { handled: true, text: JSON.stringify(snapshot) };
 	}
@@ -288,9 +387,12 @@ export function executeBatchWfTextQuery(input: {
 	notFoundPrefix: string;
 	findLive: (id: string) => GraphWorkflowRecord | undefined;
 	findArchived: (id: string) => GraphWorkflowHistoryRecord | undefined;
-	attachIntegrationPreview?: (liveWfs: readonly GraphWorkflowRecord[]) => WfIntegrationAttachment | undefined;
+	attachIntegrationPreview?: (
+		candidates: readonly WfIntegrationCandidate[],
+		options?: { emitWhenAllSkipped?: boolean },
+	) => WfIntegrationAttachment | undefined;
 }): string {
-	const liveWfs: GraphWorkflowRecord[] = [];
+	const candidates: WfIntegrationCandidate[] = [];
 	const sections: string[] = [];
 	const delivBlocks: string[] = [];
 	const missing: GetWfJsonMissingWorkflow[] = [];
@@ -304,7 +406,7 @@ export function executeBatchWfTextQuery(input: {
 		});
 		if (resolved.kind === "live") {
 			const wf = resolved.workflow;
-			liveWfs.push(wf);
+			candidates.push({ kind: "live", workflow: wf });
 			sections.push(renderWorkflowSummaryLine(wf));
 			if (input.includeDeliverables) {
 				for (const nodeId of wf.nodeOrder) {
@@ -316,6 +418,7 @@ export function executeBatchWfTextQuery(input: {
 			}
 		} else if (resolved.kind === "archived") {
 			const hist = resolved.workflow;
+			candidates.push({ kind: "archived", workflow: hist });
 			sections.push(renderArchivedWorkflowSummaryLine(hist));
 			if (input.includeDeliverables) {
 				for (const n of hist.nodeSummary) {
@@ -338,7 +441,7 @@ export function executeBatchWfTextQuery(input: {
 	}
 
 	if (input.includeIntegration && input.attachIntegrationPreview) {
-		const preview = input.attachIntegrationPreview(liveWfs);
+		const preview = input.attachIntegrationPreview(candidates, { emitWhenAllSkipped: true });
 		if (preview) sections.push("", preview.text);
 	}
 	if (delivBlocks.length > 0) sections.push("", "[DELIVERABLES]", ...delivBlocks);

@@ -150,13 +150,29 @@ export interface GetWfJsonIntegrationItem {
 	error?: string;
 }
 
+export type GetWfJsonIntegrationSkipReason =
+	| "archived"
+	| "no_worktree"
+	| "worktree_missing"
+	| "department_worktree"
+	| "duplicate_worktree";
+
+export interface GetWfJsonIntegrationSkippedItem {
+	id: string;
+	reason: GetWfJsonIntegrationSkipReason;
+}
+
 export interface GetWfJsonIntegrationPreview {
 	ok: boolean;
-	verdict: "clean" | "conflict" | "unknown";
+	verdict: "clean" | "conflict" | "unknown" | "none";
 	mode: "squash" | "no-ff" | "linear";
 	baseBranch: string;
 	baseHead?: string;
 	baseDirty: boolean;
+	/** Workflow IDs that actually participated in the integration preview (in preview order). */
+	included: string[];
+	/** Candidate/requested workflows excluded from the integration preview, with objective reasons. */
+	skipped: GetWfJsonIntegrationSkippedItem[];
 	sequence: string[];
 	cleanOrder: string[];
 	heldBack: string[];
@@ -309,34 +325,40 @@ export interface GetWfJsonSnapshot {
 	gateQueue?: { running: number; maxConcurrency: number; queued: number; throttled: boolean };
 }
 
-export function serializeIntegrationPreviewForJson(preview: {
-	ok: boolean;
-	verdict: "clean" | "conflict" | "unknown";
-	mode: "squash" | "no-ff" | "linear";
-	baseBranch: string;
-	baseHead?: string;
-	baseDirty: boolean;
-	sequence: string[];
-	cleanOrder: string[];
-	heldBack: string[];
-	individual: ReadonlyArray<{
-		id: string;
-		status: "clean" | "conflict" | "unknown";
-		overlappingFiles: string[];
-		conflictingFiles: string[];
-		dirty?: boolean;
+export function serializeIntegrationPreviewForJson(
+	preview: {
+		ok: boolean;
+		verdict: "clean" | "conflict" | "unknown" | "none";
+		mode: "squash" | "no-ff" | "linear";
+		baseBranch: string;
+		baseHead?: string;
+		baseDirty: boolean;
+		sequence: string[];
+		cleanOrder: string[];
+		heldBack: string[];
+		individual: ReadonlyArray<{
+			id: string;
+			status: "clean" | "conflict" | "unknown";
+			overlappingFiles: string[];
+			conflictingFiles: string[];
+			dirty?: boolean;
+			error?: string;
+		}>;
+		combined: ReadonlyArray<{
+			fromLabel: string;
+			toId: string;
+			status: "clean" | "conflict" | "unknown";
+			overlappingFiles: string[];
+			conflictingFiles: string[];
+			error?: string;
+		}>;
 		error?: string;
-	}>;
-	combined: ReadonlyArray<{
-		fromLabel: string;
-		toId: string;
-		status: "clean" | "conflict" | "unknown";
-		overlappingFiles: string[];
-		conflictingFiles: string[];
-		error?: string;
-	}>;
-	error?: string;
-}): GetWfJsonIntegrationPreview {
+	},
+	coverage?: {
+		included?: readonly string[];
+		skipped?: readonly GetWfJsonIntegrationSkippedItem[];
+	},
+): GetWfJsonIntegrationPreview {
 	return {
 		ok: preview.ok,
 		verdict: preview.verdict,
@@ -344,6 +366,8 @@ export function serializeIntegrationPreviewForJson(preview: {
 		baseBranch: preview.baseBranch,
 		...(preview.baseHead ? { baseHead: preview.baseHead } : {}),
 		baseDirty: preview.baseDirty,
+		included: coverage?.included ? [...coverage.included] : [...preview.sequence],
+		skipped: coverage?.skipped ? coverage.skipped.map((s) => ({ id: s.id, reason: s.reason })) : [],
 		sequence: [...preview.sequence],
 		cleanOrder: [...preview.cleanOrder],
 		heldBack: [...preview.heldBack],
