@@ -196,28 +196,6 @@ export function previewDepartmentLinearUnits(options: {
 		return out;
 	}
 
-	if (report.readyUnits.length === 0) {
-		const out: IntegrationPreviewResult = {
-			ok: true,
-			verdict: "clean",
-			mode: "linear",
-			subjectId: deptRecord.taskId,
-			baseBranch: report.baseBranch,
-			baseHead: report.baseHead,
-			baseDirty,
-			targetPrecondition,
-			...(sourcePrecondition ? { sourcePrecondition } : {}),
-			sequence: [],
-			individual: [],
-			combined: [],
-			cleanOrder: [],
-			heldBack: [],
-			text: "",
-		};
-		out.text = `${formatIntegrationPreview(out)}\n\n(no unlanded delivery units on ${deptRecord.taskId}; already up to date on ${baseShort})`;
-		return out;
-	}
-
 	const resolved = resolveSelectedDepartmentUnits(report, deptRecord.taskId, options.units);
 	if (!resolved.ok) {
 		const out: IntegrationPreviewResult = {
@@ -239,6 +217,28 @@ export function previewDepartmentLinearUnits(options: {
 			text: "",
 		};
 		out.text = formatIntegrationPreview(out);
+		return out;
+	}
+
+	if (report.readyUnits.length === 0) {
+		const out: IntegrationPreviewResult = {
+			ok: true,
+			verdict: "clean",
+			mode: "linear",
+			subjectId: deptRecord.taskId,
+			baseBranch: report.baseBranch,
+			baseHead: report.baseHead,
+			baseDirty,
+			targetPrecondition,
+			...(sourcePrecondition ? { sourcePrecondition } : {}),
+			sequence: [],
+			individual: [],
+			combined: [],
+			cleanOrder: [],
+			heldBack: [],
+			text: "",
+		};
+		out.text = `${formatIntegrationPreview(out)}\n\n(no unlanded delivery units on ${deptRecord.taskId}; already up to date on ${baseShort})`;
 		return out;
 	}
 
@@ -377,6 +377,8 @@ export function linearMergeDepartmentUnits(options: {
 		const err = report.error ?? "failed to inspect department delivery units";
 		return fail(`Linear merge failed for ${deptRecord.taskId}: ${err}`, `${deptRecord.taskId} 的 linear 合并失败：${err}`);
 	}
+	const resolved = resolveSelectedDepartmentUnits(report, deptRecord.taskId, options.units);
+	if (!resolved.ok) return fail(resolved.message, resolved.messageZh);
 	if (report.readyUnits.length === 0) {
 		const keepOpen = options.keepWorktree === true || deptHasIgnoredArtifacts;
 		const ignoredNote = deptHasIgnoredArtifacts
@@ -395,9 +397,6 @@ export function linearMergeDepartmentUnits(options: {
 			messageZh: `部门 ${departmentName}（${deptRecord.taskId}）没有未合入的交付单元，已与 ${report.baseBranch} 同步。${ignoredNoteZh}`,
 		};
 	}
-
-	const resolved = resolveSelectedDepartmentUnits(report, deptRecord.taskId, options.units);
-	if (!resolved.ok) return fail(resolved.message, resolved.messageZh);
 	const { selected, heldBackUnits } = resolved;
 	const effectiveKeepWorktree = options.keepWorktree === true || heldBackUnits.length > 0 || deptHasIgnoredArtifacts;
 

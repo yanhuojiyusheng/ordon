@@ -601,4 +601,73 @@ describe("department delivery units, dependency inference, and linear/selective 
 			rmSync(rebaseDir, { recursive: true, force: true });
 		}
 	});
+
+	it("refuses explicit invalid units in both preview and merge when no unlanded delivery units remain", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		const bossTool = createWorktreeTool(() => rt);
+		const fullLinear = await bossTool.execute(
+			"tc-empty-full",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(fullLinear.isError, fullLinear.content[0]?.type === "text" ? fullLinear.content[0].text : "").toBe(false);
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok).toBe(true);
+		expect(report.readyUnits).toHaveLength(0);
+
+		// Preview with an explicit unknown unit must be UNKNOWN, never CLEAN.
+		const unknownPreview = await bossTool.execute(
+			"tc-empty-preview-unknown",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: ["wf-doesnotexist"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(unknownPreview.isError).toBe(true);
+		const previewText = unknownPreview.content[0]?.type === "text" ? unknownPreview.content[0].text : "";
+		expect(previewText).toContain("Result: UNKNOWN");
+		expect(previewText).not.toContain("Result: CLEAN");
+		expect(previewText).toContain('unknown delivery unit "wf-doesnotexist"');
+
+		// Preview with an already-landed unit must be UNKNOWN too.
+		const landedPreview = await bossTool.execute(
+			"tc-empty-preview-landed",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: ["wf-a1111111"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(landedPreview.isError).toBe(true);
+		const landedText = landedPreview.content[0]?.type === "text" ? landedPreview.content[0].text : "";
+		expect(landedText).toContain("Result: UNKNOWN");
+		expect(landedText).toContain("already landed");
+
+		// Merge with an explicit unknown unit must refuse instead of reporting already up to date.
+		const unknownMerge = await bossTool.execute(
+			"tc-empty-merge-unknown",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", units: ["wf-doesnotexist"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(unknownMerge.isError).toBe(true);
+		const mergeText = unknownMerge.content[0]?.type === "text" ? unknownMerge.content[0].text : "";
+		expect(mergeText).toContain('unknown delivery unit "wf-doesnotexist"');
+		expect(mergeText).not.toContain("no unlanded delivery units");
+
+		// Preview without explicit units still reports CLEAN with the up-to-date note.
+		const cleanPreview = await bossTool.execute(
+			"tc-empty-preview-clean",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(cleanPreview.isError).toBe(false);
+		const cleanText = cleanPreview.content[0]?.type === "text" ? cleanPreview.content[0].text : "";
+		expect(cleanText).toContain("Result: CLEAN");
+		expect(cleanText).toContain("no unlanded delivery units");
+	});
 });
