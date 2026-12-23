@@ -1546,12 +1546,10 @@ export function sanitizeStoredWorkflow(
 		const cleanNotes = Object.create(null) as Record<string, string[]>;
 		let hasNotes = false;
 		for (const [memberName, rawEntries] of Object.entries(rec.notes)) {
-			if (!Object.hasOwn(rec.notes, memberName) || storedPrototypeUnsafe(memberName)) {
-				return {
-					ok: false,
-					reason: `workflow "${wfKey}" notes key "${memberName}" uses a reserved JavaScript prototype property name`,
-				};
-			}
+			// Notes are keyed by member name, and legal member ids may be `constructor` / `prototype` (the
+			// name regex allows them and the roster tables are null-prototype): cleanNotes is null-prototype too,
+			// so keeping these keys is safe and dropping them would silently lose a real member's note.
+			if (!Object.hasOwn(rec.notes, memberName)) continue;
 			if (!Array.isArray(rawEntries)) continue;
 			const cleanEntries = rawEntries.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
 			if (cleanEntries.length > 0) {
@@ -1569,12 +1567,9 @@ export function sanitizeStoredWorkflow(
 		const cleanRoutes = Object.create(null) as Record<string, string>;
 		let hasRoutes = false;
 		for (const [routeKey, memberName] of Object.entries(rec.poolRoutes)) {
-			if (!Object.hasOwn(rec.poolRoutes, routeKey) || storedPrototypeUnsafe(routeKey)) {
-				return {
-					ok: false,
-					reason: `workflow "${wfKey}" poolRoutes key "${routeKey}" uses a reserved JavaScript prototype property name`,
-				};
-			}
+			// Route keys are pool names (or `<pool>:<nodeId>`), and legal pool names may be `constructor` /
+			// `prototype`: cleanRoutes is null-prototype, so these keys stay safe and rework affinity survives.
+			if (!Object.hasOwn(rec.poolRoutes, routeKey)) continue;
 			if (typeof memberName === "string" && memberName.trim().length > 0) {
 				cleanRoutes[routeKey] = memberName.trim();
 				hasRoutes = true;

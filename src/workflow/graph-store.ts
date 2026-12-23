@@ -136,7 +136,9 @@ function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 		const cleanNotes = emptyRecord<string[]>();
 		let hasNotes = false;
 		for (const [memberName, entries] of Object.entries(wf.notes)) {
-			if (isPrototypeUnsafeKey(memberName) || !Array.isArray(entries)) continue;
+			// Keyed by legal member name (which may be `constructor` / `prototype`); cleanNotes is null-prototype,
+			// so only non-array values are skipped — prototype-key names must persist like any other member.
+			if (!Array.isArray(entries)) continue;
 			const cleanEntries = entries
 				.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
 				.map((item) => redactCommandSecrets(item));
@@ -162,7 +164,8 @@ function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 		const routes = emptyRecord<string>();
 		let hasRoutes = false;
 		for (const [routeKey, memberName] of Object.entries(wf.poolRoutes)) {
-			if (isPrototypeUnsafeKey(routeKey)) continue;
+			// Keyed by legal pool name / `<pool>:<nodeId>` (pool names may be `constructor` / `prototype`);
+			// routes is null-prototype, so keep every string-valued route.
 			if (typeof memberName === "string" && memberName.trim().length > 0) {
 				routes[routeKey] = memberName.trim();
 				hasRoutes = true;
