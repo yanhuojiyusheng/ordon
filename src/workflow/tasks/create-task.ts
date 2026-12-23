@@ -50,6 +50,8 @@ export interface CreateTaskWorkflowMeta {
 	ownerDepartment?: string;
 	requireVerdict?: boolean;
 	excludeTargets?: string[];
+	/** Optional visualization-only sender override (e.g. workflow gate `system` forwarding to a downstream step). */
+	vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
 }
 
 export interface CreateTaskHooks {
@@ -613,6 +615,7 @@ export async function createTaskForHost(
 							workflowNodeId: workflowMeta.workflowNodeId,
 							workflowNodeKind: workflowMeta.workflowNodeKind,
 							...(workflowMeta.requireVerdict ? { requireVerdict: true } : {}),
+							...(workflowMeta.vizSource ? { vizSource: workflowMeta.vizSource } : {}),
 						}
 					: {}),
 			});
@@ -681,6 +684,7 @@ export async function createTaskForHost(
 					workflowNodeId: workflowMeta.workflowNodeId,
 					workflowNodeKind: workflowMeta.workflowNodeKind,
 					...(workflowMeta.requireVerdict ? { requireVerdict: true } : {}),
+					...(workflowMeta.vizSource ? { vizSource: workflowMeta.vizSource } : {}),
 				}
 			: {}),
 		...(actorGeneration !== undefined ? { actorGeneration } : {}),

@@ -196,6 +196,7 @@ export interface WorkflowEngineHooks {
 		ownerDepartment?: string;
 		requireVerdict?: boolean;
 		excludeTargets?: string[];
+		vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
 	}): Promise<TalkResult>;
 	updateTask(actor: string, taskId: string, patch: TaskPatchInput, actorGeneration?: number): Promise<UpdateTaskResult>;
 	finishTask(
@@ -1576,7 +1577,11 @@ async function dispatchAgent(
 	hooks: WorkflowEngineHooks,
 	wfId: string,
 	item: Effects["dispatch"][number],
-	options?: { actor?: string; actorGeneration?: number },
+	options?: {
+		actor?: string;
+		actorGeneration?: number;
+		vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
+	},
 ): Promise<{
 	failure?: { nodeId: string; reason: string };
 	warnings?: string[];
@@ -1660,6 +1665,7 @@ async function dispatchAgent(
 			ownerDepartment: refreshedWf.ownerDepartment,
 			...(requireVerdict ? { requireVerdict: true } : {}),
 			...(excludeTargets.length ? { excludeTargets } : {}),
+			...(options?.vizSource ? { vizSource: options.vizSource } : {}),
 		});
 		const bound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 			const liveWf = ownWorkflow(ledger, wfId);
@@ -1700,6 +1706,76 @@ async function dispatchAgent(
 	}
 }
 
+function resolveRunTriggerSenders(wf: GraphWorkflowRecord, node: GraphNodeRecord): string[] {
+	if (node.enteredVia) {
+		const via = wf.edges.find((e) => e.id === node.enteredVia);
+		const src = via ? ownNode(wf, via.from) : undefined;
+		if (src?.kind === "agent" && src.assignedMember) return [src.assignedMember];
+	}
+	const senders: string[] = [];
+	for (const e of wf.edges) {
+		if (e.back || e.to !== node.id) continue;
+		if (edgeState(wf, e).token !== "fired") continue;
+		const src = ownNode(wf, e.from);
+		if (src?.kind === "agent" && src.assignedMember && !senders.includes(src.assignedMember)) {
+			senders.push(src.assignedMember);
+		}
+	}
+	return senders.length > 0 ? senders : [wf.owner];
+}
+
+function emitRunLaunchViz(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
+	commands: readonly string[],
+): void {
+	const firstCmd = commands[0] ? redactCommandSecrets(commands[0]).replace(/\s+/g, " ").trim() : "";
+	const more = commands.length > 1 ? ` (+${commands.length - 1})` : "";
+	const summary = firstCmd ? `[${wf.id}/${node.id}] $ ${clipText(firstCmd, 72, "…")}${more}` : `[${wf.id}/${node.id}] run gate`;
+	const senders = resolveRunTriggerSenders(wf, node);
+	for (const sender of senders) {
+		const senderLabel = sender === "boss" ? "boss" : host.codenameOf(sender);
+		const senderDept = sender !== "boss" ? host.team.members[sender]?.department || undefined : undefined;
+		host.emitViz({
+			kind: "message",
+			from: sender,
+			fromLabel: senderLabel,
+			to: "system",
+			toLabel: "⚙ steward",
+			messageKind: "system",
+			taskId: `${wf.id}:${node.id}`,
+			summary,
+			...(senderDept ? { department: senderDept } : {}),
+		});
+	}
+}
+
+function emitRunOutcomeViz(
+	host: RuntimeHost,
+	wf: Pick<GraphWorkflowRecord, "id" | "owner">,
+	nodeId: string,
+	ok: boolean,
+	detail?: string,
+): void {
+	const verdictTag = ok ? "PASS" : "FAIL";
+	const ownerLabel = wf.owner === "boss" ? "boss" : host.codenameOf(wf.owner);
+	const ownerDept = wf.owner !== "boss" ? host.team.members[wf.owner]?.department || undefined : undefined;
+	const cleanDetail = detail ? clipText(redactCommandSecrets(detail).replace(/\s+/g, " ").trim(), 80, "…") : "";
+	host.emitViz({
+		kind: "message",
+		from: "system",
+		fromLabel: "⚙ steward",
+		to: wf.owner,
+		toLabel: ownerLabel,
+		messageKind: "receipt",
+		ok,
+		taskId: `${wf.id}:${nodeId}`,
+		summary: `[${wf.id}/${nodeId} ${verdictTag}]${cleanDetail ? ` · ${cleanDetail}` : ""}`,
+		...(ownerDept ? { department: ownerDept } : {}),
+	});
+}
+
 function launchRun(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
@@ -1712,6 +1788,11 @@ function launchRun(
 	const activation = node.activations;
 	const key = runKey(wf.id, node.id);
 	const commands = node.run ?? [];
+	const blockRun = (reason: string): { failure?: { nodeId: string; reason: string } } => {
+		if (!markNodeBlocked(host, wf!.id, node!.id, reason)) return {};
+		emitRunOutcomeViz(host, wf!, node!.id, false, reason);
+		return { failure: { nodeId: node!.id, reason } };
+	};
 
 	// A write pipeline executes its run nodes inside the workflow's own pipeline worktree (never the repository root or
 	// the department main-branch worktree). This check must run on every launch — including workflows whose worktree was
@@ -1729,18 +1810,18 @@ function launchRun(
 				const reason = preBad.isCrossWorktree
 					? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(preBad.command), 160, "…")}`
 					: `Run command blocked by execution policy: ${preBad.reason}`;
-				return markNodeBlocked(host, wf.id, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
+				return blockRun(reason);
 			}
 		}
 		const ensured = ensureWorkflowPipelineWorktree(host, wf);
 		if (!ensured.ok) {
 			const reason = `failed to allocate isolated worktree for run node "${node.id}": ${ensured.message}`;
-			return markNodeBlocked(host, wf.id, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
+			return blockRun(reason);
 		}
 		if (ensured.nonGit) {
 			if (wf.worktreeId === wf.id) {
 				const reason = `failed to allocate isolated worktree for run node "${node.id}": ${ensured.message ?? "not inside a git repository"}`;
-				return markNodeBlocked(host, wf.id, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
+				return blockRun(reason);
 			}
 			allowNonGitFallback = true;
 		}
@@ -1751,7 +1832,7 @@ function launchRun(
 	const target = resolveWorkflowRunTarget(host, wf);
 	if (needsPipelineWorktree && !allowNonGitFallback && !target.isolated) {
 		const reason = `failed to resolve isolated worktree for run node "${node.id}"`;
-		return markNodeBlocked(host, wf.id, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
+		return blockRun(reason);
 	}
 	if (wf.owner !== "boss") {
 		const bad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, target.cwd, commands);
@@ -1759,9 +1840,11 @@ function launchRun(
 			const reason = bad.isCrossWorktree
 				? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(bad.command), 160, "…")}`
 				: `Run command blocked by execution policy: ${bad.reason}`;
-			return markNodeBlocked(host, wf.id, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
+			return blockRun(reason);
 		}
 	}
+
+	emitRunLaunchViz(host, wf, node, commands);
 
 	const ownerOwnWorktreesDir = wf.owner !== "boss" ? workflowOwnerOwnWorktreesDir(host, wf.owner) : undefined;
 	const nonBossSandboxWrap =
@@ -1866,16 +1949,33 @@ async function applyRunOutcome(
 		const wf = ownWorkflow(ledger, wfId);
 		const node = wf ? ownNode(wf, nodeId) : undefined;
 		if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.activations !== activation) {
-			return false;
+			return undefined;
 		}
 		const failReason = apply(node);
+		const ok = node.verdict === "pass";
+		const detail = ok ? node.outputSummary : failReason || node.outputSummary;
 		node.updatedAt = ctx.now;
 		routeCompletion(ctx, wf, node, fx, failReason);
 		advanceInLock(ctx, wf, fx);
 		markDirty();
-		return true;
+		return { id: wf.id, owner: wf.owner, ok, detail };
 	});
-	if (applied) await executeEffects(host, hooks, wfId, fx);
+	if (!applied) return;
+	const verdictTag = applied.ok ? "PASS" : "FAIL";
+	if (fx.dispatch.length > 0) {
+		const gateVizSource = {
+			from: "system",
+			fromLabel: "⚙ steward",
+			summaryPrefix: `[${applied.id}/${nodeId} ${verdictTag}] `,
+		};
+		const res = await executeEffects(host, hooks, wfId, fx, { vizSource: gateVizSource });
+		if (res.dispatchedCount === 0) {
+			emitRunOutcomeViz(host, applied, nodeId, applied.ok, applied.detail);
+		}
+		return;
+	}
+	emitRunOutcomeViz(host, applied, nodeId, applied.ok, applied.detail);
+	await executeEffects(host, hooks, wfId, fx);
 }
 
 /** Notify any other running workflows that depend on `sourceWfId` as an external upstream edge source. */
@@ -1913,8 +2013,13 @@ async function executeEffects(
 	hooks: WorkflowEngineHooks,
 	wfId: string,
 	fx: Effects,
-	options: { inline?: boolean; actor?: string; actorGeneration?: number } = {},
-): Promise<{ notes: string[]; warnings: string[]; parallelNotes: string[] }> {
+	options: {
+		inline?: boolean;
+		actor?: string;
+		actorGeneration?: number;
+		vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
+	} = {},
+): Promise<{ notes: string[]; warnings: string[]; parallelNotes: string[]; dispatchedCount: number }> {
 	for (const id of fx.abortRuns) hooks.acceptanceRunner.cancel(runKey(wfId, id));
 	const cancelFailures: Array<{ nodeId: string; taskId: string; reason: string }> = [];
 	for (const item of fx.cancelTasks) {
@@ -1924,6 +2029,7 @@ async function executeEffects(
 	const blocked = [...fx.blocked];
 	const warnings: string[] = [];
 	const parallelNotes: string[] = [];
+	let dispatchedCount = 0;
 	if (cancelFailures.length > 0) {
 		// Fail closed: an in-flight loop task could not be cancelled (e.g. still running in another live front-end
 		// session). Do not dispatch the new activation on top of it; roll the queued activations back and block the
@@ -1980,6 +2086,7 @@ async function executeEffects(
 		for (const item of fx.dispatch) {
 			const dispatched = await dispatchAgent(host, hooks, wfId, item, options);
 			if (dispatched.failure) blocked.push(dispatched.failure);
+			else dispatchedCount += 1;
 			if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
 			if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
 		}
@@ -2021,7 +2128,7 @@ async function executeEffects(
 				if (options.inline) inlineNotes.push(card);
 				else notifyWorkflowOwner(host, hooks, cancelled, card, { urgent: false, eventType: "delivery" });
 				hooks.onChange();
-				return { notes: inlineNotes, warnings, parallelNotes };
+				return { notes: inlineNotes, warnings, parallelNotes, dispatchedCount };
 			}
 		}
 		const archived = archiveWorkflow(host, cancelled, "cancelled", { reason });
@@ -2082,7 +2189,7 @@ async function executeEffects(
 		}
 	}
 	hooks.onChange();
-	return { notes: inlineNotes, warnings, parallelNotes };
+	return { notes: inlineNotes, warnings, parallelNotes, dispatchedCount };
 }
 
 function settleQuiescence(

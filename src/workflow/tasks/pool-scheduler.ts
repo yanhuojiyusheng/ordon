@@ -711,6 +711,7 @@ export function enqueueWaitingPoolTaskForHost(
 		workflowNodeId?: string;
 		workflowNodeKind?: "work" | "gate" | "eval";
 		requireVerdict?: boolean;
+		vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
 	},
 ): TalkResult {
 	const taskId = assertSafeName(input.taskId ?? makeTaskId(), "task id");
@@ -824,8 +825,9 @@ export function enqueueWaitingPoolTaskForHost(
 		{ strict: true },
 	);
 	const isUserDirect = input.sender === "user" && !input.assigner;
-	const fromId = isUserDirect ? "user" : assigner;
-	const fromLabel = isUserDirect ? "you" : assigner === "boss" ? "boss" : host.codenameOf(assigner);
+	const fromId = input.vizSource?.from ?? (isUserDirect ? "user" : assigner);
+	const fromLabel =
+		input.vizSource?.fromLabel ?? (isUserDirect ? "you" : assigner === "boss" ? "boss" : host.codenameOf(assigner));
 	const goalSummary = input.brief?.title ?? resolveTaskGoal({ brief: storedBrief, text: input.text });
 	const queueSummary =
 		normalizedDeps && normalizedDeps.length > 0
@@ -837,9 +839,9 @@ export function enqueueWaitingPoolTaskForHost(
 		fromLabel,
 		to: `pool:${input.pool.name}`,
 		toLabel: `⊞ ${input.pool.name}`,
-		messageKind: isUserDirect ? "user" : "assign",
+		messageKind: isUserDirect && !input.vizSource ? "user" : "assign",
 		taskId,
-		summary: queueSummary,
+		summary: `${input.vizSource?.summaryPrefix ?? ""}${queueSummary}`,
 		...(input.pool.department ? { department: input.pool.department } : {}),
 	});
 	hooks.onChange();

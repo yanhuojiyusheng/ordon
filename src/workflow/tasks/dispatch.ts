@@ -88,6 +88,8 @@ export interface DispatchInsertOptions {
 	requireVerdict?: boolean;
 	/** Caller session generation (member RPC): re-checked against the roster read inside the ledger write. */
 	actorGeneration?: number;
+	/** Optional visualization-only sender override (e.g. a workflow gate `system` handing off to a downstream step). */
+	vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
 }
 
 export interface DispatchHooks {
@@ -1002,17 +1004,22 @@ export async function insertTaskForHost(
 	const poolTargetId = opts.pool ? `pool:${opts.pool}` : undefined;
 	const poolLabel = opts.pool ? `⊞ ${opts.pool}` : undefined;
 	const poolDept = opts.pool ? poolBy(host.team, opts.pool)?.department || undefined : undefined;
+	const vizFromId = opts.vizSource?.from ?? fromId;
+	const vizFromLabel = opts.vizSource?.fromLabel ?? fromLabel;
+	const vizSummary = opts.vizSource?.summaryPrefix
+		? `${opts.vizSource.summaryPrefix}${normTitle ?? resolveTaskGoal({ brief: storedBrief, text: safeText })}`
+		: safeText;
 	const announce = () => {
 		if (poolTargetId && poolLabel) {
 			host.emitViz({
 				kind: "message",
-				from: fromId,
-				fromLabel,
+				from: vizFromId,
+				fromLabel: vizFromLabel,
 				to: poolTargetId,
 				toLabel: poolLabel,
-				messageKind: isUserDirect ? "user" : "assign",
+				messageKind: isUserDirect && !opts.vizSource ? "user" : "assign",
 				taskId,
-				summary: safeText,
+				summary: vizSummary,
 				...(poolDept ? { department: poolDept } : {}),
 			});
 			host.emitViz({
@@ -1023,20 +1030,20 @@ export async function insertTaskForHost(
 				toLabel: host.codenameOf(target),
 				messageKind: "assign",
 				taskId,
-				summary: safeText,
+				summary: vizSummary,
 				...(poolDept ? { department: poolDept } : {}),
 			});
 			return;
 		}
 		host.emitViz({
 			kind: "message",
-			from: fromId,
-			fromLabel,
+			from: vizFromId,
+			fromLabel: vizFromLabel,
 			to: target,
 			toLabel: host.codenameOf(target),
-			messageKind: isUserDirect ? "user" : "assign",
+			messageKind: isUserDirect && !opts.vizSource ? "user" : "assign",
 			taskId,
-			summary: safeText,
+			summary: vizSummary,
 		});
 	};
 
@@ -1146,13 +1153,13 @@ export async function insertTaskForHost(
 	if (waitingDependency) {
 		host.emitViz({
 			kind: "message",
-			from: fromId,
-			fromLabel,
+			from: vizFromId,
+			fromLabel: vizFromLabel,
 			to: poolTargetId ?? target,
 			toLabel: poolLabel ?? host.codenameOf(target),
 			messageKind: "assign",
 			taskId,
-			summary: `Queued waiting on dependencies (${formatDependencySummary(unmetDependencies ?? normalizedDeps ?? [])}): ${normTitle ?? resolveTaskGoal({ brief: storedBrief, text: safeText })}`,
+			summary: `${opts.vizSource?.summaryPrefix ?? ""}Queued waiting on dependencies (${formatDependencySummary(unmetDependencies ?? normalizedDeps ?? [])}): ${normTitle ?? resolveTaskGoal({ brief: storedBrief, text: safeText })}`,
 			...(poolDept ? { department: poolDept } : {}),
 		});
 		host.onChange();

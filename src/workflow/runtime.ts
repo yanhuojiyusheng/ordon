@@ -3637,6 +3637,7 @@ export class StewardRuntime {
 						...(opts.ownerDepartment !== undefined ? { ownerDepartment: opts.ownerDepartment } : {}),
 						...(opts.requireVerdict ? { requireVerdict: true } : {}),
 						...(opts.excludeTargets?.length ? { excludeTargets: opts.excludeTargets } : {}),
+						...(opts.vizSource ? { vizSource: opts.vizSource } : {}),
 					},
 				);
 			},
