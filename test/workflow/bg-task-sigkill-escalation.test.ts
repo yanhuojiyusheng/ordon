@@ -25,10 +25,22 @@ function readPid(pidFile: string): number {
 function pidAlive(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
-		return true;
 	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
+		if ((error as NodeJS.ErrnoException).code !== "EPERM") return false;
 	}
+	if (process.platform === "linux") {
+		try {
+			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+			const end = stat.lastIndexOf(")");
+			if (end >= 0) {
+				const state = stat.slice(end + 2, end + 3);
+				if (state === "Z" || state === "X") return false;
+			}
+		} catch {
+			return false;
+		}
+	}
+	return true;
 }
 
 function killGroup(pid: number): void {

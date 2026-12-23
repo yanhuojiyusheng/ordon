@@ -8,7 +8,7 @@
  */
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readSync, realpathSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, writeSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import { withStateLock } from "../project/lock.js";
@@ -942,16 +942,42 @@ function formatCommitVerificationLines(
 	return lines;
 }
 
-/** Whether the detached process group led by `pid` (or its child handle on Windows) still has a live member. */
+/** On Linux, check whether any non-zombie (`!Z`/`!X`) task still belongs to process group `pgid` (`undefined` if `/proc` is unreadable). */
+function linuxProcessGroupHasLiveMember(pgid: number): boolean | undefined {
+	let entries: string[];
+	try {
+		entries = readdirSync("/proc");
+	} catch {
+		return undefined;
+	}
+	for (const entry of entries) {
+		if (!/^\d+$/.test(entry)) continue;
+		const stat = readRegularFileSync(`/proc/${entry}/stat`);
+		if (stat === undefined) continue;
+		const end = stat.lastIndexOf(")");
+		if (end < 0) continue;
+		const fields = stat.slice(end + 2).split(" ");
+		const state = fields[0];
+		const memberPgrp = Number(fields[2]);
+		if (memberPgrp === pgid && state !== "Z" && state !== "X") return true;
+	}
+	return false;
+}
+
+/** Whether the detached process group led by `pid` (or its child handle on Windows) still has a live (non-zombie) member. */
 function killTargetStillAlive(pid: number | undefined, child: ChildProcess | undefined): boolean {
 	if (process.platform === "win32") return child !== undefined && child.exitCode === null && child.signalCode === null;
 	if (!pid || pid <= 0) return false;
 	try {
 		process.kill(-pid, 0);
-		return true;
 	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
+		if ((error as NodeJS.ErrnoException).code !== "EPERM") return false;
 	}
+	if (process.platform === "linux") {
+		const live = linuxProcessGroupHasLiveMember(pid);
+		if (live !== undefined) return live;
+	}
+	return true;
 }
 
 function killProcessGroup(pid: number | undefined, child: ChildProcess | undefined): void {
