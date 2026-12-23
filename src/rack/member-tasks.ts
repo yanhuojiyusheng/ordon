@@ -8,7 +8,7 @@
  *   never grandparent tasks, sibling subtasks or tasks of other departments).
  */
 
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, verificationFileRel, worktreeIndexFileRel } from "../project/state-paths.ts";
 import { actingVacantDeptsOfActor, isSameOrDescendantDepartmentLike } from "../team/dept-tree.ts";
@@ -52,6 +52,7 @@ import {
 	type GetWfJsonSnapshot,
 	type GetWfJsonTask,
 } from "../workflow/wf-snapshot.ts";
+import { computeIntegrationDrift } from "../workflow/integration-drift.ts";
 import { computeWorktreeContentFingerprint } from "../workflow/worktree-fingerprint.ts";
 import { fastWorktreeConflictMarker, PROJECT_PATHS } from "../workflow/worktree-git-state.ts";
 import { classifyWorkflowStepRow, computeActorReadScope, type ActorReadScope } from "../workflow/wf-read-model.ts";
@@ -794,7 +795,7 @@ function formatDiskWorkflowDetail(
 function readDiskWorktreeIndexEntry(
 	stewardRoot: string,
 	wtId: string,
-): { taskId?: string; kind?: string; department?: string; path?: string; branch?: string; base?: string; parentPath?: string } | undefined {
+): { taskId?: string; kind?: string; department?: string; root?: string; path?: string; branch?: string; base?: string; parentPath?: string } | undefined {
 	const rel = worktreeIndexFileRel(wtId);
 	if (!rel) return undefined;
 	const text = readRegularFileSync(join(stewardRoot, rel));
@@ -805,6 +806,7 @@ function readDiskWorktreeIndexEntry(
 			...(typeof parsed.taskId === "string" ? { taskId: parsed.taskId } : {}),
 			...(typeof parsed.kind === "string" ? { kind: parsed.kind } : {}),
 			...(typeof parsed.department === "string" ? { department: parsed.department } : {}),
+			...(typeof parsed.root === "string" ? { root: parsed.root } : {}),
 			...(typeof parsed.path === "string" ? { path: parsed.path } : {}),
 			...(typeof parsed.branch === "string" ? { branch: parsed.branch } : {}),
 			...(typeof parsed.base === "string" ? { base: parsed.base } : {}),
@@ -813,6 +815,41 @@ function readDiskWorktreeIndexEntry(
 	} catch {
 		return undefined;
 	}
+}
+
+function canonicalDiskPath(dir: string): string {
+	try {
+		return realpathSync(dir);
+	} catch {
+		return resolve(dir);
+	}
+}
+
+function findDiskDeptWorktreePath(stewardRoot: string, deptName: string): string | undefined {
+	const clean = deptName.trim();
+	if (!clean) return undefined;
+	const indexDir = join(stewardRoot, WORKTREE_INDEX_DIR_NAME);
+	let entries: string[];
+	try {
+		entries = readdirSync(indexDir);
+	} catch {
+		return undefined;
+	}
+	for (const file of entries) {
+		if (!file.endsWith(".json")) continue;
+		const text = readRegularFileSync(join(indexDir, file));
+		if (text === undefined) continue;
+		try {
+			const parsed = JSON.parse(text) as Record<string, unknown>;
+			if (parsed.kind !== "department") continue;
+			const dept = typeof parsed.department === "string" ? parsed.department.trim() : "";
+			const wtPath = typeof parsed.path === "string" ? parsed.path.trim() : "";
+			if (dept === clean && wtPath && existsSync(wtPath)) return wtPath;
+		} catch {
+			// Skip unreadable entries.
+		}
+	}
+	return undefined;
 }
 
 function readDiskWorkflowHistoryMap(stewardRoot: string): Map<string, GraphWorkflowHistoryRecord> {
@@ -877,6 +914,23 @@ function buildDiskSettlementWorkflowInput(
 		}
 	}
 
+	const driftTargetDir =
+		wtPath && wtEntry?.kind !== "department"
+			? (wtEntry?.parentPath?.trim() && existsSync(wtEntry.parentPath.trim())
+					? wtEntry.parentPath.trim()
+					: (findDiskDeptWorktreePath(stewardRoot, wtEntry?.department?.trim() || wf.ownerDepartment?.trim() || "") ??
+						(wtEntry?.root?.trim() && existsSync(wtEntry.root.trim()) ? wtEntry.root.trim() : undefined)))
+			: undefined;
+	const drift =
+		wtPath && driftTargetDir
+			? computeIntegrationDrift({
+					worktreePath: wtPath,
+					targetDir: driftTargetDir,
+					...(wtEntry?.base?.trim() ? { baseBranch: wtEntry.base.trim() } : {}),
+					...(diff?.touchedFiles ? { taskFiles: diff.touchedFiles } : {}),
+				})
+			: undefined;
+
 	const rawMembers = diskTeam.members ?? {};
 	return {
 		wf,
@@ -886,6 +940,16 @@ function buildDiskSettlementWorkflowInput(
 			return codename ? `${codename}(${name})` : name;
 		},
 		...(diff ? { diff } : {}),
+		...(drift
+			? {
+					drift: {
+						aheadCommits: drift.aheadCommits,
+						diverged: drift.diverged,
+						overlappingFiles: drift.overlappingFiles,
+						summary: drift.summary,
+					},
+				}
+			: {}),
 		...(verEntries.length > 0 ? { verificationEntries: verEntries } : {}),
 		...(liveFingerprint ? { liveFingerprint } : {}),
 	};
@@ -937,11 +1001,10 @@ function inspectDiskSubDeptDeliveryReport(
 			// Skip unreadable entries.
 		}
 	}
-	if (!subRec?.branch) return undefined;
-	const targetDir = ownDeptPath ?? (subRec.parentPath && existsSync(subRec.parentPath) ? subRec.parentPath : undefined);
-	if (!targetDir) return undefined;
+	if (!subRec?.branch || !ownDeptPath || !subRec.parentPath) return undefined;
+	if (canonicalDiskPath(subRec.parentPath) !== canonicalDiskPath(ownDeptPath)) return undefined;
 	return inspectDepartmentDeliveryUnits({
-		targetDir,
+		targetDir: ownDeptPath,
 		deptRecord: subRec,
 		departmentName: subDeptName,
 		wfHistory,

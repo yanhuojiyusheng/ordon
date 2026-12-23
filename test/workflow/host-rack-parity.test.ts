@@ -123,6 +123,7 @@ function normalizeJsonForParity(snap: GetWfJsonSnapshot) {
 				ownerDepartment: w.ownerDepartment,
 				status: w.status,
 				round: w.round,
+				...(w.settlement ? { settlement: w.settlement } : {}),
 			}))
 			.sort((a, b) => a.id.localeCompare(b.id)),
 		pools: (snap.pools ?? [])
@@ -182,6 +183,8 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 		{ name: "eng", parent: "", manager: "newmgr", members: ["newmgr", "w1"] },
 		{ name: "frontend", parent: "eng", manager: "", members: ["fe1"] },
 		{ name: "backend", parent: "eng", manager: "bmgr", members: ["be1"] },
+		{ name: "ops", parent: "", manager: "opsmgr", members: ["opsmgr"] },
+		{ name: "infra", parent: "ops", manager: "inframgr", members: ["inf1"] },
 	);
 	hireMembers(team, paths, [
 		{ name: "newmgr", codename: "NewMgr", role: "manager", department: "eng" },
@@ -189,6 +192,9 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 		{ name: "fe1", codename: "FE1", role: "worker", department: "frontend" },
 		{ name: "bmgr", codename: "BMgr", role: "manager", department: "backend" },
 		{ name: "be1", codename: "BE1", role: "worker", department: "backend" },
+		{ name: "opsmgr", codename: "OpsMgr", role: "manager", department: "ops" },
+		{ name: "inframgr", codename: "InfraMgr", role: "manager", department: "infra" },
+		{ name: "inf1", codename: "Inf1", role: "worker", department: "infra" },
 	]);
 	team.pools = [
 		{
@@ -252,6 +258,53 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 	gitIn(beWt.path, "commit", "-m", "State noise only");
 	expect(engWt.path.length).toBeGreaterThan(0);
 
+	// Create a child workflow worktree off `eng`, modify `a.ts`, then advance `eng` on `a.ts`
+	// so both Host and Rack must report identical `settlement.drift` overlap on `a.ts`.
+	const driftWt = createWorktree({
+		root: dir,
+		taskId: "wf-drift01",
+		owner: "w1",
+		department: "eng",
+		baseDir: engWt.path,
+		parentTaskId: engWt.taskId,
+	});
+	writeFileSync(join(driftWt.path, "a.ts"), "export const a = 2;\n", "utf8");
+	gitIn(driftWt.path, "add", "a.ts");
+	gitIn(driftWt.path, "commit", "-m", "Workflow edit on a.ts");
+	writeFileSync(join(engWt.path, "a.ts"), "export const a = 99;\n", "utf8");
+	gitIn(engWt.path, "add", "a.ts");
+	gitIn(engWt.path, "commit", "-m", "Base drift commit on a.ts");
+
+	// Sub-department `infra` has its own worktree and ready unit while parent `ops` has NO department worktree yet:
+	// create `infra`'s department worktree directly against root so `ops` stays uninitialized; both Host and Rack
+	// must agree that `ops` sees `readyOutputs: 0` for `infra`.
+	const infraWt = createWorktree({
+		root: dir,
+		taskId: "dept-infra",
+		owner: "inframgr",
+		department: "infra",
+		kind: "department",
+	});
+	expect(rt.departmentWorktreeOf("ops")).toBeUndefined();
+	const infraUnitWt = createWorktree({
+		root: dir,
+		taskId: "wf-inf001",
+		owner: "inf1",
+		department: "infra",
+		baseDir: infraWt.path,
+		parentTaskId: infraWt.taskId,
+	});
+	writeFileSync(join(infraUnitWt.path, "infra.ts"), "export const infra = true;\n", "utf8");
+	gitIn(infraUnitWt.path, "add", "infra.ts");
+	gitIn(infraUnitWt.path, "commit", "-m", "Infra feature");
+	expect(
+		mergeWorktree(infraUnitWt, {
+			targetDir: infraWt.path,
+			strategy: "no-ff",
+			message: "Infra feature\n\nSteward-Unit: wf-inf001",
+		}).ok,
+	).toBe(true);
+
 	// Seed workflows:
 	// 1. Predecessor-owned workflow in `eng` (inherited by `newmgr`)
 	// 2. Vacant child department `frontend` workflow awaiting settlement (Option A backstop by `newmgr`)
@@ -259,6 +312,15 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 	// 4. Pool-targeted workflow visible to worker `w1`
 	const now = Date.now();
 	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows["wf-drift01"] = makeWf({
+			id: "wf-drift01",
+			name: "Drifted eng workflow",
+			owner: "newmgr",
+			ownerDepartment: "eng",
+			status: "awaiting_settlement",
+			worktreeId: "wf-drift01",
+			contributors: ["w1"],
+		});
 		ledger.workflows["wf-inh0001"] = makeWf({
 			id: "wf-inh0001",
 			name: "Inherited eng workflow",
@@ -385,6 +447,29 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 	const beDept = mgrHostAll.departments!.find((d) => d.name === "backend")!;
 	expect(beDept.readyOutputs).toBe(1);
 	expect(beDept.readyUnitIds).toEqual(["wf-be0001"]);
+
+	// Verify `settlement.drift` matches identically on Host and Rack (including overlapping file `a.ts`).
+	const driftHostWf = mgrHostAll.workflows!.find((w) => w.id === "wf-drift01")!;
+	expect(driftHostWf.settlement?.drift?.aheadCommits).toBe(1);
+	expect(driftHostWf.settlement?.drift?.overlappingFiles).toEqual(["a.ts"]);
+
+	const mgrRackReadyText = readMemberTasksFromDisk(paths.root, "newmgr", "manager", undefined, undefined, "ready");
+	expect(mgrRackReadyText).toContain("Base drift:");
+	expect(mgrRackReadyText).toContain("a.ts");
+
+	// Parent department `ops` without its own worktree must report 0 readyOutputs for `infra` on both Host and Rack.
+	for (const section of ["all", "ready", "decisions"] as const) {
+		const opsHost = JSON.parse(rt.getWfText("opsmgr", { format: "json", section })) as GetWfJsonSnapshot;
+		const opsRack = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "opsmgr", "manager", undefined, undefined, section, undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+		expect(normalizeJsonForParity(opsRack), `ops JSON parity for section=${section}`).toEqual(
+			normalizeJsonForParity(opsHost),
+		);
+		if (section === "all") {
+			expect(opsHost.departments!.find((d) => d.name === "infra")?.readyOutputs).toBe(0);
+		}
+	}
 
 	// 2) Manager single-ID JSON & definition parity (live inherited, live vacant, archived inherited, archived vacant).
 	for (const wfId of ["wf-inh0001", "wf-vac0001", "wf-archin1", "wf-archvac1"]) {

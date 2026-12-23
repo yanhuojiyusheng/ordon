@@ -68,6 +68,7 @@ export const STRIP_TYPES_MODULES = [
 	"src/workflow/git-push-guard.ts",
 	"src/workflow/graph-model.ts",
 	"src/workflow/graph-render.ts",
+	"src/workflow/integration-drift.ts",
 	"src/workflow/member-profile.ts",
 	"src/workflow/readonly.ts",
 	"src/workflow/report.ts",
