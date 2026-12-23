@@ -9,6 +9,7 @@ interface CompPeek {
 	detailId: string | undefined;
 	lastLayout: {
 		deptArea: { x: number; y: number; w: number; h: number };
+		timelineRect?: { x: number; y: number; w: number; h: number };
 		cards: { id: string; rect: { x: number; y: number; w: number; h: number } }[];
 	} | undefined;
 }
@@ -83,6 +84,33 @@ it("view/click-mask: clicking outside the task dialog (top bar) closes it withou
 		comp.handleMouse(clickAt(1, 0, 1));
 		expect(inner.tasksOpen, "clicking outside should close the task dialog").toBe(false);
 		expect(inner.detailId, "the closing click must not pierce through to the underlying card").toBe(undefined);
+	} finally {
+		comp.dispose();
+	}
+});
+
+it("view/tasks-pane: opening k/p/w automatically hides the bottom timeline to expand pane height and restores it on exit", () => {
+	const { comp, inner } = mountView();
+	try {
+		const mainPlain = stripTerminalSequences(comp.render(110).join("\n"));
+		const mainDeptH = inner.lastLayout!.deptArea.h;
+		expect(inner.lastLayout!.timelineRect, "main view shows timeline by default").toBeDefined();
+		expect(mainPlain).toContain("Timeline");
+
+		comp.handleInput("k");
+		const tasksPlain = stripTerminalSequences(comp.render(110).join("\n"));
+		const tasksDeptH = inner.lastLayout!.deptArea.h;
+		expect(inner.tasksOpen).toBe(true);
+		expect(inner.lastLayout!.timelineRect, "task pane hides the bottom timeline").toBeUndefined();
+		expect(tasksDeptH, "task pane reclaims timeline height").toBeGreaterThan(mainDeptH);
+		expect(tasksPlain).not.toContain("Timeline");
+
+		// Closing task pane restores the saved timeline preference intact.
+		comp.handleInput("k");
+		const restoredPlain = stripTerminalSequences(comp.render(110).join("\n"));
+		expect(inner.tasksOpen).toBe(false);
+		expect(inner.lastLayout!.timelineRect, "main view restores timeline after closing k").toBeDefined();
+		expect(restoredPlain).toContain("Timeline");
 	} finally {
 		comp.dispose();
 	}

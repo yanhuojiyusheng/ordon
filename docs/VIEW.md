@@ -75,7 +75,7 @@
    - Alert states override department colors: `warning` for stuck, `error` for offline.
 2. **Department summary**: the column title is followed by head count, running count and alert count, e.g. `Frontend 3 ●2 ⚠1`.
 3. **Activity sparkline**: in wide mode the member card's bottom row shows the last 60 seconds of activity, one cell per 5 seconds, 12 cells of `▁▂▃▄▅▆▇█`.
-4. **Durations & detail timeline**: for both boss and members, `running` and `waiting` each count up from `00:00` on every entry into that state, `idle` shows how long it has been idle, and detail `active` time accumulates all `wait + run` spans while excluding `idle`. Entering a role detail page or task detail page automatically hides the bottom timeline (reclaiming vertical space) and restores the main view's timeline mode on exit.
+4. **Durations & detail timeline**: for both boss and members, `running` and `waiting` each count up from `00:00` on every entry into that state, `idle` shows how long it has been idle, and detail `active` time accumulates all `wait + run` spans while excluding `idle`. Opening the task panel (`k` / `p` / `w`) or entering a role/task detail page automatically hides the bottom timeline (reclaiming vertical space) and restores the main view's timeline mode on exit.
 5. **Selection linkage**: after selecting someone with `Tab`, arrows related to them stay highlighted and unrelated arrows dim; the timeline keeps showing the messages matching the current filter, and only the `selected` filter (`f`) narrows it to the selected member's messages.
 6. **Boss spinner**: while boss is thinking, braille frames `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`.
 7. **View state memory**: page, timeline level, filter and selection are kept for this session and restored when the view reopens.

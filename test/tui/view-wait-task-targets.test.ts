@@ -219,18 +219,27 @@ it("view/detail-auto-hides-timeline: entering boss/member or task detail automat
 		expect(restoredFrame).toContain("Timeline [");
 		expect(feed.prefs.timelineMode).toBe("compact");
 
-		// Open Tasks pane (`k`) -> open task detail (`Enter`) -> timeline auto-hides in task detail too
+		// Open Tasks pane (`k`) -> timeline auto-hides to maximize task panel height
 		comp.handleInput("k");
-		comp.render(110);
+		const tasksListOpenFrame = stripTerminalSequences(comp.render(110).join("\n"));
+		expect(tasksListOpenFrame).not.toContain("Timeline [");
+
+		// Open task detail (`Enter`) -> timeline stays hidden
 		comp.handleInput("\r");
 		const taskDetailFrame = stripTerminalSequences(comp.render(110).join("\n"));
 		expect(taskDetailFrame).toContain("Task details");
 		expect(taskDetailFrame).not.toContain("Timeline [");
 
-		// Press Esc back to task list -> timeline returns
+		// Press Esc back to task list -> timeline stays hidden while `k` panel is open
 		comp.handleInput("\x1b");
 		const tasksListFrame = stripTerminalSequences(comp.render(110).join("\n"));
-		expect(tasksListFrame).toContain("Timeline [");
+		expect(tasksListFrame).not.toContain("Timeline [");
+
+		// Press Esc again back to main view -> timeline returns and preference is preserved
+		comp.handleInput("\x1b");
+		const mainRestoredFrame = stripTerminalSequences(comp.render(110).join("\n"));
+		expect(mainRestoredFrame).toContain("Timeline [");
+		expect(feed.prefs.timelineMode).toBe("compact");
 	} finally {
 		comp.dispose();
 	}

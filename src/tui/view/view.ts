@@ -346,8 +346,8 @@ export class StewardViewComponent implements Component {
 			return emptyScreen(width, height, pickLang(lang, TXT.screen.notReady));
 		}
 
-		const inDetailView = Boolean(this.detailId) || (this.tasksOpen && this.tasksDetailOpen);
-		const effectiveTimelineMode: TimelineMode = inDetailView ? "hidden" : this.feed.prefs.timelineMode;
+		const hideTimeline = Boolean(this.detailId) || this.tasksOpen;
+		const effectiveTimelineMode: TimelineMode = hideTimeline ? "hidden" : this.feed.prefs.timelineMode;
 
 		// A failure reading team/handoff/usage data must not escape into pi-tui's timed render (the host's uncaughtException would exit),
 		// so it degrades into one readable error line; the next render (once data is fixed) re-reads and automatically restores the normal screen.
