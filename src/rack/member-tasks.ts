@@ -2576,8 +2576,9 @@ function formatDiskWfJsonSnapshot(input: {
 		const paused = pauseState.teamPaused;
 		const readOnlyTask = own.some((r) => r.state === "active" && r.readOnly === true && r.waitingDependency !== true);
 		const deliveredFrozen = own.find((r) => r.state === "pending_review" || (r.reportedDone === true && r.state !== "active" && r.state !== "queued"));
-		const deptWt = role === "manager" && dept ? readDiskWorktreeIndexEntry(stewardRoot, `dept-${dept}`) : undefined;
-		const departmentWorktreeRequired = role === "manager" && Boolean(projectRoot && existsSync(join(projectRoot, ".git"))) && (!deptWt?.path || !existsSync(deptWt.path));
+		// Department main-branch ids are hashed (`dept-u-<hash>`) for non-ASCII/uppercase names, so resolve the department's live worktree through the shared disk index query instead of assuming `dept-<name>`.
+		const deptWtPath = role === "manager" && dept ? findDiskDeptWorktreePath(stewardRoot, dept) : undefined;
+		const departmentWorktreeRequired = role === "manager" && Boolean(projectRoot && existsSync(join(projectRoot, ".git"))) && !deptWtPath;
 		const capabilities: GetWfJsonCapabilities = buildCapabilitiesSnapshot({
 			role: role ?? "worker",
 			department: dept,
@@ -3084,8 +3085,9 @@ export function readMemberTasksFromDisk(
 		const paused = pauseState.teamPaused;
 		const readOnlyTask = own.some((r) => r.state === "active" && r.readOnly === true && r.waitingDependency !== true);
 		const deliveredFrozen = own.find((r) => r.state === "pending_review" || (r.reportedDone === true && r.state !== "active" && r.state !== "queued"));
-		const deptWt = role === "manager" && dept ? readDiskWorktreeIndexEntry(stewardRoot, `dept-${dept}`) : undefined;
-		const departmentWorktreeRequired = role === "manager" && Boolean(projectRoot && existsSync(join(projectRoot, ".git"))) && (!deptWt?.path || !existsSync(deptWt.path));
+		// See the JSON branch above: department worktree ids can be hashed (`dept-u-<hash>`), so look the department up by name.
+		const deptWtPath = role === "manager" && dept ? findDiskDeptWorktreePath(stewardRoot, dept) : undefined;
+		const departmentWorktreeRequired = role === "manager" && Boolean(projectRoot && existsSync(join(projectRoot, ".git"))) && !deptWtPath;
 		return withDiagnostics(
 			formatCapabilitiesText(
 				buildCapabilitiesSnapshot({

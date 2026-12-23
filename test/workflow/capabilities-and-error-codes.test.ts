@@ -16,7 +16,7 @@ import { poolToolDocs } from "../../src/tools/pool-schema.js";
 import { createWfToolDocs, finishWfToolDocs, getWfToolDocs, updateWfToolDocs } from "../../src/tools/wf-schema.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import type { GetWfJsonSnapshot, LiveToolRegistrySnapshot } from "../../src/workflow/wf-snapshot.js";
-import { createWorktree } from "../../src/workflow/worktree.js";
+import { createWorktree, departmentWorktreeId } from "../../src/workflow/worktree.js";
 
 const tempDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -450,5 +450,57 @@ describe("capability discovery (exposure markers, get_wf capabilities, and struc
 		expect(diskRevText).toContain("[CAPABILITIES]");
 		expect(diskRevText).toContain("Registry: live");
 		expect(diskRevText).toContain("[READ_ONLY_ROLE]");
+	});
+
+	it("clears DEPARTMENT_WORKTREE_REQUIRED for uppercased/non-ASCII department names after worktree init (json and text)", async () => {
+		const dir = initGitProject();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		// Uppercase (and non-ASCII/CJK) department names get a hashed main-branch id (`dept-u-<12hex>`), not `dept-<name>`.
+		const dept = "QA-Review";
+		expect(departmentWorktreeId(dept)).toMatch(/^dept-u-[0-9a-f]{12}$/);
+		hireMembers(team, paths, [{ name: "m2", role: "manager", department: dept }]);
+		saveTeam(paths, team);
+
+		const rt = createRuntime(dir);
+		const diskBeforeText = readMemberTasksFromDisk(
+			paths.root,
+			"m2",
+			"manager",
+			undefined,
+			1,
+			"capabilities",
+			undefined,
+			undefined,
+			"text",
+		);
+		expect(diskBeforeText).toContain("[DEPARTMENT_WORKTREE_REQUIRED]");
+
+		const initRes = rt.ensureDepartmentWorktree(dept, { owner: "m2", assigner: "boss" });
+		expect(initRes.ok).toBe(true);
+		if (initRes.ok) expect(initRes.record.taskId).toBe(departmentWorktreeId(dept));
+
+		const hostAfter = JSON.parse(rt.getWfText("m2", { section: "capabilities", format: "json" })) as GetWfJsonSnapshot;
+		expect(hostAfter.capabilities?.restrictions.map((r) => r.code)).not.toContain("DEPARTMENT_WORKTREE_REQUIRED");
+
+		const diskAfterJson = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "m2", "manager", undefined, 1, "capabilities", undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+		expect(diskAfterJson.capabilities?.restrictions.map((r) => r.code)).not.toContain("DEPARTMENT_WORKTREE_REQUIRED");
+
+		const diskAfterText = readMemberTasksFromDisk(
+			paths.root,
+			"m2",
+			"manager",
+			undefined,
+			1,
+			"capabilities",
+			undefined,
+			undefined,
+			"text",
+		);
+		expect(diskAfterText).toContain("[CAPABILITIES]");
+		expect(diskAfterText).not.toContain("[DEPARTMENT_WORKTREE_REQUIRED]");
 	});
 });
