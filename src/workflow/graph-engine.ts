@@ -1572,6 +1572,45 @@ async function cancelLoopReentryTask(
 	}
 }
 
+function buildDownstreamGateBlock(
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
+): string | undefined {
+	if (node.kind !== "agent") return undefined;
+	const gates: GraphNodeRecord[] = [];
+	const seenGates = new Set<string>();
+	const queue: string[] = [node.id];
+
+	while (queue.length > 0) {
+		const curId = queue.shift()!;
+		const isOrigin = curId === node.id;
+		for (const e of wf.edges) {
+			if (e.back || e.from !== curId) continue;
+			if (!isOrigin && e.when === "fail") continue;
+			const target = ownNode(wf, e.to);
+			if (!target || target.kind !== "run" || !target.run?.length) continue;
+			if (!seenGates.has(target.id)) {
+				seenGates.add(target.id);
+				gates.push(target);
+				queue.push(target.id);
+			}
+		}
+	}
+	if (gates.length === 0) return undefined;
+
+	const lines: string[] = [
+		"[DOWNSTREAM GATE]",
+		"Forbidden to run yourself (executed automatically after deliver()):",
+	];
+	for (const gate of gates) {
+		const cmds = (gate.run ?? [])
+			.map((cmd) => `\`${redactCommandSecrets(cmd).replace(/\s+/g, " ").trim()}\``)
+			.join(", ");
+		lines.push(`- ${gate.id}: ${cmds}`);
+	}
+	return lines.join("\n");
+}
+
 async function dispatchAgent(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
@@ -1638,6 +1677,8 @@ async function dispatchAgent(
 			if (subjectBlock) parts.push(subjectBlock);
 		}
 		if (node.context) parts.push(node.context);
+		const downstreamGate = buildDownstreamGateBlock(refreshedWf, node);
+		if (downstreamGate) parts.push(downstreamGate);
 		const requireVerdict = nodeRequiresExplicitVerdict(refreshedWf, node);
 		const goal = requireVerdict
 			? `${node.goal ?? ""}\n\nFinish with deliver({ verdict: "pass" | "fail" }) and concise evidence.`.trim()

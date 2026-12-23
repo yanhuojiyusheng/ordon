@@ -234,4 +234,41 @@ describe("workflow gate (run node) viz animation and timeline recording", () => 
 		expect(passMsg!.summary).toContain(`[${wfId}/gate PASS]`);
 		expect(msgsAfterPass.some((m) => m.from === "boss" && m.to === "r1")).toBe(false);
 	});
+
+	it("injects [DOWNSTREAM GATE] listing forbidden gate commands into upstream work tasks only", async () => {
+		const h = makeGateHarness("wf-gate-prompt-");
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				code: { target: "w1", goal: "Implement feature" },
+				typecheck: { run: ["tsc --noEmit"] },
+				test: { run: ["vitest run --token=sk-secret-token-1234567890"] },
+				review: { target: "r1", goal: "Review feature", readOnly: true },
+			},
+			edges: [
+				{ from: "code", to: "typecheck" },
+				{ from: "typecheck", to: "test", when: "pass" },
+				{ from: "test", to: "code", when: "fail", max: 2 },
+				{ from: "test", to: "review", when: "pass" },
+			],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const codeTaskId = await h.waitForStepTask(wfId, "code");
+
+		const codeBody = h.rt.assignedTasks.get(codeTaskId)?.text ?? "";
+		expect(codeBody).toContain("[DOWNSTREAM GATE]");
+		expect(codeBody).toContain("Forbidden to run yourself");
+		expect(codeBody).toContain("- typecheck: `tsc --noEmit`");
+		expect(codeBody).toContain("- test: `vitest run");
+		expect(codeBody).not.toContain("sk-secret-token-1234567890");
+		expect(codeBody).not.toContain("Verified by:");
+		expect(codeBody).not.toContain("Lin");
+
+		// Standalone agent node with no downstream gate gets no [DOWNSTREAM GATE] block.
+		const solo = await h.rt.createWf("boss", { target: "r1", goal: "Quick read-only check", readOnly: true });
+		expect(solo.ok, solo.message).toBe(true);
+		const soloTaskId = await h.waitForStepTask(solo.wfId!, "step");
+		const soloBody = h.rt.assignedTasks.get(soloTaskId)?.text ?? "";
+		expect(soloBody).not.toContain("[DOWNSTREAM GATE]");
+	});
 });
