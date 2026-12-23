@@ -47,7 +47,7 @@ interface GateHarness {
 	paths: ReturnType<typeof stewardPaths>;
 	rt: StewardRuntime;
 	feed: ViewFeed;
-	deliverAs: (member: string, taskId: string, summary: string) => void;
+	deliverAs: (member: string, taskId: string, summary: string, fields?: { verdict?: "pass" | "fail" }) => void;
 	waitForStepTask: (wfId: string, nodeId: string, prevTaskId?: string) => Promise<string>;
 }
 
@@ -81,7 +81,12 @@ function makeGateHarness(prefix: string): GateHarness {
 			gates.set(member, resolve);
 		});
 
-	const deliverAs = (member: string, taskId: string, summary: string) => {
+	const deliverAs = (
+		member: string,
+		taskId: string,
+		summary: string,
+		fields: { verdict?: "pass" | "fail" } = {},
+	) => {
 		const sender = rt.reload().members[member]!;
 		const nextVer = (rt.assignedTasks.get(taskId)?.deliverableVersion ?? 0) + 1;
 		const res = (
@@ -94,7 +99,7 @@ function makeGateHarness(prefix: string): GateHarness {
 							generation: number;
 							taskId: string;
 							expectedVersion?: number;
-							fields: { summary: string };
+							fields: { summary: string; verdict?: "pass" | "fail" };
 						},
 					) => { ok: boolean; text?: string };
 				};
@@ -104,7 +109,7 @@ function makeGateHarness(prefix: string): GateHarness {
 			generation: sender.generation ?? 1,
 			taskId,
 			expectedVersion: nextVer,
-			fields: { summary },
+			fields: { summary, ...(fields.verdict ? { verdict: fields.verdict } : {}) },
 		});
 		expect(res.ok, res.text).toBe(true);
 		const gate = gates.get(member);
@@ -270,5 +275,32 @@ describe("workflow gate (run node) viz animation and timeline recording", () => 
 		const soloTaskId = await h.waitForStepTask(solo.wfId!, "step");
 		const soloBody = h.rt.assignedTasks.get(soloTaskId)?.text ?? "";
 		expect(soloBody).not.toContain("[DOWNSTREAM GATE]");
+	});
+
+	it("attributes a loop-reentered gate launch to the member whose failed review triggered it", async () => {
+		const h = makeGateHarness("wf-gate-viz-agent-fail-loop-");
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				gate: { run: ['node -e "process.exit(0)"'] },
+				review: { target: "r1", goal: "Review gate output", readOnly: true },
+			},
+			edges: [
+				{ from: "gate", to: "review", when: "pass" },
+				{ from: "review", to: "gate", when: "fail", max: 2 },
+			],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+
+		const reviewTask1 = await h.waitForStepTask(wfId, "review");
+		h.deliverAs("r1", reviewTask1, "Needs another gate pass", { verdict: "fail" });
+		await h.waitForStepTask(wfId, "review", reviewTask1);
+
+		const msgs = h.feed.allMessages();
+		const loopGateLaunch = msgs.find(
+			(m) => m.from === "r1" && m.to === "system" && m.kind === "system" && m.taskId === `${wfId}:gate`,
+		);
+		expect(loopGateLaunch, `expected r1 -> system gate launch after fail loop: ${JSON.stringify(msgs)}`).toBeDefined();
+		expect(loopGateLaunch!.summary).toContain(`[${wfId}/gate] $ node -e`);
 	});
 });

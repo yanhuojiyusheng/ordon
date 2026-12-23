@@ -246,7 +246,7 @@ export interface WorkflowDeliveryOutcome {
 /** Side effects collected under the ledger lock and executed after it is released. */
 interface Effects {
 	dispatch: Array<{ nodeId: string; feedback?: string }>;
-	runs: string[];
+	runs: Array<{ nodeId: string; triggerSender?: string }>;
 	abortRuns: string[];
 	cancelTasks: Array<{ nodeId: string; taskId: string }>;
 	blocked: Array<{ nodeId: string; reason: string }>;
@@ -514,6 +514,7 @@ function activateNode(
 	node: GraphNodeRecord,
 	fx: Effects,
 	feedback?: string,
+	triggerSender?: string,
 ): boolean {
 	if (node.taskId) {
 		node.historyTaskIds = [...(node.historyTaskIds ?? []), node.taskId];
@@ -527,7 +528,7 @@ function activateNode(
 
 	if (node.kind === "run") {
 		node.state = "running";
-		fx.runs.push(node.id);
+		fx.runs.push({ nodeId: node.id, ...(triggerSender ? { triggerSender } : {}) });
 		return true;
 	}
 	node.state = "running";
@@ -638,6 +639,8 @@ function reenterLoop(
 		if (!reachable(graphAdj, e.to, back.to, new Set([e.from]))) return false;
 		return reachable(graphAdj, back.to, e.from, new Set([e.to]));
 	};
+	const triggerSource = ownNode(wf, back.from);
+	const triggerSender = triggerSource?.kind === "agent" ? triggerSource.assignedMember : undefined;
 	for (const id of resetSet) {
 		const n = ownNode(wf, id);
 		if (!n || id === back.to) continue;
@@ -685,7 +688,7 @@ function reenterLoop(
 	}
 	target.state = "waiting";
 	target.enteredVia = back.id;
-	activateNode(ctx, wf, target, fx, feedback);
+	activateNode(ctx, wf, target, fx, feedback, triggerSender);
 }
 
 /**
@@ -1770,11 +1773,12 @@ function emitRunLaunchViz(
 	wf: GraphWorkflowRecord,
 	node: GraphNodeRecord,
 	commands: readonly string[],
+	triggerSender?: string,
 ): void {
 	const firstCmd = commands[0] ? redactCommandSecrets(commands[0]).replace(/\s+/g, " ").trim() : "";
 	const more = commands.length > 1 ? ` (+${commands.length - 1})` : "";
 	const summary = firstCmd ? `[${wf.id}/${node.id}] $ ${clipText(firstCmd, 72, "…")}${more}` : `[${wf.id}/${node.id}] run gate`;
-	const senders = resolveRunTriggerSenders(wf, node);
+	const senders = triggerSender ? [triggerSender] : resolveRunTriggerSenders(wf, node);
 	for (const sender of senders) {
 		const senderLabel = sender === "boss" ? "boss" : host.codenameOf(sender);
 		const senderDept = sender !== "boss" ? host.team.members[sender]?.department || undefined : undefined;
@@ -1822,6 +1826,7 @@ function launchRun(
 	hooks: WorkflowEngineHooks,
 	wfId: string,
 	nodeId: string,
+	triggerSender?: string,
 ): { failure?: { nodeId: string; reason: string } } {
 	let wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
 	let node = wf ? ownNode(wf, nodeId) : undefined;
@@ -1885,7 +1890,7 @@ function launchRun(
 		}
 	}
 
-	emitRunLaunchViz(host, wf, node, commands);
+	emitRunLaunchViz(host, wf, node, commands, triggerSender);
 
 	const ownerOwnWorktreesDir = wf.owner !== "boss" ? workflowOwnerOwnWorktreesDir(host, wf.owner) : undefined;
 	const nonBossSandboxWrap =
@@ -2077,7 +2082,10 @@ async function executeEffects(
 		// affected node so the workflow stays visible, the old task id stays tracked in node.historyTaskIds for a
 		// later finish_wf(cancelled), and the worktree is never dropped while the old task is still live.
 		const failureReason = `Loop re-entry aborted: could not cancel in-flight task(s) ${cancelFailures.map((f) => `${f.taskId} (${f.reason})`).join("; ")}`;
-		const abortedActivations = new Set<string>([...fx.dispatch.map((d) => d.nodeId), ...fx.runs]);
+		const abortedActivations = new Set<string>([
+			...fx.dispatch.map((d) => d.nodeId),
+			...fx.runs.map((r) => r.nodeId),
+		]);
 		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 			const wf = ownWorkflow(ledger, wfId);
 			if (!wf || wf.status !== "running") return;
@@ -2120,8 +2128,8 @@ async function executeEffects(
 				}
 			}
 		}
-		for (const id of fx.runs) {
-			const launched = launchRun(host, hooks, wfId, id);
+		for (const run of fx.runs) {
+			const launched = launchRun(host, hooks, wfId, run.nodeId, run.triggerSender);
 			if (launched.failure) blocked.push(launched.failure);
 		}
 		for (const item of fx.dispatch) {
