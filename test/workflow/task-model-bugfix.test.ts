@@ -158,6 +158,7 @@ it("task-model/bug4-concurrent-reviewer: a busy reviewer's second parallel task 
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-bug4", deliverToBoss: (text: string) => {
 			bossMsgs.push(text);
 		} }));
+		rt.pool.setContext = async () => {};
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		// A piggyback task (t2 inserted while r1 was busy) has no output of its own, so it now continues as an independent round:
@@ -234,6 +235,7 @@ it("task-model/bug5-finish-before-turn-end: when a task is accepted before the o
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-bug5", deliverToBoss: (text: string) => {
 			bossMsgs.push(text);
 		} }));
+		rt.pool.setContext = async () => {};
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		rt.pool.runTask = async () => {
@@ -260,7 +262,7 @@ it("task-model/bug5-finish-before-turn-end: when a task is accepted before the o
 		const msgCountBeforeFinish = bossMsgs.length;
 
 		// 2) The supervisor calls finish_task(done) to accept and close it before the original turn has exited.
-		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "accepted, changes are accurate" });
+		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "accepted, changes are accurate", wrapUpWaitMs: 50 });
 		expect(fin.ok, `closing early should succeed: ${JSON.stringify(fin)}`).toBeTruthy();
 
 		// 3) The original turn then ends naturally, returning a plain wrap-up line.

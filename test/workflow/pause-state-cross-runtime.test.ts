@@ -24,11 +24,22 @@ function makeBusyRuntime(dir: string, sessionId: string) {
 	});
 	let startedRunTask = false;
 	let runningTurn = false;
-	runtime.pool.runTask = async () => {
+	runtime.pool.abort = async () => {
+		release();
+	};
+	runtime.pool.runTask = async (_target, _prompt, _timeoutMs, signal) => {
 		startedRunTask = true;
 		runningTurn = true;
+		if (signal?.aborted) {
+			runningTurn = false;
+			return { status: "failed", text: "", error: "aborted" };
+		}
+		const onAbort = () => release();
+		signal?.addEventListener("abort", onAbort, { once: true });
 		await hold;
+		signal?.removeEventListener("abort", onAbort);
 		runningTurn = false;
+		if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
 		return { status: "done", text: "finished after the pause window" };
 	};
 	runtime.start();
@@ -130,9 +141,17 @@ it("two foregrounds pausing different members merge into one shared pause file i
 		releaseB = resolve;
 	});
 	let startedB = false;
-	b.pool.runTask = async () => {
+	b.pool.abort = async () => {
+		releaseB();
+	};
+	b.pool.runTask = async (_target, _prompt, _timeoutMs, signal) => {
 		startedB = true;
+		if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+		const onAbort = () => releaseB();
+		signal?.addEventListener("abort", onAbort, { once: true });
 		await holdB;
+		signal?.removeEventListener("abort", onAbort);
+		if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
 		return { status: "done", text: "turn running under foreground b" };
 	};
 	b.start();

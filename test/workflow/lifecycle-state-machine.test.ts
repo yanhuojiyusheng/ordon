@@ -11,8 +11,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { pauseStateFile, stewardPaths } from "../../src/project/paths.ts";
@@ -29,7 +28,7 @@ import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { findReusableVerificationPass, formatVerificationBlock } from "../../src/workflow/verification.ts";
 import { readTaskVerification } from "../../src/workflow/verification-store.ts";
 import { inspectWorktreeValidity, isDepartmentWorktree, isScratchWorktree } from "../../src/workflow/worktree.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 import {
 	resolveStateMachineSeeds,
 	runStateMachine,
@@ -42,17 +41,17 @@ function gitIn(dir: string, ...args: string[]): string {
 }
 
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-sm-${tag}-`)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n.pi/\n", "utf8");
-	mkdirSync(join(dir, "src"), { recursive: true });
-	writeFileSync(join(dir, "src/index.ts"), "export const version = 1;\n", "utf8");
-	writeFileSync(join(dir, "package.json"), '{"name":"sm-demo","version":"1.0.0"}\n', "utf8");
-	gitIn(dir, "add", ".gitignore", "src/index.ts", "package.json");
-	gitIn(dir, "commit", "-m", "init");
-	return dir;
+	return freshTemplateRepo(`sm-${tag}`, {
+		branch: "master",
+		files: {
+			".gitignore": ".steward-tmp-owner.json\n.pi/\n",
+			"src/index.ts": "export const version = 1;\n",
+			"package.json": '{"name":"sm-demo","version":"1.0.0"}\n',
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 }
 
 interface ControlledRuntime {

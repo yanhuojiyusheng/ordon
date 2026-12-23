@@ -24,7 +24,7 @@ import * as wt from "../../src/workflow/worktree.ts";
 import type { WorktreeRecord } from "../../src/workflow/worktree.ts";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { spawnProbe, type Probe } from "../helpers/child-probe.ts";
-import { trackChild, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackChild, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 
 export { freshProject, trackChild, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
@@ -36,16 +36,17 @@ const STALL_REPORT_MS = 20;
 
 /** A clean git repository (`withGit=false` drops just a README, for staging the "not a git repository" site). */
 export function freshRepo(tag: string, withGit = true): string {
+	if (withGit) {
+		return freshTemplateRepo(tag, {
+			branch: "main",
+			files: { "README.md": "hello\n" },
+			userEmail: "t@example.com",
+			userName: "t",
+			commitMessage: "init",
+		});
+	}
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
 	writeFileSync(join(dir, "README.md"), "hello\n");
-	if (withGit) {
-		wt.git(dir, ["init", "-q", "-b", "main"]);
-		wt.git(dir, ["config", "user.email", "t@example.com"]);
-		wt.git(dir, ["config", "user.name", "t"]);
-		wt.git(dir, ["config", "commit.gpgsign", "false"]);
-		wt.git(dir, ["add", "-A"]);
-		wt.git(dir, ["commit", "-q", "-m", "init"]);
-	}
 	return dir;
 }
 

@@ -1967,7 +1967,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/prompts/prompts-and-stops.test.ts",
 		"test/rack/host-human-text.test.ts",
 		"test/rack/host-zh-original.ts",
-		"test/rack/rack-routing.test.ts",
+		"test/rack/rack-routing-workdir.isolated.test.ts",
 		"test/rack/role-label-bilingual.test.ts",
 		"test/rack/trace-extract-pending-fold.test.ts",
 		"test/team/approval-persona-redaction.test.ts",

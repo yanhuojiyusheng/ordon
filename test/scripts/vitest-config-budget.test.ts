@@ -1,10 +1,15 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { evaluateHire } from "../../src/team/hire.ts";
 import { DEFAULT_CONFIG, type Team } from "../../src/team/types.ts";
-import { isIsolatedWorktreeCheckout, resolveAdaptiveMaxWorkers } from "../../vitest.config.ts";
+import {
+	ISOLATED_TEST_PATTERNS,
+	isIsolatedWorktreeCheckout,
+	isSnapshotWorktreeCheckout,
+	resolveAdaptiveMaxWorkers,
+} from "../../vitest.config.ts";
 
 // Regression for the fork-budget path detection. The detector used to know only `/.../steward/worktrees/` and
 // `/.../steward/teams/<team>/worktrees/`, so a checkout under `members/<dir>/worktrees/<taskId>` (every member task
@@ -66,6 +71,19 @@ describe("vitest.config adaptive fork budget", () => {
 		expect(budget(windows, "5"), "an explicit PI_UNIT_WORKERS always wins").toBe(5);
 	});
 
+	it("gives integration verification snapshots (worktrees/snap-*) 75% of standalone budget (clamped to standalone)", () => {
+		const snapRoot = "/repo/.pi/steward/teams/default/worktrees/snap-a1b2c3d4";
+		const memberSnap = "/repo/.pi/steward/teams/default/members/m1/worktrees/snap-deadbeef/";
+		expect(isSnapshotWorktreeCheckout(snapRoot)).toBe(true);
+		expect(isSnapshotWorktreeCheckout(memberSnap)).toBe(true);
+		expect(isSnapshotWorktreeCheckout("/repo/.pi/steward/teams/default/worktrees/wf-123")).toBe(false);
+		expect(budget(snapRoot)).toBe(Math.min(standalone, Math.max(2, Math.floor(standalone * 0.75))));
+		expect(budget(memberSnap)).toBe(Math.min(standalone, Math.max(2, Math.floor(standalone * 0.75))));
+		// Low-budget host (standalone=1) must never exceed standalone.
+		const tiny = resolveAdaptiveMaxWorkers({ checkoutRoot: snapRoot, envWorkers: "", cpus: 1, memBytes: 512 * 1024 * 1024 });
+		expect(tiny).toBe(1);
+	});
+
 	it("never rounds the isolated low-budget quarter up above the standalone budget", () => {
 		const path = "/repo/.pi/steward/teams/default/members/worker-a/worktrees/t-low-budget";
 		// Low-RAM/low-core hosts: standaloneBudget 1, 2, 3, 4. The old `|| 2` fallback turned floor(1/4)=0
@@ -103,6 +121,42 @@ const teamOf = (n: number): Team => {
 	}
 	return { version: 1, createdAt: "", root: "/tmp", departments: [], members };
 };
+
+describe("vitest.config fast/isolated project guard", () => {
+	const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+	const walkTests = (dir: string): string[] => {
+		const out: string[] = [];
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			const abs = join(dir, entry.name);
+			if (entry.isDirectory()) out.push(...walkTests(abs));
+			else if (entry.name.endsWith(".test.ts")) out.push(relative(repoRoot, abs).replace(/\\/g, "/"));
+		}
+		return out;
+	};
+	const patternToRegex = (glob: string): RegExp =>
+		new RegExp(
+			`^${glob
+				.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+				.replace(/\*\*\//g, "(?:.+/)?")
+				.replace(/\*/g, "[^/]*")}$`,
+		);
+	const isolatedMatchers = ISOLATED_TEST_PATTERNS.map(patternToRegex);
+
+	it("routes every test file using vi.mock() or process.chdir() into the isolated project", () => {
+		const leaks: string[] = [];
+		const mockOrChdirRe = new RegExp(`\\b(?:vi\\.mock|process\\.chdir)\\s*\\(`);
+		for (const rel of walkTests(join(repoRoot, "test"))) {
+			if (rel === "test/scripts/vitest-config-budget.test.ts") continue;
+			const src = readFileSync(join(repoRoot, rel), "utf8");
+			if (!mockOrChdirRe.test(src)) continue;
+			if (!isolatedMatchers.some((re) => re.test(rel))) leaks.push(rel);
+		}
+		expect(
+			leaks,
+			`Tests calling vi.mock() or process.chdir() must either be named *.isolated.test.ts or listed in ISOLATED_TEST_PATTERNS in vitest.config.ts: ${leaks.join(", ")}`,
+		).toEqual([]);
+	});
+});
 
 describe("AGENTS.md hire-approval contract", () => {
 	it("states that hiring is gated only by maxTeamSize with no approval thresholds", () => {

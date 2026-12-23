@@ -384,7 +384,10 @@ it("task-model/pause-resume-parallel-metrics: four parallel review tickets of a 
 			runCalls += 1;
 			if (runCalls === 1) {
 				t1Entered.resolve();
+				const onAbort = () => holdFirst.resolve();
+				signal?.addEventListener("abort", onAbort, { once: true });
 				await holdFirst.promise;
+				signal?.removeEventListener("abort", onAbort);
 				if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
 				return { status: "done", text: "first" };
 			}
@@ -460,7 +463,10 @@ it("task-model/pause-resume-parallel-metrics: four parallel review tickets of a 
 		};
 		rt1.pool.runTask = async (_name, _prompt, _timeout, signal) => {
 			t1Entered.resolve();
+			const onAbort = () => holdFirst.resolve();
+			signal?.addEventListener("abort", onAbort, { once: true });
 			await holdFirst.promise;
+			signal?.removeEventListener("abort", onAbort);
 			if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
 			return { status: "done", text: "first" };
 		};

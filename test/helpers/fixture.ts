@@ -8,10 +8,10 @@
  * ownership marker so leftovers from a killed process can be recognised by the background sweeper.
  */
 
-import type { ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { type ChildProcess, execFileSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { afterEach } from "vitest";
 import { stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, loadTeam } from "../../src/team/team.ts";
@@ -86,6 +86,82 @@ export function reapTrackedChildren(): void {
 		}
 	}
 	children.clear();
+}
+
+const templateRepos = new Map<string, string>();
+let templateCleanupRegistered = false;
+
+export interface TemplateRepoOptions {
+	branch?: string;
+	files?: Record<string, string>;
+	userEmail?: string;
+	userName?: string;
+	commitMessage?: string;
+}
+
+function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
+	const branch = options.branch ?? "main";
+	const files = options.files ?? { "README.md": "hello\n" };
+	const userEmail = options.userEmail ?? "t@example.com";
+	const userName = options.userName ?? "t";
+	const commitMessage = options.commitMessage ?? "init";
+	const key = JSON.stringify({ branch, files, userEmail, userName, commitMessage });
+	const cached = templateRepos.get(key);
+	if (cached && existsSync(cached)) return cached;
+
+	const dir = mkdtempSync(join(tmpdir(), `steward-git-tpl-${process.pid}-`));
+	for (const [relPath, content] of Object.entries(files)) {
+		const abs = join(dir, relPath);
+		mkdirSync(dirname(abs), { recursive: true });
+		writeFileSync(abs, content, "utf8");
+	}
+	const gitEnv: NodeJS.ProcessEnv = {
+		...process.env,
+		GIT_AUTHOR_NAME: userName,
+		GIT_AUTHOR_EMAIL: userEmail,
+		GIT_COMMITTER_NAME: userName,
+		GIT_COMMITTER_EMAIL: userEmail,
+		GIT_CONFIG_NOSYSTEM: "1",
+	};
+	const runGit = (args: string[]) => {
+		execFileSync("git", args, { cwd: dir, env: gitEnv, stdio: ["ignore", "pipe", "pipe"] });
+	};
+	runGit(["init", "-q", "-b", branch]);
+	runGit(["config", "user.email", userEmail]);
+	runGit(["config", "user.name", userName]);
+	runGit(["config", "commit.gpgsign", "false"]);
+	// Keep `trackTempDir`'s `.steward-tmp-owner.json` marker invisible to git status without polluting `.gitignore` or commit history.
+	const excludeFile = join(dir, ".git", "info", "exclude");
+	mkdirSync(dirname(excludeFile), { recursive: true });
+	writeFileSync(excludeFile, ".steward-tmp-owner.json\n", { encoding: "utf8", flag: "a" });
+	runGit(["add", "-A"]);
+	runGit(["commit", "-q", "-m", commitMessage]);
+	templateRepos.set(key, dir);
+	if (!templateCleanupRegistered) {
+		templateCleanupRegistered = true;
+		process.once("exit", () => {
+			for (const tplDir of templateRepos.values()) {
+				try {
+					rmSync(tplDir, { recursive: true, force: true });
+				} catch {
+					// Best-effort process exit cleanup.
+				}
+			}
+			templateRepos.clear();
+		});
+	}
+	return dir;
+}
+
+/**
+ * Create a clean 1-commit git repository by copying a per-worker cached template directory (`< 1ms` vs ~50ms for
+ * 6 synchronous `git` child processes). Cleaned up automatically by `afterEach` via `trackTempDir`.
+ */
+export function freshTemplateRepo(tag: string, options: TemplateRepoOptions = {}): string {
+	const tpl = ensureTemplateRepo(options);
+	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	cpSync(tpl, dir, { recursive: true });
+	return trackTempDir(dir);
 }
 
 /**

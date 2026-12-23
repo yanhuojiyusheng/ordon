@@ -10,13 +10,11 @@ import { createHash } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
-	mkdtempSync,
 	readFileSync,
 	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -66,17 +64,13 @@ import {
 } from "../../src/workflow/task-store.ts";
 import type { TaskUsageTracker } from "../../src/workflow/task-usage.ts";
 import type { WaitBarrierManager } from "../../src/workflow/wait-barrier.ts";
-import type {
-	GitOutcome,
-	WorktreeRecord,
-} from "../../src/workflow/worktree.ts";
-import { git } from "../../src/workflow/worktree.ts";
+import type { WorktreeRecord } from "../../src/workflow/worktree.ts";
 import type { WorktreeCoordinator } from "../../src/workflow/worktree-coordinator.ts";
 import { spawnProbe } from "../helpers/child-probe.ts";
 import {
 	freshProject,
+	freshTemplateRepo,
 	trackRuntime,
-	trackTempDir,
 } from "../helpers/fixture.ts";
 
 declare global {
@@ -546,21 +540,13 @@ export function freshGitProject(tag: string): LedgerFixture {
 
 /** Create a throwaway git repository (one commit and one branch) that cleans itself up on exit. */
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	writeFileSync(join(dir, "README.md"), "hello\n");
-	for (const args of [
-		["init", "-q", "-b", "main"],
-		["config", "user.email", "t@example.com"],
-		["config", "user.name", "t"],
-		["config", "commit.gpgsign", "false"],
-		["add", "-A"],
-		["commit", "-q", "-m", "init"],
-	]) {
-		const outcome: GitOutcome = git(dir, args ?? []);
-		if (!outcome.ok)
-			throw new Error(`git ${args?.join(" ")} failed: ${outcome.stderr}`);
-	}
-	return dir;
+	return freshTemplateRepo(tag, {
+		branch: "main",
+		files: { "README.md": "hello\n" },
+		userEmail: "t@example.com",
+		userName: "t",
+		commitMessage: "init",
+	});
 }
 
 // ---------------------------------------------------------------- fake rack

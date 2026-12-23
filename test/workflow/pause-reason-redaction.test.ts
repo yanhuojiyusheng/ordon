@@ -23,9 +23,17 @@ function makeBusyRuntime(dir: string, sessionId: string) {
 		release = resolve;
 	});
 	let startedRunTask = false;
-	runtime.pool.runTask = async () => {
+	runtime.pool.abort = async () => {
+		release();
+	};
+	runtime.pool.runTask = async (_target, _prompt, _timeoutMs, signal) => {
 		startedRunTask = true;
+		if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+		const onAbort = () => release();
+		signal?.addEventListener("abort", onAbort, { once: true });
 		await hold;
+		signal?.removeEventListener("abort", onAbort);
+		if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
 		return { status: "done", text: "finished after the pause window" };
 	};
 	runtime.start();
