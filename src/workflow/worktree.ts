@@ -3,13 +3,13 @@ import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync,
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
 	DEFAULT_TEAM,
+	listTeamNames,
 	memberDir,
 	memberPathInside,
 	normalizeTeamName,
 	STEWARD_LOCK_DIR,
 	stewardPaths,
 	stewardRoot,
-	teamExists,
 	teamStateDirs,
 } from "../project/paths.js";
 import { acquireProjectLock, ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE, withStateLock, withWorktreeLockRegistry } from "../project/lock.js";
@@ -397,6 +397,40 @@ function slug(taskId: string): string {
 	return cleaned.replace(/^[-.]+/, "").slice(0, 64) || "task";
 }
 
+const BRANCH_COMPONENT_CHARS_RE = /^[A-Za-z0-9._-]+$/;
+
+/** Whether a single path component is a legal Git branch component (`git check-ref-format` rules without `/`). */
+function isSafeBranchComponent(component: string): boolean {
+	return (
+		BRANCH_COMPONENT_CHARS_RE.test(component) &&
+		!component.startsWith(".") &&
+		!component.includes("..") &&
+		!component.endsWith(".") &&
+		!component.endsWith(".lock")
+	);
+}
+
+/**
+ * Encode a branch component that is illegal for Git (`..`, trailing `.`, `.lock` suffix).
+ * The `u+` marker keeps the namespace disjoint from every readable team/task component (which only allows
+ * `[A-Za-z0-9._-]`), so encoded names can never collide with an existing team's branch prefix, while the
+ * truncated SHA-256 suffix keeps distinct illegal components collision-free instead of folding characters to `-`.
+ */
+function encodeBranchComponent(component: string): string {
+	const hash = createHash("sha256").update(component, "utf8").digest("hex").slice(0, 12);
+	return `u+${hash}`;
+}
+
+/** Keep legal branch components readable (preserving existing team/task branches); encode only Git-illegal ones. */
+function branchComponent(component: string): string {
+	return isSafeBranchComponent(component) ? component : encodeBranchComponent(component);
+}
+
+/** Branch path component of a named team (`steward-team/<segment>/`); legal names stay unchanged, illegal branch forms are hashed. */
+export function teamBranchSegment(teamName: string): string {
+	return branchComponent(normalizeTeamName(teamName));
+}
+
 const ASCII_DEPT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const CLAIM_ARTIFACT_RE = /\.claim(?:\.(?:stale|pruned)\.[^/\\]+)?$/;
 
@@ -519,10 +553,10 @@ export function worktreePath(
 	return join(state, "worktrees", taskSlug);
 }
 
-/** Team prefix of isolated temporary branches (default team `steward/`, named teams `steward-team/<team>/`). */
+/** Team prefix of isolated temporary branches (default team `steward/`, named teams `steward-team/<team>/`, Git-illegal team components encoded without collisions). */
 export function worktreeBranchPrefix(teamName: string = DEFAULT_TEAM): string {
 	const resolved = normalizeTeamName(teamName);
-	return resolved === DEFAULT_TEAM ? "steward/" : `steward-team/${slug(resolved)}/`;
+	return resolved === DEFAULT_TEAM ? "steward/" : `steward-team/${teamBranchSegment(resolved)}/`;
 }
 
 /**
@@ -538,9 +572,9 @@ export function isWorktreeBranch(branch: string, teamName: string = DEFAULT_TEAM
 	return branch.startsWith(worktreeBranchPrefix(teamName));
 }
 
-/** Temporary branch name during isolation (the default team keeps `steward/<taskId>`, named teams use `steward-team/<team>/<taskId>` to avoid collisions). */
+/** Temporary branch name during isolation (the default team keeps `steward/<taskId>`, named teams use `steward-team/<team>/<taskId>` to avoid collisions; Git-illegal components are encoded). */
 export function worktreeBranch(taskId: string, teamName: string = DEFAULT_TEAM): string {
-	return `${worktreeBranchPrefix(teamName)}${slug(taskId)}`;
+	return `${worktreeBranchPrefix(teamName)}${branchComponent(slug(taskId))}`;
 }
 
 /**
@@ -3863,6 +3897,21 @@ export function pruneOrphanStewardBranches(
 	const protectedBranches = new Set<string>([...activeBranches, ...checkedOut.branches]);
 	const currentPrefix = worktreeBranchPrefix(teamName);
 	const includeDeletedTeams = options.includeDeletedTeams ?? true;
+	// Map branches to teams through the same encoding used by worktreeBranchPrefix: hashed illegal team names cannot be
+	// decoded back to a raw team name, so resolve against the encoded segments of teams that still exist.
+	const existingTeamSegments = new Set<string>();
+	if (includeDeletedTeams) {
+		for (const base of new Set([dir, root])) {
+			try {
+				for (const name of listTeamNames(base)) {
+					if (name === DEFAULT_TEAM) continue;
+					existingTeamSegments.add(teamBranchSegment(name));
+				}
+			} catch {
+				// Unreadable team directory: be conservative and keep other teams' branches.
+			}
+		}
+	}
 	const allTeams = options.allTeams ?? false;
 	const includeSquashed = options.includeSquashed ?? false;
 	const dryRun = options.dryRun ?? false;
@@ -3897,7 +3946,7 @@ export function pruneOrphanStewardBranches(
 			inScope = true;
 		} else if (includeDeletedTeams && branch.startsWith("steward-team/")) {
 			const otherTeam = branch.slice("steward-team/".length).split("/")[0]?.trim() ?? "";
-			if (otherTeam && !teamExists(dir, otherTeam) && !teamExists(root, otherTeam)) {
+			if (otherTeam && !existingTeamSegments.has(otherTeam)) {
 				inScope = true;
 			}
 		}

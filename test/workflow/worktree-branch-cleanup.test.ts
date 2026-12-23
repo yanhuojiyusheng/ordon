@@ -11,8 +11,12 @@ import {
 	acquireWorktreeLock,
 	createWorktree,
 	git,
+	isWorktreeBranch,
 	pruneOrphanStewardBranches,
 	pruneTeamOrphanBranches,
+	removeWorktree,
+	worktreeBranch,
+	worktreeBranchPrefix,
 	worktreeLockFile,
 } from "../../src/workflow/worktree.js";
 import { hireApproved } from "../helpers/team-factory.js";
@@ -94,6 +98,75 @@ it("orphan branch cleanup: by default reclaims branches that are true ancestors 
 		expect(git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${wtCheckedOut.branch}`]).ok).toBe(true);
 		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-empty-commit"]).ok).toBe(true);
 		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-unmerged"]).ok).toBe(true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("team branch encoding: legal team components stay readable while Git-illegal names (a..b / abc.lock / trailing dot) encode collision-free and create isolated worktrees", () => {
+	const dir = freshRepo("wt-team-branch-encode");
+	try {
+		// Existing legal components stay unchanged so existing teams and their recorded branches keep working.
+		expect(worktreeBranchPrefix("alpha"), "a plain named team keeps its readable prefix").toBe("steward-team/alpha/");
+		expect(worktreeBranchPrefix("Alpha-2.prod"), "uppercase and punctuation legal in a branch component stay readable").toBe("steward-team/Alpha-2.prod/");
+		expect(worktreeBranchPrefix("u-1234567890ab"), "a legal team name in the encoded shape must not be rewritten").toBe("steward-team/u-1234567890ab/");
+
+		const badTeams = ["a..b", "abc.lock", "abc."];
+		const prefixes = badTeams.map((name) => worktreeBranchPrefix(name));
+		expect(new Set(prefixes).size, `distinct illegal team names must not share an encoded prefix: ${prefixes.join(", ")}`).toBe(badTeams.length);
+		expect(worktreeBranchPrefix("a..b") !== worktreeBranchPrefix("a-b"), "an encoded illegal name must not collide with a readable legal name").toBe(true);
+
+		for (let i = 0; i < badTeams.length; i += 1) {
+			const teamName = badTeams[i]!;
+			const prefix = prefixes[i]!;
+			expect(prefix.endsWith("/") && prefix.length > "steward-team//".length, `an illegal team name must still produce a team prefix: ${prefix}`).toBe(true);
+			const branch = worktreeBranch("t-1", teamName);
+			expect(branch.startsWith(prefix), `the task branch should sit under the encoded team prefix: ${branch}`).toBe(true);
+			expect(git(dir, ["check-ref-format", "--branch", branch]).ok, `the generated branch must be legal: ${branch}`).toBe(true);
+			expect(isWorktreeBranch(branch, teamName), `the encoded prefix must be recognized for its own team: ${branch}`).toBe(true);
+			expect(!isWorktreeBranch(branch, "alpha"), "an encoded branch must not be recognized as another team's branch").toBe(true);
+
+			createTeamDir(dir, teamName);
+			const rec = createWorktree({ root: dir, taskId: `t-enc-${i}`, teamName, owner: "w1" });
+			expect(rec.branch === worktreeBranch(`t-enc-${i}`, teamName) && existsSync(rec.path), `isolated worktree creation must succeed for team ${teamName}: ${rec.branch}`).toBe(true);
+			const removed = removeWorktree(rec, { force: true, teamName });
+			expect(removed.ok, `encoded-team worktree cleanup must delete its branch: ${removed.reason}`).toBe(true);
+			expect(!git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${rec.branch}`]).ok, "after removal the encoded temporary branch must be deleted").toBe(true);
+		}
+
+		// Git-illegal task-derived components also stay legal instead of failing `git worktree add`.
+		const badTaskBranch = worktreeBranch("abc.lock", "alpha");
+		expect(git(dir, ["check-ref-format", "--branch", badTaskBranch]).ok, `a Git-illegal task component must be encoded: ${badTaskBranch}`).toBe(true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("orphan branch cleanup resolves encoded team prefixes: live encoded teams are protected and deleted encoded teams are reclaimed", () => {
+	const dir = freshRepo("wt-encoded-team-cleanup");
+	try {
+		createTeamDir(dir, "a..b");
+		createTeamDir(dir, "abc.lock");
+		const liveDots = worktreeBranch("t-live-dots", "a..b");
+		const liveLock = worktreeBranch("t-live-lock", "abc.lock");
+		const goneEncoded = worktreeBranch("t-gone-encoded", "gone..team");
+		git(dir, ["branch", liveDots, "HEAD"], false);
+		git(dir, ["branch", liveLock, "HEAD"], false);
+		git(dir, ["branch", goneEncoded, "HEAD"], false);
+
+		const preview = pruneOrphanStewardBranches(dir, new Set(), "default", { dryRun: true });
+		expect(preview.prunedMerged, `deleted encoded team branches should be reclaimable without treating live encoded teams as deleted: ${JSON.stringify(preview)}`).toEqual([goneEncoded]);
+
+		const conservative = pruneOrphanStewardBranches(dir, new Set(), "default");
+		expect(conservative.prunedMerged).toEqual([goneEncoded]);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${goneEncoded}`]).ok).toBe(false);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${liveDots}`]).ok, "a live encoded team's branch must be kept").toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${liveLock}`]).ok, "a live encoded team's branch must be kept").toBe(true);
+
+		const teamClean = pruneTeamOrphanBranches(dir, "a..b", { force: true });
+		expect(teamClean.prunedMerged, `cleanup for an encoded team must match its encoded prefix: ${JSON.stringify(teamClean)}`).toEqual([liveDots]);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${liveDots}`]).ok).toBe(false);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${liveLock}`]).ok).toBe(true);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
