@@ -274,16 +274,26 @@ export const memberFinishWfParametersSchema = Type.Object({
 export type BossFinishWfParams = Static<typeof bossFinishWfParametersSchema>;
 export type MemberFinishWfParams = Static<typeof memberFinishWfParametersSchema>;
 
+export const GET_WF_INCLUDE_VALUES = ["deliverables", "diff", "integration"] as const;
+export type GetWfIncludeItem = (typeof GET_WF_INCLUDE_VALUES)[number];
+
 export const bossGetWfParametersSchema = Type.Object({
 	wfId: Type.Optional(
 		Type.String({
 			description: "Inspect one workflow's topology, rounds, contributors, worktree diff, and outputs",
 		}),
 	),
-	section: Type.Optional(
-		Type.Enum(["all", "assigned", "changes", "plan", "ready", "decisions", "profiles"], {
+	wfIds: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			minItems: 1,
 			description:
-				"Without wfId: assigned (default), changes (incremental diff since last overview/changes check; initializes baseline on first call), ready/decisions (batch settlement dossiers: diff, runtime vs reported checks, eval, drift & overlaps), plan, profiles, or all",
+				'Ordered batch lookup of specific workflow IDs (mutually exclusive with wfId; ideal in codemode with format="json" and include=["deliverables","diff","integration"])',
+		}),
+	),
+	section: Type.Optional(
+		Type.Enum(["all", "assigned", "changes", "plan", "ready", "decisions", "profiles", "capabilities"], {
+			description:
+				"Without wfId: assigned (default), changes (incremental diff since last overview/changes check; initializes baseline on first call), ready/decisions (batch settlement dossiers: diff, runtime vs reported checks, eval, drift & overlaps), plan, profiles, capabilities (live tool exposure & dynamic restrictions), or all",
 		}),
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
@@ -295,19 +305,26 @@ export const bossGetWfParametersSchema = Type.Object({
 		}),
 	),
 	include: Type.Optional(
-		Type.Array(Type.Enum(["deliverables"]), {
+		Type.Array(Type.Enum([...GET_WF_INCLUDE_VALUES]), {
 			description:
-				'Opt-in extra detail: ["deliverables"] attaches persisted deliverable Markdown bodies (and structured deliverable fields across all sections) without separate file reads',
+				'Opt-in read-only enrichments: "deliverables" (deliverable bodies + structured fields), "diff" (worktree diff & drift stats across all live workflows), "integration" (zero-side-effect git merge-tree conflict preview)',
 		}),
 	),
 });
 
 export const memberGetWfParametersSchema = Type.Object({
 	wfId: Type.Optional(Type.String({ description: "Inspect one owned workflow, step assignment, or direct parent" })),
-	section: Type.Optional(
-		Type.Enum(["all", "changes", "ready", "decisions", "profiles"], {
+	wfIds: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			minItems: 1,
 			description:
-				"Without wfId: all (default), changes (incremental diff since last all/changes check; initializes baseline on first call), ready/decisions (managers: batch settlement dossiers), or profiles",
+				'Ordered batch lookup of specific visible workflow IDs (mutually exclusive with wfId; ideal in codemode with format="json" and include=["deliverables","diff","integration"])',
+		}),
+	),
+	section: Type.Optional(
+		Type.Enum(["all", "changes", "ready", "decisions", "profiles", "capabilities"], {
+			description:
+				"Without wfId: all (default), changes (incremental diff since last all/changes check; initializes baseline on first call), ready/decisions (managers: batch settlement dossiers), profiles, or capabilities (live tool exposure & dynamic restrictions)",
 		}),
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
@@ -319,9 +336,9 @@ export const memberGetWfParametersSchema = Type.Object({
 		}),
 	),
 	include: Type.Optional(
-		Type.Array(Type.Enum(["deliverables"]), {
+		Type.Array(Type.Enum([...GET_WF_INCLUDE_VALUES]), {
 			description:
-				'Opt-in extra detail: ["deliverables"] attaches persisted deliverable Markdown bodies (and structured deliverable fields across all sections) without separate file reads',
+				'Opt-in read-only enrichments: "deliverables" (deliverable bodies + structured fields), "diff" (worktree diff & drift stats across all live workflows), "integration" (zero-side-effect git merge-tree conflict preview)',
 		}),
 	),
 });
@@ -355,7 +372,7 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 	const snippetPrefix = scope === "boss" ? "Launch/rework workflows" : "Launch/rework department workflows";
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {
-		description: `Launch ${noun} or rework/reshape a returned wfId (round N+1 on its wt/<wfId>). Two exclusive forms: (1) graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes) — disconnected subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>), while connected graphs (serial stages, multi-input joins, pass/fail branches, 0-token { run } gates, and max=1..5 bounded cycles) run end-to-end with 0 superior wake-ups; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}.`,
+		description: `[model-only] Launch ${noun} or rework/reshape a returned wfId (round N+1 on its wt/<wfId>). Two exclusive forms: (1) graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes) — disconnected subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>), while connected graphs (serial stages, multi-input joins, pass/fail branches, 0-token { run } gates, and max=1..5 bounded cycles) run end-to-end with 0 superior wake-ups; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}.`,
 		promptSnippet: `${snippetPrefix}: { nodes, edges } graph (parallel subgraphs, joins, branches, { run } gates & bounded loops) or { target, goal } shortcut${snippetTail}.`,
 	};
 }
@@ -363,11 +380,11 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 export function updateWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {
 	return scope === "boss"
 		? {
-				description: "Amend the contract of a running workflow node (or Boss root) in-flight; use create_wf({ wfId, ... }) for returned workflows.",
+				description: "[model-only] Amend the contract of a running workflow node (or Boss root) in-flight; use create_wf({ wfId, ... }) for returned workflows.",
 				promptSnippet: "Amend a running workflow node contract or Boss root in-flight.",
 			}
 		: {
-				description: "Amend the contract of a running workflow node you own in-flight; use create_wf({ wfId, ... }) for returned workflows.",
+				description: "[model-only] Amend the contract of a running workflow node you own in-flight; use create_wf({ wfId, ... }) for returned workflows.",
 				promptSnippet: "Amend a running workflow node contract you own.",
 			};
 }
@@ -375,11 +392,11 @@ export function updateWfToolDocs(scope: WfToolScope): { description: string; pro
 export function finishWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {
 	return scope === "boss"
 		? {
-				description: "Settle/merge returned workflows, cancel running/blocked workflows, or close Boss root.",
+				description: "[model-only] Settle/merge returned workflows, cancel running/blocked workflows, or close Boss root.",
 				promptSnippet: "Settle/merge, cancel workflows, or close Boss root.",
 			}
 		: {
-				description: "Settle/merge returned workflows into your department branch, or cancel workflows you own.",
+				description: "[model-only] Settle/merge returned workflows into your department branch, or cancel workflows you own.",
 				promptSnippet: "Settle/merge or cancel workflows you own.",
 			};
 }
@@ -387,12 +404,12 @@ export function finishWfToolDocs(scope: WfToolScope): { description: string; pro
 export function getWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {
 	return scope === "boss"
 		? {
-				description: "Inspect live workflows, queues, team plans, or member profiles (codemode: tools.getWf(...)).",
-				promptSnippet: "Inspect workflows, queues, plans, or member profiles.",
+				description: "[model + codemode] Inspect live workflows, queues, team plans, capabilities, or member profiles (codemode: tools.getWf(...)).",
+				promptSnippet: "Inspect workflows, queues, plans, capabilities, or member profiles.",
 			}
 		: {
-				description: "Inspect your assignments, owned workflows, queues, or visible member profiles (codemode: tools.getWf(...)).",
-				promptSnippet: "Inspect assignments, owned workflows, queues, or member profiles.",
+				description: "[model + codemode] Inspect your assignments, owned workflows, queues, capabilities, or visible member profiles (codemode: tools.getWf(...)).",
+				promptSnippet: "Inspect assignments, owned workflows, queues, capabilities, or visible member profiles.",
 			};
 }
 

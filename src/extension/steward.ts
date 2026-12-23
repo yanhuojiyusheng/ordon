@@ -238,7 +238,10 @@ export interface DraftGateDeps {
  *   `record.args.command`) and let through; when no sandbox is available only allowlisted commands pass;
  * - team already on the roster (or there is no task yet) → not blocked (stray self-edits are recorded by the caller via `shouldWarnSelfEdit()`).
  */
-export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { block: true; reason: string } | undefined {
+export function draftToolGate(
+	record: ToolCallRecord,
+	deps: DraftGateDeps,
+): { block: true; code?: "EMPTY_TEAM_BOOTSTRAP"; reason: string } | undefined {
 	if (!deps.blocked) return undefined;
 	const name = record.toolName ?? "";
 	if (FIRST_BATCH_ALLOWED_TOOLS.has(name)) return undefined;
@@ -252,7 +255,7 @@ export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { bl
 		}
 		const gate = deps.shellGate?.(command) ?? { allow: false };
 		if (gate.allow) return undefined;
-		return { block: true, reason: deps.blocked };
+		return { block: true, code: "EMPTY_TEAM_BOOTSTRAP", reason: deps.blocked };
 	}
 	if (SHELL_TOOLS.has(name)) {
 		const command = typeof args?.command === "string" ? args.command : undefined;
@@ -265,13 +268,14 @@ export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { bl
 			}
 			return undefined;
 		}
-		return { block: true, reason: deps.blocked };
+		return { block: true, code: "EMPTY_TEAM_BOOTSTRAP" as const, reason: deps.blocked };
 	}
 	if (SELF_EDIT_TOOLS.has(name)) {
-		return { block: true, reason: deps.blocked };
+		return { block: true, code: "EMPTY_TEAM_BOOTSTRAP" as const, reason: deps.blocked };
 	}
 	return {
 		block: true,
+		code: "EMPTY_TEAM_BOOTSTRAP" as const,
 		reason: `${deps.blocked}\n\n(Only read-only research and Steward team-control tools are allowed before the first team is hired; calling external tool ${name || "(unknown)"} — directly or via codemode — is blocked. Hire a team first.)`,
 	};
 }
@@ -320,7 +324,7 @@ export interface BossActiveWorktreeGuardDeps {
 export function bossActiveWorktreeEditGuard(
 	record: ToolCallRecord,
 	deps: BossActiveWorktreeGuardDeps,
-): { block: true; reason: string } | undefined {
+): { block: true; code: "ACTIVE_ISOLATED_WORKTREES"; related: string[]; reason: string } | undefined {
 	const name = record.toolName ?? "";
 	if (name !== "write" && name !== "edit") return undefined;
 	if (deps.activeWorktrees.length === 0) return undefined;
@@ -328,6 +332,7 @@ export function bossActiveWorktreeEditGuard(
 	if (!targetPath) return undefined;
 	if (!isManagerRootRepoWritePath(targetPath, deps.cwd)) return undefined;
 	if (deps.hasRootConflict?.()) return undefined;
+	const related = deps.activeWorktrees.map((wt) => wt.taskId);
 	const preview = deps.activeWorktrees
 		.slice(0, 4)
 		.map((wt) => `${wt.taskId} (${wt.branch})`)
@@ -335,8 +340,10 @@ export function bossActiveWorktreeEditGuard(
 	const more = deps.activeWorktrees.length > 4 ? ` +${deps.activeWorktrees.length - 4} more` : "";
 	return {
 		block: true,
+		code: "ACTIVE_ISOLATED_WORKTREES",
+		related,
 		reason:
-			`Refused: cannot directly ${name} repository files while ${deps.activeWorktrees.length} active isolated worktree(s) exist (${preview}${more}). ` +
+			`Refused [ACTIVE_ISOLATED_WORKTREES]: cannot directly ${name} repository files while ${deps.activeWorktrees.length} active isolated worktree(s) exist (${preview}${more}). ` +
 			"Editing root source behind in-flight worktrees pollutes the baseline and triggers avoidable merge conflicts. " +
 			"Delegate the change via create_wf(...), or merge/settle the active worktrees first via finish_wf (writes under .pi/steward/tmp/ and active root merge-conflict resolution remain allowed).",
 	};

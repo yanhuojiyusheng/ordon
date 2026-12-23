@@ -64,13 +64,13 @@ export function deptToolDocs(scope: ToolScope): { description: string; promptSni
 	if (scope === "boss") {
 		return {
 			description:
-				"Organize seated members into departments by function (create/move/lead/dissolve; to hire a new manager/staff into a new department, use hire({ departments })). Rebinds roles without interrupting in-flight tasks.",
+				"[model-only] Organize seated members into departments by function (create/move/lead/dissolve; to hire a new manager/staff into a new department, use hire({ departments })). Rebinds roles without interrupting in-flight tasks.",
 			promptSnippet: "Organize seated members into departments (create/move/lead/dissolve; use hire({ departments }) to hire).",
 		};
 	}
 	return {
 		description:
-			"Organize seated members into direct sub-departments (create/move/lead/dissolve; to hire a new sub-manager/staff, use hire({ departments })). Refreshes reporting chains automatically.",
+			"[model-only] Organize seated members into direct sub-departments (create/move/lead/dissolve; to hire a new sub-manager/staff, use hire({ departments })). Refreshes reporting chains automatically.",
 		promptSnippet: "Organize seated members into direct sub-departments (create/move/lead/dissolve; use hire({ departments }) to hire).",
 	};
 }
@@ -91,8 +91,8 @@ export function fireToolDocs(scope: ToolScope): { description: string } {
 	return {
 		description:
 			scope === "boss"
-				? "Suspend (fire) one or more members and archive their state (recallable via /steward recall for 30 min)."
-				: "Suspend (fire) ordinary members of your department and archive their workspace (boss can recall within 30 min).",
+				? "[model-only] Suspend (fire) one or more members and archive their state (recallable via /steward recall for 30 min)."
+				: "[model-only] Suspend (fire) ordinary members of your department and archive their workspace (boss can recall within 30 min).",
 	};
 }
 
@@ -126,8 +126,8 @@ export function noteToolDocs(scope: ToolScope): { description: string } {
 	return {
 		description:
 			scope === "boss"
-				? "Leave a silent handover tip in a member's [NOTES] block without waking them (workflow-scoped with wfId, persistent otherwise; 4,000-char cap)."
-				: "Prepend a silent handover tip (4,000-char cap) to a direct subordinate or peer's [NOTES] block without waking them (workflow-scoped with wfId, persistent otherwise).",
+				? "[model-only] Leave a silent handover tip in a member's [NOTES] block without waking them (workflow-scoped with wfId, persistent otherwise; 4,000-char cap)."
+				: "[model-only] Prepend a silent handover tip (4,000-char cap) to a direct subordinate or peer's [NOTES] block without waking them (workflow-scoped with wfId, persistent otherwise).",
 	};
 }
 
@@ -169,7 +169,7 @@ export const memberBgTaskParametersSchema = makeBgTaskParametersSchema("member")
 export function bgTaskToolDocs(scope: ToolScope): { description: string; promptSnippet: string } {
 	const location = scope === "boss" ? "without blocking orchestration" : "in your department worktree";
 	return {
-		description: `Run long build/test commands asynchronously ${location} (max 2 concurrent; never git push). Notifies automatically on completion with check summary and commit drift.`,
+		description: `[model-only] Run long build/test commands asynchronously ${location} (max 2 concurrent; never git push). Notifies automatically on completion with check summary and commit drift.`,
 		promptSnippet: "Run long build/test commands in background (start/list/status/cancel).",
 	};
 }
@@ -219,7 +219,7 @@ export function boardToolDocs(scope: ToolScope, department?: string): { descript
 			: "your department board";
 	const readChildTarget = scope === "boss" ? "a direct department board" : "a direct sub-department board";
 	return {
-		description: `Read/write ${boardLabel} (persistent) or a workflow-scoped board via wfId (auto-cleared on finish_wf; cap ${BOARD_WRITE_MAX_CHARS} chars; first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]). Omit write args to read.`,
+		description: `[model-only] Read/write ${boardLabel} (persistent) or a workflow-scoped board via wfId (auto-cleared on finish_wf; cap ${BOARD_WRITE_MAX_CHARS} chars; first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]). Omit write args to read.`,
 		promptSnippet: `Read/write ${snippetTarget} or a workflow-scoped board via wfId (<= ${BOARD_WRITE_MAX_CHARS} chars), or read ${readChildTarget}.`,
 	};
 }
@@ -282,7 +282,7 @@ export const memberPlanMultiParametersSchema = Type.Object({
 export function planToolDocs(scope: ToolScope): { description: string; promptSnippet: string } {
 	const targetPhrase = scope === "boss" ? "≥3-step root work" : "≥3-step tasks";
 	return {
-		description: `Track a 2–8 step checklist for ${targetPhrase}: create with steps, then advance at each phase transition in parallel with your next tool instead of batch-ticking at the end.`,
+		description: `[model-only] Track a 2–8 step checklist for ${targetPhrase}: create with steps, then advance at each phase transition in parallel with your next tool instead of batch-ticking at the end.`,
 		promptSnippet: "Track 2–8 step checklist: advance at each phase transition in parallel with your next tool.",
 	};
 }
@@ -316,7 +316,7 @@ export function talkToolDocs(
 ): { description: string; promptSnippet: string } {
 	if (role === "boss") {
 		return {
-			description: `Send a short pure-communication message (<= ${TALK_MAX_CHARS} chars) to direct reports or managers; never changes workflow state (use create_wf for rework).`,
+			description: `[model-only] Send a short pure-communication message (<= ${TALK_MAX_CHARS} chars) to direct reports or managers; never changes workflow state (use create_wf for rework).`,
 			promptSnippet: `Send a pure-communication message (<= ${TALK_MAX_CHARS} chars, no state changes).`,
 		};
 	}
@@ -330,18 +330,18 @@ export function talkToolDocs(
 			? `peers (parent "${parentDept}" colleagues and sibling managers of "${parentDept}")`
 			: "peers (boss-direct colleagues and sibling managers of other top-level departments)";
 		return {
-			description: `Short pure communication (<= ${TALK_MAX_CHARS} chars; changes no workflow/task state or worktree). Allowed recipients: ${superiorReach}, direct subordinates in this department (including direct sub-department managers and members of vacant direct sub-departments while acting down), and ${peerReach}. Use create_wf to assign/rework, finish_wf to settle, and report/deliver upward.`,
+			description: `[model-only] Short pure communication (<= ${TALK_MAX_CHARS} chars; changes no workflow/task state or worktree). Allowed recipients: ${superiorReach}, direct subordinates in this department (including direct sub-department managers and members of vacant direct sub-departments while acting down), and ${peerReach}. Use create_wf to assign/rework, finish_wf to settle, and report/deliver upward.`,
 			promptSnippet: `Send a short pure-communication message to authorized superiors, subordinates, and peers (<= ${TALK_MAX_CHARS} chars, no state changes).`,
 		};
 	}
 	if (!dept) {
 		return {
-			description: `Short pure communication for blocking single-point clarification (<= ${TALK_MAX_CHARS} chars; changes no task state). Allowed recipients as one of the boss-direct members: boss, the sitting manager of a top-level department as a peer, and other boss-direct colleagues; never ordinary members inside a department. Use report for mid-task progress/blockers and deliver for finished work.`,
+			description: `[model-only] Short pure communication for blocking single-point clarification (<= ${TALK_MAX_CHARS} chars; changes no task state). Allowed recipients as one of the boss-direct members: boss, the sitting manager of a top-level department as a peer, and other boss-direct colleagues; never ordinary members inside a department. Use report for mid-task progress/blockers and deliver for finished work.`,
 			promptSnippet: `Short blocking clarification to boss, a top-level department manager, or a boss-direct colleague (<= ${TALK_MAX_CHARS} chars).`,
 		};
 	}
 	return {
-		description: `Short pure communication for blocking single-point clarification (<= ${TALK_MAX_CHARS} chars; changes no task state). Allowed recipients in "${dept}": the "${dept}" department manager (or your acting superior, possibly boss, while the manager chain above you is vacant), colleagues in "${dept}", or the sitting manager of a direct sub-department; you must never talk to boss directly otherwise or across branches. Use report for mid-task progress/blockers and deliver for finished work.`,
+		description: `[model-only] Short pure communication for blocking single-point clarification (<= ${TALK_MAX_CHARS} chars; changes no task state). Allowed recipients in "${dept}": the "${dept}" department manager (or your acting superior, possibly boss, while the manager chain above you is vacant), colleagues in "${dept}", or the sitting manager of a direct sub-department; you must never talk to boss directly otherwise or across branches. Use report for mid-task progress/blockers and deliver for finished work.`,
 		promptSnippet: `Short blocking clarification to the "${dept}" manager (or acting superior when vacant), colleagues, or a direct sub-department manager (<= ${TALK_MAX_CHARS} chars).`,
 	};
 }

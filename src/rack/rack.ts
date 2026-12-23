@@ -2031,7 +2031,7 @@ async function openMemberSession(
 			}
 			return undefined;
 		},
-		(taskId, section, filter, format, include) =>
+		(taskId, section, filter, format, include, wfIds) =>
 			readMemberTasksFromDisk(
 				stewardRoot,
 				name,
@@ -2046,6 +2046,7 @@ async function openMemberSession(
 				},
 				format,
 				include,
+				wfIds,
 			),
 		listOwnOpenTasks,
 		parentDepartment,

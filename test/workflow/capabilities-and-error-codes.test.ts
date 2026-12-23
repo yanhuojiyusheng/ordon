@@ -1,0 +1,241 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it } from "vitest";
+import { bossActiveWorktreeEditGuard, draftToolGate } from "../../src/extension/steward.js";
+import { stewardPaths } from "../../src/project/paths.js";
+import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
+import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
+import { createCreateWfTool } from "../../src/tools/boss/create-wf.js";
+import { createTalkTool } from "../../src/tools/boss/talk.js";
+import { hireToolDocs } from "../../src/tools/hire-schema.js";
+import { bgTaskToolDocs, boardToolDocs, deptToolDocs, fireToolDocs, noteToolDocs, planToolDocs, talkToolDocs } from "../../src/tools/org-tool-schemas.js";
+import { poolToolDocs } from "../../src/tools/pool-schema.js";
+import { createWfToolDocs, finishWfToolDocs, getWfToolDocs, updateWfToolDocs } from "../../src/tools/wf-schema.js";
+import { StewardRuntime } from "../../src/workflow/runtime.js";
+import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
+import { createWorktree } from "../../src/workflow/worktree.js";
+
+const tempDirs: string[] = [];
+const runtimes: StewardRuntime[] = [];
+
+afterEach(async () => {
+	while (runtimes.length) {
+		try {
+			await runtimes.pop()!.stop();
+		} catch {
+			// Best-effort cleanup.
+		}
+	}
+	while (tempDirs.length) {
+		rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	}
+});
+
+function git(cwd: string, args: string[]): string {
+	return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+function initGitProject(): string {
+	const dir = mkdtempSync(join(tmpdir(), "steward-capabilities-"));
+	tempDirs.push(dir);
+	git(dir, ["init", "-b", "master"]);
+	git(dir, ["config", "user.email", "test@example.com"]);
+	git(dir, ["config", "user.name", "Test"]);
+	writeFileSync(join(dir, "README.md"), "# test\n");
+	git(dir, ["add", "."]);
+	git(dir, ["commit", "-m", "init"]);
+	return dir;
+}
+
+function createRuntime(dir: string): StewardRuntime {
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => true,
+		idleCoalesceMs: 0,
+	});
+	runtimes.push(rt);
+	return rt;
+}
+
+function fakeCtx(): ExtensionToolContext {
+	return {} as ExtensionToolContext;
+}
+
+describe("capability discovery (exposure markers, get_wf capabilities, and structured guard codes)", () => {
+	it("tags all model-only tool descriptions with [model-only] and get_wf with [model + codemode]", () => {
+		for (const scope of ["boss", "member"] as const) {
+			expect(createWfToolDocs(scope).description).toContain("[model-only]");
+			expect(updateWfToolDocs(scope).description).toContain("[model-only]");
+			expect(finishWfToolDocs(scope).description).toContain("[model-only]");
+			expect(getWfToolDocs(scope).description).toContain("[model + codemode]");
+			expect(hireToolDocs(scope).description).toContain("[model-only]");
+			expect(fireToolDocs(scope).description).toContain("[model-only]");
+			expect(deptToolDocs(scope).description).toContain("[model-only]");
+			expect(poolToolDocs(scope).description).toContain("[model-only]");
+			expect(boardToolDocs(scope).description).toContain("[model-only]");
+			expect(noteToolDocs(scope).description).toContain("[model-only]");
+			expect(planToolDocs(scope).description).toContain("[model-only]");
+			expect(bgTaskToolDocs(scope).description).toContain("[model-only]");
+		}
+		expect(talkToolDocs("boss").description).toContain("[model-only]");
+		expect(talkToolDocs("manager", "eng").description).toContain("[model-only]");
+		expect(talkToolDocs("worker", "eng").description).toContain("[model-only]");
+	});
+
+	it("reports live Boss capabilities and dynamic restrictions (EMPTY_TEAM_BOOTSTRAP, ACTIVE_ISOLATED_WORKTREES, PAUSED) in text and json", async () => {
+		const dir = initGitProject();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const rt = createRuntime(dir);
+
+		// 1) Empty team bootstrap
+		const bootJson = JSON.parse(rt.getWfText("boss", { section: "capabilities", format: "json" })) as GetWfJsonSnapshot;
+		expect(bootJson.section).toBe("capabilities");
+		expect(bootJson.capabilities?.role).toBe("boss");
+		expect(bootJson.capabilities?.restrictions.map((r) => r.code)).toContain("EMPTY_TEAM_BOOTSTRAP");
+		const talkCap = bootJson.capabilities?.tools.find((t) => t.name === "talk");
+		expect(talkCap?.exposure).toBe("model-only");
+		expect(talkCap?.status).toBe("restricted");
+		expect(talkCap?.code).toBe("EMPTY_TEAM_BOOTSTRAP");
+		const getWfCap = bootJson.capabilities?.tools.find((t) => t.name === "get_wf");
+		expect(getWfCap?.exposure).toBe("model + codemode");
+		expect(getWfCap?.status).toBe("available");
+
+		// Structured error codes on create_wf / talk / draftToolGate during empty-team bootstrap
+		const createTool = createCreateWfTool(() => rt);
+		const talkTool = createTalkTool(() => rt);
+		const blockedCreate = await createTool.execute(
+			"c-1",
+			{ target: "alice", goal: "do work" },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(blockedCreate.isError).toBe(true);
+		expect((blockedCreate.details as { code?: string }).code).toBe("EMPTY_TEAM_BOOTSTRAP");
+
+		const blockedTalk = await talkTool.execute(
+			"t-1",
+			{ target: "alice", text: "hi" },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(blockedTalk.isError).toBe(true);
+		expect((blockedTalk.details as { code?: string }).code).toBe("EMPTY_TEAM_BOOTSTRAP");
+
+		const gateBlocked = draftToolGate(
+			{ toolName: "write", input: { path: "README.md" } },
+			{ blocked: "empty team", shellGate: () => ({ allow: false }) },
+		);
+		expect(gateBlocked?.block).toBe(true);
+		expect(gateBlocked?.code).toBe("EMPTY_TEAM_BOOTSTRAP");
+
+		// 2) Hire team + create active isolated worktree -> ACTIVE_ISOLATED_WORKTREES
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", role: "manager", department: "eng" },
+			{ name: "w1", role: "worker", department: "eng" },
+		]);
+		saveTeam(paths, team);
+		rt.reload();
+
+		createWorktree({ root: dir, taskId: "wf-active-1", owner: "w1", department: "eng" });
+
+		const activeJson = JSON.parse(rt.getWfText("boss", { section: "capabilities", format: "json" })) as GetWfJsonSnapshot;
+		expect(activeJson.capabilities?.restrictions.map((r) => r.code)).toContain("ACTIVE_ISOLATED_WORKTREES");
+		const editToolCap = activeJson.capabilities?.tools.find((t) => t.name === "edit");
+		expect(editToolCap?.status).toBe("restricted");
+		expect(editToolCap?.code).toBe("ACTIVE_ISOLATED_WORKTREES");
+		expect(editToolCap?.related).toContain("wf-active-1");
+
+		const activeText = rt.getWfText("boss", { section: "capabilities" });
+		expect(activeText).toContain("[CAPABILITIES]");
+		expect(activeText).toContain("[ACTIVE_ISOLATED_WORKTREES]");
+		expect(activeText).toContain("wf-active-1");
+
+		// bossActiveWorktreeEditGuard emits structured code + related
+		const wtGuard = bossActiveWorktreeEditGuard(
+			{ toolName: "edit", input: { path: "README.md" } },
+			{ cwd: dir, activeWorktrees: [{ taskId: "wf-active-1", branch: "steward/wf-active-1" }] },
+		);
+		expect(wtGuard?.block).toBe(true);
+		expect(wtGuard?.code).toBe("ACTIVE_ISOLATED_WORKTREES");
+		expect(wtGuard?.related).toEqual(["wf-active-1"]);
+
+		// Skip-level talk to eng worker emits SKIP_LEVEL_MANAGER_GUARD + related
+		const skipTalk = await talkTool.execute(
+			"t-skip",
+			{ target: "w1", text: "direct ping" },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(skipTalk.isError).toBe(true);
+		expect((skipTalk.details as { code?: string; related?: string[] }).code).toBe("SKIP_LEVEL_MANAGER_GUARD");
+		expect((skipTalk.details as { related?: string[] }).related).toEqual(["w1"]);
+
+		// 3) Paused state -> PAUSED restriction & structured error code on create_wf
+		(rt as unknown as { paused: boolean }).paused = true;
+		const pausedJson = JSON.parse(rt.getWfText("boss", { section: "capabilities", format: "json" })) as GetWfJsonSnapshot;
+		expect(pausedJson.capabilities?.paused).toBe(true);
+		expect(pausedJson.capabilities?.restrictions.map((r) => r.code)).toContain("PAUSED");
+		const pausedCreate = await createTool.execute(
+			"c-paused",
+			{ target: "m1", goal: "blocked by pause" },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(pausedCreate.isError).toBe(true);
+		expect((pausedCreate.details as { code?: string }).code).toBe("PAUSED");
+	});
+
+	it("reports accurate Manager, Reviewer, and Worker capabilities on both Host and disk-side Rack paths", async () => {
+		const dir = initGitProject();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", role: "manager", department: "eng" },
+			{ name: "r1", role: "reviewer", department: "eng" },
+			{ name: "w1", role: "worker", department: "eng" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = createRuntime(dir);
+
+		// Manager before worktree init -> DEPARTMENT_WORKTREE_REQUIRED
+		const mgrBefore = JSON.parse(rt.getWfText("m1", { section: "capabilities", format: "json" })) as GetWfJsonSnapshot;
+		expect(mgrBefore.capabilities?.role).toBe("manager");
+		expect(mgrBefore.capabilities?.restrictions.map((r) => r.code)).toContain("DEPARTMENT_WORKTREE_REQUIRED");
+
+		// Disk-side Rack read for manager matches
+		const diskMgrBefore = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "capabilities", undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+		expect(diskMgrBefore.capabilities?.restrictions.map((r) => r.code)).toContain("DEPARTMENT_WORKTREE_REQUIRED");
+
+		// After worktree init -> restriction clears
+		const initRes = rt.ensureDepartmentWorktree("eng", { owner: "m1", assigner: "boss" });
+		expect(initRes.ok).toBe(true);
+		const mgrAfter = JSON.parse(rt.getWfText("m1", { section: "capabilities", format: "json" })) as GetWfJsonSnapshot;
+		expect(mgrAfter.capabilities?.restrictions.map((r) => r.code)).not.toContain("DEPARTMENT_WORKTREE_REQUIRED");
+
+		// Disk-side Rack read for reviewer -> READ_ONLY_ROLE (write/edit unavailable)
+		const diskRev = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "r1", "reviewer", undefined, 1, "capabilities", undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+		expect(diskRev.capabilities?.restrictions.map((r) => r.code)).toContain("READ_ONLY_ROLE");
+		expect(diskRev.capabilities?.tools.find((t) => t.name === "write")?.status).toBe("unavailable");
+		expect(diskRev.capabilities?.tools.find((t) => t.name === "get_wf")?.exposure).toBe("model + codemode");
+		expect(diskRev.capabilities?.tools.find((t) => t.name === "deliver")?.exposure).toBe("model-only");
+
+		const diskRevText = readMemberTasksFromDisk(paths.root, "r1", "reviewer", undefined, 1, "capabilities");
+		expect(diskRevText).toContain("[CAPABILITIES]");
+		expect(diskRevText).toContain("[READ_ONLY_ROLE]");
+	});
+});

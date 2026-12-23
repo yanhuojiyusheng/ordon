@@ -40,6 +40,42 @@ export type FactProvenance = "observed" | "reported" | "derived" | "unknown";
 /** Validity/freshness of observed verification checks relative to the live worktree content fingerprint. */
 export type FactFreshness = "fresh" | "stale" | "mixed" | "none";
 
+/** Stable machine-readable restriction/error codes surfaced by runtime guards and `get_wf({ section: "capabilities" })`. */
+export type StewardErrorCode =
+	| "EMPTY_TEAM_BOOTSTRAP"
+	| "ACTIVE_ISOLATED_WORKTREES"
+	| "PAUSED"
+	| "READ_ONLY_ROLE"
+	| "READ_ONLY_TASK"
+	| "WORKTREE_FROZEN_DELIVERED"
+	| "DEPARTMENT_WORKTREE_REQUIRED"
+	| "SKIP_LEVEL_MANAGER_GUARD"
+	| "WORKTREE_OCCUPIED"
+	| "SNAPSHOT_CONFLICT"
+	| "CODEMODE_DISABLED";
+
+export interface GetWfJsonCapabilityTool {
+	name: string;
+	status: "available" | "restricted" | "unavailable";
+	exposure: "model-only" | "model + codemode";
+	code?: StewardErrorCode;
+	reason?: string;
+	related?: string[];
+}
+
+export interface GetWfJsonCapabilities {
+	role: string;
+	department: string;
+	codemode: boolean;
+	paused: boolean;
+	restrictions: Array<{
+		code: StewardErrorCode;
+		summary: string;
+		related?: string[];
+	}>;
+	tools: GetWfJsonCapabilityTool[];
+}
+
 export interface GetWfJsonNode {
 	id: string;
 	kind: "agent" | "run";
@@ -86,6 +122,36 @@ export interface GetWfJsonSettlement {
 	evaluation?: { status: "pass" | "fail" | "pending" | "blocked"; provenance: "reported" };
 }
 
+export interface GetWfJsonIntegrationItem {
+	status: "clean" | "conflict" | "unknown";
+	overlappingFiles: string[];
+	conflictingFiles: string[];
+	dirty?: boolean;
+	error?: string;
+}
+
+export interface GetWfJsonIntegrationPreview {
+	ok: boolean;
+	verdict: "clean" | "conflict" | "unknown";
+	mode: "squash" | "no-ff" | "linear";
+	baseBranch: string;
+	baseHead?: string;
+	baseDirty: boolean;
+	sequence: string[];
+	cleanOrder: string[];
+	heldBack: string[];
+	individual: Array<GetWfJsonIntegrationItem & { id: string }>;
+	combined: Array<{
+		fromLabel: string;
+		toId: string;
+		status: "clean" | "conflict" | "unknown";
+		overlappingFiles: string[];
+		conflictingFiles: string[];
+		error?: string;
+	}>;
+	error?: string;
+}
+
 export interface GetWfJsonWorkflow {
 	id: string;
 	name?: string;
@@ -111,6 +177,8 @@ export interface GetWfJsonWorkflow {
 	/** Aggregated structured deliverable output (populated in ready/decisions/single JSON views or when include=["deliverables"]). */
 	output?: GetWfJsonOutput;
 	settlement?: GetWfJsonSettlement;
+	/** Per-workflow read-only merge-tree preview against base (populated when include=["integration"]). */
+	integration?: GetWfJsonIntegrationItem;
 }
 
 export interface GetWfJsonPool {
@@ -206,8 +274,304 @@ export interface GetWfJsonSnapshot {
 		root?: { taskId: string; title?: string; steps: GetWfJsonPlanStep[] };
 		members: Array<{ member: string; taskId: string; title?: string; steps: GetWfJsonPlanStep[] }>;
 	};
+	/** Runtime capability & dynamic restriction view (populated when `section === "capabilities"`). */
+	capabilities?: GetWfJsonCapabilities;
+	/** Ordered batch zero-side-effect integration preview (populated when `include` contains `"integration"`). */
+	integration?: GetWfJsonIntegrationPreview;
 	/** Host gate-queue load snapshot (when available). */
 	gateQueue?: { running: number; maxConcurrency: number; queued: number; throttled: boolean };
+}
+
+export function serializeIntegrationPreviewForJson(preview: {
+	ok: boolean;
+	verdict: "clean" | "conflict" | "unknown";
+	mode: "squash" | "no-ff" | "linear";
+	baseBranch: string;
+	baseHead?: string;
+	baseDirty: boolean;
+	sequence: string[];
+	cleanOrder: string[];
+	heldBack: string[];
+	individual: ReadonlyArray<{
+		id: string;
+		status: "clean" | "conflict" | "unknown";
+		overlappingFiles: string[];
+		conflictingFiles: string[];
+		dirty?: boolean;
+		error?: string;
+	}>;
+	combined: ReadonlyArray<{
+		fromLabel: string;
+		toId: string;
+		status: "clean" | "conflict" | "unknown";
+		overlappingFiles: string[];
+		conflictingFiles: string[];
+		error?: string;
+	}>;
+	error?: string;
+}): GetWfJsonIntegrationPreview {
+	return {
+		ok: preview.ok,
+		verdict: preview.verdict,
+		mode: preview.mode,
+		baseBranch: preview.baseBranch,
+		...(preview.baseHead ? { baseHead: preview.baseHead } : {}),
+		baseDirty: preview.baseDirty,
+		sequence: [...preview.sequence],
+		cleanOrder: [...preview.cleanOrder],
+		heldBack: [...preview.heldBack],
+		individual: preview.individual.map((item) => ({
+			id: item.id,
+			status: item.status,
+			overlappingFiles: [...item.overlappingFiles],
+			conflictingFiles: [...item.conflictingFiles],
+			...(item.dirty !== undefined ? { dirty: item.dirty } : {}),
+			...(item.error ? { error: redactCommandSecrets(item.error) } : {}),
+		})),
+		combined: preview.combined.map((step) => ({
+			fromLabel: step.fromLabel,
+			toId: step.toId,
+			status: step.status,
+			overlappingFiles: [...step.overlappingFiles],
+			conflictingFiles: [...step.conflictingFiles],
+			...(step.error ? { error: redactCommandSecrets(step.error) } : {}),
+		})),
+		...(preview.error ? { error: redactCommandSecrets(preview.error) } : {}),
+	};
+}
+
+export interface CapabilitiesSnapshotInput {
+	role: string;
+	department: string;
+	codemode: boolean;
+	paused: boolean;
+	emptyTeamBootstrap?: boolean;
+	activeIsolatedWorktrees?: readonly string[];
+	departmentWorktreeRequired?: boolean;
+	readOnlyTask?: boolean;
+	deliveredFrozenTaskId?: string;
+}
+
+const STEWARD_TOOLS_BY_ROLE: Readonly<Record<string, readonly string[]>> = {
+	boss: [
+		"create_wf",
+		"update_wf",
+		"finish_wf",
+		"get_wf",
+		"talk",
+		"board",
+		"note",
+		"plan",
+		"hire",
+		"fire",
+		"dept",
+		"pool",
+		"worktree",
+		"bg_task",
+		"pause",
+		"resume",
+		"wait",
+	],
+	manager: [
+		"create_wf",
+		"update_wf",
+		"finish_wf",
+		"get_wf",
+		"talk",
+		"board",
+		"note",
+		"plan",
+		"hire",
+		"fire",
+		"dept",
+		"pool",
+		"worktree",
+		"bg_task",
+		"deliver",
+		"report",
+		"wait",
+	],
+	worker: ["get_wf", "talk", "plan", "worktree", "deliver", "report", "wait"],
+	reviewer: ["get_wf", "talk", "plan", "deliver", "report", "wait"],
+	explorer: ["get_wf", "talk", "plan", "deliver", "report", "wait"],
+};
+
+const BASE_READ_TOOLS = ["read", "grep", "find", "ls"] as const;
+const BASE_WRITE_TOOLS = ["write", "edit"] as const;
+
+export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): GetWfJsonCapabilities {
+	const role = input.role || "worker";
+	const department = input.department.trim();
+	const codemode = input.codemode !== false;
+	const paused = input.paused === true;
+	const isReadOnlyRole = role === "reviewer" || role === "explorer";
+	const activeWts = [...(input.activeIsolatedWorktrees ?? [])];
+	const restrictions: GetWfJsonCapabilities["restrictions"] = [];
+
+	if (input.emptyTeamBootstrap) {
+		restrictions.push({
+			code: "EMPTY_TEAM_BOOTSTRAP",
+			summary: "Team is empty: root write/edit and mutating shell commands are blocked until hire() forms the team.",
+		});
+	}
+	if (paused) {
+		restrictions.push({
+			code: "PAUSED",
+			summary: "Team is paused: creating new workflows or starting bg_task is blocked until resume().",
+		});
+	}
+	if (activeWts.length > 0 && role === "boss") {
+		restrictions.push({
+			code: "ACTIVE_ISOLATED_WORKTREES",
+			summary: `${activeWts.length} active isolated worktree(s) restrict direct root write/edit.`,
+			related: activeWts,
+		});
+	}
+	if (isReadOnlyRole) {
+		restrictions.push({
+			code: "READ_ONLY_ROLE",
+			summary: `${role} is a read-only role: write/edit are unavailable and bash is restricted read-only.`,
+		});
+	}
+	if (input.departmentWorktreeRequired && role === "manager") {
+		restrictions.push({
+			code: "DEPARTMENT_WORKTREE_REQUIRED",
+			summary: 'Department has no active worktree yet: root write/edit and mutating bash are blocked until worktree({ action: "init" }).',
+		});
+	}
+	if (input.readOnlyTask) {
+		restrictions.push({
+			code: "READ_ONLY_TASK",
+			summary: "Active task is marked read-only: write/edit and mutating bash are blocked.",
+		});
+	}
+	if (input.deliveredFrozenTaskId) {
+		restrictions.push({
+			code: "WORKTREE_FROZEN_DELIVERED",
+			summary: `Delivered task ${input.deliveredFrozenTaskId} worktree is frozen read-only awaiting settlement.`,
+			related: [input.deliveredFrozenTaskId],
+		});
+	}
+
+	const stewardNames = STEWARD_TOOLS_BY_ROLE[role] ?? STEWARD_TOOLS_BY_ROLE.worker!;
+	const tools: GetWfJsonCapabilityTool[] = [];
+
+	for (const name of stewardNames) {
+		const exposure: GetWfJsonCapabilityTool["exposure"] =
+			name === "get_wf" && codemode ? "model + codemode" : "model-only";
+		if (paused && (name === "create_wf" || name === "bg_task")) {
+			tools.push({ name, status: "restricted", exposure, code: "PAUSED", reason: "team paused" });
+			continue;
+		}
+		if (input.emptyTeamBootstrap && (name === "create_wf" || name === "talk" || name === "worktree" || name === "bg_task")) {
+			tools.push({
+				name,
+				status: "restricted",
+				exposure,
+				code: "EMPTY_TEAM_BOOTSTRAP",
+				reason: name === "create_wf" ? 'only target="boss" root creation allowed before hire' : "blocked before first hire",
+			});
+			continue;
+		}
+		tools.push({ name, status: "available", exposure });
+	}
+
+	const baseExposure: GetWfJsonCapabilityTool["exposure"] = codemode ? "model + codemode" : "model-only";
+	for (const name of BASE_READ_TOOLS) {
+		tools.push({ name, status: "available", exposure: baseExposure });
+	}
+	for (const name of BASE_WRITE_TOOLS) {
+		if (isReadOnlyRole) {
+			tools.push({ name, status: "unavailable", exposure: baseExposure, code: "READ_ONLY_ROLE", reason: `${role} is read-only` });
+		} else if (input.emptyTeamBootstrap) {
+			tools.push({ name, status: "restricted", exposure: baseExposure, code: "EMPTY_TEAM_BOOTSTRAP", reason: "team is empty" });
+		} else if (role === "boss" && activeWts.length > 0) {
+			tools.push({
+				name,
+				status: "restricted",
+				exposure: baseExposure,
+				code: "ACTIVE_ISOLATED_WORKTREES",
+				reason: `${activeWts.length} active isolated worktree(s) exist`,
+				related: activeWts,
+			});
+		} else if (role === "manager" && input.departmentWorktreeRequired) {
+			tools.push({
+				name,
+				status: "restricted",
+				exposure: baseExposure,
+				code: "DEPARTMENT_WORKTREE_REQUIRED",
+				reason: "department worktree not initialized",
+			});
+		} else if (input.deliveredFrozenTaskId) {
+			tools.push({
+				name,
+				status: "restricted",
+				exposure: baseExposure,
+				code: "WORKTREE_FROZEN_DELIVERED",
+				reason: "worktree frozen after deliver",
+				related: [input.deliveredFrozenTaskId],
+			});
+		} else if (input.readOnlyTask) {
+			tools.push({ name, status: "restricted", exposure: baseExposure, code: "READ_ONLY_TASK", reason: "active task is read-only" });
+		} else {
+			tools.push({ name, status: "available", exposure: baseExposure });
+		}
+	}
+
+	// bash
+	if (isReadOnlyRole) {
+		tools.push({ name: "bash", status: "restricted", exposure: baseExposure, code: "READ_ONLY_ROLE", reason: "read-only sandbox" });
+	} else if (input.emptyTeamBootstrap) {
+		tools.push({ name: "bash", status: "restricted", exposure: baseExposure, code: "EMPTY_TEAM_BOOTSTRAP", reason: "read-only sandbox before hire" });
+	} else if (role === "manager" && input.departmentWorktreeRequired) {
+		tools.push({
+			name: "bash",
+			status: "restricted",
+			exposure: baseExposure,
+			code: "DEPARTMENT_WORKTREE_REQUIRED",
+			reason: "read-only on root until worktree init",
+		});
+	} else if (input.deliveredFrozenTaskId) {
+		tools.push({
+			name: "bash",
+			status: "restricted",
+			exposure: baseExposure,
+			code: "WORKTREE_FROZEN_DELIVERED",
+			reason: "read-only after deliver",
+			related: [input.deliveredFrozenTaskId],
+		});
+	} else if (input.readOnlyTask) {
+		tools.push({ name: "bash", status: "restricted", exposure: baseExposure, code: "READ_ONLY_TASK", reason: "read-only task" });
+	} else {
+		tools.push({ name: "bash", status: "available", exposure: baseExposure });
+	}
+
+	return { role, department, codemode, paused, restrictions, tools };
+}
+
+export function formatCapabilitiesText(cap: GetWfJsonCapabilities): string {
+	const lines: string[] = [
+		"[CAPABILITIES]",
+		`Role: ${cap.role} · Dept: ${cap.department || "(root)"} · Codemode: ${cap.codemode ? "on" : "off"} · Paused: ${cap.paused ? "yes" : "no"}`,
+	];
+	if (cap.restrictions.length > 0) {
+		lines.push("", "Active restrictions:");
+		for (const r of cap.restrictions) {
+			const rel = r.related?.length ? ` (${r.related.slice(0, 6).join(", ")}${r.related.length > 6 ? ` +${r.related.length - 6} more` : ""})` : "";
+			lines.push(`- [${r.code}] ${r.summary}${rel}`);
+		}
+	}
+	lines.push("", "Tools:");
+	for (const tool of cap.tools) {
+		const nameCol = tool.name.padEnd(11);
+		const statusCol = tool.status.padEnd(11);
+		const expCol = tool.exposure.padEnd(16);
+		const detail = tool.code
+			? `  [${tool.code}]${tool.reason ? ` ${tool.reason}` : ""}${tool.related?.length ? ` (${tool.related.slice(0, 4).join(", ")}${tool.related.length > 4 ? ` +${tool.related.length - 4}` : ""})` : ""}`
+			: "";
+		lines.push(`- ${nameCol} ${statusCol} ${expCol}${detail}`);
+	}
+	return lines.join("\n");
 }
 
 function redactShort(text: string | undefined, maxChars = 240): string | undefined {

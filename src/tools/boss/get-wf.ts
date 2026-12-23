@@ -22,17 +22,21 @@ export function createGetWfTool(
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			const wfId = params.wfId?.trim();
+			const wfIds = params.wfIds?.map((id) => id.trim()).filter(Boolean);
 			const text = runtime.getWfText("boss", params);
 			const missing =
-				(Boolean(wfId) && (text.startsWith(WF_NOT_FOUND_PREFIX) || text.startsWith(TASK_NOT_FOUND_PREFIX))) ||
+				((Boolean(wfId) || Boolean(wfIds?.length)) &&
+					(text.startsWith(WF_NOT_FOUND_PREFIX) || text.startsWith(TASK_NOT_FOUND_PREFIX))) ||
 				text.startsWith(PROFILE_NOT_FOUND_PREFIX) ||
 				text.startsWith(PROFILE_DIRECT_CHAIN_PREFIX) ||
 				text.startsWith(WF_DEFINITION_REFUSED_PREFIX);
 			const unreadable = text.startsWith(TASK_LEDGER_UNREADABLE_PREFIX);
 			const effectiveSection =
-				!wfId && (params.section === "profiles" || params.member?.trim() || params.module?.trim())
-					? "profiles"
-					: (params.section ?? "assigned");
+				wfIds?.length
+					? "batch"
+					: !wfId && (params.section === "profiles" || params.member?.trim() || params.module?.trim())
+						? "profiles"
+						: (params.section ?? "assigned");
 			const effectiveFormat = params.format ?? "text";
 			let parsedData: unknown;
 			if ((effectiveFormat === "json" || effectiveFormat === "definition") && !missing && !unreadable) {
@@ -53,6 +57,7 @@ export function createGetWfTool(
 				details: {
 					ok: !isErr,
 					...(wfId ? { wfId } : {}),
+					...(wfIds?.length ? { wfIds } : {}),
 					...(params.member ? { member: params.member } : {}),
 					...(params.module ? { module: params.module } : {}),
 					section: effectiveSection,

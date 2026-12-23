@@ -86,7 +86,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Inspect worktrees/diffs or preview batch merge conflicts (list/show, show + integration=true), materialize clean disposable integration verification checkouts (snapshot -> snap-* for bg_task), sync idle wf-*/dept-* worktrees with their latest base branch (sync), prune stale/merged branches, merge standing dept-* branches, or drop snapshots/non-workflow worktrees (local-only, never git push). For settling/merging wf-* pipelines use finish_wf.",
+			"[model-only] Inspect worktrees/diffs or preview batch merge conflicts (list/show, show + integration=true), materialize clean disposable integration verification checkouts (snapshot -> snap-* for bg_task), sync idle wf-*/dept-* worktrees with their latest base branch (sync), prune stale/merged branches, merge standing dept-* branches, or drop snapshots/non-workflow worktrees (local-only, never git push). For settling/merging wf-* pipelines use finish_wf.",
 		promptSnippet:
 			"Inspect diffs / integration preview (list/show), materialize combined verification snapshot (snapshot), sync idle wf-*/dept-* against base (sync), prune stale branches, merge standing dept-* branches, or drop non-workflow worktrees (use finish_wf to settle wf-*).",
 		parameters,
@@ -188,7 +188,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				if (blocked) {
 					return {
 						content: [{ type: "text", text: blocked }],
-						details: { ok: false, blocked: true, action: "prune" },
+						details: { ok: false, blocked: true, code: "EMPTY_TEAM_BOOTSTRAP", action: "prune" },
 						isError: true,
 					};
 				}
@@ -281,6 +281,9 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 								}
 							: {}),
 						...(snap.evictedSnapshotId ? { evictedSnapshotId: snap.evictedSnapshotId } : {}),
+						...(!snap.ok && snap.preview.verdict === "conflict"
+							? { code: "SNAPSHOT_CONFLICT" as const, related: snap.preview.heldBack }
+							: {}),
 						cleanOrder: snap.preview.cleanOrder,
 						heldBack: snap.preview.heldBack,
 					},
@@ -628,7 +631,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				if (blockedMgr) {
 					return {
 						content: [{ type: "text", text: blockedMgr }],
-						details: { ok: false, action: "sync", id: taskId, taskId },
+						details: { ok: false, code: "SKIP_LEVEL_MANAGER_GUARD", related: [taskId], action: "sync", id: taskId, taskId },
 						isError: true,
 					};
 				}

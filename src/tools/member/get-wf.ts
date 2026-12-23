@@ -2,17 +2,23 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { MEMBER_TASK_LEDGER_UNREADABLE_PREFIX, MEMBER_TASK_NOT_FOUND_PREFIX } from "../../rack/member-tasks.ts";
 import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../../workflow/member-profile.ts";
 import { WF_DEFINITION_REFUSED_PREFIX } from "../../workflow/wf-snapshot.ts";
-import { getWfOutputSchema, getWfToolDocs, memberGetWfParametersSchema } from "../wf-schema.ts";
+import {
+	getWfOutputSchema,
+	getWfToolDocs,
+	memberGetWfParametersSchema,
+	type GetWfIncludeItem,
+} from "../wf-schema.ts";
 
 type ToolStructuredContent = NonNullable<Awaited<ReturnType<ToolDefinition["execute"]>>["structuredContent"]>;
 
 export function createMemberGetWfTool(
 	readWorkflows: (
 		wfId?: string,
-		section?: "all" | "changes" | "ready" | "decisions" | "profiles",
+		section?: "all" | "changes" | "ready" | "decisions" | "profiles" | "capabilities",
 		filter?: { member?: string; module?: string },
 		format?: "text" | "json" | "definition",
-		include?: readonly ("deliverables")[],
+		include?: readonly GetWfIncludeItem[],
+		wfIds?: readonly string[],
 	) => string,
 ): ToolDefinition<typeof memberGetWfParametersSchema> {
 	const docs = getWfToolDocs("member");
@@ -25,6 +31,7 @@ export function createMemberGetWfTool(
 		outputSchema: getWfOutputSchema,
 		async execute(_id, params) {
 			const wfId = params.wfId?.trim() || undefined;
+			const wfIds = params.wfIds?.map((id) => id.trim()).filter(Boolean);
 			const filter =
 				params.member?.trim() || params.module?.trim()
 					? {
@@ -33,17 +40,20 @@ export function createMemberGetWfTool(
 						}
 					: undefined;
 			const effectiveFormat = params.format ?? "text";
-			const text = readWorkflows(wfId, params.section, filter, effectiveFormat, params.include);
+			const text = readWorkflows(wfId, params.section, filter, effectiveFormat, params.include, wfIds);
 			const missing =
-				(Boolean(wfId) && (text.startsWith("Workflow not found:") || text.startsWith(MEMBER_TASK_NOT_FOUND_PREFIX))) ||
+				((Boolean(wfId) || Boolean(wfIds?.length)) &&
+					(text.startsWith("Workflow not found:") || text.startsWith(MEMBER_TASK_NOT_FOUND_PREFIX))) ||
 				text.startsWith(PROFILE_NOT_FOUND_PREFIX) ||
 				text.startsWith(PROFILE_DIRECT_CHAIN_PREFIX) ||
 				text.startsWith(WF_DEFINITION_REFUSED_PREFIX);
 			const unreadable = text.startsWith(MEMBER_TASK_LEDGER_UNREADABLE_PREFIX);
 			const effectiveSection =
-				!wfId && (params.section === "profiles" || params.member?.trim() || params.module?.trim())
-					? "profiles"
-					: (params.section ?? "all");
+				wfIds?.length
+					? "batch"
+					: !wfId && (params.section === "profiles" || params.member?.trim() || params.module?.trim())
+						? "profiles"
+						: (params.section ?? "all");
 			let parsedData: unknown;
 			if ((effectiveFormat === "json" || effectiveFormat === "definition") && !missing && !unreadable) {
 				try {
@@ -63,6 +73,7 @@ export function createMemberGetWfTool(
 				details: {
 					ok: !isErr,
 					...(wfId ? { wfId } : {}),
+					...(wfIds?.length ? { wfIds } : {}),
 					...(filter?.member ? { member: filter.member } : {}),
 					...(filter?.module ? { module: filter.module } : {}),
 					section: effectiveSection,

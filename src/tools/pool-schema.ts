@@ -27,7 +27,7 @@ export function poolToolDocs(scope: "boss" | "member"): { description: string; p
 	const where = scope === "boss" ? "in the boss direct tier" : "inside your department";
 	const snippetTarget = scope === "boss" ? "seated homogeneous pools" : "seated department pools";
 	return {
-		description: `Manage homogeneous worker/reviewer/explorer pools of seated members ${where} (create/add/remove/dissolve/list; to hire new members into a pool, use hire({ pools })). Workflows targeting a pool via create_wf auto-claim an idle member or queue FIFO.`,
+		description: `[model-only] Manage homogeneous worker/reviewer/explorer pools of seated members ${where} (create/add/remove/dissolve/list; to hire new members into a pool, use hire({ pools })). Workflows targeting a pool via create_wf auto-claim an idle member or queue FIFO.`,
 		promptSnippet: `Manage ${snippetTarget} (create/add/remove/dissolve/list; use hire({ pools }) to hire).`,
 	};
 }

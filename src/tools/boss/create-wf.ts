@@ -2,6 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { StewardErrorCode } from "../../workflow/wf-snapshot.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 import { bossCreateWfParametersSchema, createWfToolDocs, type BossCreateWfParams } from "../wf-schema.js";
 
@@ -17,6 +18,7 @@ type CreateWfDetails = {
 	warnings?: string[];
 	parallelNotes?: string[];
 	status?: "blocked" | "error";
+	code?: StewardErrorCode;
 };
 
 function isBossRootCall(params: BossCreateWfParams): boolean {
@@ -49,12 +51,13 @@ export function createCreateWfTool(
 				if (blocked) {
 					return {
 						content: [{ type: "text", text: blocked }],
-						details: { ok: false, status: "blocked" },
+						details: { ok: false, status: "blocked", code: "EMPTY_TEAM_BOOTSTRAP" },
 						isError: true,
 					};
 				}
 			}
 			const res = await runtime.createWf("boss", params);
+			const errorCode: StewardErrorCode | undefined = !res.ok && runtime.isPaused ? "PAUSED" : undefined;
 			return {
 				content: [{ type: "text", text: res.message }],
 				details: {
@@ -67,6 +70,7 @@ export function createCreateWfTool(
 					...(res.warnings?.length ? { warnings: res.warnings } : {}),
 					...(res.parallelNotes?.length ? { parallelNotes: res.parallelNotes } : {}),
 					...(!res.ok ? { status: "error" as const } : {}),
+					...(errorCode ? { code: errorCode } : {}),
 				},
 				...(res.ok ? {} : { isError: true }),
 			};

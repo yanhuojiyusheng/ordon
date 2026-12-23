@@ -163,7 +163,7 @@ export function hireToolDocs(scope: HireToolScope): { description: string; promp
 			? "direct members, departments, or homogeneous pools"
 			: "department staff, direct sub-departments, or homogeneous pools";
 	return {
-		description: `Single recruiting tool: batch-hire ${targetPhrase} (standing or temporary: true; reuse matching idle members first). All hires within maxTeamSize (default 30, via .pi/steward/config.json) join directly with no approval needed.`,
+		description: `[model-only] Single recruiting tool: batch-hire ${targetPhrase} (standing or temporary: true; reuse matching idle members first). All hires within maxTeamSize (default 30, via .pi/steward/config.json) join directly with no approval needed.`,
 		promptSnippet: `Batch-hire ${snippetTarget} (standing or temporary: true; supports cloneFrom).`,
 	};
 }

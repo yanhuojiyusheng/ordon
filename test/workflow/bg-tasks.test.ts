@@ -522,7 +522,7 @@ it("Manager bg_task RPC + permissions + wait gate + empty-team draftToolGate", a
 			{ toolName: "bg_task", input: { command: "rm -rf src" } },
 			{ blocked: "hire first", shellGate: () => ({ allow: false }) },
 		),
-	).toEqual({ block: true, reason: "hire first" });
+	).toEqual({ block: true, code: "EMPTY_TEAM_BOOTSTRAP", reason: "hire first" });
 	expect(
 		draftToolGate(
 			{ toolName: "bg_task", input: { command: "pnpm check" } },

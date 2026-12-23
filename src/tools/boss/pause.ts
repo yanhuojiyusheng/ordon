@@ -16,7 +16,7 @@ export function createPauseTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Pause all currently working members, preserving current tasks, ledgers, and worktree state; idle members stay idle. A later call to resume restores the previously working members.",
+			"[model-only] Pause all currently working members, preserving current tasks, ledgers, and worktree state; idle members stay idle. A later call to resume restores the previously working members.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			onPause?.();

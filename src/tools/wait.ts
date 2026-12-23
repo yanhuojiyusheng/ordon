@@ -66,8 +66,8 @@ export function createWaitTool(
 		executionMode: "sequential",
 		description:
 			role === "boss"
-				? "Call alone. Suspend turn until a meaningful event (delivery, blocker, bg_task, approval, user message) or built-in fallback timeout wakes you."
-				: "Call alone. Suspend turn and keep current task until an in-flight task, bg_task, reply, matching event, or fallback timeout wakes you.",
+				? "[model-only] Call alone. Suspend turn until a meaningful event (delivery, blocker, bg_task, approval, user message) or built-in fallback timeout wakes you."
+				: "[model-only] Call alone. Suspend turn and keep current task until an in-flight task, bg_task, reply, matching event, or fallback timeout wakes you.",
 		promptSnippet: "Suspend turn until tasks, bg_tasks, approvals, or matching events wake you.",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {

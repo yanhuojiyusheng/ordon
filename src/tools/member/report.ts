@@ -34,31 +34,31 @@ function reportDocsFor(role: string | undefined, department: string | undefined,
 	if (role === "manager") {
 		if (parentDept) {
 			return {
-				description: `Report mid-task progress or blockers to the "${parentDept}" manager or task assigner (kind="progress" | "blocker"; use deliver for finished work). Only when the parent manager is unreachable or there is a critical risk may you pass to="boss" + severity="critical" + reason to escalate (parent manager is cc'd).`,
+				description: `[model-only] Report mid-task progress or blockers to the "${parentDept}" manager or task assigner (kind="progress" | "blocker"; use deliver for finished work). Only when the parent manager is unreachable or there is a critical risk may you pass to="boss" + severity="critical" + reason to escalate (parent manager is cc'd).`,
 				promptSnippet: `Report mid-task progress or blockers to the "${parentDept}" manager or assigner.`,
 			};
 		}
 		return {
 			description:
-				'Report mid-task progress or blockers to your superior or task assigner (kind="progress" | "blocker"; use deliver for finished work).',
+				'[model-only] Report mid-task progress or blockers to your superior or task assigner (kind="progress" | "blocker"; use deliver for finished work).',
 			promptSnippet: "Report mid-task progress or blockers to the assigner or boss.",
 		};
 	}
 	if (!dept) {
 		return {
 			description:
-				'Report mid-task progress (kind="progress") or blocking issues (kind="blocker") to boss; use deliver to submit finished tasks.',
+				'[model-only] Report mid-task progress (kind="progress") or blocking issues (kind="blocker") to boss; use deliver to submit finished tasks.',
 			promptSnippet: "Report mid-task progress or blockers to boss.",
 		};
 	}
 	if (role === "reviewer") {
 		return {
-			description: `Report mid-task progress or blockers to the "${dept}" manager or assigner (kind="progress" | "blocker"; use deliver for finished reviews); for a major blocker or architecture risk you may pass to="boss" to escalate.`,
+			description: `[model-only] Report mid-task progress or blockers to the "${dept}" manager or assigner (kind="progress" | "blocker"; use deliver for finished reviews); for a major blocker or architecture risk you may pass to="boss" to escalate.`,
 			promptSnippet: `Report mid-task progress or blockers to the "${dept}" manager; major risks may escalate with to="boss".`,
 		};
 	}
 	return {
-		description: `Report mid-task progress or blockers to the "${dept}" manager (kind="progress" | "blocker"; use deliver for finished work); only in critical cases may you pass to="boss" + severity="critical" + reason to escalate (department manager is cc'd).`,
+		description: `[model-only] Report mid-task progress or blockers to the "${dept}" manager (kind="progress" | "blocker"; use deliver for finished work); only in critical cases may you pass to="boss" + severity="critical" + reason to escalate (department manager is cc'd).`,
 		promptSnippet: `Report mid-task progress or blockers to the "${dept}" manager.`,
 	};
 }

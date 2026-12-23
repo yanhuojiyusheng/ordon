@@ -27,10 +27,18 @@ export function createBgTaskTool(
 				...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
 				...(params.tailLines !== undefined ? { tailLines: params.tailLines } : {}),
 			});
+			const errorCode = !result.ok
+				? runtime.isPaused
+					? ("PAUSED" as const)
+					: runtime.blockedFromEditing()
+						? ("EMPTY_TEAM_BOOTSTRAP" as const)
+						: undefined
+				: undefined;
 			return {
 				content: [{ type: "text", text: result.text }],
 				details: {
 					ok: result.ok,
+					...(errorCode ? { code: errorCode } : {}),
 					...(result.task ? { id: result.task.id, status: result.task.status } : {}),
 					...(result.runningIds ? { runningIds: result.runningIds } : {}),
 				},

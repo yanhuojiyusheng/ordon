@@ -4,12 +4,13 @@ import { pickLang } from "../../i18n/index.js";
 import { validateTalkText } from "../../rack/rack-protocol.js";
 import { checkBossDirectCommandGate } from "../../team/authz.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { StewardErrorCode } from "../../workflow/wf-snapshot.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 import { bossTalkParametersSchema, talkToolDocs } from "../org-tool-schemas.js";
 
 type TalkDetails =
 	| { status: "sent"; target: string; codename: string }
-	| { status: "blocked" | "error"; ok: false };
+	| { status: "blocked" | "error"; ok: false; code?: StewardErrorCode; related?: string[] };
 
 export function createTalkTool(
 	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
@@ -36,7 +37,7 @@ export function createTalkTool(
 			if (blocked) {
 				return {
 					content: [{ type: "text", text: blocked }],
-					details: { ok: false, status: "blocked" },
+					details: { ok: false, status: "blocked", code: "EMPTY_TEAM_BOOTSTRAP" },
 					isError: true,
 				};
 			}
@@ -62,7 +63,7 @@ export function createTalkTool(
 				if (crossLevelBlocked) {
 					return {
 						content: [{ type: "text", text: crossLevelBlocked }],
-						details: { ok: false, status: "blocked" },
+						details: { ok: false, status: "blocked", code: "SKIP_LEVEL_MANAGER_GUARD", related: [target] },
 						isError: true,
 					};
 				}

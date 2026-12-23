@@ -1,5 +1,6 @@
 import type { StewardLanguage } from "../../i18n/index.ts";
 import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.ts";
+import type { GetWfIncludeItem } from "../wf-schema.ts";
 import { createMemberBgTaskTool } from "./bg-task.ts";
 import { createMemberBoardTool } from "./board.ts";
 import { createMemberCreateWfTool } from "./create-wf.ts";
@@ -27,10 +28,11 @@ export function createMemberTools(
 	startWait: (request: WaitRequest) => WaitStartOutcome | undefined | void,
 	readTasks: (
 		taskId?: string,
-		section?: "all" | "changes" | "ready" | "decisions" | "profiles",
+		section?: "all" | "changes" | "ready" | "decisions" | "profiles" | "capabilities",
 		filter?: { member?: string; module?: string },
 		format?: "text" | "json" | "definition",
-		include?: readonly ("deliverables")[],
+		include?: readonly GetWfIncludeItem[],
+		wfIds?: readonly string[],
 	) => string = () => "No unfinished tasks.",
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 	parentDepartment?: string,
