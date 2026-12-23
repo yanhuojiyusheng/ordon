@@ -275,4 +275,4 @@ Drawing left/right vertical lines around every chat message (it would break mark
 
 ## Background task restart notices
 
-Persisted `bg_task` terminal records survive a runtime restart: orphaned `running` rows are reconciled to `cancelled` with `interruptedPending`, and the next runtime startup emits one `[INTERRUPTED]` notice. For Boss delivery this notice bypasses `notifyCoalesceMs`, so a successful startup delivery immediately acknowledges and clears `interruptedPending` instead of staying queued behind coalescing and re-notifying on every subsequent restart; a refused delivery keeps the marker set for retry.
+Persisted `bg_task` terminal records survive a runtime restart: orphaned `running` rows are reconciled to `cancelled` with `interruptedPending`, and the next runtime startup emits one `[INTERRUPTED]` notice. For Boss delivery (including notices rerouted from a departed owner) this notice bypasses `notifyCoalesceMs`, so a successful startup delivery immediately acknowledges and clears `interruptedPending` instead of staying queued behind coalescing and re-notifying on every subsequent restart; a refused delivery keeps the marker set for retry.

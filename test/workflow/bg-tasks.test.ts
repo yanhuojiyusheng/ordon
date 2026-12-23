@@ -1130,6 +1130,70 @@ it("acks a boss interrupted notice immediately even when notifyCoalesceMs is ena
 	rt2.stop();
 });
 
+it("acks a rerouted member interrupted notice immediately and does not re-emit it on the next restart", async () => {
+	const dir = freshGitRepo("bg-interrupt-rerouted-coalesce");
+	const paths = stewardPaths(dir);
+	const rt1 = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-rerouted-1",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt1);
+	rt1.team.departments.push({ name: "ops", parent: "", manager: "w1", members: ["w1"] });
+	hireMembers(rt1.team, rt1.paths, [{ name: "w1", codename: "Ada", role: "manager", department: "ops" }]);
+	saveTeam(rt1.paths, rt1.team);
+	expect(rt1.ensureDepartmentWorktree("ops", { owner: "w1", assigner: "boss" }).ok).toBe(true);
+	rt1.start();
+	const started = rt1.runBgTask("w1", { action: "start", command: "echo hi && sleep 20", label: "rerouted check" }, 1);
+	expect(started.ok, started.text).toBe(true);
+	await new Promise((r) => setTimeout(r, 80));
+	rt1.stop();
+
+	// The owner is gone before restart; the vacant L1 department falls back to boss, so the notice is rerouted to boss.
+	const teamRaw = JSON.parse(readFileSync(paths.team, "utf8")) as { members: Record<string, unknown> };
+	delete teamRaw.members.w1;
+	writeFileSync(paths.team, JSON.stringify(teamRaw, null, 2), "utf8");
+
+	const boss2: string[] = [];
+	const rt2 = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-rerouted-2",
+		idleCoalesceMs: 0,
+		useConfigNotifyCoalesce: true,
+		deliverToBoss: (text) => {
+			boss2.push(text);
+			return true;
+		},
+	});
+	trackRuntime(rt2);
+	rt2.start();
+	const firstNotice = boss2.find((m) => m.includes("[INTERRUPTED]") && m.includes("bg-1"));
+	expect(firstNotice, "rerouted notice must reach boss immediately without waiting for coalescing").toBeTruthy();
+	expect(firstNotice).toContain("original owner: w1");
+	const cleared = JSON.parse(readFileSync(join(paths.root, "bg-tasks.json"), "utf8")) as {
+		tasks: Array<{ id: string; interruptedPending?: boolean }>;
+	};
+	expect(cleared.tasks.find((t) => t.id === "bg-1")?.interruptedPending).toBeUndefined();
+	rt2.stop();
+
+	const boss3: string[] = [];
+	const rt3 = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-rerouted-3",
+		idleCoalesceMs: 0,
+		useConfigNotifyCoalesce: true,
+		deliverToBoss: (text) => {
+			boss3.push(text);
+			return true;
+		},
+	});
+	trackRuntime(rt3);
+	rt3.start();
+	expect(boss3.some((m) => m.includes("[INTERRUPTED]"))).toBe(false);
+	rt3.stop();
+});
+
 it("keeps interruptedPending until delivery succeeds and routes removed manager notices to the acting superior", async () => {
 	// Part A: refused boss delivery retains `interruptedPending` until a later restart delivers it.
 	const dirA = freshGitRepo("bg-interrupt-retry");

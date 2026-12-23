@@ -1086,7 +1086,7 @@ export class StewardRuntime {
 							continue;
 						}
 					}
-					if (this.announceToBoss(text, false, { deferrable: true })) {
+					if (this.announceToBoss(text, false, { deferrable: true, bypassCoalesce: true })) {
 						pushAck(deptTasks);
 					}
 				}
