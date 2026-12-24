@@ -2092,7 +2092,8 @@ it("cost view: triggerLabel is bilingual for all kinds (en has zero CJK, zh keep
 		traces,
 	} satisfies CostSnapshotInput);
 
-	// Read the label back out of the turn detail page: `  trigger: <label>    error: <yes|no>`.
+	// Read the label back out of the turn detail page: en renders `trigger: <label>    error: <yes|no>`,
+	// while zh uses its localized trigger/error labels.
 	const segment = (lang: "en" | "zh", index: number): string => {
 		const record = snap.recentTurns.find((r) => r.ts === baseTs + index * 1000);
 		expect(record, `missing trace at index ${index}`).toBeTruthy();
@@ -2114,7 +2115,8 @@ it("cost view: triggerLabel is bilingual for all kinds (en has zero CJK, zh keep
 				palette, undefined,
 				lang).join("\n"),
 		);
-		const hit = text.match(/trigger:\s*(.*?)\s{2,}error:/);
+		const triggerRe = lang === "zh" ? /触发:\s*(.*?)\s{2,}报错:/ : /trigger:\s*(.*?)\s{2,}error:/;
+		const hit = text.match(triggerRe);
 		expect(hit, `${lang} turn detail is missing the trigger line: ${text.replace(/\s+/g, " ").slice(0, 200)}`).toBeTruthy();
 		return hit![1]!;
 	};
@@ -2927,4 +2929,87 @@ it("workflow wait breakdown: splits upstream wait vs queue wait identically acro
 	expect(legacyWf.unclassifiedWaitMs).toBe(40_000);
 	expect(costMod.formatWorkflowTimeBreakdown(legacyWf, "en")).toContain("wait (unclassified) 40.0s");
 	expect(costMod.formatWorkflowTimeBreakdown(legacyWf, "zh")).toContain("等待（未细分）40.0s");
+});
+
+it("cost view detail i18n: member/turn details localize every UI label in zh while English output stays verbatim", () => {
+	const input = makeRichSnapshotInput();
+	const extraTrace = {
+		version: 1,
+		kind: "turn",
+		ts: 1_760_000_007_000,
+		agent: { name: "w-extra", codename: "Extra", role: "worker", department: "core" },
+		model: { provider: "stub", id: "extra-model", thinkingLevel: "high" },
+		trigger: { kind: "user" },
+		action: { stopReason: "toolUse", textChars: 12, thinkingChars: 3, toolCalls: [{ name: "bash", argsChars: 42 }] },
+		usage: {
+			input: 11,
+			cacheRead: 22,
+			cacheWrite: 33,
+			cacheWrite1h: 44,
+			output: 55,
+			reasoning: 66,
+			total: 231,
+			cost: 0.5,
+			costBreakdown: { input: 0.1, output: 0.2, cacheRead: 0.1, cacheWrite: 0.1 },
+		},
+		compression: { kind: "bili_tool_only", postFoldTurn: true, blocksCreated: 2, outcome: "ok" },
+		cache: { prevPromptTokens: 4500, promptDelta: -2100, idleMs: 360_000, stewardReanchored: true },
+		durationMs: 1234,
+	} as unknown as TokenTraceRecord;
+	input.traces = [...(input.traces ?? []), extraTrace];
+	const snap = buildCostSnapshot(input);
+	const palette = createPalette(fakeTheme("dark"), false);
+	const trace = snap.recentTurns.find((r) => r.agent.name === "w-extra")!;
+	const detail = (lang: "en" | "zh", state: CostViewState): string =>
+		stripTerminalSequences(renderCostView(snap, state, 120, 40, palette, undefined, lang).join("\n"));
+	const baseState: CostViewState = { tab: "agents", sortKey: "total", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false };
+
+	const enAgent = detail("en", { ...baseState, detailKind: "agent", detailId: "w-extra" });
+	expect(enAgent).toContain("  Input (CacheMiss): 11");
+	expect(enAgent).toContain("  Cache Read:        22");
+	expect(enAgent).toContain("  Cache Write:       33 (1h: 44)");
+	expect(enAgent).toContain("  Output:            55 (reasoning: 66)");
+	expect(enAgent).toContain("  Total:             231");
+
+	const zhAgent = detail("zh", { ...baseState, detailKind: "agent", detailId: "w-extra" });
+	expect(zhAgent).toContain("新输入 (CacheMiss): 11");
+	expect(zhAgent).toContain("缓存读:");
+	expect(zhAgent).toContain("缓存写:");
+	expect(zhAgent).toContain("33（1h: 44）");
+	expect(zhAgent).toContain("输出:");
+	expect(zhAgent).toContain("55（推理: 66）");
+	expect(zhAgent).toContain("总计:");
+	expect(zhAgent).not.toContain("Input (CacheMiss)");
+	expect(zhAgent).not.toContain("Cache Read:");
+	expect(zhAgent).not.toContain("Cache Write:");
+	expect(zhAgent).not.toContain("Total:");
+
+	const turnState: CostViewState = { ...baseState, tab: "turns", detailKind: "turn", detailId: turnRecordKey(trace) };
+	const enTurn = detail("en", turnState);
+	expect(enTurn).toContain("thinking: high");
+	expect(enTurn).toContain("stop: toolUse");
+	expect(enTurn).toContain("trigger: user input");
+	expect(enTurn).toContain("error: no");
+	expect(enTurn).toContain("prev tool result length: 0 chars");
+	expect(enTurn).toContain("(args 42 chars)");
+	expect(enTurn).toContain("input=11  cacheRead=22  cacheWrite=33  output=55  total=231");
+	expect(enTurn).toContain("[in $0.100 · out $0.200 · cr $0.100 · cw $0.100]");
+	expect(enTurn).toContain("prevPrompt=4500  delta=-2100  idleMs=360000  reanchored=yes");
+	expect(enTurn).toContain("compression=bili_tool_only  postFoldTurn=yes  blocksCreated=2  outcome=ok");
+
+	const zhTurn = detail("zh", turnState);
+	expect(zhTurn).toContain("思考强度: high");
+	expect(zhTurn).toContain("停止原因: toolUse");
+	expect(zhTurn).toContain("触发: 用户输入");
+	expect(zhTurn).toContain("报错: 否");
+	expect(zhTurn).toContain("上一工具结果长度: 0 字符");
+	expect(zhTurn).toContain("（参数 42 字符）");
+	expect(zhTurn).toContain("新输入=11  缓存读=22  缓存写=33  输出=55  总计=231");
+	expect(zhTurn).toContain("[新输入 $0.100 · 输出 $0.200 · 缓存读 $0.100 · 缓存写 $0.100]");
+	expect(zhTurn).toContain("前次提示=4500  增量=-2100  间隔ms=360000  状态块重锚=是");
+	expect(zhTurn).toContain("压缩=bili_tool_only  折叠后=是  新建块=2  结果=ok");
+	expect(zhTurn).not.toContain("prev tool result length");
+	expect(zhTurn).not.toContain("prevPrompt=");
+	expect(zhTurn).not.toContain("postFoldTurn=");
+	expect(zhTurn).not.toContain("blocksCreated=");
 });

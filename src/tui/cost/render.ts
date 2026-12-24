@@ -680,11 +680,26 @@ function buildAgentDetailLines(snapshot: CostSnapshot, agent: CostAgentRow, lang
 	lines.push(
 		"",
 		pickLang(lang, bi("Token detail (numeric summary only):", "Token 明细（仅数值摘要）:")),
-		`  Input (CacheMiss): ${agent.usage.input}`,
-		`  Cache Read:        ${agent.usage.cacheRead}`,
-		`  Cache Write:       ${agent.usage.cacheWrite}${agent.usage.cacheWrite1h > 0 ? ` (1h: ${agent.usage.cacheWrite1h})` : ""}`,
-		`  Output:            ${agent.usage.output}${agent.usage.reasoning > 0 ? ` (reasoning: ${agent.usage.reasoning})` : ""}`,
-		`  Total:             ${agent.usage.total}`,
+		pickLang(lang, bi(
+			`  Input (CacheMiss): ${agent.usage.input}`,
+			`  新输入 (CacheMiss): ${agent.usage.input}`,
+		)),
+		pickLang(lang, bi(
+			`  Cache Read:        ${agent.usage.cacheRead}`,
+			`  缓存读:            ${agent.usage.cacheRead}`,
+		)),
+		pickLang(lang, bi(
+			`  Cache Write:       ${agent.usage.cacheWrite}${agent.usage.cacheWrite1h > 0 ? ` (1h: ${agent.usage.cacheWrite1h})` : ""}`,
+			`  缓存写:            ${agent.usage.cacheWrite}${agent.usage.cacheWrite1h > 0 ? `（1h: ${agent.usage.cacheWrite1h}）` : ""}`,
+		)),
+		pickLang(lang, bi(
+			`  Output:            ${agent.usage.output}${agent.usage.reasoning > 0 ? ` (reasoning: ${agent.usage.reasoning})` : ""}`,
+			`  输出:              ${agent.usage.output}${agent.usage.reasoning > 0 ? `（推理: ${agent.usage.reasoning}）` : ""}`,
+		)),
+		pickLang(lang, bi(
+			`  Total:             ${agent.usage.total}`,
+			`  总计:              ${agent.usage.total}`,
+		)),
 	);
 	if (agent.runs !== undefined) {
 		const cancelEn = agent.cancelled ? `, ${agent.cancelled} cancelled` : "";
@@ -759,7 +774,7 @@ function buildTurnDetailLines(r: TokenTraceRecord, lang: StewardLanguage): strin
 			lang,
 			bi(
 				`Model: ${r.model?.provider ? `${r.model.provider}/` : ""}${r.model?.id ?? "-"}    thinking: ${r.model?.thinkingLevel ?? "-"}    stop: ${r.action.stopReason ?? "-"}`,
-				`模型: ${r.model?.provider ? `${r.model.provider}/` : ""}${r.model?.id ?? "-"}    thinking: ${r.model?.thinkingLevel ?? "-"}    stop: ${r.action.stopReason ?? "-"}`,
+				`模型: ${r.model?.provider ? `${r.model.provider}/` : ""}${r.model?.id ?? "-"}    思考强度: ${r.model?.thinkingLevel ?? "-"}    停止原因: ${r.action.stopReason ?? "-"}`,
 			),
 		),
 		pickLang(
@@ -775,7 +790,7 @@ function buildTurnDetailLines(r: TokenTraceRecord, lang: StewardLanguage): strin
 			lang,
 			bi(
 				`  trigger: ${triggerLabel(r.trigger, undefined, lang)}    error: ${yesNo(r.trigger.isError)}    prev tool result length: ${r.trigger.prevToolResultChars ?? 0} chars`,
-				`  trigger: ${triggerLabel(r.trigger, undefined, lang)}    error: ${yesNo(r.trigger.isError)}    上一工具结果长度: ${r.trigger.prevToolResultChars ?? 0} 字符`,
+				`  触发: ${triggerLabel(r.trigger, undefined, lang)}    报错: ${yesNo(r.trigger.isError)}    上一工具结果长度: ${r.trigger.prevToolResultChars ?? 0} 字符`,
 			),
 		),
 		pickLang(
@@ -793,19 +808,37 @@ function buildTurnDetailLines(r: TokenTraceRecord, lang: StewardLanguage): strin
 				.filter(Boolean)
 				.join(" ");
 			lines.push(
-				pickLang(lang, bi(`    - ${tc.name} (args ${tc.argsChars} chars) ${extra}`, `    - ${tc.name} (args ${tc.argsChars} 字符) ${extra}`)).trimEnd(),
+				pickLang(lang, bi(`    - ${tc.name} (args ${tc.argsChars} chars) ${extra}`, `    - ${tc.name}（参数 ${tc.argsChars} 字符）${extra}`)).trimEnd(),
 			);
 		}
 	}
 	lines.push(
 		"",
 		pickLang(lang, bi("Token & cost breakdown:", "Token 与费用分解:")),
-		`  input=${r.usage.input}  cacheRead=${r.usage.cacheRead}  cacheWrite=${r.usage.cacheWrite}  output=${r.usage.output}  total=${r.usage.total}`,
-		`  ${pickLang(lang, bi("total cost", "总费用"))}=${fmtUsd(r.usage.cost)}${r.usage.costBreakdown ? `  [in ${fmtUsd(r.usage.costBreakdown.input)} · out ${fmtUsd(r.usage.costBreakdown.output)} · cr ${fmtUsd(r.usage.costBreakdown.cacheRead)} · cw ${fmtUsd(r.usage.costBreakdown.cacheWrite)}]` : ""}`,
+		pickLang(
+			lang,
+			bi(
+				`  input=${r.usage.input}  cacheRead=${r.usage.cacheRead}  cacheWrite=${r.usage.cacheWrite}  output=${r.usage.output}  total=${r.usage.total}`,
+				`  新输入=${r.usage.input}  缓存读=${r.usage.cacheRead}  缓存写=${r.usage.cacheWrite}  输出=${r.usage.output}  总计=${r.usage.total}`,
+			),
+		),
+		`  ${pickLang(lang, bi("total cost", "总费用"))}=${fmtUsd(r.usage.cost)}${r.usage.costBreakdown ? pickLang(lang, bi(`  [in ${fmtUsd(r.usage.costBreakdown.input)} · out ${fmtUsd(r.usage.costBreakdown.output)} · cr ${fmtUsd(r.usage.costBreakdown.cacheRead)} · cw ${fmtUsd(r.usage.costBreakdown.cacheWrite)}]`, `  [新输入 ${fmtUsd(r.usage.costBreakdown.input)} · 输出 ${fmtUsd(r.usage.costBreakdown.output)} · 缓存读 ${fmtUsd(r.usage.costBreakdown.cacheRead)} · 缓存写 ${fmtUsd(r.usage.costBreakdown.cacheWrite)}]`)) : ""}`,
 		"",
 		pickLang(lang, bi("Cache & compaction context:", "缓存与压缩上下文:")),
-		`  prevPrompt=${r.cache?.prevPromptTokens ?? "-"}  delta=${r.cache?.promptDelta ?? "-"}  idleMs=${r.cache?.idleMs ?? "-"}  reanchored=${yesNo(Boolean(r.cache?.stewardReanchored))}`,
-		`  compression=${r.compression.kind}  postFoldTurn=${yesNo(r.compression.postFoldTurn)}  blocksCreated=${r.compression.blocksCreated ?? "-"}  outcome=${r.compression.outcome ?? "-"}`,
+		pickLang(
+			lang,
+			bi(
+				`  prevPrompt=${r.cache?.prevPromptTokens ?? "-"}  delta=${r.cache?.promptDelta ?? "-"}  idleMs=${r.cache?.idleMs ?? "-"}  reanchored=${yesNo(Boolean(r.cache?.stewardReanchored))}`,
+				`  前次提示=${r.cache?.prevPromptTokens ?? "-"}  增量=${r.cache?.promptDelta ?? "-"}  间隔ms=${r.cache?.idleMs ?? "-"}  状态块重锚=${yesNo(Boolean(r.cache?.stewardReanchored))}`,
+			),
+		),
+		pickLang(
+			lang,
+			bi(
+				`  compression=${r.compression.kind}  postFoldTurn=${yesNo(r.compression.postFoldTurn)}  blocksCreated=${r.compression.blocksCreated ?? "-"}  outcome=${r.compression.outcome ?? "-"}`,
+				`  压缩=${r.compression.kind}  折叠后=${yesNo(r.compression.postFoldTurn)}  新建块=${r.compression.blocksCreated ?? "-"}  结果=${r.compression.outcome ?? "-"}`,
+			),
+		),
 	);
 	return lines;
 }
