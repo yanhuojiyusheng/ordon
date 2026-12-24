@@ -33,7 +33,7 @@ import {
 } from "../runtime-types.js";
 import { appendTaskHistory, readTaskHistory } from "../task-history.js";
 import { clearTaskRun, type TaskStart } from "../task-journal.js";
-import { autoCompleteFinalPlanStep, renderPlanMarkdownSection, stampPlanEpoch } from "../task-plan.js";
+import { renderPlanMarkdownSection, settlePlanOnDone, stampPlanEpoch } from "../task-plan.js";
 import { bumpTaskStateRevision, toRunSnapshot } from "../task-store.js";
 import type { UsageSnapshot } from "../task-usage.js";
 import type { NotificationGuard } from "../wait-barrier.js";
@@ -887,6 +887,7 @@ export function settleTaskOutcomeForHost(
 				text: reply,
 				metricStatus: outcome.status,
 				autoClosed: false,
+				planAutoClosedSteps: 0,
 				keptActiveOnApiError: false,
 				workflowStepUndelivered: false,
 				refused,
@@ -946,9 +947,12 @@ export function settleTaskOutcomeForHost(
 					}
 				}
 			}
-			const closedAutoPlan = (!error && !workflowStepUndelivered) || reported ? autoCompleteFinalPlanStep(rec.plan) : undefined;
-			if (closedAutoPlan && closedAutoPlan !== rec.plan) {
-				rec.plan = closedAutoPlan;
+			const autoOutcomeDone = (!error && !workflowStepUndelivered) || reported;
+			const settledAutoPlan = autoOutcomeDone
+				? settlePlanOnDone(rec.plan, finishedAt)
+				: { plan: rec.plan, autoClosedSteps: 0 };
+			if (settledAutoPlan.plan && settledAutoPlan.plan !== rec.plan) {
+				rec.plan = settledAutoPlan.plan;
 				stampPlanEpoch(rec);
 			}
 			if (!host.closing) rec.metricStatus = metricStatus;
@@ -956,7 +960,17 @@ export function settleTaskOutcomeForHost(
 			const closedSnapshot = { ...rec };
 			tasks.delete(taskId);
 			markDirty();
-			return { record: closedSnapshot, reported, text: finalText, metricStatus, autoClosed: true, keptActiveOnApiError: false, workflowStepUndelivered, refused: undefined };
+			return {
+				record: closedSnapshot,
+				reported,
+				text: finalText,
+				metricStatus,
+				autoClosed: true,
+				planAutoClosedSteps: settledAutoPlan.autoClosedSteps,
+				keptActiveOnApiError: false,
+				workflowStepUndelivered,
+				refused: undefined,
+			};
 		}
 		if (rec && !error) {
 			if (!reported) {
@@ -995,7 +1009,7 @@ export function settleTaskOutcomeForHost(
 				markDirty();
 			}
 		}
-		return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, autoClosed: false, keptActiveOnApiError, workflowStepUndelivered, refused: undefined };
+		return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, autoClosed: false, planAutoClosedSteps: 0, keptActiveOnApiError, workflowStepUndelivered, refused: undefined };
 	};
 	let reportError: string | undefined;
 	let autoClosedHistory: Parameters<typeof appendTaskHistory>[1] | undefined;
@@ -1127,6 +1141,7 @@ export function settleTaskOutcomeForHost(
 					reworkCount: autoClosedReworks,
 					...(autoClosedTouched ? { touchedFiles: autoClosedTouched } : {}),
 					...(res.record.plan ? { plan: res.record.plan } : {}),
+					...(res.planAutoClosedSteps > 0 ? { planAutoClosedSteps: res.planAutoClosedSteps } : {}),
 					summary: summarizeReceipt(
 						res.text,
 						undefined,

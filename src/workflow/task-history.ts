@@ -94,6 +94,8 @@ export interface TaskHistoryRecord {
 	duplicateVerifyDurationMs?: number;
 	touchedFiles?: string[];
 	plan?: TaskPlanSnapshot;
+	/** Objective count of unfinished plan steps automatically closed to `done` when this task settled as `outcome: "done"`. */
+	planAutoClosedSteps?: number;
 	summary?: string;
 }
 
@@ -371,6 +373,11 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 					})()
 				: {}),
 			...(normalizeStoredPlan(raw.plan) ? { plan: normalizeStoredPlan(raw.plan) } : {}),
+			...(typeof raw.planAutoClosedSteps === "number" &&
+			Number.isFinite(raw.planAutoClosedSteps) &&
+			raw.planAutoClosedSteps > 0
+				? { planAutoClosedSteps: Math.floor(raw.planAutoClosedSteps) }
+				: {}),
 			...(typeof raw.summary === "string" && raw.summary ? { summary: raw.summary } : {}),
 		};
 	} catch {
@@ -548,6 +555,11 @@ export function normalizeTaskHistoryRecord(record: TaskHistoryRecord): TaskHisto
 		),
 		...(touchedFiles && touchedFiles.length > 0 ? { touchedFiles } : {}),
 		...(normPlan ? { plan: normPlan } : {}),
+		...(typeof record.planAutoClosedSteps === "number" &&
+		Number.isFinite(record.planAutoClosedSteps) &&
+		record.planAutoClosedSteps > 0
+			? { planAutoClosedSteps: Math.floor(record.planAutoClosedSteps) }
+			: {}),
 		...(summary ? { summary } : {}),
 	};
 	return normalized;

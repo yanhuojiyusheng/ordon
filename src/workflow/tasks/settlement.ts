@@ -44,7 +44,7 @@ import {
 	type TaskHistoryRecord,
 } from "../task-history.js";
 import { lockTaskSession, readTasks } from "../task-journal.js";
-import { autoCompleteFinalPlanStep, renderPlanMarkdownSection } from "../task-plan.js";
+import { renderPlanMarkdownSection, settlePlanOnDone } from "../task-plan.js";
 import { isUserDirectDispatch } from "../user-origin.js";
 import { summarizeDuplicateVerifications } from "../scheduling-cost.js";
 import { clearTaskVerification, readAllTaskVerifications } from "../verification-store.js";
@@ -1132,6 +1132,7 @@ async function finishTaskLocked(
 	let removedRecord: AssignedTaskRecord | undefined;
 	let rejectedReason: string | undefined;
 	let finalReply = "";
+	let planAutoClosedSteps = 0;
 	let closeReportWarning: string | undefined;
 	let historyPersistWarning = "";
 	const rollbackPhase1Abort = (): void => {
@@ -1192,7 +1193,9 @@ async function finishTaskLocked(
 				rejectedReason = liveWorktreeBlock;
 				return undefined;
 			}
-			const closedPlan = outcome === "done" ? autoCompleteFinalPlanStep(live.plan, finishedAt) : live.plan;
+			const settledPlan = outcome === "done" ? settlePlanOnDone(live.plan, finishedAt) : { plan: live.plan, autoClosedSteps: 0 };
+			planAutoClosedSteps = settledPlan.autoClosedSteps;
+			const closedPlan = settledPlan.plan;
 			const snap: AssignedTaskRecord = {
 				...effectiveLive,
 				...(closedPlan ? { plan: closedPlan } : {}),
@@ -1479,6 +1482,7 @@ async function finishTaskLocked(
 				...(verificationStats.totalVerifyRuns > 0 ? verificationStats : {}),
 				...(completedTouchedFiles ? { touchedFiles: completedTouchedFiles } : {}),
 				...(finalRec.plan ? { plan: finalRec.plan } : {}),
+				...(planAutoClosedSteps > 0 ? { planAutoClosedSteps } : {}),
 				...(summaryText ? { summary: summaryText } : {}),
 			};
 			const historyMergedAt = historyRecord.mergedAt;

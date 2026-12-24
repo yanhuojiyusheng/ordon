@@ -429,6 +429,34 @@ export function autoCompleteFinalPlanStep(
 	};
 }
 
+/**
+ * Settles a task's plan when the task is formally closed as `outcome: "done"` (after superior acceptance or
+ * read-only/review auto-close): marks any remaining `in_progress`/`pending` steps `done` so archived `done`
+ * history rows never retain dangling unfinished steps, while returning `autoClosedSteps` as an objective audit
+ * count of how many steps were closed automatically at settlement rather than ticked explicitly during execution.
+ */
+export function settlePlanOnDone(
+	plan: TaskPlanSnapshot | undefined,
+	now = Date.now(),
+): { plan: TaskPlanSnapshot | undefined; autoClosedSteps: number } {
+	if (!plan || !Array.isArray(plan.steps) || plan.steps.length === 0) {
+		return { plan, autoClosedSteps: 0 };
+	}
+	const unfinished = plan.steps.reduce((acc, step) => acc + (step.status === "done" ? 0 : 1), 0);
+	if (unfinished === 0) {
+		return { plan, autoClosedSteps: 0 };
+	}
+	return {
+		plan: {
+			...(plan.note ? { note: plan.note } : {}),
+			steps: plan.steps.map((step) => ({ title: step.title, status: "done" as const })),
+			updatedAt: now,
+			revision: plan.revision + 1,
+		},
+		autoClosedSteps: unfinished,
+	};
+}
+
 /** Format a single-line stale-plan nudge suitable for appending to the tail of a top-level `tool_result`. */
 export function formatStalePlanReminder(
 	plan: Pick<TaskPlanSnapshot, "steps"> | undefined,

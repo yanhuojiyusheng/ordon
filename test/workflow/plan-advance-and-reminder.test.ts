@@ -17,6 +17,7 @@ import {
 	PLAN_UPDATED_MESSAGE,
 	PlanReminderTracker,
 	selectUnfinishedPlanTask,
+	settlePlanOnDone,
 	validatePlanAction,
 	type TaskPlanSnapshot,
 } from "../../src/workflow/task-plan.ts";
@@ -105,6 +106,16 @@ it("plan/auto-close: conservatively completes only the final remaining step (don
 
 	const alreadyDone = makePlan(["done", "done"]);
 	expect(autoCompleteFinalPlanStep(alreadyDone)).toBe(alreadyDone);
+
+	// Final `outcome: "done"` settlement closes all remaining unfinished steps and reports the exact audit count.
+	const settledMulti = settlePlanOnDone(untouchedMulti, 10_000);
+	expect(settledMulti.autoClosedSteps).toBe(3);
+	expect(settledMulti.plan?.steps.map((s) => s.status)).toEqual(["done", "done", "done"]);
+	expect(settledMulti.plan?.revision).toBe(2);
+
+	const settledDone = settlePlanOnDone(alreadyDone, 10_000);
+	expect(settledDone.autoClosedSteps).toBe(0);
+	expect(settledDone.plan).toBe(alreadyDone);
 });
 
 it("plan/rpc: member plan syncs atomically over member_rpc (replace + advance + archived post-deliver), and Boss advance matches", async () => {
@@ -310,7 +321,9 @@ it("plan/deliver-honesty: >= 2 unfinished steps stay honest across deliverable a
 	try {
 		rt.start();
 
-		// 1) 0/3 delivered -> stays 0/3 in .v1.md, ledger, AND task-history.jsonl after finish_task(done).
+		// 1) 0/3 delivered -> stays honest 0/3 in .v1.md and pending_review ledger before superior acceptance,
+		//    then settles all remaining steps to done in task-history.jsonl once finish_task(done) accepts it
+		//    while preserving `planAutoClosedSteps: 3` as an objective audit marker.
 		const delSkipped = await rt.handleMemberRpc("w1", {
 			kind: "deliver",
 			requestId: "r-skip-1",
@@ -329,17 +342,19 @@ it("plan/deliver-honesty: >= 2 unfinished steps stay honest across deliverable a
 		const finSkipped = await rt.finishTask("boss", skippedId, { outcome: "done" });
 		expect(finSkipped.ok).toBe(true);
 		const histSkipped = readTaskHistory(paths).find((h) => h.taskId === skippedId);
-		expect(histSkipped?.plan?.steps.map((s) => s.status), "history must match deliverable (never falsify 0/3 into 3/3)").toEqual([
-			"in_progress",
-			"pending",
-			"pending",
+		expect(histSkipped?.plan?.steps.map((s) => s.status), "done settlement closes lingering unfinished steps").toEqual([
+			"done",
+			"done",
+			"done",
 		]);
+		expect(histSkipped?.planAutoClosedSteps).toBe(3);
 
-		// 2) Cancelled task at 2/3 preserves exact interruption point (does not auto-close).
+		// 2) Cancelled task at 2/3 preserves exact interruption point (does not auto-close or stamp planAutoClosedSteps).
 		const finCancel = await rt.finishTask("boss", cancelId, { outcome: "cancelled" });
 		expect(finCancel.ok).toBe(true);
 		const histCancel = readTaskHistory(paths).find((h) => h.taskId === cancelId);
 		expect(histCancel?.plan?.steps.map((s) => s.status)).toEqual(["done", "done", "in_progress"]);
+		expect(histCancel?.planAutoClosedSteps).toBeUndefined();
 
 		// 3) Refused deliver (missing reworkResponse on rework round) must not mutate the 2/3 plan.
 		const delRefused = await rt.handleMemberRpc("w1", {

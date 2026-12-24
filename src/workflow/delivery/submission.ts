@@ -53,7 +53,7 @@ import type { AssignedTaskRecord, DeliverEvent, ReportEvent, RuntimeHost } from 
 import { appendTaskHistory, readTaskHistory } from "../task-history.js";
 import { updateTasks } from "../task-journal.js";
 import { checkpointSharedWorktreeForStep, workflowStepAwaitingDelivery } from "../worktree-coordinator.js";
-import { autoCompleteFinalPlanStep, renderPlanMarkdownSection, stampPlanEpoch, type TaskPlanSnapshot } from "../task-plan.js";
+import { autoCompleteFinalPlanStep, renderPlanMarkdownSection, settlePlanOnDone, stampPlanEpoch, type TaskPlanSnapshot } from "../task-plan.js";
 import { bumpTaskStateRevision } from "../task-store.js";
 import { readTaskVerification } from "../verification-store.js";
 import type { BufferedReceipt, WaitEventType } from "../wait-barrier.js";
@@ -466,6 +466,7 @@ export function deliverReportForHost(
 					briefFiles?: string[];
 					touchedFiles?: string[];
 					plan?: TaskPlanSnapshot;
+					planAutoClosedSteps?: number;
 					dependsOn?: TaskDependency[];
 					createdAt: number;
 					dependenciesSatisfiedAt?: number;
@@ -807,6 +808,11 @@ export function deliverReportForHost(
 					(isExplorerDone || Boolean(rec.reviewOf) || Boolean(rec.workflowId)) &&
 					(!host.pending.has(doneTaskId) || host.concurrentTasks.has(doneTaskId));
 				if (standaloneAutoClose) {
+					const settledAutoPlan = settlePlanOnDone(rec.plan, Date.now());
+					if (settledAutoPlan.plan && settledAutoPlan.plan !== rec.plan) {
+						rec.plan = settledAutoPlan.plan;
+						stampPlanEpoch(rec);
+					}
 					closedAutoSnapshot = {
 						assigner: rec.assigner,
 						assignerLabel: rec.assignerLabel,
@@ -834,6 +840,7 @@ export function deliverReportForHost(
 						...(rec.brief?.files?.length ? { briefFiles: rec.brief.files } : {}),
 						...(rec.deliverableTouchedFiles?.length ? { touchedFiles: rec.deliverableTouchedFiles } : {}),
 						...(rec.plan ? { plan: rec.plan } : {}),
+						...(settledAutoPlan.autoClosedSteps > 0 ? { planAutoClosedSteps: settledAutoPlan.autoClosedSteps } : {}),
 						...(rec.dependsOn?.length ? { dependsOn: rec.dependsOn } : {}),
 						createdAt: rec.createdAt,
 						...(rec.dependenciesSatisfiedAt !== undefined
@@ -957,6 +964,7 @@ export function deliverReportForHost(
 						reworkCount: closedAutoSnapshot.reworkCount,
 						...(closedAutoSnapshot.touchedFiles?.length ? { touchedFiles: closedAutoSnapshot.touchedFiles } : {}),
 						...(closedAutoSnapshot.plan ? { plan: closedAutoSnapshot.plan } : {}),
+						...(closedAutoSnapshot.planAutoClosedSteps ? { planAutoClosedSteps: closedAutoSnapshot.planAutoClosedSteps } : {}),
 						summary: summarizeReceipt(event.text, undefined, doneTaskId, basename(reportPath)),
 					};
 					// A concurrent auto-closed ticket (e.g. a review riding a busy member's shared turn) has no dedicated
