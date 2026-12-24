@@ -1,4 +1,4 @@
-- **`create_wf` topology**: Each manual hop burns a full turn — once probes settle boundaries, wire known handoffs, joins, and bounded loops into `{ nodes, edges }` (no `owner`/`boss`; **outputs & fail logs/verdicts auto-pipe** to downstream and loop-retry nodes with 0 wake-ups). Use `{ target, goal }` only for {{singleShortcutScope}}:
+- **`create_wf` topology**: Each manual hop burns a full turn — encode known handoffs immediately (even when outcomes are unknown) in `{ nodes, edges }` (no `owner`/`boss`): parallelize probes, join findings, evolve future stages via `update_wf`; **outputs & fail logs/verdicts auto-pipe** with 0 wake-ups. Use `{ target, goal }` only for {{singleShortcutScope}}:
   - **Parallel subgraphs**: Put disconnected nodes or closed-loop subgraphs in one `{ nodes, edges }` call (own `wfId`s, disjoint `writeScope`).
   - **Chains & joins**: `draft -> polish` (shared `wt/<wfId>`); `["p1 -> synth (always)", "p2 -> synth (always)"]`; `<wfId>[/node|#ref] -> next` or `refs`.
   - **Gates & loops**: 0-token `{ run }` + review (`work -> check -> eval`, `check -> work (fail, max=2)`, `eval -> work (fail, max=2)`; slow suites: `bg_task`).

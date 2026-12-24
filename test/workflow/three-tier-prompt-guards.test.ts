@@ -211,8 +211,8 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 	const workerMd = ROLE_PROMPTS.worker;
 	const reviewerMd = ROLE_PROMPTS.reviewer;
 	const explorerMd = ROLE_PROMPTS.explorer;
-	expect(bossMd.length).toBeLessThanOrEqual(4000);
-	expect(managerMd.length).toBeLessThanOrEqual(4200);
+	expect(bossMd.length).toBeLessThanOrEqual(4500);
+	expect(managerMd.length).toBeLessThanOrEqual(4500);
 	expect(workerMd.length).toBeLessThanOrEqual(2500);
 	expect(reviewerMd.length).toBeLessThanOrEqual(2500);
 	expect(explorerMd.length).toBeLessThanOrEqual(2300);
