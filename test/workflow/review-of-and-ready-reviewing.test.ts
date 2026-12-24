@@ -15,6 +15,8 @@ import {
 } from "../../src/workflow/capacity.ts";
 import { ZERO_USAGE } from "../../src/team/types.ts";
 import { parseReviewVerdict, renderDeliverableBody } from "../../src/workflow/deliverable.ts";
+import { applyReviewVerdictToSubject } from "../../src/workflow/delivery/submission.ts";
+import type { AssignedTaskRecord } from "../../src/workflow/runtime-types.ts";
 import { profileKey, readMemberProfiles } from "../../src/workflow/member-profile.ts";
 import { readTaskMetrics } from "../../src/workflow/metrics.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
@@ -838,4 +840,209 @@ it("Busy reviewer concurrent reviewOf: deliver auto-closes the review task, arch
 	expect(tracker.hasUnsettledBucket("chen", 1, revTaskId)).toBe(false);
 	expect(tracker.hasUnsettledBucket("chen", 1, busyTask.taskId)).toBe(false);
 	expect(tracker.hasActiveBuckets("chen", 1)).toBe(false);
+});
+
+it("applyReviewVerdictToSubject pins an explicit reviewOfVersion (including 0) and keeps only legacy rows permissive", () => {
+	const run = (subjectVersion: number | undefined, reviewOfVersion: number | undefined) => {
+		const subject: Record<string, unknown> = {
+			taskId: "t-subject",
+			target: "w1",
+			assigner: "boss",
+			state: "pending_review",
+			text: "subject",
+			...(subjectVersion !== undefined ? { deliverableVersion: subjectVersion } : {}),
+		};
+		const review: Record<string, unknown> = {
+			taskId: "t-review",
+			target: "chen",
+			assigner: "boss",
+			state: "active",
+			text: "review",
+			reviewOf: "t-subject",
+			...(reviewOfVersion !== undefined ? { reviewOfVersion } : {}),
+		};
+		const tasks = new Map<string, Record<string, unknown>>([
+			["t-subject", subject],
+			["t-review", review],
+		]);
+		const status = applyReviewVerdictToSubject({
+			tasks: tasks as unknown as Map<string, AssignedTaskRecord>,
+			reviewRec: review as unknown as AssignedTaskRecord,
+			verdictSource: "Accepted — verified",
+			reviewerLabel: "Chen",
+			reviewerGeneration: 1,
+			at: 1234,
+		});
+		return { status, subject };
+	};
+
+	// Explicit v0 review (dispatched against the pre-deliverable submission) is stale once the subject delivers v1.
+	const v0Stale = run(1, 0);
+	expect(v0Stale.status).toBe("accepted");
+	expect(v0Stale.subject.reviewVerdict, "a v0 verdict must never be stamped onto v1").toBeUndefined();
+	expect(v0Stale.subject.reviewFinishedAt).toBeUndefined();
+
+	// A v0 review that finishes while the subject is still v0 still records the unversioned verdict.
+	const v0Current = run(undefined, 0);
+	expect(v0Current.subject.reviewVerdict).toMatchObject({ status: "accepted", reviewTaskId: "t-review" });
+	expect((v0Current.subject.reviewVerdict as { forVersion?: number }).forVersion).toBeUndefined();
+
+	// Explicit v1 review stays stale on v2 and applies to v1 (unchanged).
+	const v1Stale = run(2, 1);
+	expect(v1Stale.subject.reviewVerdict).toBeUndefined();
+	const v1Current = run(1, 1);
+	expect(v1Current.subject.reviewVerdict).toMatchObject({ status: "accepted", forVersion: 1 });
+
+	// Legacy review rows without reviewOfVersion keep the permissive fallback onto the current version.
+	const legacy = run(1, undefined);
+	expect(legacy.subject.reviewVerdict).toMatchObject({ status: "accepted", forVersion: 1 });
+});
+
+it("explicit reviewOfVersion=0 review delivered after the subject reaches v1 does not stamp a v1 verdict", async () => {
+	const dir = freshGitRepo("review-v0-stale-deliver");
+	const rt = trackRuntime(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-review-v0-deliver",
+			idleCoalesceMs: 0,
+			deliverToBoss: () => true,
+		}),
+	);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Bai", role: "worker", department: "" },
+		{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	const reviewGates: Array<ReturnType<typeof deferred<{ status: "done"; text: string }>>> = [];
+	rt.pool.runTask = async (member) => {
+		if (member === "w1") return { status: "done", text: "Reply-only submission without a formal deliverable" };
+		const gate = deferred<{ status: "done"; text: string }>();
+		reviewGates.push(gate);
+		return await gate.promise;
+	};
+
+	// 1) Subject submits with a plain reply -> pending_review with no deliverable version.
+	const subjectRes = await rt.createTask("w1", "Answer the question in a reply", undefined, undefined, { readOnly: true });
+	const subjectId = subjectRes.taskId;
+	await waitFor(() => readTaskLedger(rt.paths).get(subjectId)?.state === "pending_review");
+	await rt.settlePending(5_000);
+	expect(readTaskLedger(rt.paths).get(subjectId)?.deliverableVersion).toBeUndefined();
+
+	// 2) Review dispatched against that v0 submission pins reviewOfVersion=0 explicitly.
+	const revRes = await rt.createTask("chen", "", undefined, undefined, { reviewOf: subjectId });
+	const revId = revRes.taskId;
+	expect(revRes.reviewOfVersion).toBe(0);
+	expect(readTaskLedger(rt.paths).get(revId)?.reviewOfVersion).toBe(0);
+	await waitFor(() => reviewGates.length === 1);
+
+	// 3) The subject delivers v1 while the v0 review is still running.
+	const v1Fields = { summary: "Formal v1 deliverable" };
+	const delSubject = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-subject-v1",
+		generation: 1,
+		taskId: subjectId,
+		fields: v1Fields,
+		body: renderDeliverableBody(v1Fields),
+	});
+	expect(delSubject.ok, delSubject.text).toBe(true);
+	expect(readTaskLedger(rt.paths).get(subjectId)?.deliverableVersion).toBe(1);
+
+	// 4) Reviewer delivers its v0 verdict -> must not be written as the v1 verdict.
+	const revFields = { summary: "Accepted — v0 reply verified", verdict: "pass" as const };
+	const delReview = await rt.handleMemberRpc("chen", {
+		kind: "deliver",
+		requestId: "del-review-v0",
+		generation: 1,
+		taskId: revId,
+		fields: revFields,
+		body: renderDeliverableBody(revFields),
+	});
+	expect(delReview.ok, delReview.text).toBe(true);
+	reviewGates[0]!.resolve({ status: "done", text: "delivered v0 review" });
+	await rt.settlePending(5_000);
+
+	const subjectAfter = readTaskLedger(rt.paths).get(subjectId);
+	expect(subjectAfter?.state).toBe("pending_review");
+	expect(subjectAfter?.deliverableVersion).toBe(1);
+	expect(subjectAfter?.reviewVerdict, "a v0 review verdict must not be stamped onto the v1 deliverable").toBeUndefined();
+	expect(subjectAfter?.reviewFinishedAt).toBeUndefined();
+	expect(readTaskLedger(rt.paths).get(revId), "the review task still auto-closes").toBeUndefined();
+});
+
+it("explicit reviewOfVersion=0 review ending with a plain reply does not stamp a v1 verdict (turn-end path)", async () => {
+	const dir = freshGitRepo("review-v0-stale-reply");
+	const rt = trackRuntime(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-review-v0-reply",
+			idleCoalesceMs: 0,
+			deliverToBoss: () => true,
+		}),
+	);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Bai", role: "worker", department: "" },
+		{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	const reviewGates: Array<ReturnType<typeof deferred<{ status: "done"; text: string }>>> = [];
+	rt.pool.runTask = async (member) => {
+		if (member === "w1") return { status: "done", text: "Reply-only submission without a formal deliverable" };
+		const gate = deferred<{ status: "done"; text: string }>();
+		reviewGates.push(gate);
+		return await gate.promise;
+	};
+
+	const makeReplyOnlySubject = async (goal: string): Promise<string> => {
+		const res = await rt.createTask("w1", goal, undefined, undefined, { readOnly: true });
+		await waitFor(() => readTaskLedger(rt.paths).get(res.taskId)?.state === "pending_review");
+		await rt.settlePending(5_000);
+		return res.taskId;
+	};
+
+	// Positive control: a v0 review that finishes while the subject is still v0 records the unversioned verdict.
+	const subjectCurrent = await makeReplyOnlySubject("Answer without deliver (control)");
+	const revCurrent = await rt.createTask("chen", "", undefined, undefined, { reviewOf: subjectCurrent });
+	expect(revCurrent.reviewOfVersion).toBe(0);
+	await waitFor(() => reviewGates.length === 1);
+	reviewGates[0]!.resolve({ status: "done", text: "Accepted — v0 reply verified" });
+	await rt.settlePending(5_000);
+	const currentVerdict = readTaskLedger(rt.paths).get(subjectCurrent)?.reviewVerdict;
+	expect(currentVerdict).toMatchObject({ status: "accepted", reviewTaskId: revCurrent.taskId });
+	expect(currentVerdict?.forVersion).toBeUndefined();
+
+	// Race: subject delivers v1 while the v0 review is still running, then the reviewer ends its turn with a plain reply.
+	const subjectId = await makeReplyOnlySubject("Answer without deliver (race)");
+	const revRes = await rt.createTask("chen", "", undefined, undefined, { reviewOf: subjectId });
+	const revId = revRes.taskId;
+	expect(revRes.reviewOfVersion).toBe(0);
+	await waitFor(() => reviewGates.length === 2);
+	const v1Fields = { summary: "Formal v1 deliverable" };
+	const delSubject = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-subject-v1-reply-path",
+		generation: 1,
+		taskId: subjectId,
+		fields: v1Fields,
+		body: renderDeliverableBody(v1Fields),
+	});
+	expect(delSubject.ok, delSubject.text).toBe(true);
+	expect(readTaskLedger(rt.paths).get(subjectId)?.deliverableVersion).toBe(1);
+	reviewGates[1]!.resolve({ status: "done", text: "Accepted — v0 reply verified" });
+	await rt.settlePending(5_000);
+
+	const subjectAfter = readTaskLedger(rt.paths).get(subjectId);
+	expect(subjectAfter?.state).toBe("pending_review");
+	expect(subjectAfter?.deliverableVersion).toBe(1);
+	expect(subjectAfter?.reviewVerdict, "turn-end v0 verdict must not be stamped onto the v1 deliverable").toBeUndefined();
+	expect(subjectAfter?.reviewFinishedAt).toBeUndefined();
+	expect(readTaskLedger(rt.paths).get(revId), "the review task still auto-closes").toBeUndefined();
 });

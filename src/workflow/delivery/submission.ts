@@ -140,9 +140,12 @@ export function applyReviewVerdictToSubject(input: {
 	const status = resolveReviewVerdict(input.verdictSource, input.explicitVerdict);
 	const subjectRec = input.reviewRec.reviewOf ? input.tasks.get(input.reviewRec.reviewOf) : undefined;
 	if (!subjectRec) return status;
-	const reviewedVer = input.reviewRec.reviewOfVersion ?? 0;
+	// An explicit `reviewOfVersion` (including 0 = the pre-deliverable submission) pins the reviewed version: once the
+	// subject has delivered a newer version the verdict is stale and must never be stamped onto it. Only legacy rows
+	// without the field keep the permissive fallback onto the subject's current version.
+	const reviewedVer = input.reviewRec.reviewOfVersion;
 	const currentSubjectVer = subjectRec.deliverableVersion ?? 0;
-	if (reviewedVer !== 0 && currentSubjectVer > reviewedVer) return status;
+	if (reviewedVer !== undefined && currentSubjectVer > reviewedVer) return status;
 	const verdictSummary = compactOneLineSummary(input.verdictSource, 90);
 	const at = input.at ?? Date.now();
 	subjectRec.reviewVerdict = {
@@ -153,8 +156,8 @@ export function applyReviewVerdictToSubject(input: {
 		reviewTaskId: input.reviewRec.taskId,
 		...(currentSubjectVer >= 1
 			? { forVersion: currentSubjectVer }
-			: reviewedVer >= 1
-				? { forVersion: reviewedVer }
+			: (reviewedVer ?? 0) >= 1
+				? { forVersion: reviewedVer ?? 0 }
 				: {}),
 		...(verdictSummary ? { summary: verdictSummary } : {}),
 		...(input.reportPath ? { reportPath: input.reportPath } : {}),

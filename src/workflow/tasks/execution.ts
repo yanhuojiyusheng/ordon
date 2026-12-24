@@ -918,9 +918,12 @@ export function settleTaskOutcomeForHost(
 				if (rec.reviewOf) {
 					const subjectRec = tasks.get(rec.reviewOf);
 					if (subjectRec) {
-						const reviewedVer = rec.reviewOfVersion ?? 0;
+						// An explicit `reviewOfVersion` (including 0 = the pre-deliverable submission) pins the reviewed version:
+						// a verdict for an older version must not be stamped onto a newer deliverable. Only legacy rows without the
+						// field keep the permissive fallback onto the subject's current version.
+						const reviewedVer = rec.reviewOfVersion;
 						const currentSubjectVer = subjectRec.deliverableVersion ?? 0;
-						if (reviewedVer === 0 || currentSubjectVer <= reviewedVer) {
+						if (reviewedVer === undefined || currentSubjectVer <= reviewedVer) {
 							const cleanSummary = clipText(
 								redactCommandSecrets(finalText).replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim(),
 								90,
@@ -934,8 +937,8 @@ export function settleTaskOutcomeForHost(
 								reviewTaskId: taskId,
 								...(currentSubjectVer >= 1
 									? { forVersion: currentSubjectVer }
-									: reviewedVer >= 1
-										? { forVersion: reviewedVer }
+									: (reviewedVer ?? 0) >= 1
+										? { forVersion: reviewedVer ?? 0 }
 										: {}),
 								...(cleanSummary ? { summary: cleanSummary } : {}),
 								reportPath: relative(host.paths.projectRoot, fallbackRoundReportPath),
