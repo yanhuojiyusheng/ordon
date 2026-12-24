@@ -536,8 +536,9 @@ export function deliverReportForHost(
 						// A legacy row with no recorded content digest is never replayed from the file's own Digest line: that line is self-asserted and survives a body
 						// rewrite, so only a ledger-recorded digest can prove the retry is the committed submission.
 						const committedDigest = rec.deliverableDigest;
-						// The retry of an already-committed submission is recognized by content, not by `expectedVersion`: at-or-behind the committed
-						// version *and* the same digest, or (for a client that sends no `expectedVersion` at all) simply the same digest.
+						// The retry of an already-committed submission is recognized by content within the retry shape: the same digest *and* an
+						// `expectedVersion` at or behind the committed version (or no `expectedVersion` at all). A submission naming the next version is a
+						// deliberate new round even when its content is byte-identical, so it never takes the replay branch.
 						const retryShaped = expected === undefined || expected <= committedVersion;
 						// The pointer must also still *carry* the committed content: a file replaced in place (same name, different bytes) has to be
 						// refused, because "Delivered vN" would point the superior at content nobody submitted.
@@ -546,7 +547,7 @@ export function deliverReportForHost(
 							pointerCheck.ok &&
 							(pointerCheck.fileHash !== rec.deliverableFileHash ||
 								(pointerCheck.digest !== undefined && pointerCheck.digest !== rec.deliverableDigest));
-						if (committedVersion >= 1 && committedDigest !== undefined && committedDigest === digest) {
+						if (committedVersion >= 1 && committedDigest !== undefined && committedDigest === digest && retryShaped) {
 							if (pointerTampered) {
 								deliverableRefusal = {
 									text: `Refused: the ledger records v${committedVersion} as committed for task ${doneTaskId}, but its file ${relative(host.paths.projectRoot, rec.deliverablePath ?? "")} no longer carries the committed content (the file's digest differs from the recorded one), so this retry cannot be verified as an already-committed submission; nothing was recorded — call get_wf to refresh the task, then deliver again so the version is persisted.`,

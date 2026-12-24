@@ -353,6 +353,98 @@ it("intentional resubmission: the same body at the ledger's next version still l
 	);
 });
 
+it("same digest at the ledger's next expectedVersion is a new round, never a replay of the committed version", async () => {
+	// A retry from a stale `[TASKS]` view carries `expectedVersion <= committedVersion`; a submission naming the *next* version is a deliberate
+	// next round even when its content is byte-identical (e.g. a rework round that forgot `reworkResponse`), so it must reach the v2+ validation
+	// instead of being silently answered with the committed v1 as `replayed`.
+	const taskId = "t-dup-ahead";
+	await deliverProject(
+		"deliver-authority-ahead-version",
+		(paths) => seedTask(paths, taskId, { state: "active", deliverableVersion: 0 }),
+		async ({ rt, paths }) => {
+			const first = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-ahead-1",
+				generation: 1,
+				taskId,
+				fields: { summary: "body one" },
+				body: "body one",
+				expectedVersion: 1,
+			} satisfies DeliverRequest);
+			expect(first.ok, first.text).toBe(true);
+			expect(first.details?.version).toBe(1);
+
+			const ahead = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-ahead-2",
+				generation: 1,
+				taskId,
+				fields: { summary: "body one" },
+				body: "body one",
+				expectedVersion: 2,
+			} satisfies DeliverRequest);
+			expect(ahead.ok, `a next-version submission must not be replayed as the committed v1: ${ahead.text}`).toBe(false);
+			expect(ahead.text).toMatch(/reworkResponse/i);
+			expect(ahead.details?.replayed, "an ahead expectedVersion is not a retry").toBeUndefined();
+			expect(readTaskLedger(paths).get(taskId)?.deliverableVersion, "the committed version must stay v1").toBe(1);
+			const versioned = readdirSync(memberDeliverablesDir(paths, "w1", 1, undefined)).filter(
+				(name) => name.includes(taskId) && /\.v\d+\.md$/.test(name),
+			);
+			expect(versioned.sort()).toEqual([`${taskId}.v1.md`]);
+		},
+	);
+});
+
+it("same digest at the next expectedVersion with a matching reworkResponse lands as a new version, while the stale retry still replays", async () => {
+	const taskId = "t-dup-ahead-rework";
+	const v2Payload = {
+		kind: "deliver",
+		generation: 1,
+		taskId,
+		fields: { summary: "body two", reworkResponse: "answered the rework item" },
+		body: "body two",
+		expectedVersion: 2,
+	} as const;
+	await deliverProject(
+		"deliver-authority-ahead-rework",
+		(paths) => seedTask(paths, taskId, { state: "active", deliverableVersion: 0, reworkCount: 1 }),
+		async ({ rt, paths }) => {
+			const first = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "r-ahead-rework-1",
+				generation: 1,
+				taskId,
+				fields: { summary: "body one", reworkResponse: "answered the first item" },
+				body: "body one",
+				expectedVersion: 1,
+			} satisfies DeliverRequest);
+			expect(first.ok, first.text).toBe(true);
+			expect(first.details?.version).toBe(1);
+
+			const second = await rt.handleMemberRpc("w1", { ...v2Payload, requestId: "r-ahead-rework-2" });
+			expect(second.ok, second.text).toBe(true);
+			expect(second.details?.version).toBe(2);
+
+			// The genuine stale retry (expectedVersion at the committed version) still replays v2.
+			const retry = await rt.handleMemberRpc("w1", { ...v2Payload, requestId: "r-ahead-rework-3" });
+			expect(retry.ok, retry.text).toBe(true);
+			expect(retry.details?.version, "the stale retry hangs on the committed v2").toBe(2);
+			expect(readTaskLedger(paths).get(taskId)?.deliverableVersion).toBe(2);
+
+			// Naming v3 with the identical content is a deliberate next round: it must allocate v3 instead of replaying v2.
+			const third = await rt.handleMemberRpc("w1", { ...v2Payload, requestId: "r-ahead-rework-4", expectedVersion: 3 });
+			expect(third.ok, third.text).toBe(true);
+			expect(third.details?.replayed, "an ahead expectedVersion is a new round, not a replay").toBeUndefined();
+			expect(third.details?.version, "the next round lands on v3").toBe(3);
+			expect(readTaskLedger(paths).get(taskId)?.deliverableVersion).toBe(3);
+			const versioned = readdirSync(memberDeliverablesDir(paths, "w1", 1, undefined)).filter(
+				(name) => name.includes(taskId) && /\.v\d+\.md$/.test(name),
+			);
+			expect(versioned.sort()).toEqual([`${taskId}.v1.md`, `${taskId}.v2.md`, `${taskId}.v3.md`]);
+		},
+	);
+});
+
 it("conservative scope: a refused deliver is never replayed, so a retried refusal still reports the real blocker", async () => {
 	// Only an ok reply with an authoritative version counts as committed. A refusal (here: a stale expectedVersion) must run again on retry instead of
 	// being handed back as if it had been recorded.
