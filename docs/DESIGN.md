@@ -1,6 +1,6 @@
-# pi-steward final design (v0.5)
+# pi-steward Architecture & Design
 
-This file consolidates the conclusions of this round of discussion; implement it as written. All changes are committed locally, **never pushed**.
+Contributor reference for `pi-steward`'s architecture, collaboration primitives, and runtime invariants. All changes are committed locally, **never pushed** unless explicitly instructed.
 
 ## One-line positioning
 
