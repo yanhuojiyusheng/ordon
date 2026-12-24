@@ -28,6 +28,8 @@ interface WfInternals {
 	tasksOpen: boolean;
 	tasksTab: string;
 	tasksDetailOpen: boolean;
+	wfDetailMode: string;
+	wfDetailEnteredViaTask: boolean;
 	wfState: WfPaneState;
 	wfOut: { geometry?: WfPaneGeometry };
 }
@@ -232,6 +234,37 @@ describe("k pane [5] Workflows tab", () => {
 		expect(internals.tasksOpen).toBe(true);
 		comp.handleInput("\x1b");
 		expect(internals.tasksOpen).toBe(false);
+		comp.dispose();
+	});
+
+	it("labels the Esc/q back hint by the real return target: graph-opened task → graph, output-opened task → output", () => {
+		const { comp, internals, plain } = makeComponent();
+		comp.handleInput("w");
+		plain(130);
+		comp.handleInput("\r"); // list -> graph focus (default node `impl`)
+		expect(internals.wfState.focus).toBe("graph");
+
+		// `t` straight from graph focus: Esc returns to the graph, so the hint/corner title must not promise the output view.
+		comp.handleInput("t");
+		expect(internals.tasksDetailOpen).toBe(true);
+		expect(internals.wfDetailMode).toBe("task");
+		expect(internals.wfDetailEnteredViaTask).toBe(true);
+		const fromGraph = plain(130);
+		expect(fromGraph).toContain("Esc/q back");
+		expect(fromGraph).not.toContain("back to output");
+		// Return behaviour is unchanged: Esc lands on graph focus.
+		comp.handleInput("\x1b");
+		expect(internals.tasksDetailOpen).toBe(false);
+		expect(internals.wfState.focus).toBe("graph");
+
+		// output → `t`: Esc goes back to output, so the hint keeps saying "back to output".
+		comp.handleInput("\r");
+		comp.handleInput("t");
+		expect(internals.wfDetailMode).toBe("task");
+		expect(internals.wfDetailEnteredViaTask).toBe(false);
+		const fromOutput = plain(130);
+		expect(fromOutput).toContain("Esc/q back to output");
+		expect(fromOutput).not.toContain("Esc/q back ·");
 		comp.dispose();
 	});
 

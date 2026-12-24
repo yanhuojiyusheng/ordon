@@ -470,6 +470,7 @@ export class StewardViewComponent implements Component {
 			tasksDetailOpen: this.tasksDetailOpen,
 			tasksDetailScroll: this.tasksDetailScroll,
 			wfDetailMode: this.wfDetailMode,
+			wfDetailEnteredViaTask: this.wfDetailEnteredViaTask,
 			wfDetailExpanded: this.wfDetailExpanded,
 			...(gateOutput ? { gateOutput } : {}),
 			wf: this.wfState,

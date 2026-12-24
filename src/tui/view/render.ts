@@ -79,6 +79,8 @@ export interface RenderState {
 	tasksDetailScroll?: number;
 	/** Sub-mode inside a Workflows graph node detail (`"output"` = member output or gate log; `"task"` = bound step task). */
 	wfDetailMode?: WfDetailMode;
+	/** Whether that task detail was opened straight from graph focus (`t`), in which case Esc returns to the graph instead of the output view. */
+	wfDetailEnteredViaTask?: boolean;
 	/** Whether long tool args & results are expanded inside a Workflows agent node output view (`e` toggle). */
 	wfDetailExpanded?: boolean;
 	/** Loaded gate log output for a Workflows `{ run }` node detail view. */
@@ -2630,6 +2632,7 @@ function drawTasksPane(
 	const liveWfCount = workflows.filter((w) => w.live).length;
 	const wfSel = tab === "workflows" ? workflowSelectedNode(workflows, state.wf) : undefined;
 	const wfDetailMode: WfDetailMode = state.wfDetailMode ?? "output";
+	const wfDetailEnteredViaTask = Boolean(state.wfDetailEnteredViaTask);
 
 	const title = detailOpen
 		? tab === "workflows" && wfSel
@@ -2652,7 +2655,9 @@ function drawTasksPane(
 		lang,
 		detailOpen
 			? tab === "workflows" && wfDetailMode === "task"
-				? TXT.keys.wfBackOutput
+				? wfDetailEnteredViaTask
+					? TXT.keys.back
+					: TXT.keys.wfBackOutput
 				: TXT.tasks.backToList
 			: TXT.tasks.closePane,
 	);
@@ -3185,8 +3190,9 @@ function drawBottomBar(
 						["↑↓", K("scrollLog"), 4],
 					];
 				} else if (mode === "task") {
+					// Opened from graph focus (`t`): Esc leaves the detail and lands on the graph, so only the output → task path returns to output.
 					hints = [
-						["Esc/q", K("wfBackOutput"), 0],
+						["Esc/q", K(state.wfDetailEnteredViaTask ? "back" : "wfBackOutput"), 0],
 						["↑↓", K("scroll"), 4],
 						["t", K("wfNodeOutput"), 5],
 					];

@@ -342,3 +342,73 @@ it("view/detail prefers actual live session model over configured model and labe
 		expect(out).not.toContain("google-ai-ultra/gemini-4-hydrogen");
 	}
 });
+
+it("workflows task detail: Esc/q hint and corner title follow the real return target (zh + en)", () => {
+	const wfRecord = {
+		version: 3,
+		id: "wf-3a9c",
+		name: "cache-refactor",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		worktreeId: "wf-3a9c",
+		entryNodes: ["impl"],
+		outputNodes: ["impl"],
+		status: "running",
+		nodes: {
+			impl: {
+				id: "impl",
+				kind: "agent",
+				state: "running",
+				pipe: "summary",
+				target: "m1",
+				goal: "Rewrite LRU cache",
+				activations: 1,
+				taskId: "t-impl",
+				updatedAt: 1_700_000_000_000,
+			},
+		},
+		nodeOrder: ["impl"],
+		edges: [],
+		edgeStates: {},
+		edgeSeq: 0,
+		activitySeq: 0,
+		createdAt: 1_700_000_000_000,
+		updatedAt: 1_700_000_000_000,
+	};
+	const extra = {
+		workflows: () => ({ live: [wfRecord], history: [] }),
+		pendingTasks: () => new Map([["t-impl", { target: "m1", text: "Rewrite LRU cache", assigner: "boss" }]]),
+	};
+	const baseState: Partial<RenderState> = {
+		tasksOpen: true,
+		tasksTab: "workflows",
+		tasksDetailOpen: true,
+		wfDetailMode: "task",
+		wf: { cursor: 0, focus: "graph", nodeId: "impl" },
+	};
+	const cases = [
+		{ lang: "en" as const, entered: true, back: "Esc/q back", backOutput: "Esc/q back to output" },
+		{ lang: "zh" as const, entered: true, back: "Esc/q 返回", backOutput: "Esc/q 返回输出" },
+		{ lang: "en" as const, entered: false, back: "Esc/q back", backOutput: "Esc/q back to output" },
+		{ lang: "zh" as const, entered: false, back: "Esc/q 返回", backOutput: "Esc/q 返回输出" },
+	];
+	for (const { lang, entered, back, backOutput } of cases) {
+		const out = render(lang, { ...baseState, wfDetailEnteredViaTask: entered }, 130, 32, extra)
+			.map((l) => stripTerminalSequences(l))
+			.join("\n");
+		if (entered) {
+			// graph-opened task: Esc lands on the graph, so neither the bottom-bar hint nor the corner title may say "output".
+			expect(out).toContain(back);
+			expect(out).not.toContain(backOutput);
+			expect(out).not.toContain("back to output");
+			expect(out).not.toContain("返回输出");
+		} else {
+			// output-opened task: Esc goes back to output, so the hint keeps naming it.
+			expect(out).toContain(backOutput);
+			expect(out).not.toContain(`${back} ·`);
+		}
+	}
+});
