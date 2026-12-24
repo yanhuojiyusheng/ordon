@@ -10,7 +10,7 @@ import type { Canvas, CellStyle } from "./canvas.js";
 import { formatClock, formatDuration } from "./messages.js";
 import type { ViewPalette } from "./palette.js";
 import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
-import type { Rect, ViewWfNode, ViewWorkflow } from "./types.js";
+import type { Rect, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
 import { drawWorkflowGraph, wfNodeVisual, wfStateWord } from "./wf-draw.js";
 import { layoutWorkflowGraph, type WfDensity, type WfGraphLayout, wfStateIcon } from "./wf-layout.js";
 import { wfProgress } from "./wf-snapshot.js";
@@ -348,9 +348,30 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 		[`${wfStateIcon(node.state, ascii)} ${node.id}`, palette.style(vis.color, { bold: true })],
 		dot,
 		[wfStateWord(node, lang), palette.style(vis.color)],
+	];
+	// Surface bounded edges (`max` defined) right after the node state so long `writeScope` lists never clip
+	// forward-edge loop limits (e.g. `verify -> fix (fail, max=2)` paired with an unbounded `fix -> verify` back edge).
+	const boundedEdges = wf.edges.filter((e) => e.max !== undefined && (e.from === node.id || e.to === node.id));
+	if (boundedEdges.length > 0) {
+		const loopIcon = ascii ? "@" : "↺";
+		const outArrow = ascii ? "->" : "→";
+		const whenMark = (w: ViewWfEdge["when"]): string =>
+			w === "pass" ? (ascii ? "v" : "✓") : w === "fail" ? (ascii ? "x" : "✗") : "";
+		const items = boundedEdges.map((e) => {
+			const bound = `${e.runs}/${e.max}`;
+			if (e.to === node.id && e.from !== node.id) {
+				return `${e.from}${whenMark(e.when)} ${bound}`;
+			}
+			const dir = e.back ? "" : outArrow;
+			return `${dir}${e.to}${whenMark(e.when)} ${bound}`;
+		});
+		const anyUsed = boundedEdges.some((e) => e.runs > 0);
+		head.push(dot, [`${loopIcon} ${items.join(", ")}`, palette.style(anyUsed ? "warning" : "muted")]);
+	}
+	head.push(
 		dot,
 		[node.kind === "external" ? pickLang(lang, TXT.wfState.external) : node.kind, palette.style("muted")],
-	];
+	);
 	if (node.kind === "agent") {
 		const scope = node.readOnly
 			? pickLang(lang, TXT.wf.readOnly)

@@ -551,4 +551,92 @@ describe("k pane [5] Workflows tab", () => {
 			rmSync(rootDir, { recursive: true, force: true });
 		}
 	});
+
+	it("surfaces forward-edge loop bounds (`runs/max`) on both the graph canvas and the node inspector even when the back edge itself has no max", () => {
+		const team = makeTeamFixture(1, 2);
+		const wf: GraphWorkflowRecord = {
+			version: 3,
+			id: "wf-fwdmax",
+			name: "fwd-bounded-loop",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: ["m1"],
+			worktreeId: "wf-fwdmax",
+			entryNodes: ["apply"],
+			outputNodes: ["review"],
+			status: "running",
+			nodes: {
+				apply: { id: "apply", kind: "run", state: "passed", pipe: "none", run: ["git diff b79d"], activations: 1, updatedAt: NOW - 120_000 },
+				verify: { id: "verify", kind: "run", state: "passed", pipe: "none", run: ["node --test"], activations: 1, updatedAt: NOW - 90_000 },
+				review: { id: "review", kind: "agent", state: "passed", pipe: "summary", target: "m1", readOnly: true, verdict: "pass", activations: 1, updatedAt: NOW - 60_000 },
+				fix: {
+					id: "fix",
+					kind: "agent",
+					state: "skipped",
+					pipe: "summary",
+					target: "m2",
+					goal: "Fix failures reported by verify or review",
+					writeScope: ["src/cli.ts", "src/local-fetch.ts", "src/service.ts", "src/very-long-module-name-for-clipping-check.ts"],
+					activations: 0,
+					updatedAt: NOW - 30_000,
+				},
+			},
+			nodeOrder: ["apply", "verify", "review", "fix"],
+			edges: [
+				{ id: "e1", from: "apply", to: "verify", when: "pass", back: false },
+				{ id: "e2", from: "verify", to: "review", when: "pass", back: false },
+				{ id: "e3", from: "verify", to: "fix", when: "fail", max: 2, back: false },
+				{ id: "e4", from: "review", to: "fix", when: "fail", max: 2, back: false },
+				{ id: "e5", from: "fix", to: "verify", when: "always", back: true },
+			],
+			edgeStates: {
+				e1: { token: "fired", runs: 1 },
+				e2: { token: "fired", runs: 1 },
+				e3: { token: "none", runs: 0 },
+				e4: { token: "none", runs: 0 },
+				e5: { token: "none", runs: 0 },
+			},
+			edgeSeq: 5,
+			activitySeq: 0,
+			createdAt: NOW - 150_000,
+			roundStartedAt: NOW - 150_000,
+			updatedAt: NOW - 30_000,
+		};
+		const feed = new ViewFeed();
+		const source: SnapshotSource = {
+			...makeSnapshotSource(team),
+			workflows: () => ({ live: [wf], history: [] }),
+		};
+		const tui = dev<TUI>({ terminal: { rows: 36, columns: 130 }, requestRender: () => {} });
+		const bridge: ViewHostBridge = {
+			getCtx: () => undefined,
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
+		};
+		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		const plain = () => comp.render(130).map((l) => stripTerminalSequences(l)).join("\n");
+
+		comp.render(130);
+		comp.handleInput("w");
+		comp.handleInput("\r"); // enter graph -> `apply`
+		// Canvas draws `0/2` directly on the long horizontal span of `verify -> fix (fail, max=2)`
+		const onApply = plain();
+		expect(onApply).toContain("↺ ×0");
+		expect(onApply).toContain("0/2");
+
+		// Navigate right: apply -> verify -> review -> fix
+		comp.handleInput("\x1b[C");
+		expect(plain()).toContain("↺ →fix✗ 0/2");
+		comp.handleInput("\x1b[C");
+		expect(plain()).toContain("↺ →fix✗ 0/2");
+		comp.handleInput("\x1b[C");
+		// Even with a long `writeScope` list, the inspector shows both incoming `max=2` bounds before `writeScope` clips!
+		const onFix = plain();
+		expect(onFix).toContain("↺ verify✗ 0/2, review✗ 0/2");
+		comp.dispose();
+	});
 });

@@ -345,6 +345,47 @@ export function drawWorkflowGraph(
 					const lx = ox + route.loopLabel.x - Math.floor(text.length / 2);
 					canvas.drawText(lx, oy + route.loopLabel.y, text, style, text.length, false, ascii);
 				}
+			} else if (!route.back && edge.max !== undefined) {
+				// Forward bounded edges (e.g. `verify -> fix (fail, max=2)` closing an overlapping loop whose back edge
+				// carries no `max` of its own): render `runs/max` on the longest clear horizontal span of the route.
+				const bound = `${edge.runs}/${edge.max}`;
+				let bestStart = 0;
+				let bestLen = 0;
+				let bestY = 0;
+				for (let pi = 0; pi < route.points.length - 1; pi += 1) {
+					const a = route.points[pi]!;
+					const b = route.points[pi + 1]!;
+					if (a.y !== b.y) continue;
+					const y = a.y;
+					const lo = Math.min(a.x, b.x) + 1;
+					const hi = Math.max(a.x, b.x) - 1;
+					let runStart = lo;
+					let runLen = 0;
+					for (let cx = lo; cx <= hi; cx += 1) {
+						const ch = canvas.getChar(ox + cx, oy + y);
+						const isHoriz = ch === "─" || ch === "╌" || ch === "┈" || ch === "-" || ch === ".";
+						const reserved =
+							(cx === route.arrow.x && y === route.arrow.y) ||
+							(route.label !== undefined && cx === route.label.x && y === route.label.y);
+						if (isHoriz && !reserved) {
+							if (runLen === 0) runStart = cx;
+							runLen += 1;
+							if (runLen > bestLen) {
+								bestStart = runStart;
+								bestLen = runLen;
+								bestY = y;
+							}
+						} else {
+							runLen = 0;
+						}
+					}
+				}
+				const full = ` ${bound} `;
+				const text = full.length <= bestLen ? full : bound.length <= bestLen ? bound : "";
+				if (text) {
+					const lx = ox + bestStart + Math.floor((bestLen - text.length) / 2);
+					canvas.drawText(lx, oy + bestY, text, style, text.length, false, ascii);
+				}
 			}
 			const target = nodeById.get(edge.to);
 			if (opts.motion && !route.back && edge.token === "fired" && target?.state === "running") {
