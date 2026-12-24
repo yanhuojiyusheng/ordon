@@ -16,7 +16,6 @@ import { createHireTool as createMemberHireTool } from "../../src/tools/member/h
 import { hireApprovalDialog } from "../../src/tui/dialog.ts";
 import { ViewFeed } from "../../src/tui/view/feed.ts";
 import { buildViewSnapshot } from "../../src/tui/view/snapshot.ts";
-import { buildTaskStaffingPrompt } from "../../src/prompts/boss.ts";
 import { buildMemberState, buildStewardState } from "../../src/workflow/inject.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistoryAll } from "../../src/workflow/task-history.ts";
@@ -652,12 +651,8 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(vacantBossState?.state).toContain("pool:eng-fix(worker×2)");
 		expect(vacantBossState?.state).not.toContain("Kai(worker)");
 		expect(vacantBossState?.state).not.toContain("Leo(worker)");
-
-		const staffing = buildTaskStaffingPrompt(latestTeam);
-		expect(staffing).toContain("3 pools:");
-		expect(staffing).toContain("fix-pool (5 worker)");
-		expect(staffing).toContain("blind-squad [temp] (2 explorer)");
-		expect(staffing).toContain("eng-fix (2 worker in eng)");
+		expect(vacantBossState?.state).toContain("fix-pool(worker×5)");
+		expect(vacantBossState?.state).toContain("blind-squad(explorer×2, temp)");
 	});
 
 	it("standalone temporary member stays alive on deliver/cancel/multi-task and auto-releases when last task finishes done (including finish_task merge:true)", async () => {

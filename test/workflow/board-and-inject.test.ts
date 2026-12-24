@@ -412,10 +412,14 @@ it("inject: zero-reanchor red line — a plan update never changes the Boss or m
 	expect(memberPlanned.state.includes("0/1 steps") && memberPlanned.state.includes("● change the signature"), "a member reanchor must append the plan tree below Current").toBeTruthy();
 });
 
-it("inject: returns undefined when there is nothing to say (no injection)", () => {
+it("inject: an empty team surfaces [NOW] bootstrap guidance even before a task is set (covering /steward start + plain chat)", () => {
 	const team: Team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
 	const built = buildStewardState({ team, statuses: [], planned: true });
-	expect(built, `no task, no members and no action means no injection: ${built && built.state}`).toBe(undefined);
+	expect(built?.state).toContain("[STEWARD ACTIVE team=0]");
+	expect(built?.state).toContain("[NOW]");
+	expect(built?.state).toContain("The team is currently empty");
+	expect(built?.state).not.toContain("[GOAL]");
+	expect(built?.state).not.toContain("[TASKS");
 });
 
 it("inject: after wrapping up only a 'wrapping up' line remains and no more work is nudged", () => {

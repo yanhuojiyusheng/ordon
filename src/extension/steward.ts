@@ -28,7 +28,7 @@ import {
 	WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
 	WORKTREE_PURE_SLEEP_BLOCK_REASON,
 } from "../rack/worktree-guard.js";
-import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt, buildTaskStaffingPrompt } from "../prompts/boss.js";
+import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { writeTextAtomicIfAbsent } from "../team/team.js";
 import { isThinkingLevel, type BossDelivery, type Role, type StewardLanguage, type ThinkingLevel } from "../team/types.js";
@@ -545,8 +545,6 @@ export interface StewardCommandDeps {
 	onExternalStateChange?(): void;
 	/** After `/steward settings` hot-updates the config, notify the host to sync the foreground Boss toolset and UI state. */
 	onConfigUpdated?(info: { codemodeChanged: boolean }): void;
-	/** When the user explicitly dispatches a task via `/steward <task>` or `/steward start <task>`, schedule a one-shot injection of the team-recruitment/headcount guidance for the next turn. */
-	queueTaskStaffing?(): void;
 	/** Return the team name active in the current session (defaults to `"default"`). */
 	currentTeam?(): string;
 	/** Hot team switching triggered only by a user command (fully transparent to the Boss; auto-pauses running tasks of the old team and re-anchors the dynamic state block). */
@@ -678,7 +676,6 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			runtime.setTask(task);
 			deps.writePlanEntry?.({ task });
 			deps.onExternalStateChange?.();
-			deps.queueTaskStaffing?.();
 			ui.enter(task);
 			return;
 		}
@@ -688,7 +685,6 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			runtime.setTask(task);
 			deps.writePlanEntry?.({ task });
 			deps.onExternalStateChange?.();
-			if (task) deps.queueTaskStaffing?.();
 			ui.enter(task);
 			return;
 		}
@@ -1188,8 +1184,6 @@ export default function (pi: ExtensionAPI) {
 	/** Whether the boss opened a talk this round that has not been retracted (allowing wait right after in the same turn, avoiding the race where the member has not reported agent_start yet). */
 	let bossAwaitingReply = false;
 	let lastBossAssistantOutcome: { stopReason?: string; errorMessage?: string } | undefined;
-	/** The user just dispatched a task via `/steward <task>` or `/steward start <task>`; inject the formation guidance once at the next `before_agent_start`. */
-	let pendingTaskStaffing = false;
 	let activatedBossCodemode = false;
 	const viewFeed = new ViewFeed();
 	let viewController: StewardViewController | undefined;
@@ -1444,7 +1438,6 @@ export default function (pi: ExtensionAPI) {
 		const previousCwd = previous?.cwd;
 		cancelBossWait();
 		clearBossWakingGuard();
-		pendingTaskStaffing = false;
 		syncBossCodemode(false);
 		const previousView = viewController;
 		const previousCost = costController;
@@ -2092,9 +2085,6 @@ export default function (pi: ExtensionAPI) {
 						viewFeed.setLanguage(currentLang(runtime.config));
 						commandUi.refresh();
 					},
-					queueTaskStaffing: () => {
-						pendingTaskStaffing = true;
-					},
 					currentTeam: () => resolveSessionTeam(ctx.cwd),
 					switchTeam: (teamName, options) => switchTeam(teamName, ctx, options),
 					getAvailableSkills: () => collectAvailableSkills(pi.getCommands()),
@@ -2153,8 +2143,7 @@ export default function (pi: ExtensionAPI) {
 		cancelBossWait,
 	);
 
-	// After entering steward mode, the boss control prompt is injected through Pi 1.6 structured sections; it is removed together with the diff on exit.
-	// If the user has just explicitly dispatched a task via `/steward <task>`, inject the recruitment/headcount guidance once in that turn as a hidden custom message (without disturbing the system prompt cache).
+	// After entering steward mode, the boss control prompt (including permanent org axioms) is injected through Pi 1.6 structured sections; it is removed together with the diff on exit.
 	pi.on("before_agent_start", async (event, ctx) => {
 		cancelBossWait();
 		clearBossWakingGuard();
@@ -2164,26 +2153,10 @@ export default function (pi: ExtensionAPI) {
 		syncBossCodemode(activeInMode && runtime?.config.codemode !== false);
 		if (!activeInMode) return;
 		const paths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
-		const extra = buildBossPrompt(paths);
-		const promptResult = applyBossSystemPrompt(event, extra);
-		const isUserTurn = !("messageType" in event) || event.messageType === "user";
-		const userPrompt = "prompt" in event && typeof event.prompt === "string" ? event.prompt : "";
-		const isExplicitUserMessage = isUserTurn && (!userPrompt || userPrompt.startsWith("[from user]\n"));
-		if (pendingTaskStaffing && isExplicitUserMessage && runtime) {
-			pendingTaskStaffing = false;
-			const staffing = buildTaskStaffingPrompt(runtime.reload(), {
-				directSpanRemindThreshold: runtime.config.directSpanRemindThreshold,
-			});
-			return {
-				...(promptResult ?? {}),
-				message: {
-					customType: "steward-staffing",
-					content: staffing,
-					display: false,
-				},
-			};
-		}
-		return promptResult;
+		const extra = buildBossPrompt(paths, {
+			directSpanRemindThreshold: runtime?.config.directSpanRemindThreshold,
+		});
+		return applyBossSystemPrompt(event, extra);
 	});
 
 	/**

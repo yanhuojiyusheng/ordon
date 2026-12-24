@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
-import { buildTaskStaffingPrompt } from "../../src/prompts/boss.js";
+import { buildBossPrompt } from "../../src/prompts/boss.js";
 import type { RackEvent } from "../../src/rack/rack-protocol.js";
 
 type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
@@ -487,7 +487,7 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			// 1) Hot-swapped threshold 4: the 3rd person triggers no reminder, the 4th does
 			rt.updateConfig({ directSpanRemindThreshold: 4 });
 			expect(rt.config.directSpanRemindThreshold).toBe(4);
-			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 4 })).toContain("4+ direct reports");
+			expect(buildBossPrompt(paths, { directSpanRemindThreshold: 4 })).toContain("4+ direct reports");
 
 			const res3 = await bossHire.execute(
 				"cfg-3",
@@ -515,7 +515,7 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			// 2) Hot-swapped threshold 0 (reminders off): hiring on up to the 5th person raises no org reminder at all
 			rt.updateConfig({ directSpanRemindThreshold: 0 });
 			expect(rt.config.directSpanRemindThreshold).toBe(0);
-			expect(buildTaskStaffingPrompt(loadTeam(paths), { directSpanRemindThreshold: 0 })).not.toContain("9+ direct reports");
+			expect(buildBossPrompt(paths, { directSpanRemindThreshold: 0 })).not.toContain("9+ direct reports");
 			expect(rt.stewardState()?.state).not.toContain("Before dispatch");
 
 			const res5 = await bossHire.execute(

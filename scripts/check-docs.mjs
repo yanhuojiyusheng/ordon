@@ -663,7 +663,7 @@ check("Departments: README / DESIGN / prompts state the department-creation rule
 	const readme = read("README.md");
 	const design = read("docs/DESIGN.md");
 	const boss = read("src/prompts/boss.md");
-	const bossStaffing = `${read("src/prompts/staffing-empty.md")}\n${read("src/prompts/staffing-existing.md")}`;
+	const orgAxioms = read("src/prompts/org-axioms.md");
 	for (const [label, text] of [["README", readme], ["DESIGN", design]]) {
 		assert(text.includes("/steward dept"), `${label} must document /steward dept usage`);
 		assert(
@@ -672,7 +672,7 @@ check("Departments: README / DESIGN / prompts state the department-creation rule
 		);
 	}
 	assert(/建部必须带部长|建部要有部长|must be created with a manager/i.test(`${readme}${design}`), "docs must state that a new department needs a manager");
-	assert(`${boss}\n${bossStaffing}`.includes('dept({ action: "create"'), "the boss control prompt or the staffing guide must tell it how to create a department with the dept tool");
+	assert(`${boss}\n${orgAxioms}`.includes('dept({ action: "create"'), "the boss control prompt / org-axioms must tell it how to create a department with the dept tool");
 	// general is no longer a fallback department: it may only appear when docs say it has been migrated.
 	const generalUses = [...(`${readme}${design}`).matchAll(/general/g)].length;
 	assert(generalUses > 0, "docs must state that general in legacy data has been migrated (otherwise users think it still exists)");
@@ -894,12 +894,11 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 			.replaceAll("{{orgAxioms}}", () => orgAxioms.replaceAll("{{goalScope}}", () => goalScope))
 			.replaceAll("{{wfControls}}", () => wfControls.replaceAll("{{singleShortcutScope}}", () => singleShortcutScope));
 	const bossRules = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or trivial 1-hop calls');
-	const bossStaffing = `${read("src/prompts/staffing-empty.md")}\n${read("src/prompts/staffing-existing.md")}`;
 	const managerRules = expandOrg(read("src/prompts/manager.md"), "parent", "trivial 1-hop calls");
 	assert(!/这批活的分组名/.test(bossRules) && !/batch group name/i.test(bossRules), "the boss prompt must no longer call a department “a grouping name for this batch of work”");
 	assert(
-		`${bossRules}\n${bossStaffing}`.toLowerCase().includes("standing department"),
-		"the boss prompt or the staffing guide must state that departments are standing departments",
+		/standing (?:functional )?departments?/i.test(bossRules),
+		"the boss prompt must state that departments are standing functional departments",
 	);
 	assert(bossRules.includes("create_wf") && managerRules.includes("create_wf"), "the boss and manager prompts must state that dispatch and rework use create_wf");
 	assert(bossRules.includes("finish_wf") && managerRules.includes("finish_wf"), "the boss and manager prompts must state that settlement uses finish_wf");
@@ -1189,12 +1188,10 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 	const expandedBoss = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or trivial 1-hop calls');
 	const expandedManager = expandOrg(read("src/prompts/manager.md"), "parent", "trivial 1-hop calls");
 	const budgets = [
-		["src/prompts/boss.md (expanded)", expandedBoss.length, 3300],
-		["src/prompts/manager.md (expanded)", expandedManager.length, 3600],
-		["src/prompts/org-axioms.md", orgAxioms.length, 1600],
+		["src/prompts/boss.md (expanded)", expandedBoss.length, 3800],
+		["src/prompts/manager.md (expanded)", expandedManager.length, 4000],
+		["src/prompts/org-axioms.md", orgAxioms.length, 1800],
 		["src/prompts/wf-controls.md", wfControls.length, 800],
-		["src/prompts/staffing-empty.md", read("src/prompts/staffing-empty.md").length, 1500],
-		["src/prompts/staffing-existing.md", read("src/prompts/staffing-existing.md").length, 1500],
 		["src/prompts/member.md", read("src/prompts/member.md").length, 4700],
 		["src/prompts/worker.md", read("src/prompts/worker.md").length, 2500],
 		["src/prompts/reviewer.md", read("src/prompts/reviewer.md").length, 2500],

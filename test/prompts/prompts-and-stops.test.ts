@@ -5,11 +5,8 @@ import * as __load5 from "../../src/project/paths.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import {
 	BOSS_PROMPT,
-	STAFFING_EMPTY_PROMPT,
-	STAFFING_EXISTING_TEMPLATE,
 	applyDirectSpanThreshold,
 	buildBossPrompt,
-	buildTaskStaffingPrompt,
 } from "../../src/prompts/boss.ts";
 import * as __load1 from "../../src/prompts/roles.ts";
 import { ROLE_PROMPTS, rolePrompt } from "../../src/prompts/roles.ts";
@@ -150,12 +147,15 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 			expect(boss.includes(keyword), `boss control prompt should include key collaboration convention: ${keyword}`).toBeTruthy();
 		}
 
-		// The on-demand staffing guidance for an empty team and for an existing team leaves no placeholder behind and contains the key staffing rules
-		const emptyTeam = loadTeam(paths);
-		const emptyStaffing = buildTaskStaffingPrompt(emptyTeam);
-		expect(emptyStaffing === STAFFING_EMPTY_PROMPT && !/\{\{[^}]+\}\}/.test(emptyStaffing), "empty-team staffing guidance should have no unexpanded placeholders").toBeTruthy();
-		for (const keyword of ["Role × Topology × Lifecycle", "Bootstrap sequence", "standing departments", 'dept({ action: "create"', "hire"]) {
-			expect(emptyStaffing.includes(keyword), `empty-team recruiting guidance should include: ${keyword}`).toBeTruthy();
+		// Resident org axioms live directly in the boss and manager prompts (no separate one-shot staffing templates).
+		for (const keyword of [
+			"Role × Topology × Lifecycle",
+			"Before hiring or dispatching",
+			"Reuse capacity independently of topology",
+			"standing functional departments",
+			'dept({ action: "create"',
+		]) {
+			expect(boss.includes(keyword), `boss prompt should permanently include org axiom: ${keyword}`).toBeTruthy();
 		}
 
 		const team = loadTeam(paths);
@@ -165,21 +165,6 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 			{ name: "r1", codename: "Riley", role: "reviewer", department: "core" },
 			{ name: "e1", codename: "Echo", role: "explorer", department: "core" },
 		]);
-		const existingStaffing = buildTaskStaffingPrompt(team);
-		expect(!/\{\{[^}]+\}\}/.test(existingStaffing), "existing-team staffing assessment guidance should have no unexpanded placeholders").toBeTruthy();
-		expect(
-			existingStaffing.includes("currently has 4 members") &&
-				existingStaffing.includes("1 standing departments") &&
-				existingStaffing.includes("Reuse idle members first"),
-			`existing-team staffing guidance should include the current state and reuse assessment: ${existingStaffing}`,
-		).toBeTruthy();
-
-		// Temporary departments are counted separately rather than mislabeled as standing departments.
-		hireMembers(team, paths, [
-			{ name: "tm1", codename: "Toby", role: "manager", department: "burst", temporary: true, departmentTemporary: true },
-		]);
-		const mixedStaffing = buildTaskStaffingPrompt(team);
-		expect(mixedStaffing).toContain("1 standing / 1 temporary departments");
 		for (const name of ["m1", "w1", "r1", "e1"]) {
 			const prompt = rolePrompt(team, team.members[name]!, paths);
 			expect(!/\{\{[^}]+\}\}/.test(prompt), `${name} prompt should contain no unexpanded placeholders`).toBeTruthy();
@@ -423,12 +408,12 @@ it("stop: cancel running and queued tasks by member or everyone, keeping session
 	}
 });
 
-it("prompts: /steward injects staffing guidance once per roster when dispatching a task (empty-team recruiting / existing-team assessment / receipts not miscounted)", async () => {
+it("prompts: boss keeps stable resident org axioms across /steward start, /steward <task>, and roster growth while empty-team guidance flows through tail [NOW]", async () => {
 	const { default: install } = __load3;
+	const { buildStewardState } = __load4;
 	const dir = mkdtempSync(join(tmpdir(), "steward-staffing-hook-"));
 	const paths = stewardPaths(dir);
-	type StaffingMessage = { customType?: string; display?: boolean; content: string };
-	type BeforeResult = { message?: StaffingMessage; systemPrompt?: string };
+	type BeforeResult = { message?: { customType?: string; display?: boolean; content: string }; systemPrompt?: string };
 	type BeforeEv = { messageType: string; prompt: string; systemPromptOptions: { sections: Record<string, string> } };
 	type BeforeStart = (ev: BeforeEv, ctx: unknown) => Promise<BeforeResult | undefined>;
 	type LifecycleHook = (ev: { reason: string }, ctx: unknown) => Promise<unknown>;
@@ -476,40 +461,34 @@ it("prompts: /steward injects staffing guidance once per roster when dispatching
 		const stewardCommand = commands.get("steward")!;
 		await sessionStart({ reason: "startup" }, ctx);
 
-		// 1) /steward start with no task: no staffing guidance is triggered
+		// 1) /steward start with no task: resident boss prompt already carries full org axioms; no side-channel message
 		await stewardCommand.handler("start", ctx);
 		const idleEv: BeforeEv = { messageType: "user", prompt: "[from user]\njust chatting", systemPromptOptions: { sections: {} } };
 		const idleRes = await beforeStart(idleEv, ctx);
-		expect(!idleRes?.message, `a task-less /steward start should not inject staffing guidance: ${JSON.stringify(idleRes)}`).toBeTruthy();
-		expect(idleEv.systemPromptOptions.sections["steward-boss"], "the system prompt section should only inject the control prompt").toBe(BOSS_PROMPT);
+		expect(!idleRes?.message, `should not inject a separate staffing message: ${JSON.stringify(idleRes)}`).toBeTruthy();
+		expect(idleEv.systemPromptOptions.sections["steward-boss"]).toBe(BOSS_PROMPT);
+		expect(idleEv.systemPromptOptions.sections["steward-boss"]).toContain("Before hiring or dispatching");
+		expect(idleEv.systemPromptOptions.sections["steward-boss"]).toContain("Reuse capacity independently of topology");
 
-		// 2) Empty team + /steward <task>: the user message stays clean and before_agent_start injects the empty-team recruiting guidance exactly once
+		// Empty-team state block includes [NOW] guidance even when entered via `/steward start` (without an initial taskText)
+		const emptyStartState = buildStewardState({ team: loadTeam(paths), statuses: [] });
+		expect(emptyStartState?.state).toContain("[STEWARD ACTIVE team=0]");
+		expect(emptyStartState?.state).toContain("[NOW]");
+		expect(emptyStartState?.state).toContain("The team is currently empty");
+		expect(emptyStartState?.state).toContain("one hire batch");
+
+		// 2) Empty team + /steward <task>: identical system prompt section (prefix-cache safe) and no hidden staffing message
 		sentUser.length = 0;
 		await stewardCommand.handler("fix a complex race condition", ctx);
-		expect(sentUser.at(-1), `the user message bubble should not mix in staffing guidance: ${sentUser.at(-1)}`).toBe("[from user]\nfix a complex race condition");
-
-		// A member receipt arriving mid-flight (not [from user]) must not consume pendingTaskStaffing by mistake
-		const receiptEv: BeforeEv = { messageType: "user", prompt: "[reply from Alex]\ndone", systemPromptOptions: { sections: {} } };
-		const receiptRes = await beforeStart(receiptEv, ctx);
-		expect(!receiptRes?.message, "member receipts must not consume or receive staffing guidance").toBeTruthy();
+		expect(sentUser.at(-1), `the user message bubble should stay clean: ${sentUser.at(-1)}`).toBe("[from user]\nfix a complex race condition");
 
 		const turn1Ev: BeforeEv = { messageType: "user", prompt: "[from user]\nfix a complex race condition", systemPromptOptions: { sections: {} } };
 		const turn1Res = await beforeStart(turn1Ev, ctx);
-		expect(turn1Res?.message?.customType === "steward-staffing" &&
-				turn1Res.message.display === false &&
-				turn1Res.message.content.includes("roster is currently empty") &&
-				turn1Res!.message.content.includes("Role × Topology × Lifecycle") &&
-				turn1Res.message.content.includes("Bootstrap sequence"), `first turn of an empty team should hide-inject the empty-team recruiting guidance: ${JSON.stringify(turn1Res)}`).toBeTruthy();
-		expect(turn1Res!.systemPrompt, "should not force-override systemPrompt and thereby break the prefix cache").toBe(undefined);
+		expect(!turn1Res?.message, `must not inject retired one-shot steward-staffing message: ${JSON.stringify(turn1Res)}`).toBeTruthy();
+		expect(turn1Res?.systemPrompt, "should not force-override systemPrompt and thereby break the prefix cache").toBe(undefined);
+		expect(turn1Ev.systemPromptOptions.sections["steward-boss"]).toBe(idleEv.systemPromptOptions.sections["steward-boss"]);
 
-		// The next turn does not inject it again (one-shot)
-		const turn2Res = await beforeStart(
-			{ messageType: "user", prompt: "[from user]\none more note", systemPromptOptions: { sections: {} } },
-			ctx,
-		);
-		expect(!turn2Res?.message, "staffing guidance should only be injected once in the dispatch turn, not on later turns").toBeTruthy();
-
-		// 3) Existing team + /steward <new task>: switches to the staffing-assessment guidance for existing teams (with current headcount and department digest)
+		// 3) After members join (0 -> N): system prompt section stays byte-identical (prefix-cache preserved), while [TEAM] appears at the tail and empty [NOW] disappears
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "m1", codename: "Mia", role: "manager", department: "eng" },
@@ -519,15 +498,14 @@ it("prompts: /steward injects staffing guidance once per roster when dispatching
 		saveTeam(paths, team);
 
 		await stewardCommand.handler("add export feature", ctx);
-		const existingRes = await beforeStart(
-			{ messageType: "user", prompt: "[from user]\nadd export feature", systemPromptOptions: { sections: {} } },
-			ctx,
-		);
-		expect(existingRes?.message?.customType === "steward-staffing" &&
-				existingRes.message.display === false &&
-				existingRes.message.content.includes("currently has 2 members") &&
-				existingRes.message.content.includes("eng") &&
-				existingRes.message.content.includes("Reuse idle members first"), `existing-team dispatch of a new task should inject the staffing-assessment guidance: ${JSON.stringify(existingRes)}`).toBeTruthy();
+		const existingEv: BeforeEv = { messageType: "user", prompt: "[from user]\nadd export feature", systemPromptOptions: { sections: {} } };
+		const existingRes = await beforeStart(existingEv, ctx);
+		expect(!existingRes?.message).toBeTruthy();
+		expect(existingEv.systemPromptOptions.sections["steward-boss"]).toBe(BOSS_PROMPT);
+
+		const populatedState = buildStewardState({ team, statuses: [] });
+		expect(populatedState?.state).toContain("[TEAM]");
+		expect(populatedState?.state).not.toContain("The team is currently empty");
 
 		await sessionShutdown({ reason: "exit" }, ctx);
 	} finally {
@@ -688,18 +666,19 @@ it("M13: receipts, tracker and timeline.jsonl from failed task settlement are al
 	}
 });
 
-it("staffing checks the projected span before hiring and groups independent reviews by function", () => {
-	for (const template of [STAFFING_EMPTY_PROMPT, STAFFING_EXISTING_TEMPLATE]) {
+it("resident boss and manager org axioms check the projected span before hiring and decouple capacity from topology", () => {
+	for (const template of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
 		expect(template).toContain("9+ direct reports");
-		expect(template).toContain("Before hiring");
+		expect(template).toContain("Before hiring or dispatching");
+		expect(template).toContain("Reuse capacity independently of topology");
 		expect(applyDirectSpanThreshold(template, 9)).toBe(template);
 		expect(applyDirectSpanThreshold(template, 4.9)).toBe(template.replace("9+ direct reports", "4+ direct reports"));
 		const off = applyDirectSpanThreshold(template, 0);
 		expect(off).not.toContain("9+ direct reports");
-		expect(off).not.toContain("Before hiring");
-		expect(off).toContain("standing departments");
+		expect(off).not.toContain("Before hiring or dispatching");
+		expect(off).toContain("Reuse capacity independently of topology");
+		expect(off).toContain("standing functional departments");
 	}
-	expect(BOSS_PROMPT).toContain("standing functional departments");
 	for (const prompt of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
 		expect(prompt).not.toContain("Flat-first");
 		expect(prompt).not.toContain("Land-and-Split");

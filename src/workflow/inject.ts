@@ -500,9 +500,9 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 			);
 		} else if (input.approval === "rejected") {
 			next.push("The first employment request was not approved; the team is still empty. Confirm the reason with the user, adjust the roster and call hire again; do not bypass approval to modify files.");
-		} else if (taskText || bossTasks.length > 0) {
+		} else {
 			next.push(
-				"The team is currently empty (direct file edits and assigning work are blocked; bash runs in a read-only sandbox): for a substantive request, first call create_wf({ target: \"boss\", goal: \"...\" }) to create the root task (call plan when ≥3 steps), then call hire to recruit your initial team (hires within maxTeamSize join directly).",
+				"The team is currently empty (direct file edits and assigning work are blocked; bash runs in a read-only sandbox): answer casual chat directly; for a substantive request, thoroughly inspect the workspace read-only first, call create_wf({ target: \"boss\", goal: \"...\" }) to create the root task (call plan when ≥3 steps), then size and recruit your initial team in one hire batch (hires within maxTeamSize join directly).",
 			);
 		}
 	} else if (!tasksFault && bossTasks.length === 0 && (taskText || (input.tasks?.size ?? 0) > 0)) {
@@ -519,7 +519,6 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		const reason = input.pausedReason?.trim() ? `, reason: ${input.pausedReason.trim()}` : "";
 		next.unshift(`Team work is paused${detail}${reason}. New task assignment and wait are suspended until resume; call resume or type /steward resume to continue.`);
 	}
-	if (next.length === 0 && members.length === 0 && !taskText && bossTasks.length === 0) return undefined;
 
 	const lines: string[] = [];
 	const activeBossCount = bossTasks.filter((t) => t.state === "active").length;

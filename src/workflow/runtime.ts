@@ -2205,7 +2205,13 @@ export class StewardRuntime {
 		const allowedSkills = resolveMemberSkillsConfig(member, this.config, this.team);
 		this.pool.bindGeneration(member.name, member.generation ?? 1);
 		const dept = departmentOf(member);
-		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member, this.paths), {
+		this.pool.bindRole(
+			member.name,
+			member.role,
+			rolePrompt(this.team, member, this.paths, {
+				directSpanRemindThreshold: this.config.directSpanRemindThreshold,
+			}),
+			{
 			codename: member.codename,
 			up: upOf(this.team, member),
 			department: dept,

@@ -20,6 +20,7 @@
 
 ### Changed
 
+- Consolidated organization axioms (pre-hire direct-report span guard and topology-independent capacity reuse) into the resident `org-axioms.md` prompt shared by boss and managers, retired the `/steward <task>`-only `steward-staffing` side-channel templates, and ensured empty-team `[NOW]` bootstrap guidance is always surfaced in `[STEWARD ACTIVE]` (including after `/steward start`).
 - Extended `wait()` to track running `{ run }` workflow gates, in-flight workflow effects, department workflows, and `mode: "any"` targets accurately so it never exits prematurely while a gate is still running.
 - Hooked `scripts/sync-docs.mjs` into `package.json`'s `version` lifecycle so version bumps automatically keep README reference blocks and `CHANGELOG.md` synchronized.
 

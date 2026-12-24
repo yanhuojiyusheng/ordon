@@ -3,7 +3,7 @@ import { agentFile, type StewardPaths } from "../project/paths.js";
 import { writeTempFileKeepingMode } from "../team/team.js";
 import { ROLES, type Member, type Role, type Team } from "../team/types.js";
 import { ancestorManagersOf, departmentOf } from "../team/department.js";
-import { composeOrgPrompt, readPromptTemplate } from "./template.js";
+import { applyDirectSpanThreshold, composeOrgPrompt, readPromptTemplate } from "./template.js";
 import { redactCommandSecrets } from "../workflow/report.js";
 import { readRegularFileSync } from "../workflow/safe-read-file.js";
 
@@ -71,7 +71,12 @@ export function writeMemberPersona(paths: StewardPaths, name: string, persona: s
  * 1. built-in role prompt: shared member discipline + the full prompt of the matching role (cannot be overridden by files);
  * 2. optional project addendum: when the active team's `.pi/steward/teams/<name>/agents/<role>.md` or `.pi/steward/teams/<name>/agents/<name>.md` exists, append on demand (a same-name file loads once).
  */
-export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): string {
+export function rolePrompt(
+	team: Team,
+	member: Member,
+	paths?: StewardPaths,
+	options?: { directSpanRemindThreshold?: number },
+): string {
 	const dept = departmentOf(member);
 	// The first line must state the identity: which department, or attached directly to boss (task 2's acceptance point).
 	// The whole sentence is assembled by code, leaving only placeholders in the template: quotes, articles and spacing are carried by each branch itself,
@@ -79,9 +84,13 @@ export function rolePrompt(team: Team, member: Member, paths?: StewardPaths): st
 	const where = dept ? `the "${dept}" department` : "the boss's direct staff";
 	const identity = dept ? `You are a member of the "${dept}" department.` : "You are a member directly reporting to boss.";
 	const up = upOf(team, member);
-	const roleSection = member.role !== "boss" && Object.hasOwn(ROLE_PROMPTS, member.role)
+	const rawRoleSection = member.role !== "boss" && Object.hasOwn(ROLE_PROMPTS, member.role)
 		? `${ROLE_PROMPTS[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "none")}\n`
 		: "";
+	const roleSection =
+		member.role === "manager" && options?.directSpanRemindThreshold !== undefined
+			? applyDirectSpanThreshold(rawRoleSection, options.directSpanRemindThreshold)
+			: rawRoleSection;
 	const values = {
 		name: member.name,
 		codename: member.codename,
