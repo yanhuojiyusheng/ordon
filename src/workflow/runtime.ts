@@ -370,6 +370,7 @@ export class StewardRuntime {
 	private readonly waitBarriers = new WaitBarrierManager();
 	private readonly awaitingReplyTargets = new Map<string, Set<string>>();
 	private readonly talkDeliveriesInFlight = new Map<string, number>();
+	private readonly workflowEffectsInFlight = new Map<string, { owner: string; count: number }>();
 	/** /** Completed member RPC replies (`member\u0000requestId` → shape key and reply); a redelivery with the same id is replayed directly. */
 	private readonly memberRpcReplies = new Map<string, { shape: string; reply: MemberRpcReply }>();
 	/** /** In-flight member RPCs (shape key → first-round promise); a retry with a new id joins this round instead of persisting and delivering again. */
@@ -699,6 +700,7 @@ export class StewardRuntime {
 			settleReceiptMarkers: (items) => rt.delivery.settleReceiptsRouted(items),
 			noteAwaitingReply: (from, target) => rt.noteAwaitingReply(from, target),
 			markTalkDeliveryInFlight: (target, active) => rt.markTalkDeliveryInFlight(target, active),
+			markWorkflowEffectInFlight: (wfId, owner, active) => rt.markWorkflowEffectInFlight(wfId, owner, active),
 			checkWaitStalls: (justWoken) => rt.checkWaitStalls(justWoken),
 			replyToManager: (actor, text) => rt.delivery.replyToManager(actor, text),
 			formatReadyQueue: (owner) => rt.delivery.formatReadyQueue(owner),
@@ -4203,6 +4205,18 @@ export class StewardRuntime {
 		}
 	}
 
+	markWorkflowEffectInFlight(wfId: string, owner: string, active: boolean): void {
+		if (!wfId) return;
+		const cur = this.workflowEffectsInFlight.get(wfId);
+		if (active) {
+			this.workflowEffectsInFlight.set(wfId, { owner: owner || cur?.owner || "boss", count: (cur?.count ?? 0) + 1 });
+		} else if (!cur || cur.count <= 1) {
+			this.workflowEffectsInFlight.delete(wfId);
+		} else {
+			this.workflowEffectsInFlight.set(wfId, { owner: cur.owner, count: cur.count - 1 });
+		}
+	}
+
 	/**
 	 *  * Event-driven check for the two kinds of stall in the current wait graph:
 	 *  * 1. Circular-wait deadlock (e.g. `A -> B -> A`): immediately wake the highest-ranked party in the cycle;
@@ -4266,6 +4280,16 @@ export class StewardRuntime {
 				activeNodes.add(`__bg__:${owner}:${bgId}`);
 			}
 		}
+		for (const [wfId, fxState] of this.workflowEffectsInFlight) {
+			if (fxState.count > 0) activeNodes.add(`__wf_fx__:${wfId}`);
+		}
+
+		let liveWorkflows: Record<string, import("./graph-model.js").GraphWorkflowRecord> = {};
+		try {
+			liveWorkflows = readWorkflowLedger(this.paths).workflows;
+		} catch {
+			// Best-effort ledger read; fall back to member/bg stall detection.
+		}
 
 		const edges = new Map<string, string[]>();
 		const priority = new Map<string, number>();
@@ -4276,7 +4300,10 @@ export class StewardRuntime {
 			// // An active mode="all" barrier must wait for every target; a default wait or mode="any" event filter follows wait(any) semantics,
 			// // where one advancing target wakes it, so as long as another advancing path exists on the cycle it is not a deadlock.
 			modes.set(owner, barrier && barrier.mode === "all" && barrier.remaining.size > 0 ? "all" : "any");
-			edges.set(owner, this.waitStallTargetsOf(owner, barrier, ownerBgIds.get(owner) ?? [], pendingApp));
+			edges.set(
+				owner,
+				this.waitStallTargetsOf(owner, barrier, ownerBgIds.get(owner) ?? [], pendingApp, liveWorkflows, activeNodes),
+			);
 		}
 
 		const stalls = detectWaitStalls({ waiters, activeNodes, edges, priority, modes });
@@ -6340,20 +6367,114 @@ export class StewardRuntime {
 		return out;
 	}
 
-	/** /** Wait targets for stall detection: extends real member targets with synthetic active nodes for running `bg_task`s and pending human approvals, honoring `mode="all"` and `events` filters. */
+	/**
+	 * Resolve concrete stall-graph targets for a live running workflow (`{ run }` gates, running agent steps,
+	 * queued pool steps, and unfired external upstream workflows).
+	 *
+	 * - Running/gate-queued `{ run }` nodes execute asynchronously on the host without waiting on any member,
+	 *   so they seed a synthetic active node `__wf_run__:<wfId>`.
+	 * - Running agent steps resolve to their real member target so circular `manager <-> worker` deadlocks
+	 *   and crashed/idle orphan workers are still detected accurately.
+	 */
+	private collectWorkflowStallTargets(
+		wfId: string,
+		liveWorkflows: Readonly<Record<string, import("./graph-model.js").GraphWorkflowRecord>>,
+		activeNodes: Set<string>,
+		out: Set<string>,
+		visited = new Set<string>(),
+	): void {
+		if (visited.has(wfId)) return;
+		visited.add(wfId);
+		const wf = Object.hasOwn(liveWorkflows, wfId) ? liveWorkflows[wfId] : undefined;
+		if (!wf || wf.status !== "running") return;
+
+		for (const node of Object.values(wf.nodes)) {
+			if (node.state !== "running") continue;
+			if (node.kind === "run") {
+				const runNode = `__wf_run__:${wf.id}`;
+				activeNodes.add(runNode);
+				out.add(runNode);
+				continue;
+			}
+			const stepRec = node.taskId ? this.assignedTasks.get(node.taskId) : undefined;
+			const stepJob = node.taskId ? this.pending.get(node.taskId) : undefined;
+			if (stepRec?.waitingPool === true) {
+				const poolName = stepRec.pool?.trim();
+				const pool = poolName
+					? (this.team.pools ?? []).find(
+							(p) => p.name === poolName && (p.department === wf.ownerDepartment || !wf.ownerDepartment),
+						) ?? (this.team.pools ?? []).find((p) => p.name === poolName)
+					: undefined;
+				let addedPoolMember = false;
+				for (const memberName of pool?.members ?? []) {
+					if (!this.team.members[memberName] || this.stoppingMembers.has(memberName) || this.pausedTarget(memberName)) {
+						continue;
+					}
+					const st = this.tracker.get(memberName)?.state;
+					if (st === "running" || st === "waiting" || activeNodes.has(memberName)) {
+						out.add(memberName);
+						addedPoolMember = true;
+					}
+				}
+				if (!addedPoolMember && stepJob?.target && this.team.members[stepJob.target]) {
+					out.add(stepJob.target);
+				}
+				continue;
+			}
+			const member =
+				stepJob?.target ??
+				node.assignedMember ??
+				(stepRec && !stepRec.target.startsWith("pool:") ? stepRec.target : undefined) ??
+				(node.target && this.team.members[node.target] ? node.target : undefined);
+			if (member && (member === "boss" || this.team.members[member])) {
+				out.add(member);
+			}
+		}
+
+		for (const edge of wf.edges) {
+			if (Object.hasOwn(wf.nodes, edge.from)) continue;
+			if ((wf.edgeStates[edge.id]?.token ?? "none") !== "none") continue;
+			if (Object.hasOwn(liveWorkflows, edge.from) && liveWorkflows[edge.from]?.status === "running") {
+				this.collectWorkflowStallTargets(edge.from, liveWorkflows, activeNodes, out, visited);
+				continue;
+			}
+			const extTarget = this.pending.get(edge.from)?.target ?? this.assignedTasks.get(edge.from)?.target;
+			if (extTarget && (extTarget === "boss" || this.team.members[extTarget])) {
+				out.add(extTarget);
+			}
+		}
+	}
+
+	/** Wait targets for stall detection: extends real member targets with synthetic active nodes for running `bg_task`s, running workflow `{ run }` nodes, and pending human approvals, honoring `targets`, `mode="all"`, and `events` filters. */
 	private waitStallTargetsOf(
 		owner: string,
 		barrier: BarrierEntry | undefined,
 		bgIds: readonly string[],
 		pendingApp: HireRequest | undefined,
+		liveWorkflows: Readonly<Record<string, import("./graph-model.js").GraphWorkflowRecord>>,
+		activeNodes: Set<string>,
 	): string[] {
 		const targets = new Set<string>();
 		const bgSet = new Set(bgIds);
 		const canWaitApproval = Boolean(pendingApp && (owner === "boss" || pendingApp.applicant?.name === owner));
-		if (barrier && barrier.mode === "all" && barrier.remaining.size > 0) {
-			for (const id of barrier.remaining) {
+		const explicitTargets =
+			barrier && barrier.mode === "all" && barrier.remaining.size > 0
+				? [...barrier.remaining]
+				: barrier && barrier.mode === "any" && barrier.targets.length > 0
+					? barrier.targets
+					: undefined;
+		if (explicitTargets) {
+			for (const id of explicitTargets) {
 				if (bgSet.has(id)) {
 					targets.add(`__bg__:${owner}:${id}`);
+					continue;
+				}
+				if ((this.workflowEffectsInFlight.get(id)?.count ?? 0) > 0) {
+					targets.add(`__wf_fx__:${id}`);
+					continue;
+				}
+				if (Object.hasOwn(liveWorkflows, id) && liveWorkflows[id]?.status === "running") {
+					this.collectWorkflowStallTargets(id, liveWorkflows, activeNodes, targets);
 					continue;
 				}
 				const target = this.pending.get(id)?.target ?? this.assignedTasks.get(id)?.target;
@@ -6368,11 +6489,42 @@ export class StewardRuntime {
 			events!.has("delivery") ||
 			events!.has("progress") ||
 			events!.has("blocker") ||
+			events!.has("stalled") ||
 			events!.has("talk");
 		const includeBg = !hasEventFilter || events!.has("bg_complete") || events!.has("bg_failed");
 		const includeApproval = !hasEventFilter || events!.has("approval");
 		if (includeMembers) {
 			for (const target of this.waitTargetsOf(owner)) targets.add(target);
+			for (const [wfId, fxState] of this.workflowEffectsInFlight) {
+				if (fxState.count > 0 && (fxState.owner === owner || owner === "boss")) {
+					targets.add(`__wf_fx__:${wfId}`);
+				}
+			}
+			for (const wf of Object.values(liveWorkflows)) {
+				if (wf.status !== "running") continue;
+				if (wf.owner === owner) {
+					this.collectWorkflowStallTargets(wf.id, liveWorkflows, activeNodes, targets);
+					continue;
+				}
+				// Department workflows running under a subordinate manager: if Boss (or an upper manager) has an open
+				// task delegated to that manager — or Boss has an unfiltered wait with a live department `{ run }` gate —
+				// keep the superior's wait alive even if the manager ended its turn idle without calling `wait()`.
+				if (owner === "boss") {
+					const hasOpenTaskForManager = [...this.assignedTasks.values()].some(
+						(rec) =>
+							rec.target === wf.owner &&
+							(rec.assigner === "boss" || rec.assigner === "user") &&
+							(rec.state === "active" || rec.state === "queued") &&
+							rec.reportedDone !== true,
+					);
+					const hasRunningDeptRunNode = Object.values(wf.nodes).some(
+						(n) => n.kind === "run" && n.state === "running",
+					);
+					if (hasOpenTaskForManager || hasRunningDeptRunNode) {
+						this.collectWorkflowStallTargets(wf.id, liveWorkflows, activeNodes, targets);
+					}
+				}
+			}
 		}
 		if (includeBg) {
 			for (const bgId of bgIds) targets.add(`__bg__:${owner}:${bgId}`);

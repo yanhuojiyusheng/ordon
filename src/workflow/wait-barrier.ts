@@ -253,8 +253,8 @@ export class WaitBarrierManager {
 
 	/**
   * Registers a wait barrier for the caller:
-  * - `mode: "all"` (default when omitted): requires non-empty `activeTaskIds` (member tasks and/or `bg_task` ids); returns `undefined` when empty.
-  * - `mode: "any"`: used for `wait({ events })` filtering; requires non-empty `options.events` and returns `undefined` otherwise.
+  * - `mode: "all"` (default when omitted): requires non-empty `activeTaskIds` (member tasks, workflows, and/or `bg_task` ids); returns `undefined` when empty.
+  * - `mode: "any"`: used for `wait({ events })` and/or explicit `wait({ targets })` filtering; requires non-empty `options.events` or `activeTaskIds`.
 	 */
 	arm(owner: string, activeTaskIds: readonly string[], options?: ArmBarrierOptions): BarrierEntry | undefined {
 		const mode: WaitMode = options?.mode ?? "all";
@@ -262,7 +262,7 @@ export class WaitBarrierManager {
 		const eventList = options?.events?.filter(Boolean);
 		const events = eventList && eventList.length > 0 ? new Set<WaitEventType>(eventList) : undefined;
 		if (mode === "all" && unique.length === 0) return undefined;
-		if (mode === "any" && !events) return undefined;
+		if (mode === "any" && !events && unique.length === 0) return undefined;
 		const existing = this.barriers.get(owner);
 		// A re-arm starts a new wait call, but a receipt already collected for a target will never be collected again: listing that target as unsettled
 		// would leave the batch waiting for a copy the barrier itself holds, so it would never flush (silently, until the timeout/urgent break).
@@ -274,7 +274,7 @@ export class WaitBarrierManager {
 		const entry: BarrierEntry = {
 			owner,
 			mode,
-			targets: mode === "all" ? unique : [],
+			targets: unique,
 			remaining: mode === "all" ? new Set(unique.filter((id) => !held.has(id))) : new Set(),
 			...(events ? { events } : {}),
 			// Keeps the previous unflushed buffer (extremely rare in theory) and never drops a receipt.
@@ -343,7 +343,13 @@ export class WaitBarrierManager {
 		}
 
 		if (entry.mode === "any") {
-			if (matchesWaitEvent(entry.events, receipt.eventType)) {
+			const isUnlabeledSystem =
+				!receipt.eventType && !taskId && !receipt.guard?.workflowId;
+			const targetMatches =
+				entry.targets.length === 0 ||
+				(typeof taskId === "string" && entry.targets.includes(taskId)) ||
+				(typeof receipt.guard?.workflowId === "string" && entry.targets.includes(receipt.guard.workflowId));
+			if (isUnlabeledSystem || (targetMatches && matchesWaitEvent(entry.events, receipt.eventType))) {
 				const hadBuffered = entry.collected.length > 0;
 				pushCollected(!hadBuffered && Boolean(receipt.urgent));
 				this.barriers.delete(owner);

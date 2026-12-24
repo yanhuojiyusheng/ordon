@@ -7,6 +7,8 @@ import { checkMemberWait, type RackEvent } from "../../src/rack/rack-protocol.ts
 import { saveApproval, type HireRequest } from "../../src/team/approval.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createWaitTool } from "../../src/tools/wait.ts";
+import { normalizeDeliverableFields } from "../../src/workflow/deliverable.ts";
+import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { WaitRequest } from "../../src/workflow/wait-barrier.ts";
 
@@ -589,4 +591,323 @@ it("manager wait_barrier with events filter buffers subordinate progress/talk an
 
 	subGate.resolve();
 	await rt.settlePending(5_000);
+});
+
+it("P0 regression: wait() / wait({ targets: [wfId] }) / wait({ targets: [wfId], mode: 'all' }) stay waiting while a workflow { run } node is running after worker goes idle (no false WAIT OVER)", async () => {
+	const dir = freshGitRepo("wait-p0-run-node");
+	const bossPayloads: string[] = [];
+	const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+	const rt = trackRuntime(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-p0-run",
+			idleCoalesceMs: 0,
+			deliverToBoss: (text) => {
+				bossPayloads.push(text);
+				return true;
+			},
+		}),
+	);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberWriteScope = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+	rt.pool.runTask = async (member) => {
+		const g = deferred();
+		gates.set(member, g);
+		await g.promise;
+		return { status: "done", text: `${member} done` };
+	};
+
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	rt.start();
+
+	const created = await rt.createWf("boss", {
+		name: "Write then long run gate",
+		nodes: {
+			write: { target: "w1", goal: "Edit file" },
+			check: { run: ['node -e "setTimeout(() => console.log(\'gate ok\'), 450)"'] },
+		},
+		edges: ["write -> check"],
+	});
+	expect(created.ok, created.message).toBe(true);
+	const wfId = created.wfIds![0]!;
+
+	await waitFor(() => Boolean(readWorkflowLedger(rt.paths).workflows[wfId]?.nodes.write?.taskId));
+	const writeTaskId = readWorkflowLedger(rt.paths).workflows[wfId]!.nodes.write!.taskId!;
+	writeFileSync(join(rt.worktreeOf(wfId)!.path, "README.md"), "# updated\n");
+
+	// Worker delivers and immediately finishes its turn (goes idle), transitioning pipeline into `{ run }` gate.
+	const deliverRes = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: `req-${writeTaskId}`,
+		generation: 1,
+		taskId: writeTaskId,
+		expectedVersion: 1,
+		fields: normalizeDeliverableFields({ summary: "Edited README" }),
+		body: "## Summary\nEdited README\n",
+	});
+	expect(deliverRes.ok, deliverRes.text).toBe(true);
+	gates.get("w1")?.resolve();
+	emitRackEvent(rt, "w1", { kind: "settled", generation: 1 });
+
+	// Confirm the worker is idle and `{ run }` node `check` is running.
+	await waitFor(() => readWorkflowLedger(rt.paths).workflows[wfId]?.nodes.check?.state === "running");
+
+	// 1) Plain wait(), targeted mode="any", targeted mode="all", and events=["stalled"] are all allowed and
+	// MUST NOT trigger `[steward WAIT OVER]` while `check` is running!
+	expect(rt.checkBossWait({ mode: "any" }, false)).toEqual({ allowed: true });
+	expect(rt.checkBossWait({ mode: "any", tasks: [wfId] }, false)).toEqual({ allowed: true });
+	expect(rt.checkBossWait({ mode: "all", tasks: [wfId] }, false)).toEqual({ allowed: true });
+	expect(rt.checkBossWait({ mode: "any", events: ["stalled"] }, false)).toEqual({ allowed: true });
+
+	// Check plain wait()
+	rt.setBossState("waiting");
+	rt.checkWaitStalls();
+	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+
+	// Check events=["stalled"] wait
+	rt.setBossState("running");
+	rt.armWaitBarrier("boss", { mode: "any", events: ["stalled"] });
+	rt.setBossState("waiting");
+	rt.checkWaitStalls();
+	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+
+	// Check targeted mode="all" wait on wfId (previously failed because wfId is not in `this.pending`!)
+	rt.setBossState("running");
+	const armedAll = rt.armWaitBarrier("boss", { mode: "all", tasks: [wfId] });
+	expect(armedAll.armed).toBe(true);
+	expect(armedAll.tracking).toEqual([wfId]);
+	rt.setBossState("waiting");
+	rt.checkWaitStalls();
+	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+
+	// Wait for `{ run }` gate to finish -> wakes Boss cleanly with `[WF DONE]` and ZERO false `[steward WAIT OVER]`.
+	await waitFor(() => bossPayloads.some((p) => p.includes("[WF DONE]") && p.includes(wfId)));
+	await new Promise((r) => setTimeout(r, 80));
+	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(bossPayloads.filter((p) => p.includes("[WF DONE]")).length).toBe(1);
+});
+
+it("department workflow running { run } node keeps both waiting manager and waiting boss alive without false WAIT OVER, while real m1 <-> w1 workflow deadlock is still detected", async () => {
+	const dir = freshGitRepo("wait-dept-run-and-deadlock");
+	const bossPayloads: string[] = [];
+	const memberInserts: Array<{ member: string; text: string }> = [];
+	const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+	const rt = trackRuntime(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-dept-run",
+			idleCoalesceMs: 0,
+			deliverToBoss: (text) => {
+				bossPayloads.push(text);
+				return true;
+			},
+		}),
+	);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async (member, text) => {
+		memberInserts.push({ member, text });
+		return "";
+	};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberWriteScope = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+	rt.pool.runTask = async (member) => {
+		const g = deferred();
+		gates.set(member, g);
+		await g.promise;
+		return { status: "done", text: `${member} done` };
+	};
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "m1", codename: "Mgr", role: "manager", department: "eng" },
+		{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
+		{ name: "w2", codename: "Bo", role: "worker", department: "eng" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.start();
+
+	expect(rt.ensureDepartmentWorktree("eng", { owner: "m1", assigner: "boss" }).ok).toBe(true);
+	const deptWf = await rt.createWf("m1", {
+		name: "Dept check",
+		nodes: {
+			write: { target: "w1", goal: "Fix eng file" },
+			check: { run: ['node -e "setTimeout(() => console.log(\'dept gate ok\'), 400)"'] },
+		},
+		edges: ["write -> check"],
+	});
+	expect(deptWf.ok, deptWf.message).toBe(true);
+	const wfId = deptWf.wfIds![0]!;
+
+	await waitFor(() => Boolean(readWorkflowLedger(rt.paths).workflows[wfId]?.nodes.write?.taskId));
+	const writeTaskId = readWorkflowLedger(rt.paths).workflows[wfId]!.nodes.write!.taskId!;
+	writeFileSync(join(rt.worktreeOf(wfId)!.path, "README.md"), "# dept change\n");
+	const deliv = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: `req-${writeTaskId}`,
+		generation: 1,
+		taskId: writeTaskId,
+		expectedVersion: 1,
+		fields: normalizeDeliverableFields({ summary: "Dept edit" }),
+		body: "## Summary\nDept edit\n",
+	});
+	expect(deliv.ok, deliv.text).toBe(true);
+	gates.get("w1")?.resolve();
+	emitRackEvent(rt, "w1", { kind: "settled", generation: 1 });
+
+	await waitFor(() => readWorkflowLedger(rt.paths).workflows[wfId]?.nodes.check?.state === "running");
+
+	// Both m1 and Boss enter waiting while ONLY m1's dept workflow `{ run }` node is running.
+	emitRackEvent(rt, "m1", { kind: "waiting", generation: 1 });
+	rt.setBossState("waiting");
+	rt.checkWaitStalls();
+	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(memberInserts.some((m) => m.text.includes("[steward WAIT OVER]"))).toBe(false);
+
+	// When dept `{ run }` finishes, m1 receives `[WF DONE]` (no false WAIT OVER for m1 or Boss).
+	await waitFor(() => memberInserts.some((m) => m.member === "m1" && m.text.includes("[WF DONE]")));
+	expect(memberInserts.some((m) => m.text.includes("[steward WAIT OVER]"))).toBe(false);
+
+	// Part 2: Real circular deadlock (`m1` waits on dept workflow whose agent node `w2` asks `m1` and waits)
+	// MUST STILL be caught by `detectWaitStalls`!
+	await rt.settlePending(5_000);
+	await rt.finishWf("m1", { wfId, merge: true });
+	memberInserts.length = 0;
+	emitRackEvent(rt, "m1", { kind: "agent_start", generation: 1 });
+	rt.setBossState("running");
+	const dlWf = await rt.createWf("m1", {
+		name: "Deadlock test",
+		nodes: { step: { target: "w2", goal: "Needs m1 input", readOnly: true } },
+	});
+	expect(dlWf.ok, dlWf.message).toBe(true);
+	const dlWfId = dlWf.wfIds![0]!;
+	await waitFor(() => Boolean(readWorkflowLedger(rt.paths).workflows[dlWfId]?.nodes.step?.taskId));
+	const dlTaskId = readWorkflowLedger(rt.paths).workflows[dlWfId]!.nodes.step!.taskId!;
+
+	// w2 talks to m1 (awaiting reply from m1) and enters waiting; m1 arms targeted wait on dlWfId and enters waiting.
+	rt.noteAwaitingReply("w2", "m1");
+	emitRackEvent(rt, "w2", { kind: "waiting", generation: 1 });
+	rt.armWaitBarrier("m1", { mode: "any", tasks: [dlWfId] });
+	emitRackEvent(rt, "m1", { kind: "waiting", generation: 1 });
+	rt.checkWaitStalls();
+
+	await waitFor(() => memberInserts.some((m) => m.member === "m1" && m.text.includes("[steward DEADLOCK WARNING]")));
+	gates.get("w2")?.resolve();
+	await rt.finishWf("m1", { wfId: dlWfId, outcome: "cancelled" });
+	void dlTaskId;
+});
+
+it("wait({ targets: [wfA], events: ['delivery', 'blocker'] }) buffers unrelated wfB delivery and internal progress, waking when wfA delivers", async () => {
+	const dir = freshGitRepo("wait-targeted-any");
+	const bossPayloads: string[] = [];
+	const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+	const rt = trackRuntime(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-target-any",
+			idleCoalesceMs: 0,
+			deliverToBoss: (text) => {
+				bossPayloads.push(text);
+				return true;
+			},
+		}),
+	);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberWriteScope = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+	rt.pool.runTask = async (member) => {
+		const g = deferred();
+		gates.set(member, g);
+		await g.promise;
+		return { status: "done", text: `${member} done` };
+	};
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Ada", role: "worker", department: "" },
+		{ name: "w2", codename: "Bo", role: "worker", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.start();
+
+	const created = await rt.createWf("boss", {
+		nodes: {
+			a: { target: "w1", goal: "Task A", readOnly: true },
+			b: { target: "w2", goal: "Task B", readOnly: true },
+		},
+	});
+	expect(created.ok, created.message).toBe(true);
+	expect(created.wfIds?.length).toBe(2);
+	const wfA = created.wfIds!.find((id) => Boolean(readWorkflowLedger(rt.paths).workflows[id]?.nodes.a))!;
+	const wfB = created.wfIds!.find((id) => Boolean(readWorkflowLedger(rt.paths).workflows[id]?.nodes.b))!;
+
+	await waitFor(
+		() =>
+			Boolean(readWorkflowLedger(rt.paths).workflows[wfA]?.nodes.a?.taskId) &&
+			Boolean(readWorkflowLedger(rt.paths).workflows[wfB]?.nodes.b?.taskId),
+	);
+	const taskA = readWorkflowLedger(rt.paths).workflows[wfA]!.nodes.a!.taskId!;
+	const taskB = readWorkflowLedger(rt.paths).workflows[wfB]!.nodes.b!.taskId!;
+
+	// Boss watches ONLY wfA for delivery/blocker in default mode="any".
+	const armed = rt.armWaitBarrier("boss", { mode: "any", tasks: [wfA], events: ["delivery", "blocker"] });
+	expect(armed.armed).toBe(true);
+	expect(armed.tracking).toEqual([wfA]);
+	rt.setBossState("waiting");
+
+	// 1) Progress report on wfA buffers (doesn't match delivery/blocker)
+	emitRackEvent(rt, "w1", {
+		kind: "report",
+		generation: 1,
+		reportKind: "progress",
+		taskId: taskA,
+		text: "wfA halfway",
+		escalate: false,
+	});
+	// 2) Unwatched wfB completes -> buffers instead of waking Boss early!
+	const delivB = await rt.handleMemberRpc("w2", {
+		kind: "deliver",
+		requestId: `req-${taskB}`,
+		generation: 1,
+		taskId: taskB,
+		expectedVersion: 1,
+		fields: normalizeDeliverableFields({ summary: "Task B done" }),
+		body: "## Summary\nTask B done\n",
+	});
+	expect(delivB.ok, delivB.text).toBe(true);
+	gates.get("w2")?.resolve();
+	emitRackEvent(rt, "w2", { kind: "settled", generation: 1 });
+	await new Promise((r) => setTimeout(r, 80));
+	expect(bossPayloads.length).toBe(0);
+
+	// 3) Watched wfA completes -> immediately wakes Boss with wfA + buffered wfB
+	// (stale pre-completion progress on wfA is cleanly evicted by live-receipt filtering)!
+	const delivA = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: `req-${taskA}`,
+		generation: 1,
+		taskId: taskA,
+		expectedVersion: 1,
+		fields: normalizeDeliverableFields({ summary: "Task A done" }),
+		body: "## Summary\nTask A done\n",
+	});
+	expect(delivA.ok, delivA.text).toBe(true);
+	gates.get("w1")?.resolve();
+	emitRackEvent(rt, "w1", { kind: "settled", generation: 1 });
+
+	await waitFor(() => bossPayloads.length === 1);
+	expect(bossPayloads[0]).toContain("[steward wait wake]");
+	expect(bossPayloads[0]).toContain(wfA);
+	expect(bossPayloads[0]).toContain(wfB);
+	expect(bossPayloads[0]).not.toContain("wfA halfway");
 });

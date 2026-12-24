@@ -2120,7 +2120,12 @@ export default function (pi: ExtensionAPI) {
 			if (verdict && !verdict.allowed) {
 				return { skipped: true, reason: verdict.reason };
 			}
-			if (request.mode === "all" || (request.events && request.events.length > 0)) {
+			const needsBarrier =
+				request.mode === "all" ||
+				Boolean(request.events && request.events.length > 0) ||
+				Boolean(request.tasks && request.tasks.length > 0) ||
+				Boolean(request.bgTasks && request.bgTasks.length > 0);
+			if (needsBarrier) {
 				const outcome = active?.armWaitBarrier("boss", request);
 				if (outcome?.skipped) return { skipped: true };
 				bossWait = {
@@ -2132,7 +2137,9 @@ export default function (pi: ExtensionAPI) {
 				viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 				// bossState does not switch to "waiting" early inside a tool execution (the turn is not settled yet, and an early switch is easily mistaken for an orphan idle-wait),
 				// it is switched to "waiting" uniformly by agent_settled below once the turn has really settled.
-				return outcome?.armed && outcome.tracking.length > 0 ? { tracking: outcome.tracking } : undefined;
+				return outcome?.armed && request.mode === "all" && outcome.tracking.length > 0
+					? { tracking: outcome.tracking }
+					: undefined;
 			}
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
 			bossWait = {

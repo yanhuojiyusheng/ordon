@@ -2015,7 +2015,11 @@ async function openMemberSession(
 				return { skipped: true, reason: verdict.reason };
 			}
 			cancelWait(entry);
-			const needsBarrier = request.mode === "all" || Boolean(request.events && request.events.length > 0);
+			const needsBarrier =
+				request.mode === "all" ||
+				Boolean(request.events && request.events.length > 0) ||
+				Boolean(request.tasks && request.tasks.length > 0) ||
+				Boolean(request.bgTasks && request.bgTasks.length > 0);
 			const notifyHost = needsBarrier || role === "manager";
 			entry.wait = { deadline: performance.now() + request.seconds * 1000, ...(notifyHost ? { notifyHost: true } : {}) };
 			if (needsBarrier) {

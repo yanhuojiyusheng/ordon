@@ -684,6 +684,8 @@ export interface RuntimeHost {
 	noteAwaitingReply(from: string, target: string): void;
 	/** /** Mark that a `talk` delivery to `target` is in flight, so the IPC window is not misjudged as an isolated idle wait. */
 	markTalkDeliveryInFlight(target: string, active: boolean): void;
+	/** Mark that an async workflow effect (`executeEffects`) for `wfId` is in flight, preventing `checkWaitStalls` from firing premature `WAIT OVER` between step settle and workflow notification/dispatch. */
+	markWorkflowEffectInFlight?(wfId: string, owner: string, active: boolean): void;
 	/** /** Check the current wait graph for deadlock cycles and isolated idle waits, and wake them immediately to break the stall; nodes in `justWoken` were just woken, so skip duplicate sends. */
 	checkWaitStalls(justWoken?: ReadonlySet<string>): void;
 	/** /** Deliver a single system receipt into a department manager's session (for asynchronous approval decisions, or the legacy one-way event path). */

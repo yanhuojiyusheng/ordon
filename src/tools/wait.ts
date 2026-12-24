@@ -159,6 +159,7 @@ export function createWaitTool(
 					terminate: true,
 				};
 			}
+			const targetNote = allTargets.length ? ` on [${allTargets.join(", ")}]` : "";
 			return {
 				content: [
 					{
@@ -166,8 +167,10 @@ export function createWaitTool(
 						text: mode === "all"
 							? `Barrier wait started${idleNote}; you continue after all target tasks/background tasks finish, a critical alert arrives, or the ${fallbackLabel} fallback expires.`
 							: events?.length
-								? `Waiting for events [${events.join(", ")}]${idleNote}; non-matching routine updates buffer without waking early, while matching events, urgent alerts, or user messages wake you immediately (built-in ${fallbackLabel} fallback wake).`
-								: `Waiting for messages${idleNote}; any task delivery, blocker, background task completion/failure, approval, or incoming message wakes you immediately (built-in ${fallbackLabel} fallback wake).`,
+								? `Waiting for events [${events.join(", ")}]${targetNote}${idleNote}; non-matching routine updates buffer without waking early, while matching events, urgent alerts, or user messages wake you immediately (built-in ${fallbackLabel} fallback wake).`
+								: allTargets.length
+									? `Waiting${targetNote}${idleNote}; routine updates from other tasks buffer without waking early, while watched target completion, urgent alerts, or user messages wake you immediately (built-in ${fallbackLabel} fallback wake).`
+									: `Waiting for messages${idleNote}; any task delivery, blocker, background task completion/failure, approval, or incoming message wakes you immediately (built-in ${fallbackLabel} fallback wake).`,
 					},
 				],
 				details: {

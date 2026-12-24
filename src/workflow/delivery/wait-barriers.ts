@@ -150,6 +150,19 @@ export function checkBossWaitForHost(
 	const hasActiveMember = host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
 	const hasPendingApproval = Boolean(host.pendingApproval());
 	const hasActiveWorkflow = host.hasActiveWorkflowForOwner?.("boss") === true;
+	const hasActiveDepartmentWorkflow = (() => {
+		try {
+			const workflows = Object.values(readWorkflowLedger(host.paths).workflows);
+			return workflows.some(
+				(wf) =>
+					wf.status === "running" &&
+					wf.owner !== "boss" &&
+					Object.values(wf.nodes).some((n) => n.state === "running"),
+			);
+		} catch {
+			return false;
+		}
+	})();
 	const hasWaitingPoolTask = [...host.assignedTasks.values()].some(
 		(rec) => rec.waitingPool === true && (rec.assigner === "boss" || rec.assigner === "user"),
 	);
@@ -158,6 +171,7 @@ export function checkBossWaitForHost(
 		awaitingReply ||
 		hasActiveMember ||
 		hasActiveWorkflow ||
+		hasActiveDepartmentWorkflow ||
 		hasWaitingPoolTask;
 
 	if (requestedEvents?.length) {
@@ -194,6 +208,7 @@ export function checkBossWaitForHost(
 		hasActiveMember ||
 		hasPendingApproval ||
 		hasActiveWorkflow ||
+		hasActiveDepartmentWorkflow ||
 		hasWaitingPoolTask
 	) {
 		return { allowed: true };
@@ -226,18 +241,27 @@ export function armWaitBarrierForHost(
 	const requestedBgTasks = request.bgTasks?.map((id) => id.trim()).filter(Boolean);
 	const requestedEvents = request.events?.filter(Boolean);
 	const hasEventFilter = Boolean(requestedEvents && requestedEvents.length > 0);
-	if (mode !== "all") {
-		if (!hasEventFilter) return { armed: false, tracking: [] };
-		const entry = host.waitBarriers.arm(owner, [], { mode: "any", events: requestedEvents });
-		return { armed: Boolean(entry), tracking: [] };
-	}
+	const hasExplicitTargets = Boolean(requestedTasks?.length || requestedBgTasks?.length);
 	// Explicit targets and the no-targets fallback use the same ownership rule: only aggregate in-flight workflows, standalone member tasks, and running bg_tasks owned by the caller.
 	const ownedByOwner = (id: string) =>
 		waitBarrierOwnedBy(owner, host.pending.get(id)) ||
 		isAutoRunnableDependentTask(host, owner, id) ||
 		host.hasActiveWorkflowForOwner?.(owner, id) === true;
 	const ownBgIds = new Set(host.runningBgTaskIdsOf(owner));
-	const hasExplicitTargets = Boolean(requestedTasks?.length || requestedBgTasks?.length);
+	if (mode !== "all") {
+		if (!hasEventFilter && !hasExplicitTargets) return { armed: false, tracking: [] };
+		const explicitTaskIds = (requestedTasks ?? []).filter(ownedByOwner);
+		const explicitBgIds = (requestedBgTasks ?? []).filter((id) => ownBgIds.has(id));
+		const combinedAnyIds = hasExplicitTargets ? [...new Set([...explicitTaskIds, ...explicitBgIds])] : [];
+		if (hasExplicitTargets && combinedAnyIds.length === 0) {
+			return { armed: false, skipped: true, tracking: [] };
+		}
+		const entry = host.waitBarriers.arm(owner, combinedAnyIds, {
+			mode: "any",
+			...(hasEventFilter ? { events: requestedEvents } : {}),
+		});
+		return { armed: Boolean(entry), tracking: combinedAnyIds };
+	}
 	const activeTaskIds = hasExplicitTargets
 		? (requestedTasks ?? []).filter(ownedByOwner)
 		: [

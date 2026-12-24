@@ -2463,21 +2463,39 @@ async function applyRunOutcome(
 		return { id: wf.id, owner: wf.owner, ok, detail };
 	});
 	if (!applied) return;
-	const verdictTag = applied.ok ? "PASS" : "FAIL";
-	if (fx.dispatch.length > 0) {
-		const gateVizSource = {
-			from: "system",
-			fromLabel: "⚙ steward",
-			summaryPrefix: `[${applied.id}/${nodeId} ${verdictTag}] `,
-		};
-		const res = await executeEffects(host, hooks, wfId, fx, { vizSource: gateVizSource });
-		if (res.dispatchedCount === 0) {
-			emitRunOutcomeViz(host, applied, nodeId, applied.ok, applied.detail);
+	const recipient = resolveWorkflowNotificationRecipient(host, {
+		owner: applied.owner,
+		ownerDepartment: ownWorkflow(readWorkflowLedger(host.paths), wfId)?.ownerDepartment ?? "",
+	});
+	const hadBarrier = host.waitBarriers.has(recipient);
+	const afterRunCheckStalls = (): void => {
+		const liveAfter = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+		const wfSettledNow = !liveAfter || liveAfter.status !== "running";
+		const stillBuffered = hadBarrier && host.waitBarriers.has(recipient);
+		const justWoken = wfSettledNow && !stillBuffered ? new Set([recipient]) : undefined;
+		host.checkWaitStalls(justWoken);
+	};
+	host.markWorkflowEffectInFlight?.(wfId, applied.owner, true);
+	try {
+		const verdictTag = applied.ok ? "PASS" : "FAIL";
+		if (fx.dispatch.length > 0) {
+			const gateVizSource = {
+				from: "system",
+				fromLabel: "⚙ steward",
+				summaryPrefix: `[${applied.id}/${nodeId} ${verdictTag}] `,
+			};
+			const res = await executeEffects(host, hooks, wfId, fx, { vizSource: gateVizSource });
+			if (res.dispatchedCount === 0) {
+				emitRunOutcomeViz(host, applied, nodeId, applied.ok, applied.detail);
+			}
+			return;
 		}
-		return;
+		emitRunOutcomeViz(host, applied, nodeId, applied.ok, applied.detail);
+		await executeEffects(host, hooks, wfId, fx);
+	} finally {
+		host.markWorkflowEffectInFlight?.(wfId, applied.owner, false);
+		afterRunCheckStalls();
 	}
-	emitRunOutcomeViz(host, applied, nodeId, applied.ok, applied.detail);
-	await executeEffects(host, hooks, wfId, fx);
 }
 
 /** Notify any other running workflows that depend on `sourceWfId` as an external upstream edge source. */
@@ -2967,14 +2985,20 @@ export function onWorkflowTaskDeliveredForHost(
 		return "routed" as const;
 	});
 	if (routed !== "routed") return { suppressDefaultReceipt: false };
-	void executeEffects(host, hooks, input.workflowId, fx).catch((error) => {
-		appendCrashLog({
-			source: "workflow-advance",
-			cwd: host.cwd,
-			summary: `workflow advance error for ${input.workflowId}: ${(error as Error).message}`,
-			error,
+	const effectOwner = ownWorkflow(readWorkflowLedger(host.paths), input.workflowId)?.owner ?? "boss";
+	host.markWorkflowEffectInFlight?.(input.workflowId, effectOwner, true);
+	void executeEffects(host, hooks, input.workflowId, fx)
+		.catch((error) => {
+			appendCrashLog({
+				source: "workflow-advance",
+				cwd: host.cwd,
+				summary: `workflow advance error for ${input.workflowId}: ${(error as Error).message}`,
+				error,
+			});
+		})
+		.finally(() => {
+			host.markWorkflowEffectInFlight?.(input.workflowId, effectOwner, false);
 		});
-	});
 	return { suppressDefaultReceipt: true };
 }
 
