@@ -40,6 +40,7 @@ export interface ExecutionTaskSnapshot {
 	taskId: string;
 	target?: string;
 	worktreeId?: string;
+	workflowId?: string;
 	state?: string;
 	readOnly?: boolean;
 	reportedDone?: boolean;
@@ -78,6 +79,13 @@ export interface ExecutionPolicyInput {
 	ledgerUnreadable?: boolean;
 	/** Force read-only mode (e.g. non-boss `bg_task` targeting root repository without a department worktree). */
 	forceReadOnlyRoot?: boolean;
+	/**
+	 * True for Host-executed workflow `{ run }` gate nodes (`graph-engine.ts`): these gates are triggered *by* an
+	 * upstream step's `deliver()` while the upstream step row briefly sits in `pending_review` awaiting turn-end
+	 * auto-close, so they must not be blocked by `deliveredFrozen` (all other isolation, cross-worktree, stash,
+	 * dep-install, readOnlyTask, and sandbox constraints remain strictly enforced).
+	 */
+	workflowRunGate?: boolean;
 	/** Whether OS-level read-only sandbox wrapping is enabled for bash commands on this surface. */
 	enableReadonlySandbox?: boolean;
 	/** Whether OS-level Linux `bwrap` write-boundary sandboxing is enabled for isolated worktree bash commands (defaults to `enableReadonlySandbox !== false`). */
@@ -156,18 +164,33 @@ export function deriveExecutionPolicy(input: ExecutionPolicyInput): ExecutionPol
 	if (boundTask?.worktreeId) frozenIds.add(boundTask.worktreeId);
 
 	let deliveredFrozen = false;
-	if (input.actor.kind === "member" && frozenIds.size > 0) {
+	if (input.actor.kind === "member" && !input.workflowRunGate && frozenIds.size > 0) {
 		const matchedRows = input.openTasks.filter(
 			(row) =>
 				frozenIds.has(row.taskId) ||
 				(row.worktreeId !== undefined && frozenIds.has(row.worktreeId)),
 		);
 		if (matchedRows.length > 0) {
-			deliveredFrozen = matchedRows.some(
+			const actorHasActiveWriteHandoff = matchedRows.some(
 				(row) =>
-					row.state === "pending_review" ||
-					(row.reportedDone === true && row.state !== "active" && row.state !== "queued"),
+					row.state === "active" &&
+					row.waitingDependency !== true &&
+					row.target === input.actor.name &&
+					(memberGen === undefined || row.generation === undefined || row.generation === memberGen),
 			);
+			deliveredFrozen = matchedRows.some((row) => {
+				const isDeliveredState =
+					row.state === "pending_review" ||
+					(row.reportedDone === true && row.state !== "active" && row.state !== "queued");
+				if (!isDeliveredState) return false;
+				// A just-delivered upstream workflow step waiting briefly for turn-end auto-close must not freeze
+				// a downstream writer that already holds an active handoff step on the same pipeline worktree
+				// (the upstream writer itself remains frozen until its turn exits).
+				if (actorHasActiveWriteHandoff && row.workflowId && row.target !== input.actor.name) {
+					return false;
+				}
+				return true;
+			});
 		} else {
 			// No live ledger row matches (e.g. ledger unreadable or row auto-closed while session still sits in that worktree):
 			// preserve the in-memory delivered latch fail-closed.

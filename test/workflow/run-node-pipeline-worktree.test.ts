@@ -277,4 +277,88 @@ describe("run nodes execute inside the pipeline worktree for write pipelines", (
 			(await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok,
 		).toBe(true);
 	});
+
+	it("department manager write -> { run } -> fail loop executes verify gate immediately after writer deliver() without deliveredFrozen false-block", async () => {
+		const h = makeHarness("steward-run-dept-fix-verify-");
+		const deptInit = h.rt.ensureDepartmentWorktree("dev");
+		expect(deptInit.ok, deptInit.message).toBe(true);
+
+		const created = await h.rt.createWf("m1", {
+			name: "dept fix-verify loop",
+			nodes: {
+				fix: { target: "w1", goal: "Fix a.ts so it exports fixed", writeScope: ["a.ts"] },
+				verify: {
+					run: [
+						`node -e "const fs = require('fs'); if (!fs.readFileSync('a.ts', 'utf8').includes('fixed')) process.exit(1)"`,
+					],
+				},
+			},
+			edges: [
+				{ from: "fix", to: "verify" },
+				{ from: "verify", to: "fix", when: "fail", max: 2 },
+			],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+
+		const deliverMidTurn = async (taskId: string, summary: string, expectedVersion: number) => {
+			// Deliver while w1's turn is still open (`h.gates.has("w1")`) so `t-fix` sits in `pending_review`
+			// when `onWorkflowTaskDelivered` synchronously launches the downstream `{ run }` gate!
+			const res = await h.rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: `req-${taskId}-v${expectedVersion}`,
+				generation: 1,
+				taskId,
+				expectedVersion,
+				fields: { summary },
+				body: `## Summary\n\n${summary}`,
+			});
+			expect(res.ok, res.text).toBe(true);
+		};
+
+		// Round 1: w1 delivers an incomplete fix -> verify runs (not blocked by deliveredFrozen!), fails, and loops back to fix.
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId)!;
+		expect(wt).toBeTruthy();
+		const task1 = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.fix!.taskId!;
+		writeFileSync(join(wt.path, "a.ts"), "export const a = 'still-broken';\n", "utf8");
+		await deliverMidTurn(task1, "Attempt 1", 1);
+
+		// Wait until verify actually ran and triggered the fail->fix loop (must NOT block with deliveredFrozen).
+		await waitFor(() => {
+			const wf = readWorkflowLedger(h.paths).workflows[wfId];
+			return Boolean(wf && wf.status !== "blocked" && (wf.nodes.fix?.activations ?? 0) >= 2);
+		}, 15_000, "verify failed and looped back to fix");
+
+		const wfAfterFail = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wfAfterFail.status).toBe("running");
+		expect(wfAfterFail.nodes.verify?.blockReason).toBeUndefined();
+
+		// Let round-1 turn exit so round-2 fix starts running on w1.
+		h.gates.get("w1")?.({ status: "done", text: "Attempt 1" });
+		await waitFor(() => {
+			const wf = readWorkflowLedger(h.paths).workflows[wfId];
+			return Boolean(wf?.nodes.fix?.taskId && wf.nodes.fix.taskId !== task1 && h.gates.has("w1"));
+		}, 15_000, "round 2 fix running on w1");
+
+		// Round 2: w1 writes the real fix and delivers mid-turn -> verify runs cleanly and passes -> awaiting_settlement.
+		const task2 = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.fix!.taskId!;
+		writeFileSync(join(wt.path, "a.ts"), "export const a = 'fixed';\n", "utf8");
+		await deliverMidTurn(task2, "Attempt 2 fixed", 1);
+
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+			15_000,
+			"workflow awaiting_settlement after verify pass",
+		);
+		h.gates.get("w1")?.({ status: "done", text: "Attempt 2 fixed" });
+
+		const finalWf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(finalWf.nodes.verify?.state).toBe("passed");
+		expect(finalWf.nodes.verify?.blockReason).toBeUndefined();
+
+		expect(
+			(await h.rt.finishWf("m1", { wfId, outcome: "cancelled" })).ok,
+		).toBe(true);
+	});
 });

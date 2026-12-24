@@ -1019,6 +1019,7 @@ function firstBlockedNonBossRunCommand(
 		repoRoot: host.cwd,
 		hasWorktreeLock: true,
 		boundWorktreeId: wfId,
+		workflowRunGate: true,
 		...(ownWorktreesDir ? { ownWorktreesDir } : {}),
 		openTasks: [...host.assignedTasks.values()],
 		enableReadonlySandbox: false,
