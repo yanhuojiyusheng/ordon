@@ -1188,10 +1188,10 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 	const expandedBoss = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or trivial 1-hop calls');
 	const expandedManager = expandOrg(read("src/prompts/manager.md"), "parent", "trivial 1-hop calls");
 	const budgets = [
-		["src/prompts/boss.md (expanded)", expandedBoss.length, 3800],
-		["src/prompts/manager.md (expanded)", expandedManager.length, 4000],
+		["src/prompts/boss.md (expanded)", expandedBoss.length, 4000],
+		["src/prompts/manager.md (expanded)", expandedManager.length, 4200],
 		["src/prompts/org-axioms.md", orgAxioms.length, 1800],
-		["src/prompts/wf-controls.md", wfControls.length, 800],
+		["src/prompts/wf-controls.md", wfControls.length, 1000],
 		["src/prompts/member.md", read("src/prompts/member.md").length, 4700],
 		["src/prompts/worker.md", read("src/prompts/worker.md").length, 2500],
 		["src/prompts/reviewer.md", read("src/prompts/reviewer.md").length, 2500],
