@@ -31,11 +31,30 @@ export function createMemberUpdateWfTool(generation: number, emit: EmitMemberEve
 				if (!single) return refused("update_wf requires a non-empty wfId.");
 				normalizedWfId = single;
 			}
+			const hasGraphEdit =
+				params.nodes !== undefined ||
+				params.edges !== undefined ||
+				params.output !== undefined ||
+				params.preview === true;
+			if (hasGraphEdit && Array.isArray(normalizedWfId) && normalizedWfId.length > 1) {
+				return refused("In-flight graph edits (nodes/edges/output/preview) require a single wfId (not an array).");
+			}
 			if (params.writeScope !== undefined) {
 				try {
 					parseWriteScopeShorthand(params.writeScope);
 				} catch (error) {
 					return refused((error as Error).message);
+				}
+			}
+			if (params.nodes !== undefined) {
+				for (const [nodeId, def] of Object.entries(params.nodes)) {
+					if (def && def.writeScope !== undefined) {
+						try {
+							parseWriteScopeShorthand(def.writeScope);
+						} catch (error) {
+							return refused(`Node "${nodeId}": ${(error as Error).message}`);
+						}
+					}
 				}
 			}
 			const targetLabel = Array.isArray(normalizedWfId) ? normalizedWfId.join(", ") : normalizedWfId;

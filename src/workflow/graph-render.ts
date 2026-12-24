@@ -236,6 +236,7 @@ export function renderWorkflowGraph(
 		| "edges"
 		| "edgeStates"
 	> & {
+		topologyVersion?: number;
 		contentSeq?: number;
 		contentRevisions?: GraphContentRevision[];
 		baseSync?: GraphWorkflowBaseSync;
@@ -243,6 +244,7 @@ export function renderWorkflowGraph(
 	options: RenderGraphOptions = {},
 ): string {
 	const roundTag = wf.round > 1 ? ` · round #${wf.round} (${wf.reworkCount} rework)` : "";
+	const topoTag = (wf.topologyVersion ?? 1) > 1 ? ` · v${wf.topologyVersion}` : "";
 	const wtTag = wf.worktreeId ? ` · wt:${wf.worktreeId}` : "";
 	const contribTag = wf.contributors.length > 0 ? ` · writers: ${wf.contributors.join(", ")}` : "";
 	const contentTag = (() => {
@@ -265,10 +267,10 @@ export function renderWorkflowGraph(
 
 	if (options.compactSingle && wf.nodeOrder.length === 1 && wf.edges.length === 0) {
 		const only = wf.nodes[wf.nodeOrder[0]!]!;
-		return `[${wf.id}${wf.name ? ` · ${wf.name}` : ""}] ${wf.status}${roundTag}${wtTag}${contentTag} · ${nodeBadge(only)} ${describeNode(wf, only, false, options.describe?.(only), options.liveDigest)}`;
+		return `[${wf.id}${wf.name ? ` · ${wf.name}` : ""}] ${wf.status}${roundTag}${topoTag}${wtTag}${contentTag} · ${nodeBadge(only)} ${describeNode(wf, only, false, options.describe?.(only), options.liveDigest)}`;
 	}
 
-	const lines: string[] = [`[${wf.id}${wf.name ? ` · ${wf.name}` : ""}] ${wf.status}${roundTag}${wtTag}${contribTag}${contentTag}`];
+	const lines: string[] = [`[${wf.id}${wf.name ? ` · ${wf.name}` : ""}] ${wf.status}${roundTag}${topoTag}${wtTag}${contribTag}${contentTag}`];
 	if (wf.entryNodes.length > 0) {
 		lines.push(`  entry → ${wf.entryNodes.join(", ")}`);
 	}

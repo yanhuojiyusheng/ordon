@@ -25,6 +25,7 @@ import {
 	nodeRequiresExplicitVerdict,
 	type GraphEdge,
 	type GraphNodeRecord,
+	type GraphTopologyRevision,
 	type GraphWorkflowBaseSync,
 	type GraphWorkflowHistoryRecord,
 	type GraphWorkflowRecord,
@@ -224,6 +225,8 @@ export interface GetWfJsonWorkflow {
 	parentWfId?: string;
 	round: number;
 	reworkCount: number;
+	topologyVersion?: number;
+	topologyHistory?: GraphTopologyRevision[];
 	hasWorktree: boolean;
 	/** Current workflow content revision (`{ rev: "c5", digest: "git:..." }`), when tracked and readable. */
 	currentRevision?: { rev?: string; digest: string };
@@ -1362,6 +1365,8 @@ export function serializeLiveWorkflowForJson(
 		...(wf.parentWfId ? { parentWfId: wf.parentWfId } : {}),
 		round: wf.round,
 		reworkCount: wf.reworkCount,
+		...(wf.topologyVersion && wf.topologyVersion > 1 ? { topologyVersion: wf.topologyVersion } : {}),
+		...(wf.topologyHistory?.length ? { topologyHistory: wf.topologyHistory } : {}),
 		hasWorktree: Boolean(wf.worktreeId),
 		...(effectiveDigest
 			? {
@@ -1735,6 +1740,7 @@ export function serializeArchivedWorkflowForJson(
 		...(hist.parentWfId ? { parentWfId: hist.parentWfId } : {}),
 		round: hist.round,
 		reworkCount: hist.reworkCount,
+		...(hist.topologyVersion && hist.topologyVersion > 1 ? { topologyVersion: hist.topologyVersion } : {}),
 		hasWorktree: Boolean(hist.worktreeId),
 		contributors: [...hist.contributors],
 		createdAt: hist.createdAt,

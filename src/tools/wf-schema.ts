@@ -225,6 +225,24 @@ const commonUpdateWfProps = {
 			},
 		),
 	),
+	nodes: Type.Optional(
+		Type.Record(Type.String(), Type.Union([wfNodeInputSchema, Type.Null()]), {
+			description:
+				"[in-flight graph edit, single wfId only] Merge future topology nodes on a running workflow: new key adds a waiting node; existing waiting node partial-patches/replaces it; null deletes a waiting node. Completed/running nodes are immutable.",
+		}),
+	),
+	edges: Type.Optional(
+		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
+			description:
+				"[in-flight graph edit, single wfId only] Full revised edge list (same DSL as create_wf; omit to inherit existing edges when only patching waiting nodes). Already-fired historical edges must remain present.",
+		}),
+	),
+	output: Type.Optional(outputSchema),
+	preview: Type.Optional(
+		Type.Boolean({
+			description: "[in-flight graph edit] Dry-run validate and preview the revised graph without mutating state or dispatching tasks",
+		}),
+	),
 };
 
 const updateWfTargetSchema = (description: string) =>
@@ -465,13 +483,13 @@ export function updateWfToolDocs(scope: WfToolScope): { description: string; pro
 	return scope === "boss"
 		? {
 				description:
-					'[model-only] Amend running workflow node(s) (or Boss root) in-flight, or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows while keeping prior outputs/feedback). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast context/refs/writeScope/extendCycles with per-entry isolation; use create_wf({ wfId, ... }) for round N+1 rework.',
-				promptSnippet: "Amend running workflow node(s)/Boss root or extend loop cycles (single or batch wfId array).",
+					'[model-only] Amend running workflow node(s) (or Boss root) in-flight, edit future graph topology (add/patch/remove waiting nodes & rewire edges via nodes/edges/output/preview while keeping past/running nodes intact), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast context/refs/writeScope/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
+				promptSnippet: "Amend running node(s)/Boss root, edit future graph topology (nodes/edges), or extend loop cycles.",
 			}
 		: {
 				description:
-					'[model-only] Amend running workflow node(s) you own in-flight, or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows while keeping prior outputs/feedback). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast context/refs/writeScope/extendCycles with per-entry isolation; use create_wf({ wfId, ... }) for round N+1 rework.',
-				promptSnippet: "Amend running workflow node(s) or extend loop cycles you own (single or batch wfId array).",
+					'[model-only] Amend running workflow node(s) you own in-flight, edit future graph topology (add/patch/remove waiting nodes & rewire edges via nodes/edges/output/preview while keeping past/running nodes intact), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast context/refs/writeScope/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
+				promptSnippet: "Amend running node(s), edit future graph topology (nodes/edges), or extend loop cycles you own.",
 			};
 }
 

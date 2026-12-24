@@ -362,6 +362,19 @@ export function isWorkflowVerificationStaleAfterSync(
 	return Boolean(wf.baseSync && wf.baseSync.afterRound >= wf.round);
 }
 
+export const MAX_TOPOLOGY_HISTORY = 16;
+
+export interface GraphTopologyRevision {
+	version: number;
+	at: number;
+	actor: string;
+	addedNodes?: string[];
+	updatedNodes?: string[];
+	removedNodes?: string[];
+	addedEdges?: string[];
+	removedEdges?: string[];
+}
+
 export interface GraphWorkflowRecord {
 	version: 3;
 	id: string;
@@ -372,6 +385,10 @@ export interface GraphWorkflowRecord {
 	/** 1-based execution round on this `wfId` (`reworkCount === round - 1`). */
 	round: number;
 	reworkCount: number;
+	/** 1-based in-flight graph topology revision (incremented by `update_wf` structural edits). */
+	topologyVersion?: number;
+	/** Bounded audit trail of in-flight topology edits (capped at `MAX_TOPOLOGY_HISTORY`). */
+	topologyHistory?: GraphTopologyRevision[];
 	/** Shared pipeline worktree id (`wf.id`) once any write node allocates a worktree. */
 	worktreeId?: string;
 	/** Monotonic content revision counter (`1 -> "c1"`, `2 -> "c2"`, ...). */
@@ -423,6 +440,7 @@ export interface GraphWorkflowHistoryRecord {
 	parentWfId?: string;
 	round: number;
 	reworkCount: number;
+	topologyVersion?: number;
 	contributors: string[];
 	worktreeId?: string;
 	mergedAt?: number;
@@ -1909,6 +1927,44 @@ export function sanitizeStoredWorkflow(
 			? Math.floor(rec.contentSeq)
 			: contentRevisions?.reduce((m, r) => Math.max(m, r.rev), 0) || undefined;
 
+	let topologyHistory: GraphTopologyRevision[] | undefined;
+	if (Array.isArray(rec.topologyHistory)) {
+		const cleanHist: GraphTopologyRevision[] = [];
+		const cleanStrList = (raw: unknown): string[] | undefined => {
+			if (!Array.isArray(raw)) return undefined;
+			const items = raw.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim());
+			return items.length > 0 ? items : undefined;
+		};
+		for (const item of rec.topologyHistory) {
+			if (!storedIsPlainObject(item)) continue;
+			const ver = typeof item.version === "number" && Number.isFinite(item.version) && item.version >= 2 ? Math.floor(item.version) : 0;
+			const actor = typeof item.actor === "string" ? item.actor.trim() : "";
+			if (ver < 2 || !actor) continue;
+			const addedNodes = cleanStrList(item.addedNodes);
+			const updatedNodes = cleanStrList(item.updatedNodes);
+			const removedNodes = cleanStrList(item.removedNodes);
+			const addedEdges = cleanStrList(item.addedEdges);
+			const removedEdges = cleanStrList(item.removedEdges);
+			cleanHist.push({
+				version: ver,
+				at: storedFiniteOr(item.at, now),
+				actor,
+				...(addedNodes ? { addedNodes } : {}),
+				...(updatedNodes ? { updatedNodes } : {}),
+				...(removedNodes ? { removedNodes } : {}),
+				...(addedEdges ? { addedEdges } : {}),
+				...(removedEdges ? { removedEdges } : {}),
+			});
+		}
+		if (cleanHist.length > 0) {
+			topologyHistory = cleanHist.length > MAX_TOPOLOGY_HISTORY ? cleanHist.slice(-MAX_TOPOLOGY_HISTORY) : cleanHist;
+		}
+	}
+	const topologyVersion =
+		typeof rec.topologyVersion === "number" && Number.isFinite(rec.topologyVersion) && rec.topologyVersion >= 2
+			? Math.floor(rec.topologyVersion)
+			: topologyHistory?.reduce((m, r) => Math.max(m, r.version), 0) || undefined;
+
 	return {
 		ok: true,
 		workflow: {
@@ -1920,6 +1976,8 @@ export function sanitizeStoredWorkflow(
 			...(typeof rec.parentWfId === "string" && rec.parentWfId.trim() ? { parentWfId: rec.parentWfId } : {}),
 			round,
 			reworkCount,
+			...(topologyVersion ? { topologyVersion } : {}),
+			...(topologyHistory ? { topologyHistory } : {}),
 			...(typeof rec.worktreeId === "string" && rec.worktreeId.trim() ? { worktreeId: rec.worktreeId.trim() } : {}),
 			...(contentSeq ? { contentSeq } : {}),
 			...(contentRevisions ? { contentRevisions } : {}),

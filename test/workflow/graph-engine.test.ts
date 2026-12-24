@@ -66,7 +66,7 @@ function makeHarness(
 	members: Array<{
 		name: string;
 		codename: string;
-		role: "worker" | "reviewer" | "manager";
+		role: "worker" | "reviewer" | "explorer" | "manager";
 		department?: string;
 		temporary?: boolean;
 	}>,
@@ -1974,5 +1974,250 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect(readWorkflowLedger(h.paths).workflows[dwf1!]!.nodes.d1!.context).toBe("Manager broadcast note.");
 		expect(readWorkflowLedger(h.paths).workflows[dwf2!]!.nodes.d2!.context).toBe("Manager broadcast note.");
 		expect((await h.rt.finishWf("m1", { items: [{ wfId: dwf1! }, { wfId: dwf2! }], outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("supports in-flight graph editing via update_wf (nodes/edges/output/preview) while enforcing immutability, verdict, isolation, and authz invariants", async () => {
+		const h = makeHarness("steward-inflight-patch-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+			{ name: "r1", codename: "Rui", role: "reviewer" },
+			{ name: "e1", codename: "Nora", role: "explorer" },
+			{ name: "m1", codename: "Mgr", role: "manager", department: "dev" },
+			{ name: "dw1", codename: "Chen", role: "worker", department: "dev" },
+			{ name: "dr1", codename: "Mei", role: "reviewer", department: "dev" },
+		]);
+
+		// 1) Canonical scenario: A -> B -> C; after A completes and B is running, insert D + fail loop D -> B (max=2) -> C (pass)
+		const created = await h.rt.createWf("boss", {
+			name: "Adaptive Pipeline",
+			nodes: {
+				A: { target: "w1", goal: "Step A", writeScope: ["a.ts"] },
+				B: { target: "w2", goal: "Step B", writeScope: ["b.ts"] },
+				C: { target: "e1", goal: "Final summary", readOnly: true },
+			},
+			edges: ["A -> B", "B -> C"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId)!;
+		expect(
+			h.deliverAs("w1", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.A!.taskId!, "A done", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "a.ts"), "export const a = 1;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("w2");
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfId]?.nodes.B?.state === "running", 10_000, "B running");
+
+		// 1a) Preview mode validates & renders without mutating state
+		const prevRes = await h.rt.updateWf("boss", {
+			wfId,
+			preview: true,
+			nodes: { D: { target: "r1", goal: "Independent evaluation" } },
+			edges: ["A -> B", "B -> D", "D -> C (pass)", "D -> B (fail, max=2)"],
+		});
+		expect(prevRes.ok, prevRes.message).toBe(true);
+		expect(prevRes.message).toContain("[PREVIEW]");
+		expect(prevRes.message).toContain("topology v2");
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.nodes.D).toBeUndefined();
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.topologyVersion).toBeUndefined();
+
+		// 1b) Hard refusals before applying real edit:
+		// - Cannot omit already-fired historical edge `A -> B`
+		const omitFired = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: { D: { target: "r1", goal: "Eval" } },
+			edges: ["B -> D", "D -> C (pass)"],
+		});
+		expect(omitFired.ok).toBe(false);
+		expect(omitFired.message).toMatch(/historical edge/i);
+		expect(omitFired.message).toContain("A -> B");
+
+		// - Cannot modify or remove completed (`A`) or running (`B`) nodes
+		expect((await h.rt.updateWf("boss", { wfId, nodes: { A: { goal: "Tamper" } } })).ok).toBe(false);
+		expect((await h.rt.updateWf("boss", { wfId, nodes: { B: null }, edges: ["A -> C"] })).ok).toBe(false);
+
+		// - Cannot add a forward incoming edge to already-running `B`
+		const fwdIntoRunning = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: { X: { target: "e1", goal: "Pre-B", readOnly: true } },
+			edges: ["A -> B", "A -> X", "X -> B (always)", "B -> C"],
+		});
+		expect(fwdIntoRunning.ok).toBe(false);
+		expect(fwdIntoRunning.message).toMatch(/non-waiting node "B"/i);
+
+		// - Boss cannot sneak sitting manager m1's direct report `dw1` into a node without overrideManager
+		const bypassMgr = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: { D: { target: "dw1", goal: "Sneak write", writeScope: ["b.ts"] } },
+			edges: ["A -> B", "B -> D", "D -> C"],
+		});
+		expect(bypassMgr.ok).toBe(false);
+		expect(bypassMgr.message).toMatch(/sitting manager|overrideManager|m1/i);
+
+		// - Cannot mix graph edit with single-node fields or batch wfId array
+		expect((await h.rt.updateWf("boss", { wfId, nodes: { C: { context: "x" } }, context: "mixed" })).ok).toBe(false);
+		expect((await h.rt.updateWf("boss", { wfId: [wfId, "wf-other"], nodes: { C: { context: "x" } } })).ok).toBe(false);
+
+		// 1c) Omit `edges` to partial-patch waiting node `C` while inheriting existing edges
+		const patchWaiting = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: { C: { context: "Keep summary under 3 bullets." } },
+		});
+		expect(patchWaiting.ok, patchWaiting.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.nodes.C!.context).toBe("Keep summary under 3 bullets.");
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.topologyVersion).toBe(2);
+
+		// 1d) Apply canonical topology edit: insert D + fail loop D -> B (max=2) -> C (pass)
+		const patched = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: { D: { target: "r1", goal: "Independent evaluation" } },
+			edges: ["A -> B", "B -> D", "D -> C (pass)", "D -> B (fail, max=2)"],
+		});
+		expect(patched.ok, patched.message).toBe(true);
+		expect(patched.message).toContain("v3");
+		const wfAfterPatch = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wfAfterPatch.topologyVersion).toBe(3);
+		expect(wfAfterPatch.topologyHistory?.length).toBe(2);
+		expect(wfAfterPatch.topologyHistory?.at(-1)?.addedNodes).toEqual(["D"]);
+		expect(wfAfterPatch.topologyHistory?.at(-1)?.removedEdges).toEqual(["B -> C"]);
+		expect(wfAfterPatch.nodes.A!.state).toBe("done");
+		expect(wfAfterPatch.nodes.B!.state).toBe("running");
+		expect(wfAfterPatch.nodes.D!.state).toBe("waiting");
+		expect(wfAfterPatch.nodes.C!.state).toBe("waiting");
+
+		// Verify get_wf text, json, and definition all reflect v3 topology
+		expect(h.rt.getWfText("boss", { wfId })).toContain("· v3");
+		const jsonSnap = JSON.parse(h.rt.getWfText("boss", { wfId, format: "json" })) as {
+			workflow?: { topologyVersion?: number; topologyHistory?: unknown[] };
+		};
+		expect(jsonSnap.workflow?.topologyVersion).toBe(3);
+		expect(jsonSnap.workflow?.topologyHistory?.length).toBe(2);
+		const defSnap = JSON.parse(h.rt.getWfText("boss", { wfId, format: "definition" })) as {
+			definition: { nodes: Record<string, unknown>; edges?: string[] };
+		};
+		expect(Object.keys(defSnap.definition.nodes)).toContain("D");
+		expect(defSnap.definition.edges).toContain("D -> B (fail, max=2)");
+
+		// 1e) Execute through the dynamically inserted loop: B delivers -> D fails -> B reworks -> D passes -> C delivers -> awaiting_settlement!
+		expect(
+			h.deliverAs("w2", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.B!.taskId!, "B v1", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "b.ts"), "export const b = 1;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.nodes.D!.state).toBe("running");
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.nodes.C!.state).toBe("waiting");
+
+		// D delivers fail -> triggers D -> B back-edge!
+		expect(
+			h.deliverAs("r1", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.D!.taskId!, "Needs fix", {
+				verdict: "fail",
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("w2");
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfId]?.nodes.B?.activations === 2, 10_000, "B re-activated");
+
+		// B delivers v2 -> D delivers pass -> C runs & completes -> awaiting_settlement
+		expect(
+			h.deliverAs("w2", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.B!.taskId!, "B v2", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "b.ts"), "export const b = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		expect(
+			h.deliverAs("r1", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.D!.taskId!, "Looks good", {
+				verdict: "pass",
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("e1");
+		expect(
+			h.deliverAs("e1", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.C!.taskId!, "Summary done", {
+				verdict: "pass",
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+			10_000,
+			"workflow awaiting settlement",
+		);
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+
+		// 2) Pure read-only workflow: hard-refuse adding a write node; protect running node's verdict contract;
+		//    allow adding a branch off an already-done node (activates immediately!) and removing a waiting node via `null`.
+		const roWf = await h.rt.createWf("boss", {
+			name: "ReadOnly Research",
+			nodes: {
+				recon: { target: "e1", goal: "Recon", readOnly: true },
+				synth: { target: "r1", goal: "Synthesize", readOnly: true },
+				extra: { target: "e1", goal: "Extra appendix", readOnly: true },
+				extra2: { target: "e1", goal: "Optional footnote", readOnly: true },
+			},
+			edges: ["recon -> synth (always)", "synth -> extra (always)", "extra -> extra2 (always)"],
+		});
+		expect(roWf.ok, roWf.message).toBe(true);
+		const roId = roWf.wfId!;
+		await h.waitForMemberRunning("e1");
+		expect(h.deliverAs("e1", readWorkflowLedger(h.paths).workflows[roId]!.nodes.recon!.taskId!, "Recon done").ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+
+		// 2a) Pure read-only workflow (no worktreeId) refuses adding a write node in-flight!
+		const addWriteToRo = await h.rt.updateWf("boss", {
+			wfId: roId,
+			nodes: { impl: { target: "w1", goal: "Sneak write", writeScope: ["x.ts"] } },
+			edges: ["recon -> synth (always)", "synth -> impl (always)", "impl -> extra", "extra -> extra2 (always)"],
+		});
+		expect(addWriteToRo.ok).toBe(false);
+		expect(addWriteToRo.message).toMatch(/no isolated pipeline worktree|cannot add write node/i);
+
+		// 2b) Running read-only node `synth` started with `(always)` (no explicit verdict required);
+		//     rewiring its outgoing edge to `(pass)` would retroactively require a verdict and must be refused!
+		const flipVerdict = await h.rt.updateWf("boss", {
+			wfId: roId,
+			edges: ["recon -> synth (always)", "synth -> extra (pass)", "extra -> extra2 (always)"],
+		});
+		expect(flipVerdict.ok).toBe(false);
+		expect(flipVerdict.message).toMatch(/retroactively require an explicit verdict/i);
+
+		// 2c) Remove trailing waiting node `extra2: null` AND add a parallel read-only node `side` directly off already-done `recon`:
+		//     `recon -> side (always)` immediately fires and activates `side`!
+		const branchFromDone = await h.rt.updateWf("boss", {
+			wfId: roId,
+			nodes: {
+				extra2: null,
+				side: { target: "e1", goal: "Parallel check from recon", readOnly: true },
+			},
+			edges: ["recon -> synth (always)", "synth -> extra (always)", "recon -> side (always)"],
+		});
+		expect(branchFromDone.ok, branchFromDone.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[roId]!.nodes.extra2).toBeUndefined();
+		await h.waitForMemberRunning("e1");
+		expect(readWorkflowLedger(h.paths).workflows[roId]!.nodes.side!.state).toBe("running");
+		expect((await h.rt.finishWf("boss", { wfId: roId, outcome: "cancelled" })).ok).toBe(true);
+
+		// 3) Manager RPC in-flight graph edit works symmetrically inside department scope
+		const deptWf = await h.rt.createWf("m1", {
+			name: "Dept Pipeline",
+			nodes: {
+				step1: { target: "dw1", goal: "Dept read", readOnly: true },
+				step2: { target: "dr1", goal: "Dept check", readOnly: true },
+			},
+			edges: ["step1 -> step2 (always)"],
+		});
+		expect(deptWf.ok, deptWf.message).toBe(true);
+		const deptWfId = deptWf.wfId!;
+		await h.waitForMemberRunning("dw1");
+		const mgrPatch = await h.rt.handleMemberRpc("m1", {
+			kind: "update_wf",
+			requestId: "upd-graph-mgr-1",
+			generation: 1,
+			wfId: deptWfId,
+			nodes: { step3: { target: "dr1", goal: "Second pass", readOnly: true } },
+			edges: ["step1 -> step2 (always)", "step2 -> step3 (pass)"],
+		});
+		expect(mgrPatch.ok, mgrPatch.text).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[deptWfId]!.nodes.step3?.state).toBe("waiting");
+		expect(readWorkflowLedger(h.paths).workflows[deptWfId]!.topologyVersion).toBe(2);
+		expect((await h.rt.finishWf("m1", { wfId: deptWfId, outcome: "cancelled" })).ok).toBe(true);
 	});
 });
