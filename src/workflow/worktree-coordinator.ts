@@ -1059,6 +1059,12 @@ export class WorktreeCoordinator {
 			requester?: string;
 			/** Non-destructive incremental merge of a department main branch (keeps worktree/branch/residents/child worktrees intact). */
 			keepWorktree?: boolean;
+			/**
+			 * Linear per-unit replay (`strategy: "linear"` / `units`): like an incremental merge it only reads the source
+			 * department branch and never mutates or removes its worktree, so source residents/claims/dependents are not
+			 * checked here; the target checkout residency and main-directory writer mutex still apply because replay rewrites target.
+			 */
+			linear?: boolean;
 			/** Verified ancestor commit SHA/ref on a department branch to promote incrementally (implies `keepWorktree: true`). */
 			commit?: string;
 			/** Snapshot worktree IDs currently occupied by a running `bg_task` (refused on `drop`). */
@@ -1088,7 +1094,8 @@ export class WorktreeCoordinator {
 			}
 		}
 		const requestedCommit = action === "merge" ? options.commit?.trim() || undefined : undefined;
-		const incremental = action === "merge" && (options.keepWorktree === true || requestedCommit !== undefined);
+		const incremental =
+			action === "merge" && (options.keepWorktree === true || requestedCommit !== undefined || options.linear === true);
 		if (incremental && !isDepartmentWorktree(record)) {
 			return {
 				en: `refusing to merge ${taskId}: incremental merge (keepWorktree/commit) is only supported for department main-branch worktrees.`,
@@ -1918,6 +1925,23 @@ export class WorktreeCoordinator {
 		};
 	}
 
+	/**
+	 * Integration previews/snapshots target the same checkout as the real merge: an explicit `targetDir` wins,
+	 * otherwise a single-record preview resolves through `resolveMergeTarget` so nested department worktrees
+	 * preview against their parent department worktree instead of the root repository.
+	 */
+	private integrationTargetDir(ids: readonly string[], explicitTargetDir?: string): string {
+		if (explicitTargetDir !== undefined) return explicitTargetDir;
+		if (ids.length === 1) {
+			const record = this.worktreeOf(ids[0]!);
+			if (record) {
+				const resolved = resolveMergeTarget(record);
+				if (resolved.ok) return resolved.plan.targetDir;
+			}
+		}
+		return this.cwd;
+	}
+
 	previewIntegration(
 		ids: readonly string[],
 		options: {
@@ -1927,7 +1951,7 @@ export class WorktreeCoordinator {
 			errors?: ReadonlyMap<string, string>;
 		} = {},
 	): IntegrationPreviewResult {
-		const targetDir = options.targetDir ?? this.cwd;
+		const targetDir = this.integrationTargetDir(ids, options.targetDir);
 		const wantsLinear = options.strategy === "linear" || options.units !== undefined;
 		if (wantsLinear) {
 			const makeUnknown = (subjectId: string | undefined, error: string): IntegrationPreviewResult => {
@@ -2009,7 +2033,7 @@ export class WorktreeCoordinator {
 			busySnapshotIds?: ReadonlySet<string>;
 		},
 	): CreateIntegrationSnapshotResult {
-		const targetDir = options.targetDir ?? this.cwd;
+		const targetDir = this.integrationTargetDir(ids, options.targetDir);
 		const owner = options.owner.trim() || "boss";
 		const mergedErrors = new Map<string, string>(options.errors ?? []);
 		for (const id of ids) {
@@ -2186,6 +2210,8 @@ export class WorktreeCoordinator {
 			units?: readonly string[];
 			keepWorktree?: boolean;
 			requester?: string;
+			mainWriter?: string;
+			isMemberActive?: (member: string) => boolean;
 		} = {},
 	): LinearDepartmentMergeResult & { record?: WorktreeRecord; targetDir?: string } {
 		const record = this.worktreeOf(taskId);
@@ -2200,31 +2226,35 @@ export class WorktreeCoordinator {
 				messageZh: `任务 ${taskId} 没有隔离 checkout`,
 			};
 		}
+		const fail = (message: string, messageZh: string): LinearDepartmentMergeResult & { record?: WorktreeRecord; targetDir?: string } => ({
+			ok: false,
+			landedUnits: [],
+			heldBackUnits: [],
+			keepWorktree: true,
+			diffEmptyAfterMerge: false,
+			message,
+			messageZh,
+		});
 		if (!isDepartmentWorktree(record) || !record.department) {
-			return {
-				ok: false,
-				landedUnits: [],
-				heldBackUnits: [],
-				keepWorktree: true,
-				diffEmptyAfterMerge: false,
-				message: `Refused: strategy="linear" / units is only supported for standing department main-branch worktrees (dept-*); ${taskId} is not a department worktree.`,
-				messageZh: `拒绝：strategy="linear" / units 仅支持常驻部门主分支工作树（dept-*）；${taskId} 不是部门工作树。`,
-			};
+			return fail(
+				`Refused: strategy="linear" / units is only supported for standing department main-branch worktrees (dept-*); ${taskId} is not a department worktree.`,
+				`拒绝：strategy="linear" / units 仅支持常驻部门主分支工作树（dept-*）；${taskId} 不是部门工作树。`,
+			);
 		}
+		// Shared read-only preflight with `settleWorktree`: linear replay leaves the source worktree/branch intact
+		// (like incremental merge) but rewrites the target checkout, so target residency and the root main-writer mutex apply.
+		const precheck = this.precheckSettle(taskId, "merge", {
+			...(options.targetDir ? { targetDir: options.targetDir } : {}),
+			linear: true,
+			...(options.requester ? { requester: options.requester } : {}),
+			...(options.mainWriter ? { mainWriter: options.mainWriter } : {}),
+			...(options.isMemberActive ? { isMemberActive: options.isMemberActive } : {}),
+		});
+		if (precheck) return fail(precheck.en, precheck.zh);
 		const resolved = resolveMergeTarget(record, {
 			...(options.targetDir ? { targetDir: options.targetDir } : {}),
 		});
-		if (!resolved.ok) {
-			return {
-				ok: false,
-				landedUnits: [],
-				heldBackUnits: [],
-				keepWorktree: true,
-				diffEmptyAfterMerge: false,
-				message: resolved.reason,
-				messageZh: resolved.reasonZh,
-			};
-		}
+		if (!resolved.ok) return fail(resolved.reason, resolved.reasonZh);
 		const targetDir = resolved.plan.targetDir;
 		const targetRecord = this.targetWorktreeFor(record, resolved.plan, Boolean(options.targetDir));
 		const wfHistory = new Map(readWorkflowHistory(this.paths).map((h) => [h.id, h] as const));

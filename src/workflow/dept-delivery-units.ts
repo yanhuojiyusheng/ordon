@@ -38,6 +38,8 @@ export {
 	type DepartmentDependencyEdge,
 };
 import {
+	canonicalDir,
+	checkMergeTargetBranch,
 	dirtyProjectFiles,
 	headTreeOf,
 	ignoredArtifacts,
@@ -65,6 +67,10 @@ export interface LinearDepartmentMergeResult {
 	diffEmptyAfterMerge: boolean;
 	message: string;
 	messageZh: string;
+}
+
+function isNestedDepartmentTarget(targetDir: string, deptRecord: WorktreeRecord): boolean {
+	return canonicalDir(targetDir) !== canonicalDir(deptRecord.root);
 }
 
 function buildLinearCommitMessage(unit: DepartmentDeliveryUnit): string {
@@ -168,6 +174,11 @@ export function previewDepartmentLinearUnits(options: {
 	wfHistory?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
 }): IntegrationPreviewResult {
 	const { targetDir, deptRecord, departmentName, wfHistory } = options;
+	const branchRefusal = checkMergeTargetBranch(
+		targetDir,
+		deptRecord.base,
+		isNestedDepartmentTarget(targetDir, deptRecord),
+	);
 	const report = inspectDepartmentDeliveryUnits({ targetDir, deptRecord, departmentName, wfHistory });
 	const targetPrecondition = inspectIntegrationCheckoutPrecondition(targetDir);
 	const sourcePrecondition = existsSync(deptRecord.path)
@@ -176,8 +187,8 @@ export function previewDepartmentLinearUnits(options: {
 	const baseDirty = (targetPrecondition.uncommittedFiles ?? 0) > 0;
 	const baseShort = report.baseHead ? `${report.baseBranch}@${report.baseHead.slice(0, 8)}` : report.baseBranch;
 
-	if (!report.ok || !report.baseHead) {
-		const error = report.error ?? "failed to inspect department delivery units";
+	if (!report.ok || !report.baseHead || branchRefusal) {
+		const error = branchRefusal?.en ?? report.error ?? "failed to inspect department delivery units";
 		const out: IntegrationPreviewResult = {
 			ok: false,
 			verdict: "unknown",
@@ -335,6 +346,12 @@ export function linearMergeDepartmentUnits(options: {
 			`目标目录 ${targetDir} 存在未完成的 Git ${pending.kind}，请先处理后再执行 linear 合并。`,
 		);
 	}
+	const branchRefusal = checkMergeTargetBranch(
+		targetDir,
+		deptRecord.base,
+		isNestedDepartmentTarget(targetDir, deptRecord),
+	);
+	if (branchRefusal) return fail(branchRefusal.en, branchRefusal.zh);
 	if (!options.allowDirtyMain) {
 		const dirty = dirtyProjectFiles(targetDir);
 		if (!dirty.ok) {

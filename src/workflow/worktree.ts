@@ -2366,6 +2366,51 @@ export function resolveMergeTarget(
 	return { ok: true, plan: { targetDir, isNested, strategy: isNested ? "no-ff" : (options.strategy ?? "squash") } };
 }
 
+/**
+ * Read-only target baseline precondition shared by whole-branch merge and department linear merge/preview:
+ * the target checkout must exist and sit on the record's baseline branch (never detached/unborn/unverifiable).
+ */
+export function checkMergeTargetBranch(
+	targetDir: string,
+	expectedBase: string,
+	isNestedTarget: boolean,
+): BilingualMessage | undefined {
+	const targetLabel = isNestedTarget ? "the parent department worktree" : "the main directory";
+	const targetLabelZh = isNestedTarget ? "上级部门工作树" : "主目录";
+	if (!existsSync(targetDir)) {
+		return {
+			en: `${targetLabel} does not exist (${targetDir}); cannot merge back into ${expectedBase}.`,
+			zh: `${targetLabelZh}不存在（${targetDir}），无法合并回 ${expectedBase}。`,
+		};
+	}
+	const activeProbe = probeWorktreeBranch(targetDir);
+	if (activeProbe.state === "unknown") {
+		return {
+			en: `cannot verify the branch of ${targetLabel} (${activeProbe.detail}); refusing to merge into a baseline I cannot read.`,
+			zh: `无法确认${targetLabelZh}的分支状态（${activeProbe.detailZh}），拒绝合并到无法读取的基线。`,
+		};
+	}
+	if (activeProbe.state === "unborn") {
+		return {
+			en: `the baseline is ${expectedBase} but ${targetLabel} has no commit yet on ${activeProbe.branch}; commit first before merging.`,
+			zh: `基线是 ${expectedBase}，但${targetLabelZh}在 ${activeProbe.branch} 上尚无提交；请先提交再合并。`,
+		};
+	}
+	if (activeProbe.state === "detached") {
+		return {
+			en: `the baseline is ${expectedBase} but ${targetLabel} is on detached HEAD; switch back to ${expectedBase} before merging.`,
+			zh: `基线是 ${expectedBase}，${targetLabelZh}已脱离分支（detached HEAD）；切回 ${expectedBase} 后再合并。`,
+		};
+	}
+	if (activeProbe.branch !== expectedBase) {
+		return {
+			en: `the baseline is ${expectedBase} but ${targetLabel} is on ${activeProbe.branch}; switch back to ${expectedBase} before merging.`,
+			zh: `基线是 ${expectedBase}，${targetLabelZh}当前是 ${activeProbe.branch}；切回 ${expectedBase} 后再合并。`,
+		};
+	}
+	return undefined;
+}
+
 export function mergeWorktree(
 	record: WorktreeRecord,
 	options: {
@@ -2508,34 +2553,9 @@ export function mergeWorktree(
 		const reason = pendingReason(targetDir, pending, false, undefined, undefined, { en: targetLabel, zh: targetLabelZh });
 		return { ok: false, reason: reason.en, reasonZh: reason.zh, conflicting: pending.conflicting };
 	}
-	const activeProbe = probeWorktreeBranch(targetDir);
-	if (activeProbe.state === "unknown") {
-		return {
-			ok: false,
-			reason: `cannot verify the branch of ${targetLabel} (${activeProbe.detail}); refusing to merge into a baseline I cannot read.`,
-			reasonZh: `无法确认${targetLabelZh}的分支状态（${activeProbe.detailZh}），拒绝合并到无法读取的基线。`,
-		};
-	}
-	if (activeProbe.state === "unborn") {
-		return {
-			ok: false,
-			reason: `the baseline is ${record.base} but ${targetLabel} has no commit yet on ${activeProbe.branch}; commit first before merging.`,
-			reasonZh: `基线是 ${record.base}，但${targetLabelZh}在 ${activeProbe.branch} 上尚无提交；请先提交再合并。`,
-		};
-	}
-	if (activeProbe.state === "detached") {
-		return {
-			ok: false,
-			reason: `the baseline is ${record.base} but ${targetLabel} is on detached HEAD; switch back to ${record.base} before merging.`,
-			reasonZh: `基线是 ${record.base}，${targetLabelZh}已脱离分支（detached HEAD）；切回 ${record.base} 后再合并。`,
-		};
-	}
-	if (activeProbe.branch !== record.base) {
-		return {
-			ok: false,
-			reason: `the baseline is ${record.base} but ${targetLabel} is on ${activeProbe.branch}; switch back to ${record.base} before merging.`,
-			reasonZh: `基线是 ${record.base}，${targetLabelZh}当前是 ${activeProbe.branch}；切回 ${record.base} 后再合并。`,
-		};
+	const branchRefusal = checkMergeTargetBranch(targetDir, record.base, isNestedTarget);
+	if (branchRefusal) {
+		return { ok: false, reason: branchRefusal.en, reasonZh: branchRefusal.zh };
 	}
 	if (!options.allowDirtyMain) {
 		const dirty = dirtyProjectFiles(targetDir);

@@ -4826,6 +4826,16 @@ export class StewardRuntime {
 		return this.worktrees.releaseWorktreeHolders(taskId);
 	}
 
+	/** Unified member-activity predicate for worktree settlement/linear prechecks. */
+	private isMemberActiveForSettlement(member: string): boolean {
+		const st = this.tracker.get(member)?.state;
+		if (st === "running" || st === "waiting" || st === "stuck") return true;
+		for (const job of this.pending.values()) {
+			if (job.target === member) return true;
+		}
+		return readTasks(this.paths).some((t) => t.target === member);
+	}
+
 	/**
 	 *  * The unified safe entry for merge / drop (shared by boss tools, `/steward worktree` and manager tools):
 	 *  * run a read-only pre-check first, then release resident managers only for department main-branch worktrees, and rebind automatically on failure.
@@ -4898,14 +4908,7 @@ export class StewardRuntime {
 		const keepWorktree = action === "merge" && options.keepWorktree === true;
 		const commit = action === "merge" ? options.commit?.trim() || undefined : undefined;
 		const force = action === "drop" && options.force === true;
-		const isMemberActive = (member: string): boolean => {
-			const st = this.tracker.get(member)?.state;
-			if (st === "running" || st === "waiting" || st === "stuck") return true;
-			for (const job of this.pending.values()) {
-				if (job.target === member) return true;
-			}
-			return readTasks(this.paths).some((t) => t.target === member);
-		};
+		const isMemberActive = (member: string): boolean => this.isMemberActiveForSettlement(member);
 		const out = await this.worktrees.settleWorktree(
 			taskId,
 			action,
@@ -5045,7 +5048,11 @@ export class StewardRuntime {
 		message: string;
 		messageZh?: string;
 	}> {
-		const res = this.worktrees.linearMergeDepartmentWorktree(taskId, options);
+		const res = this.worktrees.linearMergeDepartmentWorktree(taskId, {
+			...options,
+			...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
+			isMemberActive: (member) => this.isMemberActiveForSettlement(member),
+		});
 		if (!res.ok) {
 			if (/conflict/i.test(res.message)) {
 				incrementOpsCounters(this.paths, { integrationConflicts: 1 });
@@ -5088,16 +5095,10 @@ export class StewardRuntime {
 		} else if (res.keepWorktree && res.heldBackUnits.length === 0 && res.diffEmptyAfterMerge && res.record && res.targetDir) {
 			// Standing department kept open with all units landed: safely realign the department branch baseline
 			// to target HEAD when zero child worktrees and zero active residents exist (eliminates ghost ahead branches).
-			const isMemberActive = (member: string): boolean => {
-				const st = this.tracker.get(member)?.state;
-				if (st === "running" || st === "waiting" || st === "stuck") return true;
-				for (const job of this.pending.values()) {
-					if (job.target === member) return true;
-				}
-				return readTasks(this.paths).some((t) => t.target === member);
-			};
 			try {
-				const aligned = this.worktrees.realignDepartmentWorktree(taskId, res.targetDir, { isMemberActive });
+				const aligned = this.worktrees.realignDepartmentWorktree(taskId, res.targetDir, {
+					isMemberActive: (member) => this.isMemberActiveForSettlement(member),
+				});
 				if (aligned.ok && aligned.alignedTo) {
 					const shortAligned = aligned.alignedTo.slice(0, 7);
 					this.options.onChange?.();

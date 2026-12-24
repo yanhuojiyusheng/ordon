@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
@@ -913,5 +913,204 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(deliveryClean.state).toBe("landed");
 		expect(deliveryClean.safeToDrop).toBe(true);
 		expect(rt.discardWorktree("t-squash-ignored").ok).toBe(true);
+	});
+
+	it("linear merge and linear preview refuse a target checkout on another branch with zero side effects", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		const bossTool = createWorktreeTool(() => rt);
+		const baseHead = git(dir, ["rev-parse", "HEAD"]);
+		const deptHead = git(deptWt.path, ["rev-parse", "HEAD"]);
+		git(dir, ["checkout", "-b", "feature/other"]);
+
+		const preview = await bossTool.execute(
+			"tc-linear-wrong-branch-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: ["wf-b2222222"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(preview.isError, previewText).toBe(true);
+		expect(previewText).toContain("Result: UNKNOWN");
+		expect(previewText).toContain("baseline is master");
+		expect(previewText).toContain("feature/other");
+
+		const merge = await bossTool.execute(
+			"tc-linear-wrong-branch-merge",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const mergeText = merge.content[0]?.type === "text" ? merge.content[0].text : "";
+		expect(merge.isError, mergeText).toBe(true);
+		expect(mergeText).toContain("baseline is master");
+		expect(mergeText).toContain("main directory is on feature/other");
+		expect(git(dir, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("feature/other");
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(baseHead);
+		expect(git(dir, ["rev-list", "--count", `${baseHead}..HEAD`])).toBe("0");
+		expect(git(deptWt.path, ["rev-parse", "HEAD"])).toBe(deptHead);
+		expect(existsSync(join(dir, "pool.ts")) && readFileSync(join(dir, "pool.ts"), "utf8")).toContain("export const pool = 1;");
+	});
+
+	it("linear merge shares the root main-directory writer exclusion before mutating the target", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		const bossTool = createWorktreeTool(() => rt);
+		const rootHeadBefore = git(dir, ["rev-parse", "HEAD"]);
+		const deptHeadBefore = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const runtimeInternals = rt as unknown as { mainWriterMember?: string };
+		runtimeInternals.mainWriterMember = "w1";
+		try {
+			const refused = await bossTool.execute(
+				"tc-linear-main-writer",
+				{ action: "merge", id: deptWt.taskId, strategy: "linear", units: ["wf-b2222222"] },
+				undefined,
+				undefined,
+				{} as never,
+			);
+			const text = refused.content[0]?.type === "text" ? refused.content[0].text : "";
+			expect(refused.isError, text).toBe(true);
+			expect(text).toContain("concurrent worktree merges are forbidden");
+			expect(git(dir, ["rev-parse", "HEAD"])).toBe(rootHeadBefore);
+			expect(git(deptWt.path, ["rev-parse", "HEAD"])).toBe(deptHeadBefore);
+			expect(readFileSync(join(dir, "params.ts"), "utf8")).toContain("export const params = 1;");
+		} finally {
+			runtimeInternals.mainWriterMember = undefined;
+		}
+	});
+
+	it("linear merge protects an active resident on the target department tree, exempts only the verified requester, and keeps an active source resident allowed", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		const bossTool = createWorktreeTool(() => rt);
+
+		// A nested department whose single unit must be replayed into the parent department worktree.
+		const child = createWorktree({
+			root: dir,
+			taskId: "dept-sub",
+			kind: "department",
+			department: "sub",
+			owner: "m_rt",
+			assigner: "m_rt",
+			baseDir: deptWt.path,
+			parentTaskId: deptWt.taskId,
+		});
+		writeFileSync(join(child.path, "sub.ts"), "export const sub = 1;\n");
+		git(child.path, ["add", "sub.ts"]);
+		git(child.path, ["commit", "-m", "Sub unit\n\nSteward-Unit: wf-sub00001"]);
+
+		await rt.bindMemberWorktree("m_rt", deptWt);
+		rt.tracker.begin("m_rt", "t-target-resident");
+		const parentHeadBefore = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const blocked = await bossTool.execute(
+			"tc-linear-target-resident",
+			{ action: "merge", id: child.taskId, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const blockedText = blocked.content[0]?.type === "text" ? blocked.content[0].text : "";
+		expect(blocked.isError, blockedText).toBe(true);
+		expect(blockedText).toContain("the merge target");
+		expect(blockedText).toContain(deptWt.taskId);
+		expect(blockedText).toContain("m_rt");
+		expect(blockedText).toContain("still running or waiting");
+		expect(git(deptWt.path, ["rev-parse", "HEAD"])).toBe(parentHeadBefore);
+		expect(existsSync(join(deptWt.path, "sub.ts"))).toBe(false);
+
+		// The verified requester (the resident manager itself) may still replay into its own target.
+		const selfMerged = await rt.linearMergeDepartmentWorktree(child.taskId, {
+			targetDir: deptWt.path,
+			requester: "m_rt",
+		});
+		expect(selfMerged.ok, selfMerged.message).toBe(true);
+		expect(readFileSync(join(deptWt.path, "sub.ts"), "utf8")).toBe("export const sub = 1;\n");
+
+		// A resident manager active in the SOURCE department tree does not block a linear replay that keeps the source open.
+		const rootHeadBefore = git(dir, ["rev-parse", "HEAD"]);
+		await rt.bindMemberWorktree("m_rt", deptWt);
+		rt.tracker.begin("m_rt", "t-source-resident");
+		const kept = await bossTool.execute(
+			"tc-linear-source-resident-keep",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const keptText = kept.content[0]?.type === "text" ? kept.content[0].text : "";
+		expect(kept.isError, keptText).toBe(false);
+		expect(readFileSync(join(dir, "pool.ts"), "utf8")).toContain("lifecycle");
+		expect(git(dir, ["rev-parse", "HEAD"])).not.toBe(rootHeadBefore);
+		expect(existsSync(deptWt.path)).toBe(true);
+	});
+
+	it("nested sub-department preview and snapshot resolve the parent department target like linear merge", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		const bossTool = createWorktreeTool(() => rt);
+		const child = createWorktree({
+			root: dir,
+			taskId: "dept-sub",
+			kind: "department",
+			department: "sub",
+			owner: "m_rt",
+			assigner: "m_rt",
+			baseDir: deptWt.path,
+			parentTaskId: deptWt.taskId,
+		});
+		writeFileSync(join(child.path, "sub.ts"), "export const sub = 1;\n");
+		git(child.path, ["add", "sub.ts"]);
+		git(child.path, ["commit", "-m", "Sub unit\n\nSteward-Unit: wf-sub00001"]);
+
+		const preview = await bossTool.execute(
+			"tc-nested-preview",
+			{ action: "show", id: child.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(preview.isError, previewText).toBe(false);
+		expect(previewText).toContain("Result: CLEAN");
+		expect(previewText).toContain(`Base: ${child.base}@`);
+		expect(previewText).not.toContain("main directory is on");
+
+		const snap = await bossTool.execute(
+			"tc-nested-snapshot",
+			{ action: "snapshot", id: child.taskId, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const snapText = snap.content[0]?.type === "text" ? snap.content[0].text : "";
+		expect(snap.isError, snapText).toBe(false);
+		const snapDetails = snap.details as { snapshotId?: string; baseBranch?: string; path?: string };
+		expect(snapDetails.baseBranch).toBe(child.base);
+		expect(Boolean(snapDetails.snapshotId && snapDetails.path)).toBe(true);
+		expect(readFileSync(join(snapDetails.path!, "sub.ts"), "utf8")).toBe("export const sub = 1;\n");
+	});
+
+	it("linear merge reports an in-progress rebase on the target before a detached-HEAD branch refusal", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		const bossTool = createWorktreeTool(() => rt);
+		git(dir, ["checkout", "--detach", "HEAD"]);
+		const rebaseDir = join(dir, ".git", "rebase-merge");
+		mkdirSync(rebaseDir, { recursive: true });
+		try {
+			const res = await bossTool.execute(
+				"tc-linear-target-rebase",
+				{ action: "merge", id: deptWt.taskId, strategy: "linear" },
+				undefined,
+				undefined,
+				{} as never,
+			);
+			const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+			expect(res.isError, text).toBe(true);
+			expect(text).toContain("unfinished Git rebase");
+			expect(text).not.toContain("detached HEAD");
+		} finally {
+			rmSync(rebaseDir, { recursive: true, force: true });
+			git(dir, ["checkout", "master"]);
+		}
 	});
 });
