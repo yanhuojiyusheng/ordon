@@ -1090,6 +1090,88 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(readFileSync(join(snapDetails.path!, "sub.ts"), "utf8")).toBe("export const sub = 1;\n");
 	});
 
+	it("nested sub-department branch preview and snapshot follow no-ff and refuse squash", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		const bossTool = createWorktreeTool(() => rt);
+		const child = createWorktree({
+			root: dir,
+			taskId: "dept-sub",
+			kind: "department",
+			department: "sub",
+			owner: "m_rt",
+			assigner: "m_rt",
+			baseDir: deptWt.path,
+			parentTaskId: deptWt.taskId,
+		});
+		writeFileSync(join(child.path, "sub.ts"), "export const sub = 1;\n");
+		git(child.path, ["add", "sub.ts"]);
+		git(child.path, ["commit", "-m", "Sub unit\n\nSteward-Unit: wf-sub00001"]);
+
+		const defaultPreview = await bossTool.execute(
+			"tc-nested-branch-preview-default",
+			{ action: "show", id: child.taskId, integration: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const defaultText = defaultPreview.content[0]?.type === "text" ? defaultPreview.content[0].text : "";
+		expect(defaultPreview.isError, defaultText).toBe(false);
+		const defaultDetails = defaultPreview.details as { mode?: string; baseBranch?: string };
+		expect(defaultDetails.mode).toBe("no-ff");
+		expect(defaultText).toContain("Preview: branch (no-ff)");
+		expect(defaultDetails.baseBranch).toBe(child.base);
+
+		const squashPreview = await bossTool.execute(
+			"tc-nested-branch-preview-squash",
+			{ action: "show", id: child.taskId, integration: true, strategy: "squash" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const squashText = squashPreview.content[0]?.type === "text" ? squashPreview.content[0].text : "";
+		expect(squashPreview.isError, squashText).toBe(true);
+		expect((squashPreview.details as { verdict?: string }).verdict).toBe("unknown");
+		expect(squashText).toContain("squash is not supported");
+
+		const noFfPreview = await bossTool.execute(
+			"tc-nested-branch-preview-no-ff",
+			{ action: "show", id: child.taskId, integration: true, strategy: "no-ff" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const noFfText = noFfPreview.content[0]?.type === "text" ? noFfPreview.content[0].text : "";
+		expect(noFfPreview.isError, noFfText).toBe(false);
+		expect((noFfPreview.details as { mode?: string }).mode).toBe("no-ff");
+
+		const snap = await bossTool.execute(
+			"tc-nested-branch-snapshot-default",
+			{ action: "snapshot", id: child.taskId },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const snapText = snap.content[0]?.type === "text" ? snap.content[0].text : "";
+		expect(snap.isError, snapText).toBe(false);
+		const snapDetails = snap.details as { snapshotId?: string; baseBranch?: string };
+		expect(snapDetails.baseBranch).toBe(child.base);
+		const snapshotRecord = rt.worktreeOf(snapDetails.snapshotId!);
+		expect(snapshotRecord?.snapshotMeta?.mode).toBe("no-ff");
+
+		const squashSnap = await bossTool.execute(
+			"tc-nested-branch-snapshot-squash",
+			{ action: "snapshot", id: child.taskId, strategy: "squash" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const squashSnapText = squashSnap.content[0]?.type === "text" ? squashSnap.content[0].text : "";
+		expect(squashSnap.isError, squashSnapText).toBe(true);
+		expect(squashSnapText).toContain("Snapshot not created");
+		expect(squashSnapText).toContain("squash is not supported");
+		expect((squashSnap.details as { snapshotId?: string }).snapshotId).toBeUndefined();
+	});
+
 	it("linear merge reports an in-progress rebase on the target before a detached-HEAD branch refusal", async () => {
 		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
 		const bossTool = createWorktreeTool(() => rt);

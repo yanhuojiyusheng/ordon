@@ -2007,10 +2007,43 @@ export class WorktreeCoordinator {
 			if (!record) return { id, error: `task ${id} has no isolated checkout` };
 			return { id, record };
 		});
-		const branchStrategy: WorktreeMergeStrategy | undefined =
+		const requestedStrategy: WorktreeMergeStrategy | undefined =
 			options.strategy === "squash" || options.strategy === "no-ff" ? options.strategy : undefined;
+		// A single-record branch preview follows the real merge's target/strategy judgement: nested department
+		// targets switch to no-ff and an explicit squash is refused instead of silently previewing a squash merge.
+		let branchTargetDir = targetDir;
+		let branchStrategy = requestedStrategy;
+		if (ids.length === 1) {
+			const item = items[0]!;
+			if (item.record) {
+				const resolved = resolveMergeTarget(item.record, {
+					...(options.targetDir ? { targetDir: options.targetDir } : {}),
+					...(requestedStrategy ? { strategy: requestedStrategy } : {}),
+				});
+				if (!resolved.ok) {
+					const out: IntegrationPreviewResult = {
+						ok: false,
+						verdict: "unknown",
+						mode: requestedStrategy ?? "squash",
+						baseBranch: "HEAD",
+						baseDirty: false,
+						sequence: [...ids],
+						individual: [],
+						combined: [],
+						cleanOrder: [],
+						heldBack: [...ids],
+						error: resolved.reason,
+						text: "",
+					};
+					out.text = formatIntegrationPreview(out);
+					return out;
+				}
+				branchTargetDir = resolved.plan.targetDir;
+				branchStrategy = resolved.plan.strategy;
+			}
+		}
 		return previewWorktreeIntegration({
-			targetDir,
+			targetDir: branchTargetDir,
 			items,
 			...(branchStrategy ? { strategy: branchStrategy } : {}),
 		});
