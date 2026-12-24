@@ -14,8 +14,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 
-/** The current registry size (28 at HEAD): extraction must never silently shrink it. */
-export const MIN_SUBCOMMANDS = 28;
+/** The current registry size (29 at HEAD): extraction must never silently shrink it. */
+export const MIN_SUBCOMMANDS = 29;
 
 /** Read `src/extension/steward.ts` and return the literal entries of `const SUBCOMMANDS = new Set([...])`. */
 export function readStewardSubcommands(srcDir: string): string[] {

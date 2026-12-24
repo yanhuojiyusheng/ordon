@@ -24,9 +24,8 @@ function subcommandsOf(count: number): string[] {
 }
 
 it("MIN_SUBCOMMANDS pins the current registry size and the real source satisfies it", () => {
-	expect(MIN_SUBCOMMANDS, "MIN_SUBCOMMANDS must match the registered subcommand count").toBe(28);
 	const entries = readStewardSubcommands(join(root, "src"));
-	expect(entries.length).toBeGreaterThanOrEqual(MIN_SUBCOMMANDS);
+	expect(MIN_SUBCOMMANDS, "MIN_SUBCOMMANDS must match the registered subcommand count").toBe(entries.length);
 	expect(new Set(entries).size, "the real registry must not contain duplicate entries").toBe(entries.length);
 });
 
