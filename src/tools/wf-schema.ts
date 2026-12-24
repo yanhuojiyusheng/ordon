@@ -227,8 +227,15 @@ const commonUpdateWfProps = {
 	),
 };
 
+const updateWfTargetSchema = (description: string) =>
+	Type.Union([Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })], {
+		description,
+	});
+
 export const bossUpdateWfParametersSchema = Type.Object({
-	wfId: Type.String({ minLength: 1, description: "Running or loop-blocked wfId (or Boss root wfId)" }),
+	wfId: updateWfTargetSchema(
+		'Running or loop-blocked wfId (or Boss root wfId), or an array of wfIds to apply the same patch/refs/extendCycles in batch. Supports "<wfId>/<nodeId>" (or "#<nodeId>") to target a specific node per entry.',
+	),
 	...commonUpdateWfProps,
 	overrideManager: Type.Optional(
 		Type.Boolean({ description: "Emergency bypass of sitting manager's direct-chain gate" }),
@@ -236,7 +243,9 @@ export const bossUpdateWfParametersSchema = Type.Object({
 });
 
 export const memberUpdateWfParametersSchema = Type.Object({
-	wfId: Type.String({ minLength: 1, description: "Running or loop-blocked wfId you own" }),
+	wfId: updateWfTargetSchema(
+		'Running or loop-blocked wfId you own, or an array of wfIds to apply the same patch/refs/extendCycles in batch. Supports "<wfId>/<nodeId>" (or "#<nodeId>") to target a specific node per entry.',
+	),
 	...commonUpdateWfProps,
 });
 export type BossUpdateWfParams = Static<typeof bossUpdateWfParametersSchema>;
@@ -456,13 +465,13 @@ export function updateWfToolDocs(scope: WfToolScope): { description: string; pro
 	return scope === "boss"
 		? {
 				description:
-					"[model-only] Amend a running workflow node (or Boss root) in-flight, or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows while keeping prior outputs/feedback); use create_wf({ wfId, ... }) for round N+1 rework.",
-				promptSnippet: "Amend a running workflow node/Boss root or extend loop cycles (auto-resumes loop-blocked workflows).",
+					'[model-only] Amend running workflow node(s) (or Boss root) in-flight, or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows while keeping prior outputs/feedback). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast context/refs/writeScope/extendCycles with per-entry isolation; use create_wf({ wfId, ... }) for round N+1 rework.',
+				promptSnippet: "Amend running workflow node(s)/Boss root or extend loop cycles (single or batch wfId array).",
 			}
 		: {
 				description:
-					"[model-only] Amend a running workflow node you own in-flight, or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows while keeping prior outputs/feedback); use create_wf({ wfId, ... }) for round N+1 rework.",
-				promptSnippet: "Amend a running workflow node or extend loop cycles on a workflow you own.",
+					'[model-only] Amend running workflow node(s) you own in-flight, or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows while keeping prior outputs/feedback). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast context/refs/writeScope/extendCycles with per-entry isolation; use create_wf({ wfId, ... }) for round N+1 rework.',
+				promptSnippet: "Amend running workflow node(s) or extend loop cycles you own (single or batch wfId array).",
 			};
 }
 

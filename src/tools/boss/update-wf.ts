@@ -1,6 +1,7 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
+import type { UpdateWfItemResult } from "../../workflow/graph-engine.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import type { StewardErrorCode } from "../../workflow/wf-snapshot.js";
 import { cardLang, setCardLang } from "../card-lang.js";
@@ -15,6 +16,9 @@ type UpdateWfDetails = {
 	codename?: string;
 	status?: "blocked" | "error";
 	code?: StewardErrorCode;
+	succeeded?: number;
+	failed?: number;
+	results?: UpdateWfItemResult[];
 };
 
 export function createUpdateWfTool(
@@ -36,14 +40,12 @@ export function createUpdateWfTool(
 			const errorCode: StewardErrorCode | undefined = !res.ok && runtime.isPaused && res.code === "PAUSED"
 				? "PAUSED"
 				: undefined;
-			const warnBlock =
-				res.ok && res.warnings?.length
-					? `\n[Potential write overlap]\n${res.warnings.map((w) => `- ${w}`).join("\n")}`
-					: "";
-			const parallelBlock =
-				res.ok && res.parallelNotes?.length
-					? `\n[Same-file parallel (disjoint symbols)]\n${res.parallelNotes.map((n) => `- ${n}`).join("\n")}`
-					: "";
+			const warnBlock = res.warnings?.length
+				? `\n[Potential write overlap]\n${res.warnings.map((w) => `- ${w}`).join("\n")}`
+				: "";
+			const parallelBlock = res.parallelNotes?.length
+				? `\n[Same-file parallel (disjoint symbols)]\n${res.parallelNotes.map((n) => `- ${n}`).join("\n")}`
+				: "";
 			return {
 				content: [{ type: "text", text: `${res.message}${warnBlock}${parallelBlock}` }],
 				details: {
@@ -55,6 +57,9 @@ export function createUpdateWfTool(
 					...(res.codename ? { codename: res.codename } : {}),
 					...(res.status ? { status: res.status } : {}),
 					...(errorCode ? { code: errorCode } : {}),
+					...(res.succeeded !== undefined ? { succeeded: res.succeeded } : {}),
+					...(res.failed !== undefined ? { failed: res.failed } : {}),
+					...(res.results ? { results: res.results } : {}),
 				},
 				...(res.ok ? {} : { isError: true }),
 			};

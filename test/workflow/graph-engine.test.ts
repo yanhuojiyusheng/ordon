@@ -1783,4 +1783,196 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect((await h.rt.finishWf("boss", { wfId: dstId, outcome: "cancelled" })).ok).toBe(true);
 		expect((await h.rt.finishWf("boss", { wfId: srcId, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("supports batch update_wf via wfId: string[] (including <wfId>/<nodeId>, refs broadcast, partial-failure isolation, batch extendCycles, and manager RPC)", async () => {
+		const h = makeHarness("steward-batch-update-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+			{ name: "r1", codename: "Lin", role: "reviewer" },
+			{ name: "m1", codename: "Mgr", role: "manager", department: "dev" },
+			{ name: "dw1", codename: "Chen", role: "worker", department: "dev" },
+			{ name: "dw2", codename: "Kai", role: "worker", department: "dev" },
+		]);
+
+		// Seed a completed read-only source workflow so we can broadcast `refs` in batch.
+		const refSrc = await h.rt.createWf("boss", {
+			target: "r1",
+			goal: "Audit shared contract",
+			readOnly: true,
+		});
+		expect(refSrc.ok, refSrc.message).toBe(true);
+		const refSrcId = refSrc.wfId!;
+		await h.waitForMemberRunning("r1");
+		const refTaskId = readWorkflowLedger(h.paths).workflows[refSrcId]!.nodes.step!.taskId!;
+		const delRef = await h.rt.handleMemberRpc("r1", {
+			kind: "deliver",
+			requestId: "r-batch-ref-src",
+			generation: 1,
+			taskId: refTaskId,
+			fields: {
+				summary: "Contract v2 requires strict UTF-8 validation.",
+				verdict: "pass",
+				risks: "- Reject invalid surrogate pairs",
+			},
+			body: "Contract v2 requires strict UTF-8 validation.",
+		});
+		expect(delRef.ok, delRef.text).toBe(true);
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[refSrcId], 10_000, "refSrc auto-archived");
+
+		// Launch 2 parallel Boss workflows (`wfA` on w1, `wfB` on w2)
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				partA: { target: "w1", goal: "Build part A", writeScope: ["a.ts"] },
+				partB: { target: "w2", goal: "Build part B", writeScope: ["b.ts"] },
+			},
+		});
+		expect(created.ok, created.message).toBe(true);
+		expect(created.wfIds).toHaveLength(2);
+		const [wfA, wfB] = created.wfIds!;
+		await h.waitForMemberRunning("w1");
+		await h.waitForMemberRunning("w2");
+
+		// 1) Guard rails: empty array, duplicate target, conflicting inline nodeId, implicit+explicit mix
+		expect((await h.rt.updateWf("boss", { wfId: [], context: "x" })).ok).toBe(false);
+		expect((await h.rt.updateWf("boss", { wfId: [wfA!, wfA!], context: "x" })).ok).toBe(false);
+		expect((await h.rt.updateWf("boss", { wfId: `${wfA}/partA`, nodeId: "other", context: "x" })).ok).toBe(false);
+		expect((await h.rt.updateWf("boss", { wfId: [wfA!, `${wfA}/partA`], context: "x" })).ok).toBe(false);
+
+		// 2) Broadcast context + refs across both workflows using inline `<wfId>/<nodeId>` and `<wfId>#<nodeId>`
+		const batchRes = await h.rt.updateWf("boss", {
+			wfId: [`${wfA}/partA`, `${wfB}#partB`],
+			context: "Follow contract v2 strictly.",
+			refs: [`${refSrcId}/step:risks`],
+		});
+		expect(batchRes.ok, batchRes.message).toBe(true);
+		expect(batchRes.succeeded).toBe(2);
+		expect(batchRes.failed).toBe(0);
+		expect(batchRes.results).toHaveLength(2);
+		const ledgerAfterBroadcast = readWorkflowLedger(h.paths);
+		for (const [id, nodeId] of [
+			[wfA!, "partA"],
+			[wfB!, "partB"],
+		] as const) {
+			const node = ledgerAfterBroadcast.workflows[id]!.nodes[nodeId]!;
+			expect(node.context).toBe("Follow contract v2 strictly.");
+			expect(node.refs).toEqual([`${refSrcId}/step:risks`]);
+			const liveTask = h.rt.assignedTasks.get(node.taskId!);
+			expect(liveTask?.text).toContain("Follow contract v2 strictly.");
+			expect(liveTask?.text).toContain("Reject invalid surrogate pairs");
+		}
+
+		// 3) Partial failure isolation: unknown ID fails without blocking valid sibling updates
+		const partialRes = await h.rt.updateWf("boss", {
+			wfId: [wfA!, "wf-nonexistent", wfB!],
+			context: "Updated after partial check",
+		});
+		expect(partialRes.ok).toBe(false);
+		expect(partialRes.succeeded).toBe(2);
+		expect(partialRes.failed).toBe(1);
+		expect(partialRes.results?.map((r) => [r.wfId, r.ok])).toEqual([
+			[wfA!, true],
+			["wf-nonexistent", false],
+			[wfB!, true],
+		]);
+		expect(readWorkflowLedger(h.paths).workflows[wfA!]!.nodes.partA!.context).toBe("Updated after partial check");
+		expect(readWorkflowLedger(h.paths).workflows[wfB!]!.nodes.partB!.context).toBe("Updated after partial check");
+
+		// 4) Single multi-node workflow: update two parallel read-only nodes in one batch call via `["wf/n1", "wf/n2"]`
+		expect((await h.rt.finishWf("boss", { items: [{ wfId: wfA! }, { wfId: wfB! }], outcome: "cancelled" })).ok).toBe(true);
+		const multi = await h.rt.createWf("boss", {
+			nodes: {
+				left: { target: "w1", goal: "Inspect left", readOnly: true },
+				right: { target: "w2", goal: "Inspect right", readOnly: true },
+				join: { target: "r1", goal: "Synthesize", readOnly: true },
+			},
+			edges: ["left -> join (always)", "right -> join (always)"],
+		});
+		expect(multi.ok, multi.message).toBe(true);
+		const multiId = multi.wfId!;
+		await h.waitForMemberRunning("w1");
+		await h.waitForMemberRunning("w2");
+		const multiUpd = await h.rt.updateWf("boss", {
+			wfId: [`${multiId}/left`, `${multiId}/right`],
+			context: "Include line numbers in findings.",
+		});
+		expect(multiUpd.ok, multiUpd.message).toBe(true);
+		expect(multiUpd.succeeded).toBe(2);
+		expect(readWorkflowLedger(h.paths).workflows[multiId]!.nodes.left!.context).toBe("Include line numbers in findings.");
+		expect(readWorkflowLedger(h.paths).workflows[multiId]!.nodes.right!.context).toBe("Include line numbers in findings.");
+		expect((await h.rt.finishWf("boss", { wfId: multiId, outcome: "cancelled" })).ok).toBe(true);
+
+		// 5) Batch extendCycles auto-resumes multiple loop-blocked workflows in one call
+		const loop1 = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w1", goal: "Fix loop 1", writeScope: ["l1.ts"] },
+				check: { run: ["node -e 'process.exit(1)'"] },
+			},
+			edges: ["fix -> check", "check -> fix (fail, max=1)"],
+		});
+		const loop2 = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w2", goal: "Fix loop 2", writeScope: ["l2.ts"] },
+				check: { run: ["node -e 'process.exit(1)'"] },
+			},
+			edges: ["fix -> check", "check -> fix (fail, max=1)"],
+		});
+		expect(loop1.ok && loop2.ok).toBe(true);
+		const l1Id = loop1.wfId!;
+		const l2Id = loop2.wfId!;
+		await h.waitForMemberRunning("w1");
+		await h.waitForMemberRunning("w2");
+		// Round 1 + 1 automatic retry -> both exhaust max=1 and enter `blocked`
+		for (let round = 0; round < 2; round++) {
+			await waitFor(() => readWorkflowLedger(h.paths).workflows[l1Id]?.nodes.fix?.state === "running", 10_000, `l1 fix r${round}`);
+			await waitFor(() => readWorkflowLedger(h.paths).workflows[l2Id]?.nodes.fix?.state === "running", 10_000, `l2 fix r${round}`);
+			const t1 = readWorkflowLedger(h.paths).workflows[l1Id]!.nodes.fix!.taskId!;
+			const t2 = readWorkflowLedger(h.paths).workflows[l2Id]!.nodes.fix!.taskId!;
+			expect(h.deliverAs("w1", t1, `attempt ${round}`).ok).toBe(true);
+			expect(h.deliverAs("w2", t2, `attempt ${round}`).ok).toBe(true);
+		}
+		await waitFor(
+			() =>
+				readWorkflowLedger(h.paths).workflows[l1Id]?.status === "blocked" &&
+				readWorkflowLedger(h.paths).workflows[l2Id]?.status === "blocked",
+			10_000,
+			"both loops blocked",
+		);
+		const extBatch = await h.rt.updateWf("boss", {
+			wfId: [l1Id, l2Id],
+			extendCycles: 1,
+			context: "Check exit condition carefully.",
+		});
+		expect(extBatch.ok, extBatch.message).toBe(true);
+		expect(extBatch.succeeded).toBe(2);
+		expect(readWorkflowLedger(h.paths).workflows[l1Id]!.status).toBe("running");
+		expect(readWorkflowLedger(h.paths).workflows[l2Id]!.status).toBe("running");
+		expect(readWorkflowLedger(h.paths).workflows[l1Id]!.nodes.fix!.context).toBe("Check exit condition carefully.");
+		expect(readWorkflowLedger(h.paths).workflows[l2Id]!.nodes.fix!.context).toBe("Check exit condition carefully.");
+		expect((await h.rt.finishWf("boss", { items: [{ wfId: l1Id }, { wfId: l2Id }], outcome: "cancelled" })).ok).toBe(true);
+
+		// 6) Manager RPC batch update_wf (`wfId: [...]`) works identically over Rack RPC
+		const deptCreated = await h.rt.createWf("m1", {
+			nodes: {
+				d1: { target: "dw1", goal: "Dept task 1", readOnly: true },
+				d2: { target: "dw2", goal: "Dept task 2", readOnly: true },
+			},
+		});
+		expect(deptCreated.ok, deptCreated.message).toBe(true);
+		const [dwf1, dwf2] = deptCreated.wfIds!;
+		await h.waitForMemberRunning("dw1");
+		await h.waitForMemberRunning("dw2");
+		const rpcBatch = await h.rt.handleMemberRpc("m1", {
+			kind: "update_wf",
+			requestId: "upd-mgr-batch-1",
+			generation: 1,
+			wfId: [dwf1!, dwf2!],
+			context: "Manager broadcast note.",
+		});
+		expect(rpcBatch.ok, rpcBatch.text).toBe(true);
+		expect(rpcBatch.details?.succeeded).toBe(2);
+		expect(rpcBatch.details?.failed).toBe(0);
+		expect(readWorkflowLedger(h.paths).workflows[dwf1!]!.nodes.d1!.context).toBe("Manager broadcast note.");
+		expect(readWorkflowLedger(h.paths).workflows[dwf2!]!.nodes.d2!.context).toBe("Manager broadcast note.");
+		expect((await h.rt.finishWf("m1", { items: [{ wfId: dwf1! }, { wfId: dwf2! }], outcome: "cancelled" })).ok).toBe(true);
+	});
 });

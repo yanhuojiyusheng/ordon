@@ -113,6 +113,7 @@ import { recordWorkflowPoolRoute } from "./tasks/pool-scheduler.js";
 import { sanitizeDeliverableDecisionBrief, type DeliverableDecisionBrief } from "./deliverable.js";
 import { clearTaskVerification, readAllTaskVerifications } from "./verification-store.js";
 import type { NotificationGuard } from "./wait-barrier.js";
+import { parseWfNodeTarget } from "./wf-query-core.js";
 import { computeActorReadScope } from "./wf-read-model.js";
 import { resolveWorkflowRefsBlock } from "./wf-refs.js";
 import { serializeArchivedWorkflowDefinition, serializeLiveWorkflowDefinition } from "./wf-snapshot.js";
@@ -151,6 +152,18 @@ export interface CreateWfResult {
 	message: string;
 }
 
+export interface UpdateWfItemResult {
+	wfId: string;
+	nodeId?: string;
+	taskId?: string;
+	target?: string;
+	codename?: string;
+	ok: boolean;
+	status?: "blocked" | "error";
+	code?: "PAUSED";
+	message: string;
+}
+
 export interface UpdateWfResult {
 	ok: boolean;
 	wfId?: string;
@@ -162,6 +175,9 @@ export interface UpdateWfResult {
 	code?: "PAUSED";
 	warnings?: string[];
 	parallelNotes?: string[];
+	results?: UpdateWfItemResult[];
+	succeeded?: number;
+	failed?: number;
 	message: string;
 }
 
@@ -4977,13 +4993,225 @@ function applyNodeContractPatch(
 	cur.updatedAt = now;
 }
 
-/** Unified `update_wf`: amend an in-flight running node contract (or Boss root) or extend bounded loop budgets (auto-resuming loop-blocked workflows). */
+interface ParsedUpdateWfTarget {
+	raw: string;
+	wfId: string;
+	nodeId?: string;
+}
+
+function parseUpdateWfTargets(
+	rawWfId: string | readonly string[],
+	rawExplicitNodeId: string | undefined,
+): { ok: true; targets: ParsedUpdateWfTarget[] } | { ok: false; message: string } {
+	const explicitNodeId = rawExplicitNodeId?.trim() || undefined;
+	const rawList: string[] = Array.isArray(rawWfId) ? [...rawWfId] : [rawWfId];
+	if (Array.isArray(rawWfId) && rawList.length === 0) {
+		return { ok: false, message: "update_wf wfId array must contain at least one non-empty wfId." };
+	}
+
+	const targets: ParsedUpdateWfTarget[] = [];
+	const seenKeys = new Set<string>();
+	const modesByWf = new Map<string, Set<"auto" | "explicit">>();
+
+	for (const entry of rawList) {
+		const trimmed = typeof entry === "string" ? entry.trim() : "";
+		if (!trimmed) {
+			return {
+				ok: false,
+				message: Array.isArray(rawWfId)
+					? "Every wfId entry in update_wf must be a non-empty string."
+					: "update_wf requires a non-empty wfId.",
+			};
+		}
+		const parsed = parseWfNodeTarget(trimmed);
+		const wfId = parsed?.wfId ?? trimmed;
+		const inlineNodeId = parsed?.nodeId;
+		if (inlineNodeId && explicitNodeId && inlineNodeId !== explicitNodeId) {
+			return {
+				ok: false,
+				message: `Refused: target "${trimmed}" specifies node "${inlineNodeId}" which conflicts with nodeId="${explicitNodeId}".`,
+			};
+		}
+		const effectiveNodeId = inlineNodeId ?? explicitNodeId;
+		const dedupeKey = `${wfId}\0${effectiveNodeId ?? ""}`;
+		if (seenKeys.has(dedupeKey)) {
+			return { ok: false, message: `Refused: duplicate target "${trimmed}" in update_wf.` };
+		}
+		seenKeys.add(dedupeKey);
+
+		const mode: "auto" | "explicit" = effectiveNodeId ? "explicit" : "auto";
+		let modes = modesByWf.get(wfId);
+		if (!modes) {
+			modes = new Set();
+			modesByWf.set(wfId, modes);
+		}
+		modes.add(mode);
+		if (modes.size > 1) {
+			return {
+				ok: false,
+				message: `Refused: ambiguous targets for workflow "${wfId}" (cannot mix implicit wfId with explicit node target).`,
+			};
+		}
+
+		targets.push({
+			raw: trimmed,
+			wfId,
+			...(effectiveNodeId ? { nodeId: effectiveNodeId } : {}),
+		});
+	}
+	return { ok: true, targets };
+}
+
+type SingleUpdateWfParams = Omit<BossUpdateWfParams | MemberUpdateWfParams, "wfId"> & {
+	wfId: string;
+	overrideManager?: boolean;
+};
+
+/** Unified `update_wf`: amend running workflow node(s) (or Boss root) in-flight or extend bounded loop budgets (auto-resuming loop-blocked workflows). */
 export async function updateWfForHost(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
 	actor: string,
 	params: BossUpdateWfParams | MemberUpdateWfParams,
 	options?: { actorGeneration?: number },
+): Promise<UpdateWfResult> {
+	const parsedTargets = parseUpdateWfTargets(params.wfId, params.nodeId);
+	if (!parsedTargets.ok) {
+		return { ok: false, status: "error", message: parsedTargets.message };
+	}
+	const { targets } = parsedTargets;
+
+	if (targets.length === 1) {
+		const single = targets[0]!;
+		return updateSingleWfForHost(
+			host,
+			hooks,
+			actor,
+			{
+				...params,
+				wfId: single.wfId,
+				...(single.nodeId ? { nodeId: single.nodeId } : {}),
+			},
+			options,
+		);
+	}
+
+	// Fast-fail shared input & actor checks before running the batch loop.
+	const initialTeam = host.reload();
+	const initialScope = resolveActorScope(initialTeam, actor);
+	if (!initialScope.ok) return { ok: false, status: "blocked", message: initialScope.message };
+	const initialStale = staleWorkflowActor(host, actor, options?.actorGeneration);
+	if (initialStale) return { ok: false, status: "blocked", message: initialStale };
+
+	let parsedWriteScope: WriteScopeEntry[] | undefined;
+	try {
+		parsedWriteScope = parseWriteScopeShorthand(params.writeScope);
+	} catch (error) {
+		return { ok: false, status: "error", message: `update_wf failed: ${(error as Error).message}` };
+	}
+	if (params.goal !== undefined && !params.goal.trim()) {
+		return { ok: false, status: "error", message: "update_wf goal must be a non-empty string." };
+	}
+
+	let renderedRefsBlock: string | undefined;
+	if (params.refs !== undefined) {
+		const cleanedRefs = params.refs.map((r) => r.trim()).filter(Boolean);
+		if (cleanedRefs.length > 0) {
+			const refRole = actor === "boss" ? "boss" : findMember(initialTeam, actor)?.role;
+			const refScope = computeActorReadScope(initialTeam, actor, refRole);
+			const checked = resolveWorkflowRefsBlock({
+				refs: cleanedRefs,
+				liveWorkflows: readWorkflowLedger(host.paths).workflows,
+				wfHistoryMap: buildWfHistoryMap(host),
+				canViewLiveWorkflow: (targetWf) => refScope.canViewWorkflow(targetWf),
+				canViewArchivedWorkflow: (targetHist) => refScope.canViewArchivedWorkflow(targetHist),
+				codenameOf: (m) => host.codenameOf(m),
+				projectRoot: host.paths.projectRoot,
+				membersDir: host.paths.members,
+			});
+			if (!checked.ok) {
+				return { ok: false, status: "error", message: `Refused: ${checked.error}` };
+			}
+			renderedRefsBlock = checked.block;
+		}
+	}
+
+	const results: UpdateWfItemResult[] = [];
+	const warningsSet = new Set<string>();
+	const parallelNotesSet = new Set<string>();
+
+	for (const target of targets) {
+		const itemRes = await updateSingleWfForHost(
+			host,
+			hooks,
+			actor,
+			{
+				...params,
+				wfId: target.wfId,
+				...(target.nodeId ? { nodeId: target.nodeId } : {}),
+			},
+			options,
+			{
+				parsedWriteScope,
+				renderedRefsBlock,
+				refsAlreadyValidated: true,
+			},
+		);
+		results.push({
+			wfId: target.wfId,
+			...(itemRes.nodeId ?? target.nodeId ? { nodeId: itemRes.nodeId ?? target.nodeId } : {}),
+			...(itemRes.taskId ? { taskId: itemRes.taskId } : {}),
+			...(itemRes.target ? { target: itemRes.target } : {}),
+			...(itemRes.codename ? { codename: itemRes.codename } : {}),
+			ok: itemRes.ok,
+			...(itemRes.status ? { status: itemRes.status } : {}),
+			...(itemRes.code ? { code: itemRes.code } : {}),
+			message: itemRes.message,
+		});
+		for (const w of itemRes.warnings ?? []) warningsSet.add(w);
+		for (const p of itemRes.parallelNotes ?? []) parallelNotesSet.add(p);
+	}
+
+	const succeeded = results.filter((r) => r.ok).length;
+	const failed = results.length - succeeded;
+	const failedItems = results.filter((r) => !r.ok);
+	const batchStatus: "blocked" | "error" | undefined =
+		failed === 0
+			? undefined
+			: failedItems.every((r) => r.status === "blocked")
+				? "blocked"
+				: "error";
+	const batchCode: "PAUSED" | undefined = failedItems.some((r) => r.code === "PAUSED") ? "PAUSED" : undefined;
+	const lines = results.map((r) => {
+		const label = r.nodeId ? `${r.wfId}/${r.nodeId}` : r.wfId;
+		return `- ${label}: ${r.ok ? "ok" : "FAILED"} — ${r.message}`;
+	});
+	const message = `update_wf: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}:\n${lines.join("\n")}`;
+
+	return {
+		ok: failed === 0,
+		...(batchStatus ? { status: batchStatus } : {}),
+		...(batchCode ? { code: batchCode } : {}),
+		...(warningsSet.size > 0 ? { warnings: [...warningsSet] } : {}),
+		...(parallelNotesSet.size > 0 ? { parallelNotes: [...parallelNotesSet] } : {}),
+		results,
+		succeeded,
+		failed,
+		message,
+	};
+}
+
+async function updateSingleWfForHost(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	actor: string,
+	params: SingleUpdateWfParams,
+	options?: { actorGeneration?: number },
+	precomputed?: {
+		parsedWriteScope?: WriteScopeEntry[];
+		renderedRefsBlock?: string;
+		refsAlreadyValidated?: boolean;
+	},
 ): Promise<UpdateWfResult> {
 	const team = host.reload();
 	const scope = resolveActorScope(team, actor);
@@ -4996,10 +5224,14 @@ export async function updateWfForHost(
 	if (!cleanId) return { ok: false, status: "error", message: "update_wf requires a non-empty wfId." };
 
 	let parsedWriteScope: WriteScopeEntry[] | undefined;
-	try {
-		parsedWriteScope = parseWriteScopeShorthand(params.writeScope);
-	} catch (error) {
-		return { ok: false, status: "error", message: `update_wf failed: ${(error as Error).message}` };
+	if (precomputed) {
+		parsedWriteScope = precomputed.parsedWriteScope;
+	} else {
+		try {
+			parsedWriteScope = parseWriteScopeShorthand(params.writeScope);
+		} catch (error) {
+			return { ok: false, status: "error", message: `update_wf failed: ${(error as Error).message}` };
+		}
 	}
 	if (params.goal !== undefined && !params.goal.trim()) {
 		return { ok: false, status: "error", message: "update_wf goal must be a non-empty string." };
@@ -5013,8 +5245,8 @@ export async function updateWfForHost(
 		params.context !== undefined ||
 		params.refs !== undefined;
 	const hasExtendCycles = params.extendCycles !== undefined;
-	let renderedRefsBlock: string | undefined;
-	if (params.refs !== undefined) {
+	let renderedRefsBlock: string | undefined = precomputed?.renderedRefsBlock;
+	if (!precomputed?.refsAlreadyValidated && params.refs !== undefined) {
 		const cleanedRefs = params.refs.map((r) => r.trim()).filter(Boolean);
 		if (cleanedRefs.length > 0) {
 			const refRole = actor === "boss" ? "boss" : findMember(team, actor)?.role;

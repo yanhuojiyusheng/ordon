@@ -153,10 +153,10 @@ async function executeMemberUpdateWf(
 	}
 	const { kind: _k, requestId: _r, generation: _g, ...params } = event;
 	const res = await host.updateWf(actor.name, params, { actorGeneration: actor.generation });
-	const warnBlock = res.ok && res.warnings?.length
+	const warnBlock = res.warnings?.length
 		? `\n[Potential write overlap]\n${res.warnings.map((w) => `- ${w}`).join("\n")}`
 		: "";
-	const parallelBlock = res.ok && res.parallelNotes?.length
+	const parallelBlock = res.parallelNotes?.length
 		? `\n[Same-file parallel (disjoint symbols)]\n${res.parallelNotes.map((n) => `- ${n}`).join("\n")}`
 		: "";
 	return {
@@ -168,6 +168,9 @@ async function executeMemberUpdateWf(
 			...(res.taskId ? { taskId: res.taskId } : {}),
 			...(res.target ? { target: res.target } : {}),
 			...(res.codename ? { codename: res.codename } : {}),
+			...(res.succeeded !== undefined ? { succeeded: res.succeeded } : {}),
+			...(res.failed !== undefined ? { failed: res.failed } : {}),
+			...(res.results ? { results: res.results } : {}),
 		},
 	};
 }

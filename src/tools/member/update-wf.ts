@@ -20,8 +20,17 @@ export function createMemberUpdateWfTool(generation: number, emit: EmitMemberEve
 		promptSnippet: docs.promptSnippet,
 		parameters: memberUpdateWfParametersSchema,
 		async execute(_id, params) {
-			const wfId = params.wfId?.trim();
-			if (!wfId) return refused("update_wf requires a non-empty wfId.");
+			let normalizedWfId: string | string[];
+			if (Array.isArray(params.wfId)) {
+				const trimmed = params.wfId.map((id) => (typeof id === "string" ? id.trim() : ""));
+				if (trimmed.length === 0) return refused("update_wf wfId array must contain at least one non-empty wfId.");
+				if (trimmed.some((id) => !id)) return refused("Every wfId entry in update_wf must be a non-empty string.");
+				normalizedWfId = trimmed;
+			} else {
+				const single = typeof params.wfId === "string" ? params.wfId.trim() : "";
+				if (!single) return refused("update_wf requires a non-empty wfId.");
+				normalizedWfId = single;
+			}
 			if (params.writeScope !== undefined) {
 				try {
 					parseWriteScopeShorthand(params.writeScope);
@@ -29,6 +38,7 @@ export function createMemberUpdateWfTool(generation: number, emit: EmitMemberEve
 					return refused((error as Error).message);
 				}
 			}
+			const targetLabel = Array.isArray(normalizedWfId) ? normalizedWfId.join(", ") : normalizedWfId;
 			const requestId = nextRequestId("update_wf");
 			return dispatchMemberRequest(
 				{
@@ -36,15 +46,15 @@ export function createMemberUpdateWfTool(generation: number, emit: EmitMemberEve
 					requestId,
 					generation,
 					...params,
-					wfId,
+					wfId: normalizedWfId,
 				},
 				emit,
 				callHost,
 				{
 					disconnectedText:
 						"The front-end did not pick up this update_wf request (connection closed); try again when it is back.",
-					submittedText: `Submitted to the front-end (request ${requestId}): update_wf ${wfId}. The result will be sent back to your session.`,
-					submittedDetails: { target: wfId },
+					submittedText: `Submitted to the front-end (request ${requestId}): update_wf ${targetLabel}. The result will be sent back to your session.`,
+					submittedDetails: { target: targetLabel },
 				},
 			);
 		},
