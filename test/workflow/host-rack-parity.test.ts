@@ -496,8 +496,8 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 	// Path fields in JSON snapshots must be normalized relative to the project root on both Host and Rack.
 	const driftOutputPath = join(paths.root, "members", "worker-w1", "deliverables", "t-drift01.v1.md");
 	const expectedDriftOutput = relative(dir, driftOutputPath);
-	const hostDriftNode = mgrHostAll.workflows!.find((w) => w.id === "wf-drift01")!.nodes.find((n) => n.id === "step")!;
-	const rackDriftNode = mgrRackAll.workflows!.find((w) => w.id === "wf-drift01")!.nodes.find((n) => n.id === "step")!;
+	const hostDriftNode = mgrHostAll.workflows!.find((w) => w.id === "wf-drift01")!.nodes!.find((n) => n.id === "step")!;
+	const rackDriftNode = mgrRackAll.workflows!.find((w) => w.id === "wf-drift01")!.nodes!.find((n) => n.id === "step")!;
 	expect(hostDriftNode.outputPath).toBe(expectedDriftOutput);
 	expect(rackDriftNode.outputPath).toBe(hostDriftNode.outputPath);
 
@@ -567,8 +567,8 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 		expect(hostSingle.workflow?.id).toBe(wfId);
 		expect(rackSingle.workflow?.status).toBe(hostSingle.workflow?.status);
 		expect(rackSingle.workflow?.ownerDepartment).toBe(hostSingle.workflow?.ownerDepartment);
-		expect(rackSingle.workflow?.nodes.map((n) => n.outputPath)).toEqual(
-			hostSingle.workflow?.nodes.map((n) => n.outputPath),
+		expect(rackSingle.workflow?.nodes?.map((n) => n.outputPath)).toEqual(
+			hostSingle.workflow?.nodes?.map((n) => n.outputPath),
 		);
 
 		const hostDef = JSON.parse(rt.getWfText("newmgr", { wfId, format: "definition" })) as unknown;
@@ -788,8 +788,9 @@ it("maintains exact Host <-> Rack parity across changes, capabilities, wfIds, de
 	expect(hostBatchJson.workflows?.map((w) => w.id)).toEqual(["wf-arch-ro", "wf-p1"]);
 	expect(hostBatchJson.workflows?.[0]?.archived).toBe(true);
 	expect(hostBatchJson.workflows?.[0]?.output?.risks).toEqual(["Follow up on legacy flag"]);
-	expect(hostBatchJson.workflows?.[0]?.output?.body).toContain("Archived audit complete.");
-	expect(hostBatchJson.workflows?.[1]?.output?.body).toContain("Implemented p1.");
+	expect("body" in (hostBatchJson.workflows?.[0]?.output ?? {})).toBe(false);
+	expect(hostBatchJson.workflows?.[0]?.nodes?.[0]?.deliverableBody).toContain("Archived audit complete.");
+	expect(hostBatchJson.workflows?.[1]?.nodes?.[0]?.deliverableBody).toContain("Implemented p1.");
 	expect(hostBatchJson.missing).toEqual([
 		{ id: "wf-boss-hidden", code: "OUT_OF_SCOPE" },
 		{ id: "wf-does-not-exist", code: "NOT_FOUND" },

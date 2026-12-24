@@ -6,6 +6,7 @@ import {
 	getWfOutputSchema,
 	getWfToolDocs,
 	memberGetWfParametersSchema,
+	type GetWfDetailLevel,
 	type GetWfIncludeItem,
 } from "../wf-schema.ts";
 
@@ -19,6 +20,8 @@ export function createMemberGetWfTool(
 		format?: "text" | "json" | "definition",
 		include?: readonly GetWfIncludeItem[],
 		wfIds?: readonly string[],
+		detail?: GetWfDetailLevel,
+		maxChars?: number,
 	) => string,
 ): ToolDefinition<typeof memberGetWfParametersSchema> {
 	const docs = getWfToolDocs("member");
@@ -40,7 +43,16 @@ export function createMemberGetWfTool(
 						}
 					: undefined;
 			const effectiveFormat = params.format ?? "text";
-			const text = readWorkflows(wfId, params.section, filter, effectiveFormat, params.include, wfIds);
+			const text = readWorkflows(
+				wfId,
+				params.section,
+				filter,
+				effectiveFormat,
+				params.include,
+				wfIds,
+				params.detail,
+				params.maxChars,
+			);
 			const missing =
 				((Boolean(wfId) || Boolean(wfIds?.length)) &&
 					(text.startsWith("Workflow not found:") || text.startsWith(MEMBER_TASK_NOT_FOUND_PREFIX))) ||

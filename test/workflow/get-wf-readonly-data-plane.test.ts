@@ -10,6 +10,7 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team
 import { createGetWfTool } from "../../src/tools/boss/get-wf.js";
 import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { recordTaskVerification } from "../../src/workflow/verification-store.js";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { computeWorktreeContentFingerprint, probeWorktreeCleanState } from "../../src/workflow/worktree-fingerprint.js";
 import { createWorktree } from "../../src/workflow/worktree.js";
@@ -165,7 +166,8 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 
 		const wfA = snap.workflows!.find((w) => w.id === "wf-a")!;
 		expect(wfA.output?.risks).toEqual(["Watch shared.txt merge order"]);
-		expect(wfA.output?.body).toContain("# Deliverable A");
+		expect("body" in (wfA.output ?? {})).toBe(false);
+		expect(wfA.nodes?.[0]?.deliverableBody).toContain("# Deliverable A");
 		expect(wfA.settlement?.diff?.files).toBe(2);
 		expect(wfA.integration?.status).toBe("clean");
 
@@ -516,8 +518,9 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		expect(archWf.status).toBe("completed");
 		expect(archWf.output?.summary).toBe("Read-only audit finished.");
 		expect(archWf.output?.risks).toEqual(["Legacy fallback path still active"]);
-		expect(archWf.output?.body).toContain("Legacy fallback path still active");
-		expect(archWf.nodes[0]?.deliverableBody).toContain("# Deliverable: t-ro-1 (v1)");
+		expect("body" in (archWf.output ?? {})).toBe(false);
+		expect(archWf.nodes?.[0]?.deliverableBody).toContain("# Deliverable: t-ro-1 (v1)");
+		expect(archWf.nodes?.[0]?.deliverableBody).toContain("Legacy fallback path still active");
 
 		// 2) Boss Host Text batch: renders live + archived + [DELIVERABLES] + [MISSING]
 		const bossTextBatch = rt.getWfText("boss", {
@@ -679,7 +682,8 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		) as GetWfJsonSnapshot;
 		expect(mgrBatch.workflows?.map((w) => w.id)).toEqual(["wf-arch-ro"]);
 		expect(mgrBatch.workflows?.[0]?.output?.risks).toEqual(["Legacy fallback path still active"]);
-		expect(mgrBatch.workflows?.[0]?.output?.body).toContain("Read-only audit finished.");
+		expect("body" in (mgrBatch.workflows?.[0]?.output ?? {})).toBe(false);
+		expect(mgrBatch.workflows?.[0]?.nodes?.[0]?.deliverableBody).toContain("Read-only audit finished.");
 
 		const mgrTextSingle = readMemberTasksFromDisk(
 			paths.root,
@@ -826,5 +830,390 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		git(dir, ["commit", "-m", "advance master"]);
 		const snapDrift = JSON.parse(rt.getWfText("boss", { section: "ready", format: "json" })) as GetWfJsonSnapshot;
 		expect(snapDrift.workflows?.[0]?.settlement?.drift?.aheadCommits).toBe(1);
+	});
+
+	it("deduplicates JSON payloads, supports detail=compact/full, wfId/nodeId lookup, and split Text/JSON maxChars budgets with Host/Rack parity", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "Mei", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
+			{ name: "r1", codename: "Rui", role: "reviewer", department: "eng" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = createRuntime(dir);
+		const deptInit = rt.ensureDepartmentWorktree("eng", { owner: "m1", assigner: "boss" });
+		expect(deptInit.ok).toBe(true);
+		const deptWt = deptInit.ok ? deptInit.record! : undefined;
+
+		const wtDone = createWorktree({
+			root: dir,
+			taskId: "wf-done1",
+			owner: "w1",
+			department: "eng",
+			assigner: "m1",
+			baseDir: deptWt!.path,
+		});
+		writeFileSync(join(wtDone.path, "mod.ts"), "export const x = 1;\n", "utf8");
+		git(wtDone.path, ["add", "mod.ts"]);
+		git(wtDone.path, ["commit", "-m", "add mod"]);
+
+		const delivWork = memberDeliverableFile(paths, "w1", "t-work-1", 1);
+		mkdirSync(dirname(delivWork), { recursive: true });
+		writeFileSync(
+			delivWork,
+			`# Deliverable: t-work-1 (v1)\n\n## Summary\nImplemented mod.ts cleanly.\n\n## Approach\n${"DETAILED_WORK_BODY_".repeat(120)}\n`,
+		);
+		const delivRev = memberDeliverableFile(paths, "r1", "t-rev-1", 1);
+		mkdirSync(dirname(delivRev), { recursive: true });
+		writeFileSync(
+			delivRev,
+			`# Deliverable: t-rev-1 (v1)\n\n## Summary\nReview passed with one minor note.\n\n## Risks\n- Minor edge case on empty input\n`,
+		);
+
+		const longBoard = `Shared workflow convention: ${"Keep API backwards-compatible across all callers. ".repeat(10)}`;
+		const longNote = `Observation: ${"Remember to recheck timeout handling after retry refactor. ".repeat(8)}`;
+		const now = Date.now();
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-done1"] = {
+				version: 3,
+				id: "wf-done1",
+				name: "Feature mod",
+				owner: "m1",
+				ownerDepartment: "eng",
+				round: 1,
+				reworkCount: 0,
+				worktreeId: "wf-done1",
+				contributors: ["w1"],
+				entryNodes: ["work"],
+				outputNodes: ["review"],
+				status: "awaiting_settlement",
+				board: longBoard,
+				notes: { w1: [longNote] },
+				nodes: {
+					work: {
+						id: "work",
+						kind: "agent",
+						target: "w1",
+						assignedMember: "w1",
+						taskId: "t-work-1",
+						goal: "Implement mod.ts",
+						state: "done",
+						pipe: "summary",
+						activations: 1,
+						outputSummary: "Implemented mod.ts cleanly.",
+						outputPath: delivWork,
+						deliverableBrief: { summary: "Implemented mod.ts cleanly.", changes: "mod.ts" },
+						updatedAt: now - 2_000,
+					},
+					review: {
+						id: "review",
+						kind: "agent",
+						target: "r1",
+						assignedMember: "r1",
+						readOnly: true,
+						taskId: "t-rev-1",
+						goal: "Review mod.ts",
+						state: "passed",
+						verdict: "pass",
+						pipe: "summary",
+						activations: 1,
+						outputSummary: "Review passed with one minor note.",
+						outputPath: delivRev,
+						risksCount: 1,
+						deliverableBrief: {
+							summary: "Review passed with one minor note.",
+							verdict: "pass",
+							risks: ["Minor edge case on empty input"],
+						},
+						updatedAt: now - 1_000,
+					},
+				},
+				nodeOrder: ["work", "review"],
+				edges: [{ id: "e1", from: "work", to: "review", when: "always", pipe: "summary", back: false }],
+				edgeStates: { e1: { token: "fired", runs: 1 } },
+				edgeSeq: 1,
+				activitySeq: 2,
+				createdAt: now - 10_000,
+				roundStartedAt: now - 10_000,
+				updatedAt: now - 1_000,
+			};
+			ledger.workflows["wf-blk1"] = {
+				version: 3,
+				id: "wf-blk1",
+				name: "Blocked migration",
+				owner: "m1",
+				ownerDepartment: "eng",
+				round: 2,
+				reworkCount: 1,
+				contributors: ["w1"],
+				entryNodes: ["repair"],
+				outputNodes: ["inspect"],
+				status: "blocked",
+				nodes: {
+					repair: {
+						id: "repair",
+						kind: "agent",
+						target: "w1",
+						assignedMember: "w1",
+						taskId: "t-rep-2",
+						goal: "Fix migration",
+						state: "done",
+						pipe: "summary",
+						activations: 2,
+						updatedAt: now - 2_000,
+					},
+					inspect: {
+						id: "inspect",
+						kind: "agent",
+						target: "r1",
+						assignedMember: "r1",
+						readOnly: true,
+						taskId: "t-insp-2",
+						goal: "Inspect migration",
+						state: "blocked",
+						verdict: "fail",
+						blockReason: "Loop limit reached (2/2) on inspect -> repair",
+						risksCount: 2,
+						deliverableBrief: {
+							summary: "Two schema mismatches remain.",
+							verdict: "fail",
+							rootCause: "Missing column default in v2 schema",
+							risks: ["Null crash on old rows", "Index not recreated"],
+						},
+						pipe: "summary",
+						activations: 2,
+						updatedAt: now - 500,
+					},
+				},
+				nodeOrder: ["repair", "inspect"],
+				edges: [{ id: "e1", from: "repair", to: "inspect", when: "always", pipe: "summary", back: false }],
+				edgeStates: { e1: { token: "fired", runs: 2 } },
+				edgeSeq: 1,
+				activitySeq: 4,
+				createdAt: now - 12_000,
+				roundStartedAt: now - 5_000,
+				updatedAt: now - 500,
+			};
+			markDirty();
+		});
+
+		// Record a stale verification entry (mismatched fingerprint) so we can verify stale folding.
+		recordTaskVerification(paths, "t-work-1", {
+			command: "pnpm unit",
+			ok: true,
+			exitCode: 0,
+			at: now - 4_000,
+			durationMs: 1200,
+			relCwd: ".",
+			fingerprint: "stale-old-fingerprint-0000",
+			source: "worker",
+		});
+
+		// Archive a workflow to verify single-node lookup on archived workflows as well.
+		appendWorkflowHistory(paths, {
+			version: 3,
+			id: "wf-archnode",
+			name: "Archived check",
+			owner: "m1",
+			ownerDepartment: "eng",
+			round: 1,
+			reworkCount: 0,
+			contributors: ["r1"],
+			status: "completed",
+			nodeCount: 1,
+			edgeCount: 0,
+			createdAt: now - 20_000,
+			finishedAt: now - 15_000,
+			nodeSummary: [
+				{
+					id: "audit",
+					kind: "agent",
+					state: "done",
+					assignedMember: "r1",
+					taskId: "t-arch-audit",
+					verdict: "pass",
+					activations: 1,
+					outputSummary: "All checks green.",
+					deliverableBrief: { summary: "All checks green.", verdict: "pass" },
+				},
+			],
+			topology: {
+				entryNodes: ["audit"],
+				outputNodes: ["audit"],
+				nodes: { audit: { target: "r1", readOnly: true } },
+				edges: [],
+			},
+		});
+
+		// 1) JSON lossless deduplication + `ready` lean roster omission (`standard` vs `full`)
+		const readyStd = JSON.parse(
+			rt.getWfText("m1", { section: "ready", format: "json", include: ["deliverables", "integration"] }),
+		) as GetWfJsonSnapshot;
+		expect(readyStd.members).toBeUndefined();
+		expect(readyStd.pools).toBeUndefined();
+		expect(readyStd.capacity).toEqual({ workersBusy: 0, workersTotal: 2, bgRunning: 0, poolQueued: 0 });
+		expect(readyStd.integration?.individual).toBeUndefined();
+		const wfDoneStd = readyStd.workflows?.find((w) => w.id === "wf-done1")!;
+		expect(wfDoneStd.integration?.status).toBe("clean");
+		expect(wfDoneStd.output?.sourceNodeId).toBe("review");
+		expect("body" in (wfDoneStd.output ?? {})).toBe(false);
+		const reviewNodeStd = wfDoneStd.nodes?.find((n) => n.id === "review")!;
+		expect(reviewNodeStd.deliverable).toBeUndefined();
+		expect(reviewNodeStd.outputSummary).toBeUndefined();
+		expect(reviewNodeStd.deliverableBody).toContain("Review passed with one minor note.");
+
+		const readyFull = JSON.parse(
+			rt.getWfText("m1", { section: "ready", format: "json", detail: "full", include: ["deliverables", "integration"] }),
+		) as GetWfJsonSnapshot;
+		expect(readyFull.members?.length).toBeGreaterThan(0);
+		expect(readyFull.integration?.individual?.length).toBe(1);
+		const reviewNodeFull = readyFull.workflows?.find((w) => w.id === "wf-done1")?.nodes?.find((n) => n.id === "review")!;
+		expect(reviewNodeFull.deliverable?.summary).toBe("Review passed with one minor note.");
+		expect(reviewNodeFull.outputSummary).toBe("Review passed with one minor note.");
+
+		// Rack `ready` JSON matches lean dedupe + capacity shape identically
+		const rackReadyStd = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "ready", undefined, undefined, "json", [
+				"deliverables",
+				"integration",
+			]),
+		) as GetWfJsonSnapshot;
+		expect(rackReadyStd.members).toBeUndefined();
+		expect(rackReadyStd.pools).toBeUndefined();
+		expect(rackReadyStd.capacity).toEqual(readyStd.capacity);
+		expect(rackReadyStd.integration?.individual).toBeUndefined();
+		expect(rackReadyStd.workflows?.find((w) => w.id === "wf-done1")?.output?.sourceNodeId).toBe("review");
+
+		// 2) `detail: "compact"` triage view in Text & JSON (Host & Rack)
+		const hostCompactText = rt.getWfText("m1", { detail: "compact" });
+		const rackCompactText = readMemberTasksFromDisk(
+			paths.root,
+			"m1",
+			"manager",
+			undefined,
+			1,
+			"all",
+			undefined,
+			undefined,
+			"text",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"compact",
+		);
+		expect(hostCompactText).toContain("[ACTIONABLE (2)]");
+		expect(hostCompactText).toContain("wf-done1  awaiting_settlement");
+		expect(hostCompactText).toContain("wf-blk1  blocked");
+		expect(hostCompactText).toContain("[W 0/2 · Q 0 · BG 0]");
+		expect(rackCompactText).toBe(hostCompactText);
+
+		const compactJson = JSON.parse(rt.getWfText("m1", { format: "json", detail: "compact" })) as GetWfJsonSnapshot;
+		expect(compactJson.members).toBeUndefined();
+		expect(compactJson.workflows?.every((w) => w.nodes === undefined)).toBe(true);
+		expect(compactJson.workflows?.find((w) => w.id === "wf-blk1")?.blocker).toContain("Loop limit reached");
+
+		// Single-workflow `detail: "compact"` renders concise node table
+		const hostSingleCompact = rt.getWfText("m1", { wfId: "wf-blk1", detail: "compact" });
+		expect(hostSingleCompact).toContain("[wf-blk1 · Blocked migration] blocked · r2");
+		expect(hostSingleCompact).toContain("inspect");
+		expect(hostSingleCompact).toContain("Loop limit reached");
+
+		// 3) Single-node lookup `wfId: "wf-xxx/<nodeId>"` and `"wf-xxx#<nodeId>"` (live & archived, Host & Rack, Text & JSON)
+		const hostNodeText = rt.getWfText("m1", { wfId: "wf-blk1/inspect" });
+		const rackNodeText = readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-blk1#inspect", 1);
+		expect(hostNodeText).toContain("[wf-blk1/inspect] blocked");
+		expect(hostNodeText).toContain("Blocker: Loop limit reached");
+		expect(hostNodeText).toContain("Root cause: Missing column default in v2 schema");
+		expect(hostNodeText).toContain("Null crash on old rows");
+		expect(rackNodeText).toBe(hostNodeText);
+
+		const hostNodeJson = JSON.parse(rt.getWfText("m1", { wfId: "wf-blk1/inspect", format: "json" })) as GetWfJsonSnapshot;
+		const rackNodeJson = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-blk1/inspect", 1, undefined, undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+		expect(hostNodeJson.section).toBe("node");
+		expect(hostNodeJson.node?.wfId).toBe("wf-blk1");
+		expect(hostNodeJson.node?.id).toBe("inspect");
+		expect(hostNodeJson.node?.blockReason).toContain("Loop limit reached");
+		expect(rackNodeJson.node).toEqual(hostNodeJson.node);
+
+		const archNodeText = rt.getWfText("m1", { wfId: "wf-archnode/audit" });
+		expect(archNodeText).toContain("[wf-archnode/audit] done");
+		expect(archNodeText).toContain("(archived)");
+		expect(archNodeText).toContain("All checks green.");
+
+		const badNodeText = rt.getWfText("m1", { wfId: "wf-blk1/nonexistent" });
+		expect(badNodeText).toContain('node "nonexistent"');
+		const badDefNode = rt.getWfText("m1", { wfId: "wf-blk1/inspect", format: "definition" });
+		expect(badDefNode).toContain("Refused:");
+
+		// 4) Text `standard` folds long [WORKFLOW BOARD], [WORKFLOW NOTES], and stale [Verification]; `detail: "full"` expands all three
+		const stdDetail = rt.getWfText("m1", { wfId: "wf-done1" });
+		expect(stdDetail).toContain('[WORKFLOW BOARD] (');
+		expect(stdDetail).toContain('pass detail="full" to expand');
+		expect(stdDetail).toContain('[WORKFLOW NOTES] (1 target, 1 note; pass detail="full" to expand)');
+		expect(stdDetail).toContain("prior stale");
+		expect(stdDetail).not.toContain("Keep API backwards-compatible");
+		expect(stdDetail).not.toContain("Remember to recheck timeout handling");
+
+		const fullDetail = rt.getWfText("m1", { wfId: "wf-done1", detail: "full" });
+		expect(fullDetail).toContain("Keep API backwards-compatible");
+		expect(fullDetail).toContain("Remember to recheck timeout handling");
+		expect(fullDetail).toContain("pnpm unit");
+		expect(fullDetail).not.toContain("prior stale");
+
+		const rackStdDetail = readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-done1", 1);
+		expect(rackStdDetail).toContain('pass detail="full" to expand');
+		expect(rackStdDetail).toContain("prior stale");
+		const rackFullDetail = readMemberTasksFromDisk(
+			paths.root,
+			"m1",
+			"manager",
+			"wf-done1",
+			1,
+			undefined,
+			undefined,
+			undefined,
+			"text",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"full",
+		);
+		expect(rackFullDetail).toContain("Keep API backwards-compatible");
+		expect(rackFullDetail).toContain("Remember to recheck timeout handling");
+
+		// 5) Split Text / JSON `maxChars` budget enforcement (Text keeps priority header + hint; JSON always parses cleanly!)
+		const longTextBudgeted = rt.getWfText("m1", { wfId: "wf-done1", include: ["deliverables"], maxChars: 500 });
+		expect(longTextBudgeted.length).toBeLessThanOrEqual(500);
+		expect(longTextBudgeted).toContain("chars omitted by maxChars=500");
+
+		const jsonBudgetedRaw = rt.getWfText("m1", {
+			section: "all",
+			format: "json",
+			include: ["deliverables"],
+			maxChars: 900,
+		});
+		expect(jsonBudgetedRaw.length).toBeLessThanOrEqual(900);
+		const jsonBudgeted = JSON.parse(jsonBudgetedRaw) as GetWfJsonSnapshot;
+		expect(jsonBudgeted.truncated).toBe(true);
+		expect(jsonBudgeted.omitted?.length).toBeGreaterThan(0);
+
+		// 6) `section: "changes"` baseline is immune to `detail: "compact"` and `maxChars` truncation!
+		const initChanges = JSON.parse(
+			rt.getWfText("boss", { section: "changes", format: "json", detail: "compact", maxChars: 500 }),
+		) as { baselineReset?: boolean; truncated?: boolean };
+		expect(initChanges.baselineReset).toBe(true);
+		const nextChangesNoOp = JSON.parse(
+			rt.getWfText("boss", { section: "changes", format: "json" }),
+		) as { baselineReset?: boolean; hasChanges?: boolean };
+		expect(nextChangesNoOp.baselineReset).toBe(false);
+		expect(nextChangesNoOp.hasChanges).toBe(false);
 	});
 });

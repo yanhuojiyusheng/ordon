@@ -840,11 +840,32 @@ describe("unified v3 workflow engine E2E", () => {
 		});
 		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement", 10_000, "round 2 settled");
 
-		// After Round 2 modifies a.ts, both host and disk-side get_wf({ wfId }) must retain Round 1 roundsHistory
-		// verification entries AND mark them STALE against the live worktree fingerprint.
+		// After Round 2 modifies a.ts, both host and disk-side get_wf({ wfId }) retain Round 1 roundsHistory
+		// verification entries: `standard` folds stale rows into a 1-line summary, while `detail: "full"` expands every STALE row.
 		const hostAfterRound2 = h.rt.getWfText("boss", { wfId });
 		const diskAfterRound2 = readMemberTasksFromDisk(h.paths.root, "w1", "worker", wfId, 1);
 		for (const view of [hostAfterRound2, diskAfterRound2]) {
+			expect(view).toContain("Previous rounds: #1 (awaiting_settlement)");
+			expect(view).toContain('prior stale  3 stale runs (pass detail="full" to expand)');
+		}
+		const hostAfterRound2Full = h.rt.getWfText("boss", { wfId, detail: "full" });
+		const diskAfterRound2Full = readMemberTasksFromDisk(
+			h.paths.root,
+			"w1",
+			"worker",
+			wfId,
+			1,
+			undefined,
+			undefined,
+			undefined,
+			"text",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"full",
+		);
+		for (const view of [hostAfterRound2Full, diskAfterRound2Full]) {
 			expect(view).toContain("Previous rounds: #1 (awaiting_settlement)");
 			expect(view).toMatch(/node scripts\/check-smoke\.mjs\s+STALE/);
 			expect(view).toMatch(/npx vitest run test\/a\.test\.ts\s+STALE/);

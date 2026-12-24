@@ -2040,7 +2040,7 @@ async function openMemberSession(
 			}
 			return undefined;
 		},
-		(taskId, section, filter, format, include, wfIds) => {
+		(taskId, section, filter, format, include, wfIds, detail, maxChars) => {
 			const entry = sessions.get(name);
 			let liveRegistry:
 				| {
@@ -2082,6 +2082,8 @@ async function openMemberSession(
 				wfIds,
 				liveRegistry,
 				entry?.codemode ?? enableCodemode,
+				detail,
+				maxChars,
 			);
 		},
 		listOwnOpenTasks,

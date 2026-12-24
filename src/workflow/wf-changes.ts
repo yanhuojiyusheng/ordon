@@ -164,7 +164,7 @@ function summarizeWorkflowForChanges(wf: GetWfJsonWorkflow): WfChangeWorkflowSta
 	let totalNodes = 0;
 	let blockedLabel: string | undefined;
 	const nodeParts: string[] = [];
-	for (const n of wf.nodes) {
+	for (const n of wf.nodes ?? []) {
 		nodeParts.push(`${n.id}:${n.state}${n.verdict ? `(${n.verdict})` : ""}`);
 		if (n.state === "skipped" || n.state === "cancelled") continue;
 		totalNodes += 1;

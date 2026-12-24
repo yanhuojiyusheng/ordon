@@ -8,9 +8,22 @@
  * text rendering, definition lookup, and incremental change-diff logic run through this single core.
  */
 
-import { readContainedDeliverableBody } from "./deliverable.ts";
-import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "./graph-model.ts";
-import { renderWorkflowSummaryLine } from "./graph-render.ts";
+import {
+	GET_WF_MAX_MAX_CHARS,
+	GET_WF_MIN_MAX_CHARS,
+	type GetWfDetailLevel,
+} from "../tools/wf-schema.ts";
+import { readContainedDeliverableBody, sanitizeDeliverableDecisionBrief } from "./deliverable.ts";
+import {
+	evaluateNodeContentFreshness,
+	formatContentRev,
+	latestWorkflowContentRevision,
+	lookupWorkflowContentRev,
+	type GraphWorkflowHistoryRecord,
+	type GraphWorkflowRecord,
+} from "./graph-model.ts";
+import { nodeBadge, renderWorkflowSummaryLine, topologicalNodeOrder } from "./graph-render.ts";
+import { clipText, redactCommandSecrets } from "./report.ts";
 import type { SettlementWorkflowInput } from "./settlement-summary.ts";
 import {
 	buildWfChangeSnapshot,
@@ -20,17 +33,21 @@ import {
 } from "./wf-changes.ts";
 import { resolveVisibleWorkflow, type ActorReadScope } from "./wf-read-model.ts";
 import {
+	relOutputPath,
 	serializeArchivedWorkflowDefinition,
 	serializeArchivedWorkflowForJson,
 	serializeLiveWorkflowDefinition,
 	serializeLiveWorkflowForJson,
+	toCompactJsonWorkflow,
 	WF_DEFINITION_REFUSED_PREFIX,
+	type GetWfJsonDepartment,
 	type GetWfJsonIntegrationPreview,
 	type GetWfJsonIntegrationSkippedItem,
 	type GetWfJsonMissingWorkflow,
 	type GetWfJsonSnapshot,
 	type GetWfJsonWorkflow,
 } from "./wf-snapshot.ts";
+import { shortContentDigest } from "./worktree-fingerprint.ts";
 
 export interface WfQueryScope {
 	actor: string;
@@ -130,6 +147,597 @@ export function buildNoIntegrableWorktreesAttachment(
 	};
 }
 
+export function normalizeGetWfDetail(raw: unknown): GetWfDetailLevel {
+	return raw === "compact" || raw === "full" ? raw : "standard";
+}
+
+export function normalizeGetWfMaxChars(raw: unknown): number | undefined {
+	if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+	const n = Math.floor(raw);
+	if (n <= 0) return undefined;
+	return Math.max(GET_WF_MIN_MAX_CHARS, Math.min(GET_WF_MAX_MAX_CHARS, n));
+}
+
+const WF_NODE_TARGET_RE = /^(wf-[A-Za-z0-9._-]+)(?:\/|#)([A-Za-z0-9._-]{1,48})$/;
+
+/**
+ * Parse a `get_wf` `wfId` target: recognizes `"wf-xxxx/<nodeId>"` and `"wf-xxxx#<nodeId>"`
+ * for targeted single-node inspection without adding any new tool parameter.
+ */
+export function parseWfNodeTarget(raw: string | undefined): { wfId: string; nodeId?: string } | undefined {
+	const trimmed = raw?.trim();
+	if (!trimmed) return undefined;
+	const match = WF_NODE_TARGET_RE.exec(trimmed);
+	if (match) {
+		return { wfId: match[1]!, nodeId: match[2]! };
+	}
+	return { wfId: trimmed };
+}
+
+/**
+ * Render a compact 1-line-per-node triage table for `get_wf({ wfId, detail: "compact" })`,
+ * omitting edge trees, file paths, boards, notes, and verification dumps.
+ */
+export function renderCompactSingleWorkflowText(
+	wf: GraphWorkflowRecord,
+	options: {
+		formatMember?: (name: string) => string;
+		liveDigest?: string | null;
+	} = {},
+): string {
+	const fmtMember = options.formatMember ?? ((name: string) => name);
+	const roundTag = wf.round > 1 ? ` · r${wf.round}` : "";
+	const currentDigest = options.liveDigest === undefined ? latestWorkflowContentRevision(wf)?.digest : (options.liveDigest ?? undefined);
+	const currentRev = lookupWorkflowContentRev(wf, currentDigest);
+	const contentTag =
+		options.liveDigest === null
+			? wf.worktreeId
+				? " · Content: unknown"
+				: ""
+			: currentRev !== undefined
+				? ` · Content: c${currentRev}`
+				: currentDigest
+					? ` · Content: ${shortContentDigest(currentDigest)}`
+					: "";
+	const lines: string[] = [
+		`[${wf.id}${wf.name ? ` · ${redactCommandSecrets(wf.name)}` : ""}] ${wf.status}${roundTag}${contentTag}`,
+	];
+	const order = topologicalNodeOrder(wf);
+	const width = Math.min(20, Math.max(...order.map((id) => id.length), 1));
+	for (const id of order) {
+		const n = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
+		if (!n) continue;
+		const who =
+			n.kind === "run"
+				? "run"
+				: n.assignedMember
+					? fmtMember(n.assignedMember)
+					: (n.target ?? "?");
+		const parts: string[] = [n.state, who];
+		if (n.verdict) parts.push(n.verdict);
+		const revLabel = formatContentRev(n.artifactRev);
+		if (n.kind === "agent" && !n.readOnly) {
+			if (revLabel) parts.push(revLabel);
+		} else if (n.artifactDigest || n.artifactRev || n.artifactStaleOnComplete) {
+			const freshness =
+				options.liveDigest === null ? "unknown" : evaluateNodeContentFreshness(wf, n, currentDigest);
+			if (freshness === "stale") {
+				const curLabel = formatContentRev(currentRev) ?? (currentDigest ? shortContentDigest(currentDigest) : "changed");
+				parts.push(`${revLabel ? `@${revLabel} ` : ""}STALE(${curLabel})`);
+			} else if (freshness === "unknown") {
+				parts.push(`${revLabel ? `@${revLabel} ` : ""}unknown`);
+			} else if (revLabel) {
+				parts.push(`@${revLabel}`);
+			}
+		}
+		if (n.risksCount && n.risksCount > 0) parts.push(`${n.risksCount} risk${n.risksCount === 1 ? "" : "s"}`);
+		if (n.state === "blocked" && n.blockReason) parts.push(`BLOCKED: ${clipText(redactCommandSecrets(n.blockReason), 72, "…")}`);
+		lines.push(`  ${nodeBadge(n)} ${id.padEnd(width)}  ${parts.join(" · ")}`);
+	}
+	return lines.join("\n");
+}
+
+/**
+ * Render a targeted ~100-token single-node card for `get_wf({ wfId: "<wfId>/<nodeId>" })`.
+ * Works symmetrically for both live and archived workflows across Host and Rack.
+ */
+export function renderSingleWfNodeText(input: {
+	wfId: string;
+	nodeId: string;
+	actorScope: ActorReadScope;
+	projectRoot?: string;
+	membersRoot: string;
+	includeDeliverables: boolean;
+	detail: GetWfDetailLevel;
+	notFoundPrefix: string;
+	formatMember?: (name: string) => string;
+	findLive: (id: string) => GraphWorkflowRecord | undefined;
+	findArchived: (id: string) => GraphWorkflowHistoryRecord | undefined;
+	sampleLiveDigest?: (wf: GraphWorkflowRecord) => string | null | undefined;
+}): string {
+	const resolved = resolveVisibleWorkflow({
+		id: input.wfId,
+		actorScope: input.actorScope,
+		findLive: input.findLive,
+		findArchived: input.findArchived,
+	});
+	if (resolved.kind === "out_of_scope") {
+		return `${input.notFoundPrefix} "${input.wfId}/${input.nodeId}" (outside your visibility scope).`;
+	}
+	if (resolved.kind === "not_found") {
+		return `${input.notFoundPrefix} "${input.wfId}".`;
+	}
+	const fmtMember = input.formatMember ?? ((name: string) => name);
+
+	if (resolved.kind === "live") {
+		const wf = resolved.workflow;
+		const node = Object.hasOwn(wf.nodes, input.nodeId) ? wf.nodes[input.nodeId] : undefined;
+		if (!node) {
+			return `${input.notFoundPrefix} node "${input.nodeId}" in workflow "${wf.id}" (available: ${wf.nodeOrder.join(", ")}).`;
+		}
+		const liveDigest = input.sampleLiveDigest ? input.sampleLiveDigest(wf) : undefined;
+		const currentDigest = liveDigest === undefined ? latestWorkflowContentRevision(wf)?.digest : (liveDigest ?? undefined);
+		const currentRev = lookupWorkflowContentRev(wf, currentDigest);
+		const currentLabel = formatContentRev(currentRev) ?? (currentDigest ? shortContentDigest(currentDigest) : undefined);
+		const who =
+			node.kind === "run"
+				? `run: ${clipText(redactCommandSecrets((node.run ?? []).join(" ; ")), 64, "…")}`
+				: `${node.assignedMember ? fmtMember(node.assignedMember) : (node.target ?? "?")}${node.readOnly ? " (ro)" : ""}`;
+		const headParts: string[] = [node.state, who];
+		if (node.taskId) headParts.push(node.taskId);
+		if (node.verdict) headParts.push(node.verdict);
+		const revLabel = formatContentRev(node.artifactRev);
+		if (node.kind === "agent" && !node.readOnly) {
+			if (revLabel) headParts.push(revLabel);
+		} else if (node.artifactDigest || node.artifactRev || node.artifactStaleOnComplete) {
+			const freshness = liveDigest === null ? "unknown" : evaluateNodeContentFreshness(wf, node, currentDigest);
+			const revPart = revLabel ? `@${revLabel}` : "";
+			const curPart = currentLabel ? `current ${currentLabel} · ` : "";
+			headParts.push(`${revPart}${revPart ? " " : ""}(${curPart}${freshness})`);
+		}
+		const lines: string[] = [`[${wf.id}/${node.id}] ${headParts.join(" · ")}`];
+		if (node.blockReason) {
+			lines.push(`Blocker: ${redactCommandSecrets(node.blockReason)}`);
+		}
+		const brief = node.deliverableBrief ? sanitizeDeliverableDecisionBrief(node.deliverableBrief) : undefined;
+		const summary = brief?.summary ?? (node.outputSummary ? redactCommandSecrets(node.outputSummary) : undefined);
+		if (summary) lines.push(`Summary: ${summary}`);
+		if (brief?.rootCause) lines.push(`Root cause: ${brief.rootCause}`);
+		const risks = [...(brief?.risks ?? []), ...(brief?.remainingIssues ?? [])];
+		if (risks.length > 0) {
+			lines.push(`Risks (${risks.length}):`);
+			for (const risk of risks) lines.push(`  - ${risk}`);
+		}
+		if (node.gateResults?.length) {
+			for (const g of node.gateResults) {
+				lines.push(`Run: ${g.ok ? "✓" : "✗"} ${redactCommandSecrets(g.command)} (${(g.durationMs / 1000).toFixed(1)}s)`);
+				if (!g.ok && g.errorSnippet) lines.push(`  ${clipText(redactCommandSecrets(g.errorSnippet), 260, "…")}`);
+			}
+		}
+		const relPath = relOutputPath(node.outputPath, input.projectRoot);
+		if (relPath) lines.push(`Deliverable: ${relPath}`);
+		if ((input.includeDeliverables || input.detail === "full") && node.outputPath) {
+			const body = readContainedDeliverableBody(input.membersRoot, node.outputPath);
+			if (body) lines.push("", "[DELIVERABLE BODY]", body);
+		}
+		return lines.join("\n");
+	}
+
+	// Archived workflow single-node lookup
+	const hist = resolved.workflow;
+	const node = hist.nodeSummary.find((n) => n.id === input.nodeId);
+	if (!node) {
+		return `${input.notFoundPrefix} node "${input.nodeId}" in archived workflow "${hist.id}".`;
+	}
+	const who = node.assignedMember ? fmtMember(node.assignedMember) : node.kind;
+	const headParts: string[] = [node.state, who];
+	if (node.taskId) headParts.push(node.taskId);
+	if (node.verdict) headParts.push(node.verdict);
+	const lines: string[] = [`[${hist.id}/${node.id}] ${headParts.join(" · ")} (archived)`];
+	const brief = node.deliverableBrief ? sanitizeDeliverableDecisionBrief(node.deliverableBrief) : undefined;
+	const summary = brief?.summary ?? (node.outputSummary ? redactCommandSecrets(node.outputSummary) : undefined);
+	if (summary) lines.push(`Summary: ${summary}`);
+	if (brief?.rootCause) lines.push(`Root cause: ${brief.rootCause}`);
+	const risks = [...(brief?.risks ?? []), ...(brief?.remainingIssues ?? [])];
+	if (risks.length > 0) {
+		lines.push(`Risks (${risks.length}):`);
+		for (const risk of risks) lines.push(`  - ${risk}`);
+	}
+	const relPath = relOutputPath(node.outputPath, input.projectRoot);
+	if (relPath) lines.push(`Deliverable: ${relPath}`);
+	if ((input.includeDeliverables || input.detail === "full") && node.outputPath) {
+		const body = readContainedDeliverableBody(input.membersRoot, node.outputPath);
+		if (body) lines.push("", "[DELIVERABLE BODY]", body);
+	}
+	return lines.join("\n");
+}
+
+/** Shared single-node JSON lookup (`get_wf({ wfId: "<wfId>/<nodeId>", format: "json" })`). */
+export function executeSingleWfNodeJsonQuery(input: {
+	wfId: string;
+	nodeId: string;
+	scope: WfQueryScope;
+	actorScope: ActorReadScope;
+	now: number;
+	projectRoot?: string;
+	membersRoot: string;
+	includeDeliverables: boolean;
+	detail: GetWfDetailLevel;
+	maxChars?: number;
+	notFoundPrefix: string;
+	findLive: (id: string) => GraphWorkflowRecord | undefined;
+	findArchived: (id: string) => GraphWorkflowHistoryRecord | undefined;
+	buildSettlementInput?: (wf: GraphWorkflowRecord) => SettlementWorkflowInput;
+}): string {
+	const resolved = resolveVisibleWorkflow({
+		id: input.wfId,
+		actorScope: input.actorScope,
+		findLive: input.findLive,
+		findArchived: input.findArchived,
+	});
+	if (resolved.kind === "out_of_scope") {
+		return `${input.notFoundPrefix} "${input.wfId}/${input.nodeId}" (outside your visibility scope).`;
+	}
+	if (resolved.kind === "not_found") {
+		return `${input.notFoundPrefix} "${input.wfId}".`;
+	}
+
+	if (resolved.kind === "live") {
+		const wf = resolved.workflow;
+		const serialized = serializeLiveWorkflowForJson(wf, {
+			now: input.now,
+			...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
+			membersRoot: input.membersRoot,
+			includeOutput: true,
+			...(input.includeDeliverables ? { includeDeliverableBodies: true } : {}),
+			...(input.buildSettlementInput ? { settlementInput: input.buildSettlementInput(wf) } : {}),
+			detail: "full",
+		});
+		const matched = (serialized.nodes ?? []).find((n) => n.id === input.nodeId);
+		if (!matched) {
+			return `${input.notFoundPrefix} node "${input.nodeId}" in workflow "${wf.id}" (available: ${wf.nodeOrder.join(", ")}).`;
+		}
+		const snapshot: GetWfJsonSnapshot = {
+			schemaVersion: 1,
+			scope: input.scope,
+			section: "node",
+			generatedAt: input.now,
+			node: {
+				...matched,
+				wfId: wf.id,
+				workflowStatus: wf.status,
+				...(serialized.name ? { workflowName: serialized.name } : {}),
+				...(serialized.currentRevision ? { currentRevision: serialized.currentRevision } : {}),
+				...(serialized.contentFreshness ? { contentFreshness: serialized.contentFreshness } : {}),
+			},
+		};
+		return applyJsonMaxCharsBudget(snapshot, input.maxChars);
+	}
+
+	const hist = resolved.workflow;
+	const serialized = serializeArchivedWorkflowForJson(hist, {
+		now: input.now,
+		...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
+		membersRoot: input.membersRoot,
+		includeOutput: true,
+		...(input.includeDeliverables ? { includeDeliverableBodies: true } : {}),
+		detail: "full",
+	});
+	const matched = (serialized.nodes ?? []).find((n) => n.id === input.nodeId);
+	if (!matched) {
+		return `${input.notFoundPrefix} node "${input.nodeId}" in archived workflow "${hist.id}".`;
+	}
+	const snapshot: GetWfJsonSnapshot = {
+		schemaVersion: 1,
+		scope: input.scope,
+		section: "node",
+		generatedAt: input.now,
+		node: {
+			...matched,
+			wfId: hist.id,
+			workflowStatus: hist.status,
+			...(serialized.name ? { workflowName: serialized.name } : {}),
+			archived: true,
+		},
+	};
+	return applyJsonMaxCharsBudget(snapshot, input.maxChars);
+}
+
+/**
+ * Render a 1-line-per-workflow compact triage overview for `detail: "compact"` (Text mode),
+ * directly answering: what needs action, what dept outputs are undelivered, and what is in flight.
+ */
+export function renderCompactOverviewText(input: {
+	workflows: readonly GetWfJsonWorkflow[];
+	departments?: readonly GetWfJsonDepartment[];
+	capacity?: GetWfJsonSnapshot["capacity"];
+}): string {
+	const actionable = input.workflows.filter((w) => w.status === "awaiting_settlement" || w.status === "blocked");
+	const inFlight = input.workflows.filter((w) => w.status === "running");
+	const readyDepts = (input.departments ?? []).filter((d) => d.readyOutputs > 0 || d.dirtyWorkingTree);
+
+	const sections: string[] = [];
+	if (actionable.length > 0) {
+		const lines = [`[ACTIONABLE (${actionable.length})]`];
+		for (const raw of actionable) {
+			const w = toCompactJsonWorkflow(raw);
+			const rev = w.currentRevision?.rev ? `@${w.currentRevision.rev}` : "";
+			if (w.status === "blocked") {
+				const bPart = w.blocker ? clipText(w.blocker, 72, "…") : "blocked";
+				const riskPart = w.risksCount ? ` · ${w.risksCount} risk${w.risksCount === 1 ? "" : "s"}` : "";
+				lines.push(`  ${w.id}  blocked${rev}  ${bPart}${riskPart}`);
+			} else {
+				const parts: string[] = [];
+				if (w.verdict) parts.push(`eval:${w.verdict}${rev}`);
+				if (w.freshness && w.freshness !== "none") parts.push(`checks:${w.freshness}${rev}`);
+				if (w.drift) parts.push(`drift:${w.drift}`);
+				if (w.diffSummary) parts.push(`diff:${w.diffSummary}`);
+				if (w.risksCount) parts.push(`${w.risksCount} risk${w.risksCount === 1 ? "" : "s"}`);
+				lines.push(`  ${w.id}  awaiting_settlement${parts.length ? `  ${parts.join("  ")}` : ""}`);
+			}
+		}
+		sections.push(lines.join("\n"));
+	}
+
+	if (readyDepts.length > 0) {
+		const lines = [`[UNDELIVERED DEPT OUTPUTS (${readyDepts.length})]`];
+		for (const d of readyDepts) {
+			const unitSample =
+				d.readyUnitIds.length > 0
+					? ` (${d.readyUnitIds.slice(0, 3).join(", ")}${d.readyUnitIds.length > 3 ? `, +${d.readyUnitIds.length - 3}` : ""})`
+					: "";
+			const dirtyPart = d.dirtyWorkingTree ? " · dirty working tree" : "";
+			lines.push(`  dept-${d.name}  ${d.readyOutputs} ready ${d.readyOutputs === 1 ? "unit" : "units"}${unitSample}${dirtyPart}`);
+		}
+		sections.push(lines.join("\n"));
+	}
+
+	if (inFlight.length > 0 || input.capacity) {
+		const cap = input.capacity
+			? `  [W ${input.capacity.workersBusy}/${input.capacity.workersTotal} · Q ${input.capacity.poolQueued} · BG ${input.capacity.bgRunning}]`
+			: "";
+		if (inFlight.length > 0) {
+			const lines = [`[IN FLIGHT (${inFlight.length})]${cap}`];
+			for (const raw of inFlight) {
+				const w = toCompactJsonWorkflow(raw);
+				const activeNodes = (raw.nodes ?? [])
+					.filter((n) => n.state === "running")
+					.map((n) => `● ${n.id}(${n.kind === "run" ? "run" : (n.assignedMember ?? n.target ?? "?")})`);
+				const runPart = activeNodes.length > 0 ? ` · ${activeNodes.slice(0, 2).join(", ")}` : "";
+				lines.push(`  ${w.id}  running  ${w.progress ?? ""}${runPart}`);
+			}
+			sections.push(lines.join("\n"));
+		} else if (cap) {
+			sections.push(`[IN FLIGHT (0)]${cap}`);
+		}
+	}
+
+	if (sections.length === 0) {
+		return "No actionable or in-flight workflows.";
+	}
+	return sections.join("\n\n");
+}
+
+function textBlockPriority(block: string): number {
+	const firstLine = block.split("\n", 1)[0]?.trim() ?? "";
+	if (
+		/^(?:BLOCKED|AWAITING SETTLEMENT|\[ACTIONABLE|\[READY\]|\[DECISIONS\]|\[CHANGES|\[WF |\[wf-)/i.test(firstLine)
+	) {
+		return 0;
+	}
+	if (/^(?:\[DEPARTMENT OUTPUTS|\[UNDELIVERED DEPT)/i.test(firstLine)) return 1;
+	if (/^(?:IN PROGRESS|\[IN FLIGHT)/i.test(firstLine)) return 2;
+	if (/^(?:\[ORG\]|\[TEAM|\[Capacity\])/i.test(firstLine)) return 3;
+	return 4;
+}
+
+/**
+ * Enforce `maxChars` on Text output by section priority + clean line boundaries, appending an
+ * actionable hint telling the caller how to drill down.
+ */
+export function applyTextMaxCharsBudget(text: string, maxChars: number | undefined): string {
+	if (!maxChars || text.length <= maxChars) return text;
+	const blocks = text.split(/\n{2,}/);
+	const indexed = blocks.map((block, index) => ({ block, index, priority: textBlockPriority(block) }));
+	indexed.sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.index - b.index));
+
+	const footerReserve = 110;
+	const budget = Math.max(120, maxChars - footerReserve);
+	const chosen: Array<{ index: number; text: string }> = [];
+	let used = 0;
+
+	for (const item of indexed) {
+		const sep = chosen.length > 0 ? 2 : 0;
+		if (used + sep + item.block.length <= budget) {
+			chosen.push({ index: item.index, text: item.block });
+			used += sep + item.block.length;
+			continue;
+		}
+		const remaining = budget - used - sep;
+		if (remaining >= 60) {
+			const lines = item.block.split("\n");
+			const partial: string[] = [];
+			let partialLen = 0;
+			for (const line of lines) {
+				const addLen = (partial.length > 0 ? 1 : 0) + line.length;
+				if (partialLen + addLen > remaining) {
+					if (partial.length === 0) {
+						partial.push(line.slice(0, Math.max(0, remaining - 1)) + "…");
+					}
+					break;
+				}
+				partial.push(line);
+				partialLen += addLen;
+			}
+			if (partial.length > 0) {
+				chosen.push({ index: item.index, text: partial.join("\n") });
+				used += sep + partialLen;
+			}
+		}
+		break;
+	}
+
+	chosen.sort((a, b) => a.index - b.index);
+	const body = chosen.map((c) => c.text).join("\n\n");
+	const omittedChars = Math.max(1, text.length - body.length);
+	const hint = `… [+${omittedChars.toLocaleString("en-US")} chars omitted by maxChars=${maxChars}; use wfId="wf-xxx/<node>" or detail="compact"]`;
+	if (body.length + 1 + hint.length <= maxChars) {
+		return `${body}\n${hint}`;
+	}
+	const trimmedBody = body.slice(0, Math.max(0, maxChars - hint.length - 2)).replace(/\n[^\n]*$/, "");
+	return trimmedBody ? `${trimmedBody}\n${hint}` : hint.slice(0, maxChars);
+}
+
+/**
+ * Enforce `maxChars` on JSON output via **structural progressive degradation** (NEVER slices a JSON
+ * string), guaranteeing 100% valid `JSON.parse`-able output with `truncated: true` and `omitted: [...]`.
+ */
+export function applyJsonMaxCharsBudget(snapshot: GetWfJsonSnapshot, maxChars: number | undefined): string {
+	const raw = JSON.stringify(snapshot);
+	if (!maxChars || raw.length <= maxChars) return raw;
+
+	const work = structuredClone(snapshot);
+	const omitted: string[] = [];
+	const markOmitted = (tag: string): void => {
+		if (!omitted.includes(tag)) omitted.push(tag);
+	};
+	const emit = (): string => {
+		work.truncated = true;
+		work.omitted = [...omitted];
+		return JSON.stringify(work);
+	};
+
+	// Stage 1: Strip full deliverable bodies (paths remain on `outputPath` / `output.path`).
+	let strippedBodies = false;
+	const stripBodiesFromWf = (wf: GetWfJsonWorkflow | undefined): void => {
+		if (!wf?.nodes) return;
+		for (const n of wf.nodes) {
+			if (n.deliverableBody !== undefined) {
+				delete n.deliverableBody;
+				strippedBodies = true;
+			}
+		}
+	};
+	stripBodiesFromWf(work.workflow);
+	for (const wf of work.workflows ?? []) stripBodiesFromWf(wf);
+	if (work.node?.deliverableBody !== undefined) {
+		delete work.node.deliverableBody;
+		strippedBodies = true;
+	}
+	if (strippedBodies) {
+		markOmitted("deliverableBodies");
+		const s1 = emit();
+		if (s1.length <= maxChars) return s1;
+	}
+
+	// Stage 2: Strip verbose roster lists (`members`, `pools`) and routine tasks (keep blocked/pending_review).
+	if (work.members?.length) {
+		delete work.members;
+		markOmitted("members");
+	}
+	if (work.pools?.length) {
+		delete work.pools;
+		markOmitted("pools");
+	}
+	if (work.tasks?.length) {
+		const urgentTasks = work.tasks.filter((t) => t.state === "pending_review" || Boolean(t.lastBlockerText));
+		if (urgentTasks.length < work.tasks.length) {
+			work.tasks = urgentTasks;
+			markOmitted("routineTasks");
+		}
+	}
+	if (omitted.length > 0) {
+		const s2 = emit();
+		if (s2.length <= maxChars) return s2;
+	}
+
+	// Stage 3: Strip per-workflow notes, node deliverables, and verbose settlement file lists.
+	const stripDetailsFromWf = (wf: GetWfJsonWorkflow | undefined): boolean => {
+		if (!wf) return false;
+		let changed = false;
+		if (wf.notes) {
+			delete wf.notes;
+			changed = true;
+		}
+		if (wf.settlement?.diff?.touchedFiles) {
+			delete wf.settlement.diff.touchedFiles;
+			changed = true;
+		}
+		for (const n of wf.nodes ?? []) {
+			if (n.deliverable) {
+				delete n.deliverable;
+				changed = true;
+			}
+		}
+		return changed;
+	};
+	let strippedDetails = stripDetailsFromWf(work.workflow);
+	for (const wf of work.workflows ?? []) {
+		if (stripDetailsFromWf(wf)) strippedDetails = true;
+	}
+	if (work.integration?.individual) {
+		delete work.integration.individual;
+		strippedDetails = true;
+	}
+	if (strippedDetails) {
+		markOmitted("details");
+		const s3 = emit();
+		if (s3.length <= maxChars) return s3;
+	}
+
+	// Stage 4: Downgrade `workflows` / `workflow` to compact triage records (drops verbose `nodes` arrays).
+	if (work.workflows?.length) {
+		work.workflows = work.workflows.map((wf) => toCompactJsonWorkflow(wf));
+		markOmitted("workflowNodes");
+	}
+	if (work.workflow) {
+		work.workflow = toCompactJsonWorkflow(work.workflow, { keepSlimNodes: true });
+		markOmitted("workflowDetails");
+	}
+	const s4 = emit();
+	if (s4.length <= maxChars) return s4;
+
+	// Stage 5: Still over budget (e.g. very tight `maxChars` with many entries) — drop non-essential arrays & trim tail.
+	if (work.tasks?.length) {
+		delete work.tasks;
+		markOmitted("tasks");
+	}
+	if (work.departments?.length) {
+		work.departments = work.departments.filter((d) => d.readyOutputs > 0 || d.dirtyWorkingTree);
+		if (work.departments.length === 0) delete work.departments;
+		markOmitted("departments");
+	}
+	if (work.workflow?.nodes) {
+		delete work.workflow.nodes;
+		markOmitted("workflowNodes");
+	}
+	if (work.integration) {
+		delete work.integration;
+		markOmitted("integration");
+	}
+	let s5 = emit();
+	if (s5.length <= maxChars) return s5;
+
+	if (work.workflows && work.workflows.length > 0) {
+		markOmitted("workflowsTail");
+		while (work.workflows.length > 0 && emit().length > maxChars) {
+			work.workflows.pop();
+		}
+		s5 = emit();
+	}
+	if (s5.length <= maxChars) return s5;
+	// Ultimate safe fallback: minimal valid envelope guaranteed under budget.
+	const minimal: GetWfJsonSnapshot = {
+		schemaVersion: 1,
+		scope: work.scope,
+		section: work.section,
+		generatedAt: work.generatedAt,
+		truncated: true,
+		omitted: [...omitted],
+	};
+	return JSON.stringify(minimal);
+}
+
 /** Deduplicate and trim requested `wfIds` while preserving caller order. */
 export function normalizeRequestedWfIds(raw: readonly string[] | undefined): string[] | undefined {
 	if (raw === undefined) return undefined;
@@ -209,6 +817,8 @@ export function executeBatchWfJsonQuery(input: {
 	includeDeliverables: boolean;
 	includeDiff: boolean;
 	includeIntegration: boolean;
+	detail?: GetWfDetailLevel;
+	maxChars?: number;
 	notFoundPrefix: string;
 	findLive: (id: string) => GraphWorkflowRecord | undefined;
 	findArchived: (id: string) => GraphWorkflowHistoryRecord | undefined;
@@ -216,9 +826,10 @@ export function executeBatchWfJsonQuery(input: {
 	attachIntegrationPreview?: (
 		candidates: readonly WfIntegrationCandidate[],
 		serialized: GetWfJsonWorkflow[],
-		options?: { emitWhenAllSkipped?: boolean },
+		options?: { emitWhenAllSkipped?: boolean; omitIndividual?: boolean },
 	) => WfIntegrationAttachment | undefined;
 }): string {
+	const detail: GetWfDetailLevel = input.detail ?? "standard";
 	const candidates: WfIntegrationCandidate[] = [];
 	const workflows: GetWfJsonWorkflow[] = [];
 	const missing: GetWfJsonMissingWorkflow[] = [];
@@ -238,12 +849,15 @@ export function executeBatchWfJsonQuery(input: {
 					now: input.now,
 					...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
 					membersRoot: input.membersRoot,
-					includeOutput: true,
+					includeOutput: detail !== "compact" || input.includeDeliverables,
 					...(input.includeDeliverables ? { includeDeliverableBodies: true } : {}),
-					includeNotesFor: { actor: input.scope.actor, isOwner: input.actorScope.canOwnWorkflow(wf) },
+					...(detail !== "compact"
+						? { includeNotesFor: { actor: input.scope.actor, isOwner: input.actorScope.canOwnWorkflow(wf) } }
+						: {}),
 					...(wf.status === "awaiting_settlement" || input.includeDiff
 						? { settlementInput: input.buildSettlementInput(wf) }
 						: {}),
+					detail,
 				}),
 			);
 		} else if (resolved.kind === "archived") {
@@ -253,8 +867,9 @@ export function executeBatchWfJsonQuery(input: {
 					now: input.now,
 					...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
 					membersRoot: input.membersRoot,
-					includeOutput: true,
+					includeOutput: detail !== "compact" || input.includeDeliverables,
 					...(input.includeDeliverables ? { includeDeliverableBodies: true } : {}),
+					detail,
 				}),
 			);
 		} else if (resolved.kind === "out_of_scope") {
@@ -272,7 +887,10 @@ export function executeBatchWfJsonQuery(input: {
 
 	const integrationPreview =
 		input.includeIntegration && input.attachIntegrationPreview
-			? input.attachIntegrationPreview(candidates, workflows, { emitWhenAllSkipped: true })
+			? input.attachIntegrationPreview(candidates, workflows, {
+					emitWhenAllSkipped: true,
+					omitIndividual: detail !== "full",
+				})
 			: undefined;
 	const snapshot: GetWfJsonSnapshot = {
 		schemaVersion: 1,
@@ -283,7 +901,7 @@ export function executeBatchWfJsonQuery(input: {
 		...(missing.length > 0 ? { missing } : {}),
 		...(integrationPreview ? { integration: integrationPreview.json } : {}),
 	};
-	return JSON.stringify(snapshot);
+	return applyJsonMaxCharsBudget(snapshot, input.maxChars);
 }
 
 /**
@@ -301,6 +919,8 @@ export function executeSingleWfJsonQuery(input: {
 	includeDeliverables: boolean;
 	includeDiff: boolean;
 	includeIntegration: boolean;
+	detail?: GetWfDetailLevel;
+	maxChars?: number;
 	notFoundPrefix: string;
 	findLive: (id: string) => GraphWorkflowRecord | undefined;
 	findArchived: (id: string) => GraphWorkflowHistoryRecord | undefined;
@@ -308,9 +928,10 @@ export function executeSingleWfJsonQuery(input: {
 	attachIntegrationPreview?: (
 		candidates: readonly WfIntegrationCandidate[],
 		serialized: GetWfJsonWorkflow[],
-		options?: { emitWhenAllSkipped?: boolean },
+		options?: { emitWhenAllSkipped?: boolean; omitIndividual?: boolean },
 	) => WfIntegrationAttachment | undefined;
 }): { handled: true; text: string } | { handled: false } {
+	const detail: GetWfDetailLevel = input.detail ?? "standard";
 	const resolved = resolveVisibleWorkflow({
 		id: input.wfId,
 		actorScope: input.actorScope,
@@ -319,43 +940,27 @@ export function executeSingleWfJsonQuery(input: {
 	});
 	if (resolved.kind === "live") {
 		const wf = resolved.workflow;
-		const serializedWf = serializeLiveWorkflowForJson(wf, {
+		const serializedBase = serializeLiveWorkflowForJson(wf, {
 			now: input.now,
 			...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
 			membersRoot: input.membersRoot,
-			includeOutput: true,
+			includeOutput: detail !== "compact" || input.includeDeliverables,
 			...(input.includeDeliverables ? { includeDeliverableBodies: true } : {}),
-			includeNotesFor: { actor: input.scope.actor, isOwner: input.actorScope.canOwnWorkflow(wf) },
+			...(detail !== "compact"
+				? { includeNotesFor: { actor: input.scope.actor, isOwner: input.actorScope.canOwnWorkflow(wf) } }
+				: {}),
 			...(wf.status === "awaiting_settlement" || input.includeDiff
 				? { settlementInput: input.buildSettlementInput(wf) }
 				: {}),
+			detail: detail === "compact" ? "standard" : detail,
 		});
+		const serializedWf =
+			detail === "compact" ? toCompactJsonWorkflow(serializedBase, { keepSlimNodes: true }) : serializedBase;
 		const integrationPreview =
 			input.includeIntegration && input.attachIntegrationPreview
-				? input.attachIntegrationPreview([{ kind: "live", workflow: wf }], [serializedWf], { emitWhenAllSkipped: true })
-				: undefined;
-		const snapshot: GetWfJsonSnapshot = {
-			schemaVersion: 1,
-			scope: input.scope,
-			section: "single",
-			generatedAt: input.now,
-			workflow: serializedWf,
-			...(integrationPreview ? { integration: integrationPreview.json } : {}),
-		};
-		return { handled: true, text: JSON.stringify(snapshot) };
-	}
-	if (resolved.kind === "archived") {
-		const serializedWf = serializeArchivedWorkflowForJson(resolved.workflow, {
-			now: input.now,
-			...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
-			membersRoot: input.membersRoot,
-			includeOutput: true,
-			...(input.includeDeliverables ? { includeDeliverableBodies: true } : {}),
-		});
-		const integrationPreview =
-			input.includeIntegration && input.attachIntegrationPreview
-				? input.attachIntegrationPreview([{ kind: "archived", workflow: resolved.workflow }], [serializedWf], {
+				? input.attachIntegrationPreview([{ kind: "live", workflow: wf }], [serializedWf], {
 						emitWhenAllSkipped: true,
+						omitIndividual: detail !== "full",
 					})
 				: undefined;
 		const snapshot: GetWfJsonSnapshot = {
@@ -366,7 +971,35 @@ export function executeSingleWfJsonQuery(input: {
 			workflow: serializedWf,
 			...(integrationPreview ? { integration: integrationPreview.json } : {}),
 		};
-		return { handled: true, text: JSON.stringify(snapshot) };
+		return { handled: true, text: applyJsonMaxCharsBudget(snapshot, input.maxChars) };
+	}
+	if (resolved.kind === "archived") {
+		const serializedBase = serializeArchivedWorkflowForJson(resolved.workflow, {
+			now: input.now,
+			...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
+			membersRoot: input.membersRoot,
+			includeOutput: detail !== "compact" || input.includeDeliverables,
+			...(input.includeDeliverables ? { includeDeliverableBodies: true } : {}),
+			detail: detail === "compact" ? "standard" : detail,
+		});
+		const serializedWf =
+			detail === "compact" ? toCompactJsonWorkflow(serializedBase, { keepSlimNodes: true }) : serializedBase;
+		const integrationPreview =
+			input.includeIntegration && input.attachIntegrationPreview
+				? input.attachIntegrationPreview([{ kind: "archived", workflow: resolved.workflow }], [serializedWf], {
+						emitWhenAllSkipped: true,
+						omitIndividual: detail !== "full",
+					})
+				: undefined;
+		const snapshot: GetWfJsonSnapshot = {
+			schemaVersion: 1,
+			scope: input.scope,
+			section: "single",
+			generatedAt: input.now,
+			workflow: serializedWf,
+			...(integrationPreview ? { integration: integrationPreview.json } : {}),
+		};
+		return { handled: true, text: applyJsonMaxCharsBudget(snapshot, input.maxChars) };
 	}
 	if (resolved.kind === "out_of_scope") {
 		return { handled: true, text: `${input.notFoundPrefix} "${input.wfId}" (outside your visibility scope).` };
@@ -384,6 +1017,7 @@ export function executeBatchWfTextQuery(input: {
 	membersRoot: string;
 	includeDeliverables: boolean;
 	includeIntegration: boolean;
+	maxChars?: number;
 	notFoundPrefix: string;
 	findLive: (id: string) => GraphWorkflowRecord | undefined;
 	findArchived: (id: string) => GraphWorkflowHistoryRecord | undefined;
@@ -448,7 +1082,7 @@ export function executeBatchWfTextQuery(input: {
 	if (missing.length > 0) {
 		sections.push("", "[MISSING]", ...missing.map((m) => `- ${m.id}  [${m.code}]`));
 	}
-	return sections.join("\n").trim();
+	return applyTextMaxCharsBudget(sections.join("\n").trim(), input.maxChars);
 }
 
 /** Shared owner-only `format: "definition"` lookup for both Host and Rack. */
@@ -462,6 +1096,10 @@ export function executeWfDefinitionQuery(input: {
 	const wfId = input.wfId?.trim() || undefined;
 	if (!wfId) {
 		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf with format="definition" requires wfId.`;
+	}
+	const parsed = parseWfNodeTarget(wfId);
+	if (parsed?.nodeId) {
+		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf with format="definition" expects a whole workflow id (not "${wfId}"); pass wfId="${parsed.wfId}".`;
 	}
 	const live = input.findLive(wfId);
 	if (live) {
@@ -484,26 +1122,35 @@ export function executeWfDefinitionQuery(input: {
 export function executeWfChangesJsonQuery(input: {
 	scope: WfQueryScope;
 	now: number;
+	maxChars?: number;
 	getPrev: () => WfChangeSnapshot | undefined;
 	setCurr: (curr: WfChangeSnapshot) => void;
 	buildLightOverview: () => GetWfJsonSnapshot;
 	buildFullOverview: () => GetWfJsonSnapshot;
 	lookupArchivedStatuses: (removedWfIds: readonly string[]) => Map<string, "completed" | "cancelled"> | undefined;
 }): string {
+	// Always capture the baseline from the untruncated light overview so `detail` / `maxChars` never drops future deltas!
 	const lightSnap = input.buildLightOverview();
 	const currChange = buildWfChangeSnapshot(lightSnap);
 	const prev = input.getPrev();
 	input.setCurr(currChange);
 	if (!prev) {
 		const fullSnap = input.buildFullOverview();
-		return JSON.stringify(
-			buildWfChangesJsonPayload({
-				scope: input.scope,
-				now: input.now,
-				baselineReset: true,
-				fullSnapshot: fullSnap,
-			}),
-		);
+		const payload = buildWfChangesJsonPayload({
+			scope: input.scope,
+			now: input.now,
+			baselineReset: true,
+			fullSnapshot: fullSnap,
+		});
+		const raw = JSON.stringify(payload);
+		if (!input.maxChars || raw.length <= input.maxChars) return raw;
+		const budgetedFull = JSON.parse(applyJsonMaxCharsBudget(fullSnap, Math.max(400, input.maxChars - 160))) as GetWfJsonSnapshot;
+		return JSON.stringify({
+			...payload,
+			snapshot: budgetedFull,
+			truncated: true,
+			omitted: budgetedFull.omitted ?? ["snapshot"],
+		});
 	}
 	const removedWfIds = Object.keys(prev.workflows).filter((id) => !Object.hasOwn(currChange.workflows, id));
 	const diff = diffWfChangeSnapshots(prev, currChange, input.lookupArchivedStatuses(removedWfIds));

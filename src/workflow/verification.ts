@@ -1182,6 +1182,8 @@ export interface FormatVerificationBlockOptions {
 	now?: number;
 	/** When `true` (e.g. reviewer context injection), omit stale entries and only list checks currently valid for `liveFingerprint`. */
 	validOnly?: boolean;
+	/** When `true`, collapse stale non-required entries into one compact count line instead of expanding every prior run. */
+	collapseStale?: boolean;
 	/** Optional header override (defaults to `"[Verification]"`). */
 	header?: string;
 }
@@ -1204,6 +1206,7 @@ export function formatVerificationBlock(options: FormatVerificationBlockOptions)
 
 	const rows: Array<[label: string, value: string]> = [];
 	const renderedKeys = new Set<string>();
+	let collapsedStaleCount = 0;
 
 	const pushEntryRows = (entry: WorktreeVerificationEntry, requiredMark: boolean): void => {
 		const isFresh = !liveFp || entry.fingerprint === liveFp;
@@ -1214,6 +1217,10 @@ export function formatVerificationBlock(options: FormatVerificationBlockOptions)
 		const metaPart = meta ? ` · ${meta}` : "";
 
 		if (!isFresh) {
+			if (options.collapseStale && !requiredMark) {
+				collapsedStaleCount += 1;
+				return;
+			}
 			const label = shortCommandLabel(entry.command);
 			rows.push([label, `STALE (worktree changed${meta ? `; was ${entry.ok ? "PASS" : "FAIL"} ${meta}` : ""})`]);
 			return;
@@ -1317,6 +1324,13 @@ export function formatVerificationBlock(options: FormatVerificationBlockOptions)
 		.sort((a, b) => b.at - a.at);
 	for (const entry of extras) {
 		pushEntryRows(entry, false);
+	}
+
+	if (collapsedStaleCount > 0) {
+		rows.push([
+			"prior stale",
+			`${collapsedStaleCount} stale ${collapsedStaleCount === 1 ? "run" : "runs"} (pass detail="full" to expand)`,
+		]);
 	}
 
 	if (rows.length === 0) return "";

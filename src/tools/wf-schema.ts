@@ -312,10 +312,17 @@ export type MemberFinishWfParams = Static<typeof memberFinishWfParametersSchema>
 export const GET_WF_INCLUDE_VALUES = ["deliverables", "diff", "integration"] as const;
 export type GetWfIncludeItem = (typeof GET_WF_INCLUDE_VALUES)[number];
 
+export const GET_WF_DETAIL_VALUES = ["compact", "standard", "full"] as const;
+export type GetWfDetailLevel = (typeof GET_WF_DETAIL_VALUES)[number];
+
+export const GET_WF_MIN_MAX_CHARS = 400;
+export const GET_WF_MAX_MAX_CHARS = 32_000;
+
 export const bossGetWfParametersSchema = Type.Object({
 	wfId: Type.Optional(
 		Type.String({
-			description: "Inspect one workflow's topology, rounds, contributors, worktree diff, and outputs",
+			description:
+				'Inspect one workflow ("wf-xxxx") or a single node ("wf-xxxx/<nodeId>" / "wf-xxxx#<nodeId>") for targeted triage',
 		}),
 	),
 	wfIds: Type.Optional(
@@ -339,6 +346,20 @@ export const bossGetWfParametersSchema = Type.Object({
 				'Output format: "text" (default, string), "json" (structured scoped snapshot; resolves directly to an object in codemode), or "definition" (owner-only static create_wf definition for wfId; resolves to an object in codemode)',
 		}),
 	),
+	detail: Type.Optional(
+		Type.Enum([...GET_WF_DETAIL_VALUES], {
+			description:
+				'Output verbosity: "compact" (1-line triage summary / flat JSON without node lists), "standard" (default: deduplicated, folds long boards/notes/stale checks), or "full" (expands boards, notes, full node briefs, and all verification rows)',
+		}),
+	),
+	maxChars: Type.Optional(
+		Type.Integer({
+			minimum: GET_WF_MIN_MAX_CHARS,
+			maximum: GET_WF_MAX_MAX_CHARS,
+			description:
+				"Optional output budget (400..32000 chars): text truncates cleanly by section priority; json degrades structurally (strips bodies -> rosters -> node details) while staying 100% valid JSON",
+		}),
+	),
 	include: Type.Optional(
 		Type.Array(Type.Enum([...GET_WF_INCLUDE_VALUES]), {
 			description:
@@ -348,7 +369,12 @@ export const bossGetWfParametersSchema = Type.Object({
 });
 
 export const memberGetWfParametersSchema = Type.Object({
-	wfId: Type.Optional(Type.String({ description: "Inspect one owned workflow, step assignment, or direct parent" })),
+	wfId: Type.Optional(
+		Type.String({
+			description:
+				'Inspect one owned workflow ("wf-xxxx"), single node ("wf-xxxx/<nodeId>"), step assignment, or direct parent',
+		}),
+	),
 	wfIds: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), {
 			minItems: 1,
@@ -368,6 +394,20 @@ export const memberGetWfParametersSchema = Type.Object({
 		Type.Enum(["text", "json", "definition"], {
 			description:
 				'Output format: "text" (default, string), "json" (structured scoped snapshot; resolves directly to an object in codemode), or "definition" (owner-only static create_wf definition for wfId; resolves to an object in codemode)',
+		}),
+	),
+	detail: Type.Optional(
+		Type.Enum([...GET_WF_DETAIL_VALUES], {
+			description:
+				'Output verbosity: "compact" (1-line triage summary / flat JSON without node lists), "standard" (default: deduplicated, folds long boards/notes/stale checks), or "full" (expands boards, notes, full node briefs, and all verification rows)',
+		}),
+	),
+	maxChars: Type.Optional(
+		Type.Integer({
+			minimum: GET_WF_MIN_MAX_CHARS,
+			maximum: GET_WF_MAX_MAX_CHARS,
+			description:
+				"Optional output budget (400..32000 chars): text truncates cleanly by section priority; json degrades structurally while staying 100% valid JSON",
 		}),
 	),
 	include: Type.Optional(

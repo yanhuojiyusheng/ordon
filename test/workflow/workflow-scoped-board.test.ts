@@ -292,10 +292,13 @@ describe("workflow-scoped board (board({ wfId }) lifecycle, inheritance, and sha
 		const bodyBeforeHint = boardSection.split("\n… [truncated")[0]!;
 		expect(bodyBeforeHint.length).toBeLessThanOrEqual(800);
 
-		// Single-workflow get_wf exposes [WORKFLOW BOARD].
+		// Single-workflow get_wf folds long (>240-char) [WORKFLOW BOARD] in `standard`, and expands it on `detail: "full"`.
 		const wfView = rt.getWfText("boss", { wfId });
 		expect(wfView).toContain("[WORKFLOW BOARD]");
-		expect(wfView).toContain("Pipeline contract:");
+		expect(wfView).toContain('pass detail="full" to expand');
+		const wfViewFull = rt.getWfText("boss", { wfId, detail: "full" });
+		expect(wfViewFull).toContain("[WORKFLOW BOARD]");
+		expect(wfViewFull).toContain("Pipeline contract:");
 
 		// Reject combining department + wfId or whitespace-only wfId.
 		const mutual = await boardTool.execute(

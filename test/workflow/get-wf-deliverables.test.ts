@@ -162,9 +162,11 @@ describe("get_wf structured deliverable extraction and opt-in include=['delivera
 		expect(wfEntry?.output?.risks).toEqual(risksList);
 		expect(wfEntry?.output?.rootCause).toContain("Shared map");
 		expect(wfEntry?.output?.verification?.[0]?.name).toBe("pnpm unit");
-		expect(wfEntry?.output?.body).toBeUndefined();
+		expect(wfEntry?.output?.sourceNodeId).toBe("work");
+		expect("body" in (wfEntry?.output ?? {})).toBe(false);
+		expect(wfEntry?.nodes?.[0]?.deliverableBody).toBeUndefined();
 
-		// 5) Opt-in `include: ["deliverables"]` attaches full persisted Markdown body in both JSON and text modes!
+		// 5) Opt-in `include: ["deliverables"]` attaches full persisted Markdown body ONCE on `nodes[i].deliverableBody` (never duplicated on `output.body`)!
 		const readyWithBodies = JSON.parse(
 			contentText(
 				await bossGetWf.execute(
@@ -177,8 +179,9 @@ describe("get_wf structured deliverable extraction and opt-in include=['delivera
 			),
 		) as GetWfJsonSnapshot;
 		const wfWithBody = readyWithBodies.workflows?.find((w) => w.id === "wf-risks");
-		expect(wfWithBody?.output?.body).toContain("DEEP_APPROACH_UNIQUE_SENTINEL");
-		expect(wfWithBody?.nodes[0]?.deliverableBody).toContain("DEEP_APPROACH_UNIQUE_SENTINEL");
+		expect("body" in (wfWithBody?.output ?? {})).toBe(false);
+		expect(wfWithBody?.output?.sourceNodeId).toBe("work");
+		expect(wfWithBody?.nodes?.[0]?.deliverableBody).toContain("DEEP_APPROACH_UNIQUE_SENTINEL");
 
 		// 6) Single `get_wf({ wfId })` text mode shows concise `- risk:` lines directly, and inlines full body only with `include`.
 		const singleText = contentText(await bossGetWf.execute("g6", { wfId: "wf-risks" }, undefined, undefined, TOOL_CTX));
@@ -225,14 +228,16 @@ describe("get_wf structured deliverable extraction and opt-in include=['delivera
 		) as GetWfJsonSnapshot;
 		const engWf = rackReadyJson.workflows?.find((w) => w.id === "wf-eng-deliv");
 		expect(engWf?.output?.risks).toEqual(["src/eng.ts:55 needs follow-up benchmark"]);
-		expect(engWf?.output?.body).toBeUndefined();
+		expect("body" in (engWf?.output ?? {})).toBe(false);
+		expect(engWf?.nodes?.[0]?.deliverableBody).toBeUndefined();
 
 		const rackSingleWithBody = JSON.parse(
 			readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-eng-deliv", 1, undefined, undefined, undefined, "json", [
 				"deliverables",
 			]),
 		) as GetWfJsonSnapshot;
-		expect(rackSingleWithBody.workflow?.output?.body).toContain("ENG_APPROACH_BODY_TOKEN");
+		expect("body" in (rackSingleWithBody.workflow?.output ?? {})).toBe(false);
+		expect(rackSingleWithBody.workflow?.nodes?.[0]?.deliverableBody).toContain("ENG_APPROACH_BODY_TOKEN");
 
 		const rackSingleText = readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-eng-deliv", 1);
 		expect(rackSingleText).toContain("- risk: src/eng.ts:55 needs follow-up benchmark");
@@ -259,7 +264,7 @@ describe("get_wf structured deliverable extraction and opt-in include=['delivera
 				),
 			),
 		) as GetWfJsonSnapshot;
-		expect(bossChecked.workflow?.output?.body).toBeUndefined();
+		expect(bossChecked.workflow?.nodes?.[0]?.deliverableBody).toBeUndefined();
 		expect(JSON.stringify(bossChecked)).not.toContain("OUTSIDE_SECRET_DO_NOT_LEAK");
 	});
 });

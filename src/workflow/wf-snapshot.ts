@@ -30,6 +30,7 @@ import {
 	type GraphWorkflowRecord,
 	type NodeContentFreshness,
 } from "./graph-model.ts";
+import type { GetWfDetailLevel } from "../tools/wf-schema.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
 import type { SettlementWorkflowInput } from "./settlement-summary.ts";
 import { isTrustworthyVerificationCommand } from "./verification.ts";
@@ -129,6 +130,8 @@ export interface GetWfJsonNode {
 }
 
 export interface GetWfJsonOutput {
+	/** Node ID that produced this primary workflow output (avoids duplicating the same brief on `nodes[i].deliverable`). */
+	sourceNodeId?: string;
 	summary?: string;
 	verdict?: "pass" | "fail";
 	rootCause?: string;
@@ -139,8 +142,6 @@ export interface GetWfJsonOutput {
 	noKnownRisks?: boolean;
 	remainingIssues?: string[];
 	path?: string;
-	/** Full persisted deliverable Markdown body (populated only when include=["deliverables"]). */
-	body?: string;
 }
 
 export interface GetWfJsonSettlement {
@@ -200,7 +201,8 @@ export interface GetWfJsonIntegrationPreview {
 	sequence: string[];
 	cleanOrder: string[];
 	heldBack: string[];
-	individual: Array<GetWfJsonIntegrationItem & { id: string }>;
+	/** Per-workflow preview array (omitted when already attached directly onto `workflows[i].integration` to avoid duplication). */
+	individual?: Array<GetWfJsonIntegrationItem & { id: string }>;
 	combined: Array<{
 		fromLabel: string;
 		toId: string;
@@ -235,7 +237,16 @@ export interface GetWfJsonWorkflow {
 	idleMs: number;
 	entryNodes: string[];
 	outputNodes: string[];
-	nodes: GetWfJsonNode[];
+	/** Node records (omitted in `detail: "compact"` overview/batch triage views). */
+	nodes?: GetWfJsonNode[];
+	/** Compact triage fields (populated in `detail: "compact"` or when structurally degraded by `maxChars`). */
+	progress?: string;
+	verdict?: "pass" | "fail";
+	freshness?: FactFreshness;
+	blocker?: string;
+	risksCount?: number;
+	drift?: string;
+	diffSummary?: string;
 	reason?: string;
 	notes?: Record<string, string[]>;
 	/** Aggregated structured deliverable output (populated in ready/decisions/single JSON views or when include=["deliverables"]). */
@@ -270,6 +281,7 @@ export interface GetWfJsonDepartment {
 	queuedPoolTasks: number;
 	readyOutputs: number;
 	readyUnitIds: string[];
+	dirtyWorkingTree?: boolean;
 	unknownUnitIds?: string[];
 	dependencies?: Array<{ from: string; to: string; provenance: "observed" | "derived"; reason: "workflow" | "patch" }>;
 }
@@ -326,17 +338,33 @@ export interface GetWfJsonSnapshot {
 	generatedAt: number;
 	/** Single-lookup workflow (only populated when `wfId` matches a workflow). */
 	workflow?: GetWfJsonWorkflow;
+	/** Single-node lookup (`wfId: "<wfId>/<nodeId>"` or `"<wfId>#<nodeId>"`). */
+	node?: GetWfJsonNode & {
+		wfId: string;
+		workflowStatus: string;
+		workflowName?: string;
+		archived?: boolean;
+		currentRevision?: { rev?: string; digest: string };
+		contentFreshness?: "unknown";
+	};
 	/** Single-lookup task (only populated when `wfId` matches a direct/step task). */
 	task?: GetWfJsonTask;
 	/** Visible live (and, in `batch`, archived) workflows (filtered by `section` when `ready` / `decisions`). */
 	workflows?: GetWfJsonWorkflow[];
 	/** Missing or out-of-scope IDs reported on non-integration `wfIds` batch reads (omitted when empty). */
 	missing?: GetWfJsonMissingWorkflow[];
-	/** Visible pools in scope (direct-tier for Boss; own department for Manager). */
+	/** Compact capacity rollup (populated on lean `ready`/`decisions` or `detail: "compact"` snapshots instead of full member/pool rosters). */
+	capacity?: {
+		workersBusy: number;
+		workersTotal: number;
+		bgRunning: number;
+		poolQueued: number;
+	};
+	/** Visible pools in scope (direct-tier for Boss; own department for Manager; omitted in lean `ready`/`decisions`). */
 	pools?: GetWfJsonPool[];
 	/** Direct child departments in scope (hierarchically folded). */
 	departments?: GetWfJsonDepartment[];
-	/** Direct-tier visible members with Allocation × Execution separated. */
+	/** Direct-tier visible members with Allocation × Execution separated (omitted in lean `ready`/`decisions`). */
 	members?: GetWfJsonMember[];
 	/** Visible open tasks in scope (excluding terminal/superseded/auto-closing ghost rows). */
 	tasks?: GetWfJsonTask[];
@@ -351,6 +379,10 @@ export interface GetWfJsonSnapshot {
 	integration?: GetWfJsonIntegrationPreview;
 	/** Host gate-queue load snapshot (when available). */
 	gateQueue?: { running: number; maxConcurrency: number; queued: number; throttled: boolean };
+	/** True when `maxChars` triggered structural degradation to stay within budget while preserving valid JSON. */
+	truncated?: boolean;
+	/** Sections/fields progressively omitted when `truncated === true`. */
+	omitted?: string[];
 }
 
 export function serializeIntegrationPreviewForJson(
@@ -385,6 +417,7 @@ export function serializeIntegrationPreviewForJson(
 	coverage?: {
 		included?: readonly string[];
 		skipped?: readonly GetWfJsonIntegrationSkippedItem[];
+		omitIndividual?: boolean;
 	},
 ): GetWfJsonIntegrationPreview {
 	return {
@@ -399,14 +432,18 @@ export function serializeIntegrationPreviewForJson(
 		sequence: [...preview.sequence],
 		cleanOrder: [...preview.cleanOrder],
 		heldBack: [...preview.heldBack],
-		individual: preview.individual.map((item) => ({
-			id: item.id,
-			status: item.status,
-			overlappingFiles: [...item.overlappingFiles],
-			conflictingFiles: [...item.conflictingFiles],
-			...(item.dirty !== undefined ? { dirty: item.dirty } : {}),
-			...(item.error ? { error: redactCommandSecrets(item.error) } : {}),
-		})),
+		...(coverage?.omitIndividual
+			? {}
+			: {
+					individual: preview.individual.map((item) => ({
+						id: item.id,
+						status: item.status,
+						overlappingFiles: [...item.overlappingFiles],
+						conflictingFiles: [...item.conflictingFiles],
+						...(item.dirty !== undefined ? { dirty: item.dirty } : {}),
+						...(item.error ? { error: redactCommandSecrets(item.error) } : {}),
+					})),
+				}),
 		combined: preview.combined.map((step) => ({
 			fromLabel: step.fromLabel,
 			toId: step.toId,
@@ -1012,10 +1049,8 @@ function buildWorkflowJsonOutput(
 	wf: GraphWorkflowRecord,
 	options: {
 		projectRoot?: string;
-		membersRoot?: string;
-		includeDeliverableBodies?: boolean;
 	},
-): GetWfJsonOutput | undefined {
+): { output?: GetWfJsonOutput; primaryNodeId?: string } {
 	const outputNodes = wf.outputNodes
 		.map((id) => (Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined))
 		.filter((n): n is GraphNodeRecord => Boolean(n && n.state !== "skipped" && n.state !== "waiting"));
@@ -1050,10 +1085,6 @@ function buildWorkflowJsonOutput(
 	const summary = chosenBrief?.summary ?? redactShort(primary?.outputSummary, 240);
 	const verdict = chosenBrief?.verdict ?? primary?.verdict;
 	const path = relOutputPath(primary?.outputPath, options.projectRoot);
-	const body =
-		options.includeDeliverableBodies && options.membersRoot
-			? readContainedDeliverableBody(options.membersRoot, primary?.outputPath)
-			: undefined;
 	const risks = [...risksSet];
 	const remainingIssues = [...remainingSet];
 	const noKnownRisks = risks.length === 0 && remainingIssues.length === 0 && sawNoKnownRisks ? true : undefined;
@@ -1068,23 +1099,114 @@ function buildWorkflowJsonOutput(
 		risks.length === 0 &&
 		remainingIssues.length === 0 &&
 		!noKnownRisks &&
-		!path &&
-		!body
+		!path
 	) {
-		return undefined;
+		return {};
 	}
 	return {
-		...(summary ? { summary } : {}),
+		primaryNodeId: primary?.id,
+		output: {
+			...(primary?.id ? { sourceNodeId: primary.id } : {}),
+			...(summary ? { summary } : {}),
+			...(verdict ? { verdict } : {}),
+			...(chosenBrief?.rootCause ? { rootCause: chosenBrief.rootCause } : {}),
+			...(chosenBrief?.changes ? { changes: chosenBrief.changes } : {}),
+			...(chosenBrief?.verification?.length ? { verification: chosenBrief.verification } : {}),
+			...(chosenBrief?.verificationSummary ? { verificationSummary: chosenBrief.verificationSummary } : {}),
+			...(risks.length > 0 ? { risks } : {}),
+			...(noKnownRisks ? { noKnownRisks: true } : {}),
+			...(remainingIssues.length > 0 ? { remainingIssues } : {}),
+			...(path ? { path } : {}),
+		},
+	};
+}
+
+/**
+ * Project a serialized workflow down into a flat 1-object compact triage record (used by
+ * `detail: "compact"` and by `maxChars` JSON progressive degradation).
+ */
+export function toCompactJsonWorkflow(wf: GetWfJsonWorkflow, options?: { keepSlimNodes?: boolean }): GetWfJsonWorkflow {
+	const nodeList = wf.nodes ?? [];
+	const activeNodes = nodeList.filter((n) => n.state !== "skipped" && n.state !== "cancelled");
+	const doneCount = activeNodes.filter((n) => n.state === "done" || n.state === "passed" || n.state === "failed").length;
+	const progress = wf.progress ?? (activeNodes.length > 0 ? `${doneCount}/${activeNodes.length} done` : undefined);
+	const blockedNode = nodeList.find((n) => n.state === "blocked");
+	const blocker = wf.blocker ?? blockedNode?.blockReason ?? wf.reason;
+	const verdict =
+		wf.verdict ??
+		wf.output?.verdict ??
+		(wf.settlement?.evaluation?.status === "pass" || wf.settlement?.evaluation?.status === "fail"
+			? wf.settlement.evaluation.status
+			: undefined);
+	const freshness: FactFreshness | undefined =
+		wf.freshness ??
+		wf.settlement?.runtimeChecks?.freshness ??
+		(wf.settlement?.evaluation?.freshness as FactFreshness | undefined) ??
+		(wf.contentFreshness === "unknown" ? "unknown" : undefined);
+	const risksCount =
+		wf.risksCount ??
+		((wf.output?.risks?.length ?? 0) + (wf.output?.remainingIssues?.length ?? 0) ||
+			nodeList.reduce((acc, n) => acc + (n.risksCount ?? 0), 0) ||
+			undefined);
+	const diffSummary =
+		wf.diffSummary ??
+		(wf.settlement?.diff
+			? `${wf.settlement.diff.files}f +${wf.settlement.diff.added}/-${wf.settlement.diff.deleted}`
+			: wf.settlement?.diffStatus === "unknown"
+				? "unknown"
+				: undefined);
+	const drift =
+		wf.drift ??
+		(wf.settlement?.drift
+			? wf.settlement.drift.overlappingFiles.length > 0
+				? `overlap(${wf.settlement.drift.overlappingFiles.slice(0, 2).join(",")})`
+				: wf.settlement.drift.aheadCommits > 0 || wf.settlement.drift.diverged
+					? `+${wf.settlement.drift.aheadCommits}`
+					: "clean"
+			: undefined);
+	const slimNodes: GetWfJsonNode[] | undefined = options?.keepSlimNodes
+		? nodeList.map((n) => ({
+				id: n.id,
+				kind: n.kind,
+				state: n.state,
+				readOnly: n.readOnly,
+				...(n.assignedMember ? { assignedMember: n.assignedMember } : n.target ? { target: n.target } : {}),
+				...(n.verdict ? { verdict: n.verdict } : {}),
+				...(n.artifactRev ? { artifactRev: n.artifactRev } : {}),
+				...(n.freshness ? { freshness: n.freshness } : {}),
+				...(n.blockReason ? { blockReason: n.blockReason } : {}),
+				...(n.risksCount ? { risksCount: n.risksCount } : {}),
+				activations: n.activations,
+				updatedAt: n.updatedAt,
+			}))
+		: undefined;
+	return {
+		id: wf.id,
+		...(wf.name ? { name: wf.name } : {}),
+		status: wf.status,
+		...(wf.archived ? { archived: true } : {}),
+		owner: wf.owner,
+		ownerDepartment: wf.ownerDepartment,
+		round: wf.round,
+		reworkCount: wf.reworkCount,
+		hasWorktree: wf.hasWorktree,
+		...(wf.currentRevision ? { currentRevision: wf.currentRevision } : {}),
+		...(wf.contentFreshness ? { contentFreshness: wf.contentFreshness } : {}),
+		contributors: wf.contributors,
+		createdAt: wf.createdAt,
+		updatedAt: wf.updatedAt,
+		idleMs: wf.idleMs,
+		entryNodes: wf.entryNodes,
+		outputNodes: wf.outputNodes,
+		...(slimNodes ? { nodes: slimNodes } : {}),
+		...(progress ? { progress } : {}),
 		...(verdict ? { verdict } : {}),
-		...(chosenBrief?.rootCause ? { rootCause: chosenBrief.rootCause } : {}),
-		...(chosenBrief?.changes ? { changes: chosenBrief.changes } : {}),
-		...(chosenBrief?.verification?.length ? { verification: chosenBrief.verification } : {}),
-		...(chosenBrief?.verificationSummary ? { verificationSummary: chosenBrief.verificationSummary } : {}),
-		...(risks.length > 0 ? { risks } : {}),
-		...(noKnownRisks ? { noKnownRisks: true } : {}),
-		...(remainingIssues.length > 0 ? { remainingIssues } : {}),
-		...(path ? { path } : {}),
-		...(body ? { body } : {}),
+		...(freshness ? { freshness } : {}),
+		...(blocker ? { blocker } : {}),
+		...(risksCount ? { risksCount } : {}),
+		...(drift ? { drift } : {}),
+		...(diffSummary ? { diffSummary } : {}),
+		...(wf.integration ? { integration: wf.integration } : {}),
 	};
 }
 
@@ -1100,8 +1222,10 @@ export function serializeLiveWorkflowForJson(
 		settlementInput?: SettlementWorkflowInput;
 		liveContentDigest?: string;
 		contentDigestUnreadable?: boolean;
+		detail?: GetWfDetailLevel;
 	},
 ): GetWfJsonWorkflow {
+	const detail: GetWfDetailLevel = options.detail ?? "standard";
 	const includeStructured = options.includeOutput === true || options.includeDeliverableBodies === true;
 	const liveDigest =
 		(options.liveContentDigest ?? options.settlementInput?.liveContentDigest)?.trim() || undefined;
@@ -1110,6 +1234,13 @@ export function serializeLiveWorkflowForJson(
 	const effectiveDigest = contentUnreadable ? undefined : (liveDigest ?? latestWorkflowContentRevision(wf)?.digest);
 	const currentRevNum = lookupWorkflowContentRev(wf, effectiveDigest);
 	const currentRevLabel = formatContentRev(currentRevNum);
+
+	const builtOutput = includeStructured
+		? buildWorkflowJsonOutput(wf, { projectRoot: options.projectRoot })
+		: {};
+	const output = builtOutput.output;
+	const primaryNodeId = builtOutput.primaryNodeId;
+
 	const nodes: GetWfJsonNode[] = [];
 	for (const id of wf.nodeOrder) {
 		const n: GraphNodeRecord | undefined = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
@@ -1117,8 +1248,18 @@ export function serializeLiveWorkflowForJson(
 		const outSummary = redactShort(n.outputSummary, 240);
 		const blockReason = redactShort(n.blockReason, 240);
 		const outPath = relOutputPath(n.outputPath, options.projectRoot);
-		const deliverable =
+		const rawDeliverable =
 			includeStructured && n.deliverableBrief ? sanitizeDeliverableDecisionBrief(n.deliverableBrief) : undefined;
+		// Dedupe: in `standard` mode, the primary output node's structured brief is already represented by
+		// `workflow.output` (with `sourceNodeId`), so don't serialize the exact same brief twice.
+		const deliverable =
+			detail === "full" || !output || id !== primaryNodeId ? rawDeliverable : undefined;
+		// Dedupe: omit `outputSummary` when `deliverable.summary` or primary `output.summary` already carries it.
+		const effectiveOutSummary =
+			detail === "full" ||
+			(!deliverable?.summary && !(id === primaryNodeId && output?.summary))
+				? outSummary
+				: undefined;
 		const deliverableBody =
 			options.includeDeliverableBodies && options.membersRoot
 				? readContainedDeliverableBody(options.membersRoot, n.outputPath)
@@ -1146,7 +1287,7 @@ export function serializeLiveWorkflowForJson(
 			...(n.verdict ? { verdict: n.verdict } : {}),
 			...(n.taskId ? { taskId: n.taskId } : {}),
 			...(blockReason ? { blockReason } : {}),
-			...(outSummary ? { outputSummary: outSummary } : {}),
+			...(effectiveOutSummary ? { outputSummary: effectiveOutSummary } : {}),
 			...(outPath ? { outputPath: outPath } : {}),
 			...(typeof n.risksCount === "number" && n.risksCount > 0 ? { risksCount: n.risksCount } : {}),
 			...(deliverable ? { deliverable } : {}),
@@ -1211,16 +1352,8 @@ export function serializeLiveWorkflowForJson(
 		};
 	}
 
-	const output = includeStructured
-		? buildWorkflowJsonOutput(wf, {
-				projectRoot: options.projectRoot,
-				membersRoot: options.membersRoot,
-				includeDeliverableBodies: options.includeDeliverableBodies,
-			})
-		: undefined;
-
 	const name = redactShort(wf.name, 80);
-	return {
+	const fullRecord: GetWfJsonWorkflow = {
 		id: wf.id,
 		...(name ? { name } : {}),
 		status: wf.status,
@@ -1267,6 +1400,7 @@ export function serializeLiveWorkflowForJson(
 		...(output ? { output } : {}),
 		...(settlement ? { settlement } : {}),
 	};
+	return detail === "compact" ? toCompactJsonWorkflow(fullRecord) : fullRecord;
 }
 
 export const WF_DEFINITION_REFUSED_PREFIX = "Refused: ";
@@ -1500,10 +1634,8 @@ function buildArchivedWorkflowJsonOutput(
 	hist: GraphWorkflowHistoryRecord,
 	options: {
 		projectRoot?: string;
-		membersRoot?: string;
-		includeDeliverableBodies?: boolean;
 	},
-): GetWfJsonOutput | undefined {
+): { output?: GetWfJsonOutput; primaryNodeId?: string } {
 	const summaryById = new Map(hist.nodeSummary.map((n) => [n.id, n] as const));
 	const outputIds = hist.topology?.outputNodes ?? [];
 	const outputNodes = outputIds
@@ -1537,10 +1669,6 @@ function buildArchivedWorkflowJsonOutput(
 	const summary = chosenBrief?.summary ?? redactShort(primary?.outputSummary, 240);
 	const verdict = chosenBrief?.verdict ?? primary?.verdict;
 	const path = relOutputPath(primary?.outputPath, options.projectRoot);
-	const body =
-		options.includeDeliverableBodies && options.membersRoot
-			? readContainedDeliverableBody(options.membersRoot, primary?.outputPath)
-			: undefined;
 	const risks = [...risksSet];
 	const remainingIssues = [...remainingSet];
 	const noKnownRisks = risks.length === 0 && remainingIssues.length === 0 && sawNoKnownRisks ? true : undefined;
@@ -1555,23 +1683,25 @@ function buildArchivedWorkflowJsonOutput(
 		risks.length === 0 &&
 		remainingIssues.length === 0 &&
 		!noKnownRisks &&
-		!path &&
-		!body
+		!path
 	) {
-		return undefined;
+		return {};
 	}
 	return {
-		...(summary ? { summary } : {}),
-		...(verdict ? { verdict } : {}),
-		...(chosenBrief?.rootCause ? { rootCause: chosenBrief.rootCause } : {}),
-		...(chosenBrief?.changes ? { changes: chosenBrief.changes } : {}),
-		...(chosenBrief?.verification?.length ? { verification: chosenBrief.verification } : {}),
-		...(chosenBrief?.verificationSummary ? { verificationSummary: chosenBrief.verificationSummary } : {}),
-		...(risks.length > 0 ? { risks } : {}),
-		...(noKnownRisks ? { noKnownRisks: true } : {}),
-		...(remainingIssues.length > 0 ? { remainingIssues } : {}),
-		...(path ? { path } : {}),
-		...(body ? { body } : {}),
+		primaryNodeId: primary?.id,
+		output: {
+			...(primary?.id ? { sourceNodeId: primary.id } : {}),
+			...(summary ? { summary } : {}),
+			...(verdict ? { verdict } : {}),
+			...(chosenBrief?.rootCause ? { rootCause: chosenBrief.rootCause } : {}),
+			...(chosenBrief?.changes ? { changes: chosenBrief.changes } : {}),
+			...(chosenBrief?.verification?.length ? { verification: chosenBrief.verification } : {}),
+			...(chosenBrief?.verificationSummary ? { verificationSummary: chosenBrief.verificationSummary } : {}),
+			...(risks.length > 0 ? { risks } : {}),
+			...(noKnownRisks ? { noKnownRisks: true } : {}),
+			...(remainingIssues.length > 0 ? { remainingIssues } : {}),
+			...(path ? { path } : {}),
+		},
 	};
 }
 
@@ -1583,19 +1713,19 @@ export function serializeArchivedWorkflowForJson(
 		membersRoot?: string;
 		includeOutput?: boolean;
 		includeDeliverableBodies?: boolean;
+		detail?: GetWfDetailLevel;
 	},
 ): GetWfJsonWorkflow {
+	const detail: GetWfDetailLevel = options.detail ?? "standard";
 	const includeStructured = options.includeOutput === true || options.includeDeliverableBodies === true;
 	const name = redactShort(hist.name, 80);
 	const reason = redactShort(hist.reason, 240);
-	const output = includeStructured
-		? buildArchivedWorkflowJsonOutput(hist, {
-				projectRoot: options.projectRoot,
-				membersRoot: options.membersRoot,
-				includeDeliverableBodies: options.includeDeliverableBodies,
-			})
-		: undefined;
-	return {
+	const builtOutput = includeStructured
+		? buildArchivedWorkflowJsonOutput(hist, { projectRoot: options.projectRoot })
+		: {};
+	const output = builtOutput.output;
+	const primaryNodeId = builtOutput.primaryNodeId;
+	const fullRecord: GetWfJsonWorkflow = {
 		id: hist.id,
 		...(name ? { name } : {}),
 		status: hist.status,
@@ -1616,8 +1746,15 @@ export function serializeArchivedWorkflowForJson(
 			const outSummary = redactShort(n.outputSummary, 240);
 			const outPath = relOutputPath(n.outputPath, options.projectRoot);
 			const topoNode = hist.topology?.nodes[n.id];
-			const deliverable =
+			const rawDeliverable =
 				includeStructured && n.deliverableBrief ? sanitizeDeliverableDecisionBrief(n.deliverableBrief) : undefined;
+			const deliverable =
+				detail === "full" || !output || n.id !== primaryNodeId ? rawDeliverable : undefined;
+			const effectiveOutSummary =
+				detail === "full" ||
+				(!deliverable?.summary && !(n.id === primaryNodeId && output?.summary))
+					? outSummary
+					: undefined;
 			const deliverableBody =
 				options.includeDeliverableBodies && options.membersRoot
 					? readContainedDeliverableBody(options.membersRoot, n.outputPath)
@@ -1625,8 +1762,8 @@ export function serializeArchivedWorkflowForJson(
 			const risksCount =
 				typeof n.risksCount === "number" && n.risksCount > 0
 					? n.risksCount
-					: deliverable?.risks?.length
-						? deliverable.risks.length
+					: rawDeliverable?.risks?.length
+						? rawDeliverable.risks.length
 						: undefined;
 			return {
 				id: n.id,
@@ -1637,7 +1774,7 @@ export function serializeArchivedWorkflowForJson(
 				readOnly: n.kind === "run" ? true : Boolean(topoNode?.readOnly),
 				...(n.verdict ? { verdict: n.verdict } : {}),
 				...(n.taskId ? { taskId: n.taskId } : {}),
-				...(outSummary ? { outputSummary: outSummary } : {}),
+				...(effectiveOutSummary ? { outputSummary: effectiveOutSummary } : {}),
 				...(outPath ? { outputPath: outPath } : {}),
 				...(risksCount ? { risksCount } : {}),
 				...(deliverable ? { deliverable } : {}),
@@ -1649,4 +1786,5 @@ export function serializeArchivedWorkflowForJson(
 		...(output ? { output } : {}),
 		...(reason ? { reason } : {}),
 	};
+	return detail === "compact" ? toCompactJsonWorkflow(fullRecord) : fullRecord;
 }

@@ -355,8 +355,8 @@ it("serializeArchivedWorkflowForJson keeps the archived node target from topolog
 	// Legacy records without topology omit target (never fabricated).
 	const { topology: _topology, ...legacy } = base;
 	const legacySnap = serializeArchivedWorkflowForJson(legacy, { now });
-	expect(legacySnap.nodes[0]?.target).toBeUndefined();
-	expect(legacySnap.nodes[0]?.readOnly).toBe(false);
+	expect(legacySnap.nodes?.[0]?.target).toBeUndefined();
+	expect(legacySnap.nodes?.[0]?.readOnly).toBe(false);
 	expect(legacySnap.entryNodes).toEqual([]);
 	expect(legacySnap.outputNodes).toEqual([]);
 });
