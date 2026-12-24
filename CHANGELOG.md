@@ -4,9 +4,9 @@
 
 ### New Features
 
-- **In-flight workflow graph topology editing**: `update_wf` can now patch future unstarted sections of a running workflow graph (`addNodes`, `removeNodes`, `addEdges`, `removeEdges`) with optimistic `expectedVersion` CAS guards and monotonic `topologyVersion` tracking, while keeping completed and running nodes immutable.
+- **In-flight workflow graph topology editing**: `update_wf` can now patch future unstarted sections of a running workflow graph (`nodes` to add, partial-patch, or `null`-delete waiting nodes; `edges` for the revised edge list; `output`; and `preview`) with in-lock topology revalidation and monotonic `topologyVersion` tracking, while keeping completed and running nodes immutable.
 - **Workflow reuse, partial-patch rework, and cross-workflow refs**: `create_wf` supports omitting `edges` to partial-patch nodes on an existing `wfId`, auto-injecting `[PRIOR ROUND #N]` summaries on round `N+1`, cloning completed/archived workflows via `fromWfId`, and injecting structured data via `refs` (`<wfId>[/<nodeId>][@<round>][:<brief|risks|full>]`).
-- **Content-revision freshness tracking**: verification checks (`{ run }` gates and `bg_task`) and evaluation verdicts now bind to monotonic content revisions (`c1, c2, ...`) backed by Git tree OIDs or non-Git artifact hashes, surfacing `fresh` / `stale` / `unknown` states in `get_wf` and settlement summaries.
+- **Content-revision freshness tracking**: workflow `{ run }` validation gates and evaluation verdicts now bind to monotonic content revisions (`c1, c2, ...`) backed by Git tree OIDs or non-Git artifact hashes, while verification ledger entries match live content digests/fingerprints, surfacing `fresh` / `stale` / `unknown` states in `get_wf` and settlement summaries.
 - **5-state worktree delivery provenance**: `finish_wf` and `worktree merge` record deterministic landing provenance on surviving worktrees (`landed` / `equivalent` / `partial` / `unmerged` / `unknown` with target-branch ancestry checks) so `drop` and `prune` safely clean up squashed or linearly landed branches without requiring `force: true`.
 - **Pool & workflow node inspection in `/steward view`**: Pool Hub boxes are now focusable and clickable to inspect all pool tasks with strict FIFO queue order (`#1, #2, ...`) and member attribution; workflow graph nodes unify output and task views (`t`) and support live/completed `{ run }` gate output inspection.
 - **Boss API fault auto-pause & status banner**: unexpected boss API/network errors (such as 429 or stream failures) automatically pause active team members and display a fault/pause banner in the status bar until resumed.
@@ -26,6 +26,23 @@
 
 ### Fixed
 
+- Prevented stale review verdicts, including `reviewOfVersion: 0` reviews created before a deliverable existed, from applying to later deliverable versions.
+- Aligned Rack's legacy task-ledger merge with Host: preserved `generation`/`run`, lifted legacy `sender`/`acceptedAt` fields, and rejected malformed `reviewVerdict` records.
+- Disambiguated space-containing member codenames in `/steward` commands instead of splitting them into multiple member names.
+- Enabled `/steward wipe` and `/steward reset` in the corrupt-state recovery lane like `/steward team clear`.
+- Surfaced `resumeWork` failures on the `continue` input path rather than forwarding the line to the boss while the team stays paused.
+- Called `markBossWaking()` on wait timeout and idle-stall wakes and reused barrier release results to avoid duplicate wakeups.
+- Limited `/steward dept` and `/steward recall` re-anchoring to successful mutations, skipping read-only listings and failed or cancelled commands.
+- Preserved the configured language in post-detach cleanup diagnostics and completed zh labels in the cost detail modal.
+- Restored the narrow-terminal contract by hiding the boss plan box below 60 columns and corrected the workflow view's back-to-graph hint.
+- Refused linear department merges when the target checkout is on a different baseline branch or occupied by an active target resident or main-directory writer.
+- Resolved task IDs beyond the recent history window when waking external edges, resolving refs, and rendering archived or late-settled task titles.
+- Deduplicated `update_wf` write-overlap and same-file parallel warnings so each warning appears once in the tool result.
+- Treated a same-content deliverable naming the next `expectedVersion` as a new submission instead of replaying the committed version.
+- Surfaced archived workflow node `goal` and `writeScope` in the workflow view instead of blanking them.
+- Fixed TUI settings arrow stepping for values above the panel maximum, off-able sub-second durations, and out-of-range configured values.
+- Attributed nested legacy `sessions/<member>/<generation>.jsonl` logs to the member instead of the numeric generation filename.
+- Validated SemVer precisely during version synchronization and resolved symlinks before the strip-types direct-run guard so the gate cannot silently skip modules.
 - Exempted workflow `{ run }` validation gates and active handoff steps from the post-`deliver` isolated worktree freeze policy so department subgraphs can run automated verification gates smoothly.
 - Compacted oversized malformed tool-argument error echoes and clarified `deliver` JSON schema hints to prevent empty-argument retry loops.
 - Settled remaining `plan` steps cleanly on `done` task archival with `planAutoClosedSteps` audit tracking.
