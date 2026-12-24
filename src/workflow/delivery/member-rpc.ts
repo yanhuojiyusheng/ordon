@@ -26,7 +26,7 @@ import {
 	type WorktreeEvent,
 } from "../runtime-types.js";
 import {
-	inspectWorktreeValidity,
+	inspectWorktreeDeliveryState,
 	isDepartmentWorktree,
 	isScratchWorktree,
 	isSnapshotWorktree,
@@ -382,8 +382,8 @@ async function handleWorkerWorktreeRequest(
 			return { ok: true, text: "You currently have no isolated or experimental scratch worktrees.", details: { count: 0 } };
 		}
 		const lines = own.map((r) => {
-			const validity = inspectWorktreeValidity(r);
-			const tag = validity.valid ? `[valid: ${validity.reason}]` : `[invalid: ${validity.reason}]`;
+			const delivery = inspectWorktreeDeliveryState(r);
+			const tag = `[${delivery.badge}]`;
 			const kindTag = isScratchWorktree(r)
 				? ` [experimental scratch${r.ownerTaskId ? ` for ${r.ownerTaskId}` : ""}]`
 				: " [task]";
@@ -816,8 +816,8 @@ export async function executeMemberWorktree(
 			return { ok: true, text: `Your department "${dept}" and its direct child departments currently have no isolated worktrees.`, details: { count: 0 } };
 		}
 		const lines = own.map((r) => {
-			const validity = inspectWorktreeValidity(r);
-			const tag = validity.valid ? `[valid: ${validity.reason}]` : `[invalid: ${validity.reason}]`;
+			const delivery = inspectWorktreeDeliveryState(r);
+			const tag = `[${delivery.badge}]`;
 			const wtDept = host.resolveWorktreeDepartment(r);
 			const kindTag = isDepartmentWorktree(r)
 				? " [department main branch]"

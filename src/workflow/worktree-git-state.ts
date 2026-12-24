@@ -336,3 +336,104 @@ export function pendingGitState(root: string): { kind: PendingState["kind"]; rea
 	const reason = pendingReason(root, state, false);
 	return { kind: state.kind, reason: reason.en, conflicting: state.conflicting };
 }
+
+export type WorktreeLandingStrategy = "squash" | "no-ff" | "linear";
+export type WorktreeLandingScope = "branch" | "unit";
+
+/**
+ * Deterministic provenance receipt written onto `worktree-index/<slug>.json` whenever a controlled
+ * merge (`squash`, `no-ff`, or `linear`) lands commits on a target branch while the source worktree
+ * stays open (`keepWorktree: true`, selective `units`, incremental merge, or kept for `ignoredArtifacts`).
+ */
+export interface WorktreeLandingRecord {
+	unitId: string;
+	/** Full commit SHA on the source branch that landed. */
+	sourceCommit: string;
+	/** Target branch name (e.g. `master` or parent department branch). */
+	targetBranch: string;
+	/** Full commit SHA created on the target branch. */
+	targetCommit: string;
+	/** Optional Git tree SHA of the target commit (`targetCommit^{tree}`). */
+	targetTree?: string;
+	strategy: WorktreeLandingStrategy;
+	/** `"branch"` for whole-branch merges; `"unit"` for per-unit linear merges. */
+	scope?: WorktreeLandingScope;
+	at: number;
+}
+
+export const MAX_WORKTREE_LANDINGS = 200;
+const GIT_OID_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+
+export function sanitizeWorktreeLandings(raw: unknown): WorktreeLandingRecord[] {
+	if (!Array.isArray(raw)) return [];
+	const out: WorktreeLandingRecord[] = [];
+	const seen = new Set<string>();
+	for (const item of raw) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const rec = item as Partial<WorktreeLandingRecord>;
+		const unitId = typeof rec.unitId === "string" ? rec.unitId.trim() : "";
+		const sourceCommit = typeof rec.sourceCommit === "string" ? rec.sourceCommit.trim().toLowerCase() : "";
+		const targetBranch = typeof rec.targetBranch === "string" ? rec.targetBranch.trim() : "";
+		const targetCommit = typeof rec.targetCommit === "string" ? rec.targetCommit.trim().toLowerCase() : "";
+		const targetTree = typeof rec.targetTree === "string" ? rec.targetTree.trim().toLowerCase() : "";
+		const strategy = rec.strategy;
+		const scope = rec.scope === "branch" || rec.scope === "unit" ? rec.scope : undefined;
+		const at = typeof rec.at === "number" && Number.isFinite(rec.at) ? rec.at : 0;
+		if (
+			!unitId ||
+			!targetBranch ||
+			!GIT_OID_RE.test(sourceCommit) ||
+			!GIT_OID_RE.test(targetCommit) ||
+			(strategy !== "squash" && strategy !== "no-ff" && strategy !== "linear")
+		) {
+			continue;
+		}
+		const key = `${scope ?? (strategy === "linear" ? "unit" : "branch")}:${unitId}:${sourceCommit}:${targetCommit}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push({
+			unitId,
+			sourceCommit,
+			targetBranch,
+			targetCommit,
+			...(targetTree && GIT_OID_RE.test(targetTree) ? { targetTree } : {}),
+			strategy,
+			...(scope ? { scope } : {}),
+			at,
+		});
+	}
+	if (out.length > MAX_WORKTREE_LANDINGS) {
+		return out.slice(-MAX_WORKTREE_LANDINGS);
+	}
+	return out;
+}
+
+/**
+ * Zero-side-effect check for whether merging `branchCommit` onto `targetCommit` produces a tree
+ * identical to `targetCommit^{tree}` (meaning `branchCommit` has zero net content delta left to land
+ * on `targetCommit`, even if `targetCommit` has moved ahead on unrelated files).
+ *
+ * Returns `"equivalent"` only when `git merge-tree --write-tree` exits 0 AND its tree SHA matches
+ * `targetCommit^{tree}`, `"different"` when a clean merge produces a different tree or conflicts,
+ * and `"unknown"` when git probes themselves fail.
+ */
+export function probeBranchTreeEquivalence(
+	cwd: string,
+	targetCommit: string,
+	branchCommit: string,
+): "equivalent" | "different" | "unknown" {
+	const targetTreeRes = git(cwd, ["rev-parse", "--verify", "--quiet", `${targetCommit}^{tree}`]);
+	if (!targetTreeRes.ok) return "unknown";
+	const targetTree = targetTreeRes.stdout.trim();
+	if (!targetTree) return "unknown";
+	const mergeTree = git(cwd, ["merge-tree", "--write-tree", targetCommit, branchCommit]);
+	if (mergeTree.ok) {
+		const mergedTree = mergeTree.stdout.split(/\r?\n/)[0]?.trim() ?? "";
+		if (!mergedTree) return "unknown";
+		return mergedTree === targetTree ? "equivalent" : "different";
+	}
+	// Exit status 1 from `git merge-tree --write-tree` specifically signals merge conflicts (not equivalent).
+	// Any other status (missing git, bad object, dubious ownership) fails closed as "unknown".
+	if (mergeTree.status === 1) return "different";
+	return "unknown";
+}

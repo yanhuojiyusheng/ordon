@@ -63,6 +63,7 @@ import type { StewardRuntime } from "../workflow/runtime.js";
 import { workflowWorktreeOwnershipBlockReason } from "../workflow/graph-store.js";
 import { readTasks } from "../workflow/task-journal.js";
 import {
+	inspectWorktreeDeliveryState,
 	loadWorktreesDetailed,
 	pruneStaleWorktreeArtifactsDetailed,
 	pruneStaleWorktreeLocks,
@@ -1893,11 +1894,14 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 				)
 				: [
 					tr(lang, `${records.length} isolated worktree(s):`, `共 ${records.length} 个隔离目录：`),
-					...records.map((r) => tr(
-						lang,
-						`${r.taskId}  ${r.branch || "(no branch)"}  base ${r.base || "unknown"}  ${r.path}`,
-						`${r.taskId}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  ${r.path}`,
-					)),
+					...records.map((r) => {
+						const delivery = inspectWorktreeDeliveryState(r);
+						return tr(
+							lang,
+							`${r.taskId}  ${r.branch || "(no branch)"}  base ${r.base || "unknown"}  [${delivery.badge}]  ${r.path}`,
+							`${r.taskId}  ${r.branch || "(无分支)"}  基线 ${r.base || "未知"}  [${delivery.badgeZh}]  ${r.path}`,
+						);
+					}),
 					tr(
 						lang,
 						"Tip: handle one with /steward worktree show|merge|drop <taskId>; safely clean stale entries with /steward worktree prune [--all-teams] [--include-squashed] [--dry-run]; discard in bulk with /steward worktree drop --all",

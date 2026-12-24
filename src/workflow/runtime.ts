@@ -4796,7 +4796,6 @@ export class StewardRuntime {
 		action: "merge" | "drop",
 		options: {
 			force?: boolean;
-			allowLinearLandedDrop?: boolean;
 			targetDir?: string;
 			strategy?: WorktreeMergeStrategy;
 			message?: string;
@@ -4860,7 +4859,6 @@ export class StewardRuntime {
 		const keepWorktree = action === "merge" && options.keepWorktree === true;
 		const commit = action === "merge" ? options.commit?.trim() || undefined : undefined;
 		const force = action === "drop" && options.force === true;
-		const allowLinearLandedDrop = action === "drop" && options.allowLinearLandedDrop === true;
 		const isMemberActive = (member: string): boolean => {
 			const st = this.tracker.get(member)?.state;
 			if (st === "running" || st === "waiting" || st === "stuck") return true;
@@ -4883,10 +4881,9 @@ export class StewardRuntime {
 							...(options.deferMergedRecord ? { deferMergedRecord: true } : {}),
 							...(options.abortOnConflict ? { abortOnConflict: true } : {}),
 						})
-					: this.discardWorktree(taskId, { force, ...(allowLinearLandedDrop ? { allowLinearLandedDrop: true } : {}) }),
+					: this.discardWorktree(taskId, { force }),
 			{
 				...(force ? { force } : {}),
-				...(allowLinearLandedDrop ? { allowLinearLandedDrop: true } : {}),
 				...(targetDir ? { targetDir } : {}),
 				...(strategy ? { strategy } : {}),
 				...(keepWorktree ? { keepWorktree: true } : {}),
@@ -5029,10 +5026,10 @@ export class StewardRuntime {
 		}
 		// Only tear down the department worktree when the caller did NOT request keepWorktree, zero units were
 		// held back, zero unlanded project diff remains against base, and no active residents/child worktrees exist.
+		// Unified delivery provenance (`record.landings`) authorizes standard `drop` without any private bypass flag.
 		if (!res.keepWorktree && res.heldBackUnits.length === 0 && res.diffEmptyAfterMerge && res.record) {
 			try {
 				const dropRes = await this.settleWorktree(taskId, "drop", {
-					allowLinearLandedDrop: true,
 					...(options.requester ? { requester: options.requester } : {}),
 				});
 				if (dropRes.ok) {
@@ -5048,6 +5045,34 @@ export class StewardRuntime {
 				}
 			} catch {
 				// Best-effort cleanup after linear commits already landed; keep worktree open safely.
+			}
+		} else if (res.keepWorktree && res.heldBackUnits.length === 0 && res.diffEmptyAfterMerge && res.record && res.targetDir) {
+			// Standing department kept open with all units landed: safely realign the department branch baseline
+			// to target HEAD when zero child worktrees and zero active residents exist (eliminates ghost ahead branches).
+			const isMemberActive = (member: string): boolean => {
+				const st = this.tracker.get(member)?.state;
+				if (st === "running" || st === "waiting" || st === "stuck") return true;
+				for (const job of this.pending.values()) {
+					if (job.target === member) return true;
+				}
+				return readTasks(this.paths).some((t) => t.target === member);
+			};
+			try {
+				const aligned = this.worktrees.realignDepartmentWorktree(taskId, res.targetDir, { isMemberActive });
+				if (aligned.ok && aligned.alignedTo) {
+					const shortAligned = aligned.alignedTo.slice(0, 7);
+					this.options.onChange?.();
+					return {
+						ok: true,
+						landedUnits: res.landedUnits,
+						heldBackUnits: res.heldBackUnits,
+						keepWorktree: true,
+						message: `${res.message} Realigned ${taskId} branch baseline to ${shortAligned} (0 ahead).`,
+						messageZh: `${res.messageZh} 已将 ${taskId} 分支基线对齐到 ${shortAligned}（领先 0 个提交）。`,
+					};
+				}
+			} catch {
+				// Best-effort baseline alignment; landings provenance is already persisted.
 			}
 		}
 		this.options.onChange?.();
@@ -5180,7 +5205,7 @@ export class StewardRuntime {
 
 	discardWorktree(
 		taskId: string,
-		options?: { force?: boolean; allowLinearLandedDrop?: boolean },
+		options?: { force?: boolean },
 	): { ok: boolean; message: string; messageZh?: string } {
 		const prior = this.worktrees.worktreeOf(taskId);
 		const wasSnapshot = Boolean(prior && isSnapshotWorktree(prior));

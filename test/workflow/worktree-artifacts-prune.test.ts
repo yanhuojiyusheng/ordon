@@ -430,14 +430,25 @@ it("worktree: prune safely cleans up invalid/merged/missing directories and merg
 		const emptyCommitValidity = wt.inspectWorktreeValidity(wtEmptyCommit);
 		expect(emptyCommitValidity.valid, `an empty commit is also unique history: ${JSON.stringify(emptyCommitValidity)}`).toBe(true);
 		expect(emptyCommitValidity.reason?.includes("1 commit(s) are not merged into the baseline"), `the criterion must point out the one unmerged commit: ${emptyCommitValidity.reason}`).toBeTruthy();
-		expect(!runtime.discardWorktree("t-squash-merged").ok && existsSync(wtSquashed.path), "a non-forced drop must not delete a squash-integrated unique history").toBeTruthy();
+		// An empty commit carries no content delta on target, so it stays `unmerged` and refuses non-forced drop.
+		expect(!runtime.discardWorktree("t-empty-commit").ok && existsSync(wtEmptyCommit.path), "a non-forced drop must not delete an empty-commit history").toBeTruthy();
+		// A squash-integrated worktree without a landing receipt is classified as `equivalent`:
+		// default bulk `prune` keeps it (requires `includeSquashed: true`), while explicit `drop(id)` allows it without `force`.
+		const squashedDelivery = wt.inspectWorktreeDeliveryState(wtSquashed);
+		expect(squashedDelivery.state).toBe("equivalent");
+		expect(squashedDelivery.safeToDrop).toBe(true);
+		expect(squashedDelivery.safeToPrune).toBe(false);
+		expect(squashedDelivery.safeToPruneSquashed).toBe(true);
 
 		const pruned = runtime.pruneWorktrees({ pruneOrphanBranches: true });
 		expect(pruned.ok, `prune should succeed: ${pruned.message}`).toBeTruthy();
 		expect(pruned.prunedIds.includes("t-empty") && pruned.prunedIds.includes("t-merged"), `empty and merged worktrees should be cleaned up: ${JSON.stringify(pruned)}`).toBeTruthy();
 		expect(!pruned.prunedIds.includes("t-unmerged") && !pruned.prunedIds.includes("t-dirty") && !pruned.prunedIds.includes("t-inflight"), "valid and in-flight worktrees must not be cleaned up").toBeTruthy();
-		expect(!pruned.prunedIds.includes("t-squash-merged") && existsSync(wtSquashed.path), "prune must not delete a squash-integrated unique history just because the tree content matches").toBeTruthy();
+		expect(!pruned.prunedIds.includes("t-squash-merged") && existsSync(wtSquashed.path), "default prune must not delete an equivalent squash-integrated branch without includeSquashed: true").toBeTruthy();
 		expect(!pruned.prunedIds.includes("t-empty-commit") && existsSync(wtEmptyCommit.path), "prune must not delete the unique history left by an empty commit").toBeTruthy();
+		// Explicit drop of an `equivalent` worktree succeeds without force: true.
+		const droppedEquiv = runtime.discardWorktree("t-squash-merged");
+		expect(droppedEquiv.ok && !existsSync(wtSquashed.path), `explicit drop should safely remove equivalent squashed worktree without force: ${droppedEquiv.message}`).toBeTruthy();
 		expect(!existsSync(wtEmpty.path) && !existsSync(wtMerged.path), "cleaned-up worktree directories should be gone").toBeTruthy();
 		expect(existsSync(wtCommitted.path) && existsSync(wtDirty.path) && existsSync(wtActive.path), "kept worktree directories must still be there").toBeTruthy();
 		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-merged"]).ok, "a merged orphan steward branch should be cleaned up").toBeTruthy();

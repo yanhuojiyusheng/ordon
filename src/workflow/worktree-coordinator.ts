@@ -37,8 +37,8 @@ import {
 	dirtyProjectFiles,
 	findBrokenNodeModulesSymlinks,
 	headCommitOf,
-	ignoredArtifacts,
 	inspectSnapshotDrift,
+	inspectWorktreeDeliveryState,
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
 	isScratchWorktree,
@@ -49,13 +49,14 @@ import {
 	needsIsolation,
 	normalizeWorktreeShowFiles,
 	normalizeWorktreeShowInclude,
-	pendingGitState,
 	projectWorktreeNodeModules,
 	pruneOrphanStewardBranches,
 	probeRepo,
 	probeWorktreeBranch,
 	pruneStaleWorktreeArtifactsDetailed,
 	pruneStaleWorktreeLocks,
+	realignDepartmentWorktreeToBase,
+	recordWorktreeLandings,
 	removeHeldLockFile,
 	renderWorktreeReview,
 	type WorktreeProbeFailure,
@@ -919,17 +920,29 @@ export class WorktreeCoordinator {
 		return undefined;
 	}
 
-	private discardValidityRefusal(record: WorktreeRecord): BilingualMessage | undefined {
-		const validity = inspectWorktreeValidity(record);
-		if (!validity.valid) return undefined;
+	private discardDeliveryRefusal(record: WorktreeRecord): BilingualMessage | undefined {
+		const delivery = inspectWorktreeDeliveryState(record);
+		if (delivery.safeToDrop) return undefined;
 		// "Missing baseline record" means **cannot determine**, not "really has unmerged content": saying the latter implies the only way out is a forced delete.
-		const unknownBaseline = record.base === "" || validity.unknownBaseline === true;
+		const unknownBaseline = record.base === "" || delivery.unknownBaseline === true;
 		const whyEn = unknownBaseline
-			? `cannot confirm whether this directory still holds unmerged content (${validity.reason}); restore the baseline record to re-evaluate`
-			: `the isolation directory still holds valid unmerged content (${validity.reason})`;
+			? `cannot confirm whether this directory still holds unmerged content (${delivery.reason}); restore the baseline record to re-evaluate`
+			: delivery.state === "partial"
+				? `the isolation directory is only partially landed (${delivery.reason})`
+				: delivery.blocker === "ignored_artifacts"
+					? `the isolation directory still holds ignored deliverables (${delivery.reason})`
+					: delivery.state === "unknown"
+						? `cannot confirm the delivery state (${delivery.reason})`
+						: `the isolation directory still holds valid unmerged content (${delivery.reason})`;
 		const whyZh = unknownBaseline
-			? `无法确认该目录是否还有未合入内容（${validity.reasonZh ?? validity.reason}），恢复基线记录后可重新判定`
-			: `隔离目录仍有未合入有效内容（${validity.reasonZh ?? validity.reason}）`;
+			? `无法确认该目录是否还有未合入内容（${delivery.reasonZh}），恢复基线记录后可重新判定`
+			: delivery.state === "partial"
+				? `隔离目录仅部分合入（${delivery.reasonZh}）`
+				: delivery.blocker === "ignored_artifacts"
+					? `隔离目录仍保留未入库的被忽略交付物（${delivery.reasonZh}）`
+					: delivery.state === "unknown"
+						? `无法确认交付状态（${delivery.reasonZh}）`
+						: `隔离目录仍有未合入有效内容（${delivery.reasonZh}）`;
 		return {
 			en: `refusing to drop ${record.taskId}: ${whyEn}. Check it with worktree show first; to really discard it, boss must pass force: true (or run /steward worktree drop ${record.taskId} --force).`,
 			zh: `拒绝丢弃 ${record.taskId}：${whyZh}。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`,
@@ -1002,38 +1015,11 @@ export class WorktreeCoordinator {
 	 * Read-only precheck for merge / drop: reject a doomed operation **before** releasing any member directory binding,
 	 * avoiding the pointless side effect "kick an in-flight member out of the isolated directory, then reject because the task is unfinished".
 	 */
-	private linearLandedDropRefusal(record: WorktreeRecord): BilingualMessage | undefined {
-		if (!existsSync(record.path)) return undefined;
-		const pending = pendingGitState(record.path);
-		if (pending) {
-			return {
-				en: `refusing to clean up ${record.taskId}: department worktree has an unfinished Git ${pending.kind}; keeping it open.`,
-				zh: `拒绝清理 ${record.taskId}：部门工作树存在未完成的 Git ${pending.kind}，保持开启。`,
-			};
-		}
-		const dirty = dirtyProjectFiles(record.path);
-		if (!dirty.ok || dirty.files.length > 0) {
-			return {
-				en: `refusing to clean up ${record.taskId}: department worktree has uncommitted changes (or unreadable status); keeping it open.`,
-				zh: `拒绝清理 ${record.taskId}：部门工作树存在未提交改动（或状态不可读），保持开启。`,
-			};
-		}
-		const ignored = ignoredArtifacts(record.path);
-		if (shouldKeepWorktree(ignored)) {
-			return {
-				en: `refusing to clean up ${record.taskId}: department worktree has ignored deliverables (or list unreadable); keeping it open.`,
-				zh: `拒绝清理 ${record.taskId}：部门工作树存在被忽略的交付物（或列表不可读），保持开启。`,
-			};
-		}
-		return undefined;
-	}
-
 	precheckSettle(
 		taskId: string,
 		action: "merge" | "drop",
 		options: {
 			force?: boolean;
-			allowLinearLandedDrop?: boolean;
 			mainWriter?: string;
 			targetDir?: string;
 			strategy?: WorktreeMergeStrategy;
@@ -1173,9 +1159,7 @@ export class WorktreeCoordinator {
 			if (dependents) return dependents;
 		}
 		if (action === "drop" && !options.force && !isScratchWorktree(record) && !isSnapshotWorktree(record)) {
-			return options.allowLinearLandedDrop === true
-				? this.linearLandedDropRefusal(record)
-				: this.discardValidityRefusal(record);
+			return this.discardDeliveryRefusal(record);
 		}
 		return undefined;
 	}
@@ -1192,7 +1176,6 @@ export class WorktreeCoordinator {
 		run: () => WorktreeReply,
 		options: {
 			force?: boolean;
-			allowLinearLandedDrop?: boolean;
 			mainWriter?: string;
 			targetDir?: string;
 			strategy?: WorktreeMergeStrategy;
@@ -1226,7 +1209,6 @@ export class WorktreeCoordinator {
 		run: () => WorktreeReply,
 		options: {
 			force?: boolean;
-			allowLinearLandedDrop?: boolean;
 			mainWriter?: string;
 			targetDir?: string;
 			strategy?: WorktreeMergeStrategy;
@@ -1905,11 +1887,12 @@ export class WorktreeCoordinator {
 				// Best effort: never fail worktree show if drift inspection hits an unusual git layout.
 			}
 		}
+		const delivery = inspectWorktreeDeliveryState(record);
 		return {
 			ok: true,
 			...msg(
-				`worktree: ${record.path}${tag}\nbranch: ${branchLabel}\n${review.summary}${driftSection}`,
-				`worktree: ${record.path}${tagZh}\n分支: ${branchLabelZh}\n${review.summaryZh}${driftSection}`,
+				`worktree: ${record.path}${tag}\nbranch: ${branchLabel}\ndelivery: ${delivery.badge}\n${review.summary}${driftSection}`,
+				`worktree: ${record.path}${tagZh}\n分支: ${branchLabelZh}\n交付状态: ${delivery.badgeZh}\n${review.summaryZh}${driftSection}`,
 			),
 			...(includeDiff ? { diff: review.diff } : {}),
 		};
@@ -2269,6 +2252,7 @@ export class WorktreeCoordinator {
 				departmentName: record.department,
 				...(options.units !== undefined ? { units: options.units } : {}),
 				...(options.keepWorktree === true ? { keepWorktree: true } : {}),
+				teamName: this.paths.teamName,
 				wfHistory,
 			});
 			return { ...result, record, targetDir };
@@ -2276,6 +2260,67 @@ export class WorktreeCoordinator {
 			releaseTargetGit?.();
 			releaseTarget?.();
 			releaseSource?.();
+		}
+	}
+
+	/**
+	 * Safely align a standing department main-branch worktree onto `targetDir`'s HEAD after a full
+	 * linear merge when `keepWorktree: true` keeps the department open.
+	 *
+	 * Skips conservatively (leaving `landings` provenance intact) whenever any child worktree depends
+	 * on the department branch, any resident member is active, or the exclusive source lock is busy.
+	 */
+	realignDepartmentWorktree(
+		taskId: string,
+		targetDir: string,
+		options: { isMemberActive?: (member: string) => boolean } = {},
+	): { ok: boolean; alignedTo?: string; reason?: string; reasonZh?: string } {
+		const record = this.worktreeOf(taskId);
+		if (!record || !isDepartmentWorktree(record)) {
+			return { ok: false, reason: "not a department worktree", reasonZh: "不是部门工作树" };
+		}
+		if (this.dependentWorktrees(taskId).length > 0) {
+			return {
+				ok: false,
+				reason: "dependent child worktrees still branch off this department worktree",
+				reasonZh: "仍有下级工作树基于该部门分支，跳过基线对齐",
+			};
+		}
+		if (options.isMemberActive) {
+			const activeHolders = this.holdersOf(record.path).filter((member) => options.isMemberActive!(member));
+			if (activeHolders.length > 0) {
+				return {
+					ok: false,
+					reason: `resident member(s) ${activeHolders.join(", ")} are active`,
+					reasonZh: `驻留成员 ${activeHolders.join("、")} 仍在执行中`,
+				};
+			}
+		}
+		const sourceLockPath = worktreeLockFile(record.stateRoot ?? this.cwd, record.taskId, this.paths.teamName);
+		let release: (() => void) | undefined;
+		try {
+			release = acquireWorktreeLock(sourceLockPath, "exclusive");
+		} catch (error) {
+			if (error instanceof ProjectBusyError) {
+				return { ok: false, reason: "department worktree is busy", reasonZh: "部门工作树正忙" };
+			}
+			throw error;
+		}
+		try {
+			const current = this.worktreeOf(taskId);
+			if (!current || !isDepartmentWorktree(current)) {
+				return { ok: false, reason: "department worktree record changed", reasonZh: "部门工作树记录已变化" };
+			}
+			if (this.dependentWorktrees(taskId).length > 0) {
+				return {
+					ok: false,
+					reason: "dependent child worktrees still branch off this department worktree",
+					reasonZh: "仍有下级工作树基于该部门分支，跳过基线对齐",
+				};
+			}
+			return realignDepartmentWorktreeToBase(current, targetDir, { teamName: this.paths.teamName });
+		} finally {
+			release();
 		}
 	}
 
@@ -2412,7 +2457,31 @@ export class WorktreeCoordinator {
 						),
 					};
 				}
+				const persistBranchLanding = (): void => {
+					if (merged.newCommit !== true || !merged.sourceCommit || !merged.targetCommit) return;
+					try {
+						recordWorktreeLandings(
+							record,
+							[
+								{
+									unitId: record.taskId,
+									sourceCommit: merged.sourceCommit,
+									targetBranch: merged.targetBranch ?? record.base,
+									targetCommit: merged.targetCommit,
+									...(merged.targetTree ? { targetTree: merged.targetTree } : {}),
+									strategy: merged.strategy ?? resolved.plan.strategy,
+									scope: "branch",
+									at: Date.now(),
+								},
+							],
+							{ teamName: this.paths.teamName },
+						);
+					} catch {
+						// Best-effort provenance persistence after commit already landed on target.
+					}
+				};
 				if (incremental) {
+					persistBranchLanding();
 					const sourceDesc = requestedCommit
 						? `commit ${merged.resolvedCommit ?? requestedCommit} of ${record.branch}`
 						: record.branch;
@@ -2508,6 +2577,7 @@ export class WorktreeCoordinator {
 				}
 				// With unmerged deliverables or an unconfirmed list, leave it for the user to retrieve from the isolated directory.
 				if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
+					persistBranchLanding();
 					const delivery = ignoredDelivery();
 					const branchAhead = unmergedCommits !== undefined && unmergedCommits > 0;
 					const recovery: BilingualMessage = branchAhead
@@ -2550,7 +2620,7 @@ export class WorktreeCoordinator {
 
 	discardWorktree(
 		taskId: string,
-		options: { force?: boolean; allowLinearLandedDrop?: boolean } = {},
+		options: { force?: boolean } = {},
 	): { ok: boolean; message: string; messageZh?: string } {
 		return this.reviewWorktree(
 			taskId,
@@ -2558,10 +2628,7 @@ export class WorktreeCoordinator {
 			(record) => {
 				const effectiveForce = options.force === true || isScratchWorktree(record) || isSnapshotWorktree(record);
 				if (!effectiveForce) {
-					const refusal =
-						options.allowLinearLandedDrop === true
-							? this.linearLandedDropRefusal(record)
-							: this.discardValidityRefusal(record);
+					const refusal = this.discardDeliveryRefusal(record);
 					if (refusal) return { ok: false, message: refusal.en, messageZh: refusal.zh };
 				}
 				const cleaned = removeWorktree(record, { ...options, force: effectiveForce, teamName: this.paths.teamName });
@@ -3085,9 +3152,10 @@ export class WorktreeCoordinator {
 					});
 					continue;
 				}
-				const validity = inspectWorktreeValidity(current);
-				if (validity.valid) {
-					kept.push({ taskId: current.taskId, reason: validity.reason, reasonZh: validity.reasonZh ?? validity.reason });
+				const delivery = inspectWorktreeDeliveryState(current);
+				const canPrune = options.includeSquashed ? delivery.safeToPruneSquashed : delivery.safeToPrune;
+				if (!canPrune) {
+					kept.push({ taskId: current.taskId, reason: delivery.reason, reasonZh: delivery.reasonZh });
 					continue;
 				}
 				if (dryRun) {
@@ -3095,7 +3163,7 @@ export class WorktreeCoordinator {
 					prunedIdSet.add(current.taskId);
 					continue;
 				}
-				const cleaned = removeWorktree(current, { force: !validity.exists, teamName: this.paths.teamName });
+				const cleaned = removeWorktree(current, { force: !delivery.exists, teamName: this.paths.teamName });
 				if (cleaned.ok) {
 					prunedIds.push(current.taskId);
 					prunedIdSet.add(current.taskId);

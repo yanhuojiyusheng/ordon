@@ -4,7 +4,7 @@ import type { WorktreeFileCategory } from "../../rack/rack-protocol.js";
 import { activeManagerOfDepartment } from "../../team/department.js";
 import { ownWorkflow, readWorkflowLedger, workflowWorktreeOwnershipBlockReason } from "../../workflow/graph-store.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
-import { isDepartmentWorktree } from "../../workflow/worktree.js";
+import { inspectWorktreeDeliveryState, isDepartmentWorktree } from "../../workflow/worktree.js";
 import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.js";
 
 const parameters = Type.Object({
@@ -177,7 +177,8 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 												: r.kind === "scratch"
 													? ` [experimental scratch${r.ownerTaskId ? ` for ${r.ownerTaskId}` : ""}]`
 													: "";
-									return `${r.taskId}${tag}  ${r.branch || "(detached)"}  base ${r.base || "unknown"}  ${r.path}`;
+									const delivery = inspectWorktreeDeliveryState(r);
+									return `${r.taskId}${tag}  ${r.branch || "(detached)"}  base ${r.base || "unknown"}  [${delivery.badge}]  ${r.path}`;
 								})
 								.join("\n");
 				return { content: [{ type: "text", text }], details: { ok: true, action: "list", records } };

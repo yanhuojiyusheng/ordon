@@ -11,7 +11,14 @@ import {
 	type DepartmentDeliveryReport,
 } from "../../src/workflow/dept-delivery-units.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
-import { createWorktree, mergeWorktree, removeWorktree, syncWorktree } from "../../src/workflow/worktree.js";
+import {
+	createWorktree,
+	inspectWorktreeDeliveryState,
+	loadWorktreesDetailed,
+	mergeWorktree,
+	removeWorktree,
+	syncWorktree,
+} from "../../src/workflow/worktree.js";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
@@ -669,5 +676,242 @@ describe("department delivery units, dependency inference, and linear/selective 
 		const cleanText = cleanPreview.content[0]?.type === "text" ? cleanPreview.content[0].text : "";
 		expect(cleanText).toContain("Result: CLEAN");
 		expect(cleanText).toContain("no unlanded delivery units");
+	});
+
+	it("records deterministic landings provenance on selective linear merge, reports partial -> landed, and degrades on target reset", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		for (const childId of ["wf-a1111111", "wf-b2222222", "wf-c3333333"]) {
+			const child = rt.worktreeOf(childId);
+			if (child) expect(removeWorktree(child, { force: true }).ok).toBe(true);
+		}
+		const bossTool = createWorktreeTool(() => rt);
+		const masterBefore = git(dir, ["rev-parse", "HEAD"]);
+
+		// 1) Selective linear merge of unit B only -> persists landing receipt, state becomes `partial`.
+		const resB = await bossTool.execute(
+			"tc-prov-b",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", units: ["wf-b2222222"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(resB.isError).toBe(false);
+
+		const loadedAfterB = loadWorktreesDetailed(dir).records.find((r) => r.taskId === deptWt.taskId)!;
+		expect(loadedAfterB.landings?.length).toBe(1);
+		expect(loadedAfterB.landings?.[0]?.unitId).toBe("wf-b2222222");
+		expect(loadedAfterB.landings?.[0]?.strategy).toBe("linear");
+
+		const deliveryPartial = inspectWorktreeDeliveryState(loadedAfterB);
+		expect(deliveryPartial.state).toBe("partial");
+		expect(deliveryPartial.safeToDrop).toBe(false);
+		expect(deliveryPartial.safeToPrune).toBe(false);
+		expect(deliveryPartial.badge).toContain("partial:");
+
+		// Non-forced drop refuses partial worktree; list & show surface the partial badge.
+		const dropPartial = await rt.settleWorktree(deptWt.taskId, "drop");
+		expect(dropPartial.ok).toBe(false);
+		expect(dropPartial.message).toContain("partially landed");
+
+		const listedPartial = await bossTool.execute("tc-list-partial", { action: "list" }, undefined, undefined, {} as never);
+		const listPartialText = listedPartial.content[0]?.type === "text" ? listedPartial.content[0].text : "";
+		expect(listPartialText).toContain("[partial:");
+
+		const shownPartial = await bossTool.execute(
+			"tc-show-partial",
+			{ action: "show", id: deptWt.taskId, detail: "summary" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const showPartialText = shownPartial.content[0]?.type === "text" ? shownPartial.content[0].text : "";
+		expect(showPartialText).toContain("delivery: partial:");
+
+		// 2) Simulate target branch rollback (`git reset --hard` past landed commit):
+		// verified landing provenance MUST degrade back to unmerged!
+		git(dir, ["reset", "--hard", masterBefore]);
+		const afterRollback = inspectWorktreeDeliveryState(loadedAfterB);
+		expect(afterRollback.state).toBe("unmerged");
+		expect(afterRollback.validLandings).toHaveLength(0);
+		expect(afterRollback.safeToDrop).toBe(false);
+		const reportAfterRollback = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: loadedAfterB,
+			departmentName: "runtime",
+		});
+		expect(reportAfterRollback.readyUnits.map((u) => u.unitId)).toEqual(["wf-a1111111", "wf-b2222222", "wf-c3333333"]);
+		expect(reportAfterRollback.landedUnits).toHaveLength(0);
+	});
+
+	it("auto-realigns standing department branch on full linear merge with keepWorktree: true only when zero child worktrees exist", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		for (const childId of ["wf-a1111111", "wf-b2222222", "wf-c3333333"]) {
+			const child = rt.worktreeOf(childId);
+			if (child) expect(removeWorktree(child, { force: true }).ok).toBe(true);
+		}
+		const bossTool = createWorktreeTool(() => rt);
+
+		// Create an open child worktree branched off `deptWt` to verify realignment is skipped while child exists.
+		const wtChild = createWorktree({
+			root: dir,
+			taskId: "wf-child-open",
+			owner: "w1",
+			department: "runtime",
+			baseDir: deptWt.path,
+			parentTaskId: deptWt.taskId,
+		});
+
+		// Case 1: Child worktree `wtChild` is STILL registered -> keepWorktree: true MUST NOT reset the
+		// department branch pointer, yet MUST record landings so delivery state becomes `landed`.
+		const resWithChildren = await bossTool.execute(
+			"tc-keep-with-children",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(resWithChildren.isError).toBe(false);
+		const textWithChildren = resWithChildren.content[0]?.type === "text" ? resWithChildren.content[0].text : "";
+		expect(textWithChildren).not.toContain("Realigned");
+
+		const recWithChildren = loadWorktreesDetailed(dir).records.find((r) => r.taskId === deptWt.taskId)!;
+		expect(recWithChildren.landings?.length).toBe(3);
+		const masterHead1 = git(dir, ["rev-parse", "HEAD"]);
+		const deptHead1 = git(deptWt.path, ["rev-parse", "HEAD"]);
+		expect(deptHead1).not.toBe(masterHead1);
+
+		// Even after master advances and modifies one of the landed files (breaking merge-tree equivalence!),
+		// verified landings provenance STILL recognizes the department branch as `landed` and safe to drop!
+		writeFileSync(join(dir, "params.ts"), "export const params = 999;\n");
+		git(dir, ["add", "params.ts"]);
+		git(dir, ["commit", "-m", "follow-up on master"]);
+		const deliveryLanded = inspectWorktreeDeliveryState(recWithChildren);
+		expect(deliveryLanded.state).toBe("landed");
+		expect(deliveryLanded.safeToDrop).toBe(true);
+		expect(deliveryLanded.safeToPrune).toBe(true);
+		expect(deliveryLanded.badge).toContain("landed (linear ->");
+
+		// Clean up child worktree, then verify non-forced drop of the landed department branch succeeds cleanly!
+		expect(removeWorktree(wtChild, { force: true }).ok).toBe(true);
+		const dropLanded = await rt.settleWorktree(deptWt.taskId, "drop");
+		expect(dropLanded.ok, dropLanded.message).toBe(true);
+		expect(rt.worktreeOf(deptWt.taskId)).toBeUndefined();
+
+		// Case 2: Re-create department branch with a unit, remove child worktree BEFORE full linear merge
+		// with keepWorktree: true -> runtime auto-realigns the department branch to master HEAD (0 ahead, 0 behind)!
+		const ensured2 = rt.ensureDepartmentWorktree("runtime");
+		expect(ensured2.ok, ensured2.message).toBe(true);
+		const deptWt2 = rt.departmentWorktreeOf("runtime")!;
+		const wtD = createWorktree({
+			root: dir,
+			taskId: "wf-d4444444",
+			owner: "w1",
+			department: "runtime",
+			baseDir: deptWt2.path,
+			parentTaskId: deptWt2.taskId,
+		});
+		writeFileSync(join(wtD.path, "direct.ts"), "export const direct = 42;\n");
+		git(wtD.path, ["add", "direct.ts"]);
+		git(wtD.path, ["commit", "-m", "Direct unit fix"]);
+		expect(mergeWorktree(wtD, { targetDir: deptWt2.path, strategy: "no-ff", message: "Direct unit fix (wf-d4444444)" }).ok).toBe(true);
+		expect(removeWorktree(wtD, { force: true }).ok).toBe(true);
+
+		const resAligned = await bossTool.execute(
+			"tc-keep-aligned",
+			{ action: "merge", id: deptWt2.taskId, strategy: "linear", keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(resAligned.isError).toBe(false);
+		const alignedText = resAligned.content[0]?.type === "text" ? resAligned.content[0].text : "";
+		expect(alignedText).toContain("Realigned");
+
+		const masterHead2 = git(dir, ["rev-parse", "HEAD"]);
+		const deptHead2 = git(deptWt2.path, ["rev-parse", "HEAD"]);
+		expect(deptHead2).toBe(masterHead2);
+		expect(git(dir, ["rev-list", "--count", `${masterHead2}..${deptHead2}`])).toBe("0");
+		const reloadedAligned = loadWorktreesDetailed(dir).records.find((r) => r.taskId === deptWt2.taskId)!;
+		expect(reloadedAligned.baseCommit).toBe(masterHead2);
+		expect(reloadedAligned.landings).toBeUndefined();
+	});
+
+	it("keeps branch state partial when only the HEAD linear unit lands while an earlier unit stays held back, and enforces ignored_artifacts floor on landed squash", async () => {
+		const dir = initRepo();
+		writeFileSync(join(dir, ".gitignore"), "dist/\n");
+		git(dir, ["add", ".gitignore"]);
+		git(dir, ["commit", "-m", "add gitignore"]);
+
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m_rt", codename: "Mgr", role: "manager", department: "runtime" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "runtime" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+		expect(rt.ensureDepartmentWorktree("runtime").ok).toBe(true);
+		const deptWt = rt.departmentWorktreeOf("runtime")!;
+
+		// Commit 1 (wf-e1111111) edits pool.ts; Commit 2 (wf-e2222222, HEAD) edits params.ts (independent).
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 10;\n");
+		git(deptWt.path, ["add", "pool.ts"]);
+		git(deptWt.path, ["commit", "-m", "Unit E1\n\nSteward-Unit: wf-e1111111"]);
+
+		writeFileSync(join(deptWt.path, "params.ts"), "export const params = 20;\n");
+		git(deptWt.path, ["add", "params.ts"]);
+		git(deptWt.path, ["commit", "-m", "Unit E2\n\nSteward-Unit: wf-e2222222"]);
+
+		// Land ONLY the HEAD unit (wf-e2222222), leaving wf-e1111111 held back.
+		const bossTool = createWorktreeTool(() => rt);
+		const mergeHeadOnly = await bossTool.execute(
+			"tc-head-only",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", units: ["wf-e2222222"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(mergeHeadOnly.isError).toBe(false);
+
+		const recAfterHeadOnly = loadWorktreesDetailed(dir).records.find((r) => r.taskId === deptWt.taskId)!;
+		const deliveryAfterHeadOnly = inspectWorktreeDeliveryState(recAfterHeadOnly);
+		expect(deliveryAfterHeadOnly.state).toBe("partial");
+		expect(deliveryAfterHeadOnly.safeToDrop).toBe(false);
+
+		// Whole-branch squash kept open due to ignored deliverables: records branch landing, blocks non-forced drop
+		// while ignored file exists, then allows non-forced drop once ignored file is removed!
+		const wtSquashKeep = createWorktree({ root: dir, taskId: "t-squash-ignored", owner: "w1", department: "runtime" });
+		writeFileSync(join(wtSquashKeep.path, "direct.ts"), "export const direct = 99;\n");
+		git(wtSquashKeep.path, ["add", "direct.ts"]);
+		git(wtSquashKeep.path, ["commit", "-m", "squash with ignored artifact"]);
+		mkdirSync(join(wtSquashKeep.path, "dist"), { recursive: true });
+		writeFileSync(join(wtSquashKeep.path, "dist/bundle.js"), "// artifact\n");
+
+		const mergedKeep = rt.mergeWorktree("t-squash-ignored");
+		expect(mergedKeep.ok).toBe(true);
+		const reloadedKeep = loadWorktreesDetailed(dir).records.find((r) => r.taskId === "t-squash-ignored")!;
+		expect(reloadedKeep.landings?.length).toBe(1);
+		expect(reloadedKeep.landings?.[0]?.scope).toBe("branch");
+
+		const deliveryWithIgnored = inspectWorktreeDeliveryState(reloadedKeep);
+		expect(deliveryWithIgnored.state).toBe("landed");
+		expect(deliveryWithIgnored.blocker).toBe("ignored_artifacts");
+		expect(deliveryWithIgnored.safeToDrop).toBe(false);
+		expect(rt.discardWorktree("t-squash-ignored").ok).toBe(false);
+
+		// Remove ignored artifact -> now non-forced drop succeeds cleanly via verified branch landing!
+		unlinkSync(join(wtSquashKeep.path, "dist/bundle.js"));
+		const deliveryClean = inspectWorktreeDeliveryState(reloadedKeep);
+		expect(deliveryClean.state).toBe("landed");
+		expect(deliveryClean.safeToDrop).toBe(true);
+		expect(rt.discardWorktree("t-squash-ignored").ok).toBe(true);
 	});
 });

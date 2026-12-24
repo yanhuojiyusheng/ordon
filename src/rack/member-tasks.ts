@@ -17,6 +17,7 @@ import { actingVacantDeptsOfActor, isSameOrDescendantDepartmentLike } from "../t
 import { deriveTaskTitle, normalizeLiteralPath, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
 import { readContainedDeliverableBody } from "../workflow/deliverable.ts";
 import { formatDepartmentOutputsForReady, inspectDepartmentDeliveryUnits, runGit, type DepartmentDeliveryReport } from "../workflow/dept-unit-inspect.ts";
+import { sanitizeWorktreeLandings, type WorktreeLandingRecord } from "../workflow/worktree-git-state.ts";
 import { sanitizeStoredWorkflow, type GraphWorkflowHistoryRecord, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
 import { renderWorkflowGraph, renderWorkflowSummaryLine } from "../workflow/graph-render.ts";
 import {
@@ -1205,7 +1206,7 @@ function inspectDiskSubDeptDeliveryReport(
 		return undefined;
 	}
 	let subRec:
-		| { taskId: string; path: string; branch: string; parentPath?: string }
+		| { taskId: string; path: string; branch: string; parentPath?: string; landings?: WorktreeLandingRecord[] }
 		| undefined;
 	let ownDeptPath: string | undefined;
 	for (const file of entries) {
@@ -1224,12 +1225,14 @@ function inspectDiskSubDeptDeliveryReport(
 			if (dept === subDeptName) {
 				const branch = typeof parsed.branch === "string" ? parsed.branch.trim() : "";
 				const taskId = typeof parsed.taskId === "string" ? parsed.taskId.trim() : "";
+				const landings = sanitizeWorktreeLandings(parsed.landings);
 				if (branch && wtPath) {
 					subRec = {
 						taskId: taskId || `dept-${subDeptName}`,
 						path: wtPath,
 						branch,
 						...(parentPath ? { parentPath } : {}),
+						...(landings.length > 0 ? { landings } : {}),
 					};
 				}
 			} else if (myDept && dept === myDept && wtPath && existsSync(wtPath)) {

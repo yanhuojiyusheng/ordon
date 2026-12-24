@@ -203,7 +203,7 @@ export interface DepartmentDeliveryReport {
 
 export function inspectDepartmentDeliveryUnits(options: {
 	targetDir: string;
-	deptRecord: Pick<WorktreeRecord, "taskId" | "path" | "branch">;
+	deptRecord: Pick<WorktreeRecord, "taskId" | "path" | "branch" | "landings">;
 	departmentName: string;
 	wfHistory?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
 }): DepartmentDeliveryReport {
@@ -234,6 +234,27 @@ export function inspectDepartmentDeliveryUnits(options: {
 
 	const mergeBase = gitTrim(targetDir, ["merge-base", baseHead, deptHead]);
 	const landedUnitIds = new Set<string>();
+	const verifiedLandedSourceCommits = new Set<string>();
+	const verifiedBranchLandingCommits: string[] = [];
+	if (Array.isArray(deptRecord.landings) && deptRecord.landings.length > 0) {
+		const ancestorCache = new Map<string, boolean>();
+		for (const landing of deptRecord.landings) {
+			if (!landing?.targetCommit || !landing.sourceCommit) continue;
+			let stillOnBase = ancestorCache.get(landing.targetCommit);
+			if (stillOnBase === undefined) {
+				stillOnBase = runGit(targetDir, ["merge-base", "--is-ancestor", landing.targetCommit, baseHead]).status === 0;
+				ancestorCache.set(landing.targetCommit, stillOnBase);
+			}
+			if (!stillOnBase) continue;
+			verifiedLandedSourceCommits.add(landing.sourceCommit);
+			if (landing.unitId && landing.scope !== "branch") {
+				landedUnitIds.add(landing.unitId);
+			}
+			if (landing.scope === "branch") {
+				verifiedBranchLandingCommits.push(landing.sourceCommit);
+			}
+		}
+	}
 	if (mergeBase && mergeBase !== baseHead) {
 		const baseBodies = runGit(targetDir, ["log", "--format=%B", "-n", "200", `${mergeBase}..${baseHead}`]);
 		if (baseBodies.status === 0) {
@@ -299,7 +320,19 @@ export function inspectDepartmentDeliveryUnits(options: {
 		const stat = numstatRes.status === 0 ? parseNumstatZ(numstatRes.stdout) : { files: 0, added: 0, deleted: 0, touchedFiles: [] };
 		if (stat.files === 0 && !trailers.length && !wfId) continue;
 
-		let landed = landedUnitIds.has(unitId) || landedUnitIds.has(sha) || landedUnitIds.has(shortSha);
+		let landed =
+			verifiedLandedSourceCommits.has(sha) ||
+			landedUnitIds.has(unitId) ||
+			landedUnitIds.has(sha) ||
+			landedUnitIds.has(shortSha);
+		if (!landed && verifiedBranchLandingCommits.length > 0) {
+			for (const branchCommit of verifiedBranchLandingCommits) {
+				if (runGit(targetDir, ["merge-base", "--is-ancestor", sha, branchCommit]).status === 0) {
+					landed = true;
+					break;
+				}
+			}
+		}
 		if (!landed && landedPatchIds.size > 0 && stat.files > 0) {
 			const diffRes = runGit(targetDir, ["diff", parent1, sha, "--", ...PROJECT_PATHS]);
 			if (diffRes.status === 0) {

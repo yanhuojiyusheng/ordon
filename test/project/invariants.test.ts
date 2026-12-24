@@ -44,7 +44,7 @@ const REGISTERED_LOCK_CALL_SITES: Readonly<Record<string, number>> = {
 	"workflow/tasks/pool-scheduler.ts": 6,
 	"workflow/token-trace.ts": 1,
 	"workflow/verification-store.ts": 2,
-	"workflow/worktree.ts": 4,
+	"workflow/worktree.ts": 6,
 };
 
 it("L3: display width matches pi-tui (emoji, variation selectors, and ANSI are not counted separately)", () => {

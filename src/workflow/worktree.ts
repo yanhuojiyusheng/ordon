@@ -22,26 +22,38 @@ import {
 	dirtyProjectFiles,
 	fastWorktreeConflictMarker,
 	git,
+	MAX_WORKTREE_LANDINGS,
 	pendingGitState,
 	pendingReason,
 	pendingReasonPair,
 	pendingState,
+	probeBranchTreeEquivalence,
 	PROJECT_PATHS,
+	sanitizeWorktreeLandings,
 	splitNul,
 	type BilingualMessage,
 	type GitOutcome,
+	type WorktreeLandingRecord,
+	type WorktreeLandingScope,
+	type WorktreeLandingStrategy,
 } from "./worktree-git-state.js";
 
 export {
 	dirtyProjectFiles,
 	fastWorktreeConflictMarker,
 	git,
+	MAX_WORKTREE_LANDINGS,
 	pendingGitState,
+	probeBranchTreeEquivalence,
 	PROJECT_PATHS,
+	sanitizeWorktreeLandings,
 	WORKTREE_FILE_CATEGORIES,
 	type BilingualMessage,
 	type GitOutcome,
 	type WorktreeFileCategory,
+	type WorktreeLandingRecord,
+	type WorktreeLandingScope,
+	type WorktreeLandingStrategy,
 };
 /**
  * Full matching rule for state directories: keep `literal` at the top level (semantics unchanged) and add one **file-level** glob
@@ -119,6 +131,8 @@ export interface WorktreeRecord {
 	parentTaskId?: string;
 	/** Provenance metadata for `"snapshot"` combined integration checkouts (`worktree({ action: "snapshot" })`). */
 	snapshotMeta?: WorktreeSnapshotMeta;
+	/** Deterministic landing receipts written when commits from this worktree land on its target branch while the worktree stays open. */
+	landings?: WorktreeLandingRecord[];
 }
 
 export interface WorktreeValidity {
@@ -1014,7 +1028,7 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 				const text = readRegularFileSync(join(index, file));
 				if (text === undefined) continue;
 				const stored = JSON.parse(text);
-				const { taskId, base, baseCommit, createdAt, owner, ownerGeneration, department, assigner, branch, kind, ownerTaskId, parentPath, parentTaskId, snapshotMeta } = stored;
+				const { taskId, base, baseCommit, createdAt, owner, ownerGeneration, department, assigner, branch, kind, ownerTaskId, parentPath, parentTaskId, snapshotMeta, landings } = stored;
 				if (typeof taskId !== "string" || `${slug(taskId)}.json` !== file || typeof base !== "string" ||
 					typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) || typeof createdAt !== "number") continue;
 				const storedPath = typeof stored.path === "string" && stored.path.trim() ? canonicalDir(stored.path) : undefined;
@@ -1066,6 +1080,7 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 						};
 					}
 				}
+				const cleanLandings = sanitizeWorktreeLandings(landings);
 				records.set(path, {
 					taskId,
 					root,
@@ -1084,6 +1099,7 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 					...(typeof parentPath === "string" && parentPath ? { parentPath: canonicalDir(parentPath) } : {}),
 					...(typeof parentTaskId === "string" && parentTaskId ? { parentTaskId } : {}),
 					...(cleanSnapshotMeta ? { snapshotMeta: cleanSnapshotMeta } : {}),
+					...(cleanLandings.length > 0 ? { landings: cleanLandings } : {}),
 				});
 			} catch {
 				// Old checkouts or a corrupt index can still be recovered via git's path and branch; never guess the merge target.
@@ -2390,6 +2406,16 @@ export function mergeWorktree(
 	commit?: string;
 	/** Short SHA of the verified source commit when `options.commit` was explicitly specified. */
 	resolvedCommit?: string;
+	/** Full source commit SHA that was merged into the target branch. */
+	sourceCommit?: string;
+	/** Full target commit SHA produced on the target branch when `newCommit === true`. */
+	targetCommit?: string;
+	/** Full Git tree SHA of the target commit when `newCommit === true`. */
+	targetTree?: string;
+	/** Target branch name receiving the merge. */
+	targetBranch?: string;
+	/** Effective strategy applied (`"squash"` or `"no-ff"`). */
+	strategy?: WorktreeMergeStrategy;
 	/**
 	 * Whether this successful merge really produced a new commit:
 	 * - squash decides locally ("Is there a staged difference / did a commit really happen") without any extra HEAD read;
@@ -2660,6 +2686,8 @@ export function mergeWorktree(
 		};
 	}
 	const effectiveStrategy: WorktreeMergeStrategy = resolved.plan.strategy;
+	const sourceCommitRes = git(record.root, ["rev-parse", "--verify", "--quiet", `${mergeRef}^{commit}`]);
+	const sourceCommitFull = sourceCommitRes.ok ? sourceCommitRes.stdout.trim() || undefined : undefined;
 	const defaultNoFfMsg = `steward: merge ${record.taskId}`;
 	const defaultSquashMsg =
 		record.kind === "department" && record.department
@@ -2714,10 +2742,18 @@ export function mergeWorktree(
 			const committed = git(targetDir, ["commit", "--only", "-m", commitMessage, "--", ...PROJECT_PATHS]);
 			if (committed.ok) {
 				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
+				const headAfter = git(targetDir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+				const targetCommitFull = headAfter.ok ? headAfter.stdout.trim() || undefined : undefined;
+				const targetTreeFull = headTreeOf(targetDir);
 				return {
 					ok: true,
 					commit: sha.stdout || undefined,
 					...(resolvedCommit ? { resolvedCommit } : {}),
+					...(sourceCommitFull ? { sourceCommit: sourceCommitFull } : {}),
+					...(targetCommitFull ? { targetCommit: targetCommitFull } : {}),
+					...(targetTreeFull ? { targetTree: targetTreeFull } : {}),
+					targetBranch: record.base,
+					strategy: effectiveStrategy,
 					newCommit: true,
 					unmergedCommits: unmergedCommits(),
 					ignored: ignored.files,
@@ -2767,10 +2803,16 @@ export function mergeWorktree(
 		const headAfter = git(targetDir, ["rev-parse", "HEAD"]);
 		const afterOid = headAfter.ok ? headAfter.stdout.trim() : undefined;
 		const newCommit = preOid && afterOid ? afterOid !== preOid : undefined;
+		const targetTreeFull = newCommit ? headTreeOf(targetDir) : undefined;
 		return {
 			ok: true,
 			commit: sha.stdout || undefined,
 			...(resolvedCommit ? { resolvedCommit } : {}),
+			...(sourceCommitFull ? { sourceCommit: sourceCommitFull } : {}),
+			...(afterOid && newCommit ? { targetCommit: afterOid } : {}),
+			...(targetTreeFull ? { targetTree: targetTreeFull } : {}),
+			targetBranch: record.base,
+			strategy: effectiveStrategy,
 			newCommit,
 			unmergedCommits: unmergedCommits(),
 			ignored: ignored.files,
@@ -3782,6 +3824,617 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 		exists: true,
 		dirty: false,
 		aheadCommits: 0,
+	};
+}
+
+/**
+ * Append deterministic landing receipts onto an existing `worktree-index/<slug>.json` record atomically.
+ * Never throws if the index entry was already removed; returns the updated record when persisted.
+ */
+export function recordWorktreeLandings(
+	record: WorktreeRecord,
+	entries: readonly WorktreeLandingRecord[],
+	options: { teamName?: string } = {},
+): WorktreeRecord | undefined {
+	const incoming = sanitizeWorktreeLandings(entries);
+	if (incoming.length === 0) return undefined;
+	const teamName = options.teamName ?? DEFAULT_TEAM;
+	const indexPath = recordFile(record.path, record.taskId);
+	if (!existsSync(indexPath)) return undefined;
+	return withStateLock(stewardPaths(record.stateRoot ?? record.root, teamName), () => {
+		const raw = readRegularFileSync(indexPath);
+		if (raw === undefined) return undefined;
+		let stored: Record<string, unknown>;
+		try {
+			const parsed = JSON.parse(raw);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+			stored = parsed as Record<string, unknown>;
+		} catch {
+			return undefined;
+		}
+		const existing = sanitizeWorktreeLandings(stored.landings);
+		const merged = sanitizeWorktreeLandings([...existing, ...incoming]);
+		const next = { ...stored, landings: merged };
+		writeJsonAtomic(indexPath, next);
+		return { ...record, landings: merged };
+	});
+}
+
+/**
+ * Fast-forward / align a standing department main-branch worktree onto `targetDir`'s current HEAD
+ * after a full linear merge leaves zero unlanded project changes.
+ *
+ * Caller MUST hold the exclusive worktree lock on `record` and MUST have verified that zero child
+ * worktrees depend on `record` and zero active resident members occupy `record.path`.
+ */
+export function realignDepartmentWorktreeToBase(
+	record: WorktreeRecord,
+	targetDir: string,
+	options: { teamName?: string } = {},
+): { ok: boolean; alignedTo?: string; reason?: string; reasonZh?: string } {
+	if (!isDepartmentWorktree(record) || !existsSync(record.path) || !existsSync(targetDir)) {
+		return {
+			ok: false,
+			reason: "cannot realign: department worktree or target directory is missing",
+			reasonZh: "无法对齐基线：部门工作树或目标目录不存在",
+		};
+	}
+	const identity = resolveWorktreeBranchIdentity(record);
+	if (!identity.ok) {
+		return { ok: false, reason: identity.reason, reasonZh: identity.reasonZh };
+	}
+	const pending = pendingGitState(record.path);
+	if (pending) {
+		return {
+			ok: false,
+			reason: `cannot realign ${record.taskId}: unfinished Git ${pending.kind}`,
+			reasonZh: `无法对齐 ${record.taskId}：存在未完成的 Git ${pending.kind}`,
+		};
+	}
+	const dirty = dirtyProjectFiles(record.path);
+	if (!dirty.ok || dirty.files.length > 0) {
+		return {
+			ok: false,
+			reason: `cannot realign ${record.taskId}: department worktree has uncommitted changes`,
+			reasonZh: `无法对齐 ${record.taskId}：部门工作树存在未提交改动`,
+		};
+	}
+	const targetHeadRes = git(targetDir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+	const deptHeadRes = git(record.path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+	const targetHead = targetHeadRes.ok ? targetHeadRes.stdout.trim() : "";
+	const deptHead = deptHeadRes.ok ? deptHeadRes.stdout.trim() : "";
+	if (!targetHead || !deptHead) {
+		return {
+			ok: false,
+			reason: "cannot realign: failed to resolve target or department HEAD",
+			reasonZh: "无法对齐：无法解析目标或部门分支 HEAD",
+		};
+	}
+	if (deptHead !== targetHead) {
+		const diffEmpty = git(targetDir, ["diff", "--quiet", targetHead, deptHead, "--", ...PROJECT_PATHS]).ok;
+		const equiv = diffEmpty || probeBranchTreeEquivalence(targetDir, targetHead, deptHead) === "equivalent";
+		if (!equiv) {
+			return {
+				ok: false,
+				reason: "cannot realign: department branch still has unlanded differences relative to target HEAD",
+				reasonZh: "无法对齐：部门分支相对目标 HEAD 仍有未合入差异",
+			};
+		}
+		const resetRes = git(record.path, ["reset", "--hard", targetHead]);
+		if (!resetRes.ok) {
+			return {
+				ok: false,
+				reason: `git reset --hard failed while realigning ${record.taskId}: ${resetRes.stderr || resetRes.stdout || "unknown"}`,
+				reasonZh: `对齐 ${record.taskId} 时 git reset --hard 失败：${resetRes.stderr || resetRes.stdout || "未知错误"}`,
+			};
+		}
+	}
+	const teamName = options.teamName ?? DEFAULT_TEAM;
+	const indexPath = recordFile(record.path, record.taskId);
+	if (existsSync(indexPath)) {
+		withStateLock(stewardPaths(record.stateRoot ?? record.root, teamName), () => {
+			const raw = readRegularFileSync(indexPath);
+			if (raw === undefined) return;
+			try {
+				const parsed = JSON.parse(raw);
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+				const next: Record<string, unknown> = { ...(parsed as Record<string, unknown>), baseCommit: targetHead };
+				delete next.landings;
+				writeJsonAtomic(indexPath, next);
+			} catch {
+				// Best-effort index refresh.
+			}
+		});
+	}
+	return { ok: true, alignedTo: targetHead };
+}
+
+export type WorktreeDeliveryState = "landed" | "equivalent" | "partial" | "unmerged" | "unknown";
+
+export type WorktreeDeliveryBlocker =
+	| "identity_mismatch"
+	| "pending_git"
+	| "dirty"
+	| "ignored_artifacts"
+	| "probe_failed"
+	| "missing_baseline";
+
+export interface WorktreeDeliveryInspection {
+	state: WorktreeDeliveryState;
+	/** Whether explicit `worktree drop <id>` without `force: true` is safe to proceed. */
+	safeToDrop: boolean;
+	/** Whether default bulk `worktree prune` (without `includeSquashed: true`) may clean this worktree. */
+	safeToPrune: boolean;
+	/** Whether `worktree prune --include-squashed` may clean this worktree. */
+	safeToPruneSquashed: boolean;
+	exists: boolean;
+	dirty: boolean;
+	aheadCommits: number;
+	baseAheadCommits?: number;
+	blocker?: WorktreeDeliveryBlocker;
+	unknownBaseline?: boolean;
+	validLandings: WorktreeLandingRecord[];
+	unmergedUnitCount?: number;
+	badge: string;
+	badgeZh: string;
+	reason: string;
+	reasonZh: string;
+}
+
+function formatLandingRange(landings: readonly WorktreeLandingRecord[]): string {
+	if (landings.length === 0) return "";
+	const sorted = [...landings].sort((a, b) => a.at - b.at);
+	const strategies = [...new Set(sorted.map((l) => l.strategy))];
+	const stratLabel = strategies.length === 1 ? strategies[0]! : "merged";
+	const first = sorted[0]!.targetCommit.slice(0, 7);
+	const last = sorted[sorted.length - 1]!.targetCommit.slice(0, 7);
+	const range = first === last ? first : `${first}..${last}`;
+	return `${stratLabel} -> ${range}`;
+}
+
+/**
+ * Unified 5-state worktree delivery provenance & cleanup inspection (`landed` / `equivalent` /
+ * `partial` / `unmerged` / `unknown`).
+ *
+ * Enforces the hard safety floor first (pending Git ops, branch identity, dirty working tree,
+ * missing baseline, ignored deliverables), then validates persisted `record.landings` via live
+ * `git merge-base --is-ancestor` checks (defending against target branch rollbacks) and falls back
+ * to zero-side-effect `git merge-tree --write-tree` equivalence checks when real branch changes
+ * already exist on the target branch.
+ */
+export function inspectWorktreeDeliveryState(record: WorktreeRecord): WorktreeDeliveryInspection {
+	const dirExists = existsSync(record.path);
+	if (isSnapshotWorktree(record)) {
+		return {
+			state: "landed",
+			safeToDrop: true,
+			safeToPrune: true,
+			safeToPruneSquashed: true,
+			exists: dirExists,
+			dirty: false,
+			aheadCommits: 0,
+			validLandings: [],
+			badge: "snapshot · safe to drop",
+			badgeZh: "快照 · 可清理",
+			reason: "disposable integration verification snapshot (safe to drop or prune when idle)",
+			reasonZh: "一次性集成验证快照（空闲时可直接 drop 或 prune 清理）",
+		};
+	}
+
+	if (!dirExists) {
+		const branchProbe = record.branch ? probeRef(record.root, `refs/heads/${record.branch}`) : "absent";
+		if (branchProbe === "unknown") {
+			return {
+				state: "unknown",
+				safeToDrop: false,
+				safeToPrune: false,
+				safeToPruneSquashed: false,
+				exists: false,
+				dirty: false,
+				aheadCommits: 0,
+				blocker: "probe_failed",
+				unknownBaseline: true,
+				validLandings: [],
+				badge: "unknown (branch probe failed)",
+				badgeZh: "未知（分支探测失败）",
+				reason: "the directory is gone but the branch state cannot be verified; keeping the branch conservatively",
+				reasonZh: "目录已不存在但无法确认分支状态，保守保留分支",
+			};
+		}
+		if (branchProbe === "absent") {
+			return {
+				state: "landed",
+				safeToDrop: true,
+				safeToPrune: true,
+				safeToPruneSquashed: true,
+				exists: false,
+				dirty: false,
+				aheadCommits: 0,
+				validLandings: [],
+				badge: "gone · safe to drop",
+				badgeZh: "目录已不存在 · 可清理",
+				reason: "the isolation directory is gone and has no unmerged commits",
+				reasonZh: "隔离目录已不存在且无未合入提交",
+			};
+		}
+	}
+
+	// Hard safety floor for live directories.
+	let dirty = false;
+	if (dirExists) {
+		const pending = pendingGitState(record.path);
+		if (pending) {
+			return {
+				state: "unknown",
+				safeToDrop: false,
+				safeToPrune: false,
+				safeToPruneSquashed: false,
+				exists: true,
+				dirty: true,
+				aheadCommits: 0,
+				blocker: "pending_git",
+				validLandings: [],
+				badge: `pending git ${pending.kind}`,
+				badgeZh: `未完成的 Git ${pending.kind}`,
+				reason: `worktree has an unfinished Git ${pending.kind}`,
+				reasonZh: `工作树存在未完成的 Git ${pending.kind}`,
+			};
+		}
+		const identity = resolveWorktreeBranchIdentity(record);
+		if (!identity.ok) {
+			return {
+				state: "unknown",
+				safeToDrop: false,
+				safeToPrune: false,
+				safeToPruneSquashed: false,
+				exists: true,
+				dirty: false,
+				aheadCommits: 0,
+				blocker: "identity_mismatch",
+				validLandings: [],
+				badge: "unknown (branch mismatch)",
+				badgeZh: "未知（分支不匹配）",
+				reason: identity.reason,
+				reasonZh: identity.reasonZh,
+			};
+		}
+		const dirtyRes = dirtyProjectFiles(record.path);
+		if (!dirtyRes.ok) {
+			return {
+				state: "unknown",
+				safeToDrop: false,
+				safeToPrune: false,
+				safeToPruneSquashed: false,
+				exists: true,
+				dirty: true,
+				aheadCommits: 0,
+				blocker: "probe_failed",
+				validLandings: [],
+				badge: "unknown (status unreadable)",
+				badgeZh: "未知（状态不可读）",
+				reason: "cannot read the worktree status; keeping it conservatively",
+				reasonZh: "无法读取 worktree 状态，保守保留",
+			};
+		}
+		dirty = dirtyRes.files.length > 0;
+	}
+
+	const probeCwd = dirExists ? record.path : record.root;
+	const branchRef = dirExists ? "HEAD" : `refs/heads/${record.branch}`;
+	const ahead = countAheadCommits(probeCwd, record, branchRef);
+	if (ahead === undefined) {
+		return {
+			state: "unknown",
+			safeToDrop: false,
+			safeToPrune: false,
+			safeToPruneSquashed: false,
+			exists: dirExists,
+			dirty,
+			aheadCommits: 0,
+			blocker: "missing_baseline",
+			unknownBaseline: true,
+			validLandings: [],
+			badge: "unknown (missing baseline)",
+			badgeZh: "未知（缺少基线）",
+			reason: dirExists
+				? "the baseline record is missing; keeping it conservatively"
+				: "the directory is gone but the baseline is unknown; keeping the branch conservatively",
+			reasonZh: dirExists
+				? "缺少基线记录，保守保留"
+				: "目录已不存在但基线未知，保守保留分支",
+		};
+	}
+
+	// Resolve live target head & branch head for provenance / drift / equivalence verification.
+	const targetRef =
+		record.base && probeRef(record.root, `refs/heads/${record.base}`) === "present"
+			? `refs/heads/${record.base}`
+			: record.baseCommit && git(record.root, ["rev-parse", "--verify", "--quiet", record.baseCommit]).ok
+				? record.baseCommit
+				: undefined;
+	const targetName = record.base || "base";
+	const targetHead = targetRef
+		? (() => {
+				const r = git(record.root, ["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`]);
+				return r.ok ? r.stdout.trim() || undefined : undefined;
+			})()
+		: undefined;
+	const branchHead = (() => {
+		const r = git(probeCwd, ["rev-parse", "--verify", "--quiet", `${branchRef}^{commit}`]);
+		return r.ok ? r.stdout.trim() || undefined : undefined;
+	})();
+	const baseAheadCommits =
+		targetHead && branchHead
+			? (() => {
+					const r = git(record.root, ["rev-list", "--count", `${branchHead}..${targetHead}`]);
+					if (!r.ok) return undefined;
+					const n = Number(r.stdout.trim());
+					return Number.isFinite(n) && n >= 0 ? n : undefined;
+				})()
+			: undefined;
+	const driftSuffix = baseAheadCommits && baseAheadCommits > 0 ? ` · base +${baseAheadCommits}` : "";
+	const driftSuffixZh = baseAheadCommits && baseAheadCommits > 0 ? ` · 基线 +${baseAheadCommits}` : "";
+
+	// Validate recorded landings against the LIVE target branch (prevents false `landed` after `git reset --hard`).
+	const validLandings: WorktreeLandingRecord[] = [];
+	if (targetHead && Array.isArray(record.landings) && record.landings.length > 0) {
+		const ancestorCache = new Map<string, boolean>();
+		for (const landing of record.landings) {
+			let stillOnTarget = ancestorCache.get(landing.targetCommit);
+			if (stillOnTarget === undefined) {
+				stillOnTarget = git(record.root, ["merge-base", "--is-ancestor", landing.targetCommit, targetHead]).ok;
+				ancestorCache.set(landing.targetCommit, stillOnTarget);
+			}
+			if (stillOnTarget) validLandings.push(landing);
+		}
+	}
+
+	if (dirty) {
+		const isPartial = validLandings.length > 0;
+		return {
+			state: isPartial ? "partial" : "unmerged",
+			safeToDrop: false,
+			safeToPrune: false,
+			safeToPruneSquashed: false,
+			exists: true,
+			dirty: true,
+			aheadCommits: ahead,
+			...(baseAheadCommits !== undefined ? { baseAheadCommits } : {}),
+			blocker: "dirty",
+			validLandings,
+			badge: isPartial
+				? `partial (${validLandings.length} landed, uncommitted changes)${driftSuffix}`
+				: `unmerged (uncommitted changes)${driftSuffix}`,
+			badgeZh: isPartial
+				? `部分已合入（${validLandings.length} 项已落地，存在未提交改动）${driftSuffixZh}`
+				: `未合入（存在未提交改动）${driftSuffixZh}`,
+			reason: "there are uncommitted changes",
+			reasonZh: "存在未提交改动",
+		};
+	}
+
+	const hasIgnored = dirExists && shouldKeepWorktree(ignoredArtifacts(record.path));
+
+	if (ahead === 0) {
+		if (hasIgnored) {
+			return {
+				state: "landed",
+				safeToDrop: false,
+				safeToPrune: false,
+				safeToPruneSquashed: false,
+				exists: dirExists,
+				dirty: false,
+				aheadCommits: 0,
+				...(baseAheadCommits !== undefined ? { baseAheadCommits } : {}),
+				blocker: "ignored_artifacts",
+				validLandings,
+				badge: `landed · ignored deliverables${driftSuffix}`,
+				badgeZh: `已合入 · 保留被忽略交付物${driftSuffixZh}`,
+				reason: "there are ignored deliverables that never entered a commit (or the list cannot be confirmed); keeping it conservatively",
+				reasonZh: "存在未纳入提交的被忽略交付物（或无法确认清单），保守保留",
+			};
+		}
+		return {
+			state: "landed",
+			safeToDrop: true,
+			safeToPrune: true,
+			safeToPruneSquashed: true,
+			exists: dirExists,
+			dirty: false,
+			aheadCommits: 0,
+			...(baseAheadCommits !== undefined ? { baseAheadCommits } : {}),
+			validLandings,
+			badge: `landed · safe to drop${driftSuffix}`,
+			badgeZh: `已合入 · 可安全清理${driftSuffixZh}`,
+			reason: dirExists
+				? "no uncommitted changes and no unmerged commits (empty or already merged)"
+				: "the isolation directory is gone and has no unmerged commits",
+			reasonZh: dirExists
+				? "无未提交改动且无未合入提交（空或已合并）"
+				: "隔离目录已不存在且无未合入提交",
+		};
+	}
+
+	// ahead > 0
+	if (!targetHead || !branchHead) {
+		return {
+			state: "unknown",
+			safeToDrop: false,
+			safeToPrune: false,
+			safeToPruneSquashed: false,
+			exists: dirExists,
+			dirty: false,
+			aheadCommits: ahead,
+			blocker: "probe_failed",
+			validLandings,
+			badge: "unknown (commit probe failed)",
+			badgeZh: "未知（提交探测失败）",
+			reason: "cannot verify branch commits against the baseline; keeping it conservatively",
+			reasonZh: "无法核对分支与基线的提交关系，保守保留",
+		};
+	}
+
+	// Check whether the branch has real project file changes relative to its merge-base with target.
+	// Empty commits (`--allow-empty`) and net-zero add+delete histories carry no content delta and must NOT
+	// be treated as content-equivalent to a landed merge without a real landing receipt.
+	const mergeBaseRes = git(record.root, ["merge-base", targetHead, branchHead]);
+	const mergeBase = mergeBaseRes.ok ? mergeBaseRes.stdout.trim() : "";
+	const hasRealContentDiff = mergeBase
+		? !git(record.root, ["diff", "--quiet", mergeBase, branchHead, "--", ...PROJECT_PATHS]).ok
+		: false;
+
+	const treeEquiv = hasRealContentDiff
+		? probeBranchTreeEquivalence(record.root, targetHead, branchHead)
+		: "different";
+
+	if (validLandings.length > 0) {
+		const branchLandingCommits: string[] = [];
+		const validSourceCommits = new Set<string>();
+		let branchLandingCoversHead = false;
+		for (const l of validLandings) {
+			validSourceCommits.add(l.sourceCommit);
+			const effectiveScope: WorktreeLandingScope = l.scope ?? (l.strategy === "linear" ? "unit" : "branch");
+			if (effectiveScope === "branch") {
+				branchLandingCommits.push(l.sourceCommit);
+				if (l.sourceCommit === branchHead) branchLandingCoversHead = true;
+			}
+		}
+
+		const fpRes = git(record.root, ["log", "--first-parent", "--format=%H", `${targetHead}..${branchHead}`]);
+		const firstParentShas = fpRes.ok
+			? fpRes.stdout
+					.split(/\r?\n/)
+					.map((s) => s.trim())
+					.filter(Boolean)
+			: [];
+		let coveredCount = 0;
+		for (const sha of firstParentShas) {
+			if (validSourceCommits.has(sha)) {
+				coveredCount += 1;
+				continue;
+			}
+			if (branchLandingCommits.some((bc) => git(record.root, ["merge-base", "--is-ancestor", sha, bc]).ok)) {
+				coveredCount += 1;
+			}
+		}
+		const uncoveredCount = Math.max(0, firstParentShas.length - coveredCount);
+		const allLanded =
+			branchLandingCoversHead ||
+			(firstParentShas.length > 0 && uncoveredCount === 0) ||
+			treeEquiv === "equivalent";
+
+		if (allLanded) {
+			const landingSummary = formatLandingRange(validLandings);
+			if (hasIgnored) {
+				return {
+					state: "landed",
+					safeToDrop: false,
+					safeToPrune: false,
+					safeToPruneSquashed: false,
+					exists: dirExists,
+					dirty: false,
+					aheadCommits: ahead,
+					...(baseAheadCommits !== undefined ? { baseAheadCommits } : {}),
+					blocker: "ignored_artifacts",
+					validLandings,
+					badge: `landed (${landingSummary}) · ignored deliverables${driftSuffix}`,
+					badgeZh: `已合入（${landingSummary}）· 保留被忽略交付物${driftSuffixZh}`,
+					reason: "there are ignored deliverables that never entered a commit (or the list cannot be confirmed); keeping it conservatively",
+					reasonZh: "存在未纳入提交的被忽略交付物（或无法确认清单），保守保留",
+				};
+			}
+			return {
+				state: "landed",
+				safeToDrop: true,
+				safeToPrune: true,
+				safeToPruneSquashed: true,
+				exists: dirExists,
+				dirty: false,
+				aheadCommits: ahead,
+				...(baseAheadCommits !== undefined ? { baseAheadCommits } : {}),
+				validLandings,
+				badge: `landed (${landingSummary}) · safe to drop${driftSuffix}`,
+				badgeZh: `已合入（${landingSummary}）· 可安全清理${driftSuffixZh}`,
+				reason: `all changes landed on ${targetName} (${landingSummary})`,
+				reasonZh: `全部改动已合入 ${targetName}（${landingSummary}）`,
+			};
+		}
+
+		const landedCount = Math.max(coveredCount, new Set(validLandings.map((l) => l.unitId)).size);
+		const remainingCount = uncoveredCount > 0 ? uncoveredCount : ahead;
+		return {
+			state: "partial",
+			safeToDrop: false,
+			safeToPrune: false,
+			safeToPruneSquashed: false,
+			exists: dirExists,
+			dirty: false,
+			aheadCommits: ahead,
+			...(baseAheadCommits !== undefined ? { baseAheadCommits } : {}),
+			validLandings,
+			unmergedUnitCount: remainingCount,
+			badge: `partial: ${landedCount} landed, ${remainingCount} unmerged${driftSuffix}`,
+			badgeZh: `部分已合入：${landedCount} 项已落地，${remainingCount} 项未合入${driftSuffixZh}`,
+			reason: `${landedCount} landed on ${targetName}, ${remainingCount} unmerged commit(s) remain`,
+			reasonZh: `${landedCount} 项已合入 ${targetName}，仍有 ${remainingCount} 个提交未合入`,
+		};
+	}
+
+	if (treeEquiv === "equivalent") {
+		if (hasIgnored) {
+			return {
+				state: "equivalent",
+				safeToDrop: false,
+				safeToPrune: false,
+				safeToPruneSquashed: false,
+				exists: dirExists,
+				dirty: false,
+				aheadCommits: ahead,
+				...(baseAheadCommits !== undefined ? { baseAheadCommits } : {}),
+				blocker: "ignored_artifacts",
+				validLandings: [],
+				badge: `equivalent on ${targetName} · ignored deliverables${driftSuffix}`,
+				badgeZh: `内容已等价于 ${targetName} · 保留被忽略交付物${driftSuffixZh}`,
+				reason: "there are ignored deliverables that never entered a commit (or the list cannot be confirmed); keeping it conservatively",
+				reasonZh: "存在未纳入提交的被忽略交付物（或无法确认清单），保守保留",
+			};
+		}
+		return {
+			state: "equivalent",
+			safeToDrop: true,
+			safeToPrune: false,
+			safeToPruneSquashed: true,
+			exists: dirExists,
+			dirty: false,
+			aheadCommits: ahead,
+			...(baseAheadCommits !== undefined ? { baseAheadCommits } : {}),
+			validLandings: [],
+			badge: `equivalent on ${targetName} · safe to drop${driftSuffix}`,
+			badgeZh: `内容已等价于 ${targetName} · 可安全清理${driftSuffixZh}`,
+			reason: `branch content is already equivalent to ${targetName} (0 net diff; safe to drop explicitly or prune with includeSquashed: true)`,
+			reasonZh: `分支内容已与 ${targetName} 完全等价（零净差异；可直接 drop 或通过 prune --include-squashed 清理）`,
+		};
+	}
+
+	return {
+		state: "unmerged",
+		safeToDrop: false,
+		safeToPrune: false,
+		safeToPruneSquashed: false,
+		exists: dirExists,
+		dirty: false,
+		aheadCommits: ahead,
+		...(baseAheadCommits !== undefined ? { baseAheadCommits } : {}),
+		validLandings: [],
+		unmergedUnitCount: ahead,
+		badge: `unmerged (${ahead} commit${ahead === 1 ? "" : "s"})${driftSuffix}`,
+		badgeZh: `未合入（${ahead} 个提交）${driftSuffixZh}`,
+		reason: dirExists
+			? `${ahead} commit(s) are not merged into the baseline`
+			: `the directory is gone but the branch still has ${ahead} unmerged commit(s)`,
+		reasonZh: dirExists
+			? `存在 ${ahead} 个未合入基线的提交`
+			: `目录已不存在但分支仍有 ${ahead} 个未合入提交`,
 	};
 }
 

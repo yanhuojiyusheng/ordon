@@ -39,10 +39,14 @@ export {
 };
 import {
 	dirtyProjectFiles,
+	headTreeOf,
 	ignoredArtifacts,
 	pendingGitState,
+	probeBranchTreeEquivalence,
 	PROJECT_PATHS,
+	recordWorktreeLandings,
 	shouldKeepWorktree,
+	type WorktreeLandingRecord,
 	type WorktreeRecord,
 } from "./worktree.js";
 import {
@@ -310,6 +314,7 @@ export function linearMergeDepartmentUnits(options: {
 	units?: readonly string[];
 	keepWorktree?: boolean;
 	allowDirtyMain?: boolean;
+	teamName?: string;
 	wfHistory?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
 }): LinearDepartmentMergeResult {
 	const { targetDir, deptRecord, departmentName, wfHistory } = options;
@@ -452,6 +457,8 @@ export function linearMergeDepartmentUnits(options: {
 	};
 
 	const landed: Array<{ unitId: string; title: string; commit: string }> = [];
+	const landingRecords: WorktreeLandingRecord[] = [];
+	const landedAt = Date.now();
 	for (const unit of selected) {
 		const cpArgs = unit.isMergeCommit
 			? ["cherry-pick", "--no-commit", "-m", "1", unit.sha]
@@ -469,6 +476,20 @@ export function linearMergeDepartmentUnits(options: {
 		if (stagedDiff.status === 0) {
 			// Empty net delta (already equivalent on base); clear any CHERRY_PICK_HEAD cleanly and continue.
 			runGit(targetDir, ["reset", "--mixed", "HEAD"]);
+			const currentTargetHead = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+			if (currentTargetHead) {
+				const targetTree = headTreeOf(targetDir);
+				landingRecords.push({
+					unitId: unit.unitId,
+					sourceCommit: unit.sha,
+					targetBranch: report.baseBranch,
+					targetCommit: currentTargetHead,
+					...(targetTree ? { targetTree } : {}),
+					strategy: "linear",
+					scope: "unit",
+					at: landedAt,
+				});
+			}
 			continue;
 		}
 		const msg = buildLinearCommitMessage(unit);
@@ -482,11 +503,40 @@ export function linearMergeDepartmentUnits(options: {
 			);
 		}
 		const newSha = gitTrim(targetDir, ["rev-parse", "--short", "HEAD"]) ?? "";
+		const fullSha = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+		if (fullSha) {
+			const targetTree = headTreeOf(targetDir);
+			landingRecords.push({
+				unitId: unit.unitId,
+				sourceCommit: unit.sha,
+				targetBranch: report.baseBranch,
+				targetCommit: fullSha,
+				...(targetTree ? { targetTree } : {}),
+				strategy: "linear",
+				scope: "unit",
+				at: landedAt,
+			});
+		}
 		landed.push({ unitId: unit.unitId, title: unit.title, commit: newSha });
 	}
 
+	if (landingRecords.length > 0) {
+		try {
+			recordWorktreeLandings(deptRecord, landingRecords, {
+				...(options.teamName ? { teamName: options.teamName } : {}),
+			});
+		} catch {
+			// Best-effort provenance persistence after commits already landed on target.
+		}
+	}
+
+	const currentHeadFull = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
 	const remainingDiff = runGit(targetDir, ["diff", "--quiet", "HEAD", report.deptHead, "--", ...PROJECT_PATHS]);
-	const diffEmptyAfterMerge = remainingDiff.status === 0;
+	const diffEmptyAfterMerge =
+		remainingDiff.status === 0 ||
+		(heldBackUnits.length === 0 &&
+			Boolean(currentHeadFull) &&
+			probeBranchTreeEquivalence(targetDir, currentHeadFull!, report.deptHead) === "equivalent");
 	const landedSummary = landed.map((l) => `${l.unitId} (${l.commit})`).join(" → ");
 	const heldNote =
 		heldBackUnits.length > 0
