@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.8] - 2026-12-24
+
 ### New Features
 
 - **In-flight workflow graph topology editing**: `update_wf` can now patch future unstarted sections of a running workflow graph (`nodes` to add, partial-patch, or `null`-delete waiting nodes; `edges` for the revised edge list; `output`; and `preview`) with in-lock topology revalidation and monotonic `topologyVersion` tracking, while keeping completed and running nodes immutable.

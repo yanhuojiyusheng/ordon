@@ -6,7 +6,7 @@
 
 > **让模型负责判断、规划、创造和验收，让程序负责记录、同步、调度和重复性操作。**
 
-Status: **v0.8.7** — 层级化团队（boss → 部长 → worker/reviewer/explorer）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**单行状态条**界面（不画整屏框、不接管页脚）、`/steward <任意文字>` 发起任务、`/steward cost` 看花费，以及 **`Task` 契约与 `Plan` 自驱解耦**：全员共用零弹窗三态 `plan` 工具，在 `maxTeamSize` 硬上限内招人直接免审入册。状态目录在 `.pi/steward/`。
+Status: **v0.8.8** — 层级化团队（boss → 部长 → worker/reviewer/explorer）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**单行状态条**界面（不画整屏框、不接管页脚）、`/steward <任意文字>` 发起任务、`/steward cost` 看花费，以及 **`Task` 契约与 `Plan` 自驱解耦**：全员共用零弹窗三态 `plan` 工具，在 `maxTeamSize` 硬上限内招人直接免审入册。状态目录在 `.pi/steward/`。
 
 ## Install
 
@@ -426,7 +426,7 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 ## 默认配置
 
 <!-- AUTO-GENERATED:CONFIG:START -->
-> 由 `src/team/types.ts` 的 `DEFAULT_CONFIG` 与 `package.json` 自动同步（版本 `v0.8.7` · Node `>=22.19.0`，运行 `pnpm docs:sync` 刷新）。
+> 由 `src/team/types.ts` 的 `DEFAULT_CONFIG` 与 `package.json` 自动同步（版本 `v0.8.8` · Node `>=22.19.0`，运行 `pnpm docs:sync` 刷新）。
 
 | 配置项 | 默认值 |
 | --- | --- |
