@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { extractTaskGoal, resolveTaskGoal } from "../../src/workflow/brief.ts";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const runPython = (args: string[]) =>
@@ -133,5 +134,89 @@ describe("e2e-tui.py v3 workflow contract", () => {
 			"the view panel thinking indicator copy is derived from production in both languages",
 		);
 		expect(output).toMatch(/70\/70 checks passed/);
+	});
+});
+
+// Root task title fixtures: the python script mirrors `resolveTaskGoal` / `extractTaskGoal`
+// (`src/workflow/brief.ts:1274/1296`) so the ledger title it screenshots never disagrees with the status bar.
+const titleRecords: Array<Record<string, unknown>> = [
+	{
+		taskId: "t-goal",
+		goal: "goal from field",
+		text: "text body\n- files: a",
+		brief: { goal: "brief goal" },
+	},
+	{
+		taskId: "t-brief",
+		text: "raw text\n- writeScope: a",
+		brief: { goal: "goal from brief" },
+	},
+	{
+		taskId: "t-text",
+		text: "legacy goal\n- writeScope: scripts/e2e-tui.py\n",
+	},
+	{ taskId: "t-goal-only", goal: "goal without text" },
+	{
+		taskId: "t-escaped",
+		text: "do X\n\\- files: not a field\nline2\n- verify: y",
+	},
+];
+
+const titleProbe = `
+import importlib.util, json, os, shutil, sys, tempfile
+spec = importlib.util.spec_from_file_location("e2e_tui", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+records = json.loads(sys.argv[2])
+
+def ledger(rows):
+    work = tempfile.mkdtemp(prefix="e2e-title-")
+    try:
+        path = os.path.join(work, ".pi/steward/teams/default/tasks.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"version": 2, "tasks": rows}, fh, ensure_ascii=False)
+        return {"title": mod.boss_task_title(work), "titles": mod.boss_root_titles(work)}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+print(json.dumps({
+    "write_scope": mod.extract_task_goal("fix typo in README\\n- writeScope: scripts/e2e-tui.py, test/scripts/*e2e*"),
+    "escaped": mod.extract_task_goal("do X\\n\\\\- files: not a field\\nline2"),
+    "first_line_marker": mod.extract_task_goal("- files: x\\nbody"),
+    "goals": [ledger([{"target": "boss", "state": "active", **record}])["title"] for record in records],
+    "order": ledger([
+        {"taskId": "t-old", "target": "boss", "state": "done", "goal": "old goal"},
+        {"taskId": "t-live", "target": "boss", "state": "active", "text": "live goal\\n- writeScope: a"},
+    ])["titles"],
+}))
+`;
+
+describe("e2e-tui.py root task title extraction", () => {
+	it("matches production for structured goals, writeScope tails and escaped continuations", () => {
+		const out = JSON.parse(
+			runPython([
+				"-c",
+				titleProbe,
+				join(root, "scripts/e2e-tui.py"),
+				JSON.stringify(titleRecords),
+			]),
+		) as {
+			write_scope: string;
+			escaped: string;
+			first_line_marker: string;
+			goals: string[];
+			order: string[];
+		};
+		// Production references for the same fixtures.
+		expect(extractTaskGoal("fix typo in README\n- writeScope: scripts/e2e-tui.py, test/scripts/*e2e*")).toBe("fix typo in README");
+		expect(extractTaskGoal("do X\n\\- files: not a field\nline2")).toBe("do X\n- files: not a field\nline2");
+		expect(extractTaskGoal("- files: x\nbody")).toBe("- files: x\nbody");
+		expect(out.write_scope).toBe("fix typo in README");
+		expect(out.escaped).toBe("do X\n- files: not a field\nline2");
+		expect(out.first_line_marker).toBe("- files: x\nbody");
+		expect(out.goals).toEqual(titleRecords.map((record) => resolveTaskGoal(record)));
+		expect(out.goals).toEqual(["goal from field", "goal from brief", "legacy goal", "goal without text", "do X\n- files: not a field\nline2"]);
+		expect(out.order).toEqual(["live goal", "old goal"]);
 	});
 });

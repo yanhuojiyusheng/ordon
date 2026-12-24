@@ -544,25 +544,73 @@ def display_width(text: str) -> int:
 
 
 # the task name in the status bar is not the user's text but the goal of boss's root task
-# (src/workflow/runtime.ts:2221 runtime.currentTask → the active `text` among `assignedTasksOf("boss")`,
-# then `src/workflow/brief.ts:113 extractTaskGoal` strips the files/context/boundaries/verify tail),
+# (src/workflow/runtime.ts:5902 runtime.currentTask → `resolveTaskGoal` of the active `text` among `assignedTasksOf("boss")`),
+# `src/workflow/brief.ts:1274 resolveTaskGoal` prefers the structured `goal` / `brief.goal` fields and falls back to
+# `src/workflow/brief.ts:1296 extractTaskGoal`, which strips the files/writeScope/context/boundaries/verify tail
+# (`src/workflow/brief.ts:1163/1167/1177/1225`) and decodes escaped continuation lines (`src/workflow/brief.ts:1213`),
 # boss may reword it (writing "fix the typo in README.md" for "fix the typo in README"),
 # so the assertion cannot substring-match the fixed `TASK`; it compares the ledger's root goal with what remains on screen;
 # the root task is archived after closing, so snapshot the title at the hire admission frame.
 #
 # the old script read the `- task:` line of `.pi/steward/plan.md` — nobody writes that file since 932386f,
 # so the return value was always empty and "the task name is still visible" was permanently red.
-BRIEF_META_TAIL = re.compile(r"\n(?:- (?:files|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)[\s\S]*$")
+BRIEF_FIELD_HEAD_SOURCE = r"- (?:files|writeScope|context|boundaries|verify):"
+BRIEF_LEGACY_SECTION_SOURCE = r"\[\s*(?:派活契约|Task brief)\]|<steward-map>"
+BRIEF_FIELD_HEAD_RE = re.compile(rf"^{BRIEF_FIELD_HEAD_SOURCE}")
+BRIEF_LEGACY_SECTION_HEAD_RE = re.compile(rf"^(?:{BRIEF_LEGACY_SECTION_SOURCE})")
+BRIEF_META_TAIL = re.compile(rf"\n(?:{BRIEF_FIELD_HEAD_SOURCE}|{BRIEF_LEGACY_SECTION_SOURCE})[\s\S]*$")
+
+
+def _is_brief_marker_line(line: str) -> bool:
+    """Whether a line would start a contract field / legacy section (`src/workflow/brief.ts:1183 isBriefMarkerLine`)."""
+    return bool(BRIEF_FIELD_HEAD_RE.match(line) or BRIEF_LEGACY_SECTION_HEAD_RE.match(line))
+
+
+def _is_escaped_brief_continuation(line: str) -> bool:
+    """Only marker-shaped lines carrying our leading escape(s) decode (`src/workflow/brief.ts:1205 isEscapedBriefContinuation`)."""
+    if not line.startswith("\\"):
+        return False
+    start = 0
+    while start < len(line) and line[start] == "\\":
+        start += 1
+    return _is_brief_marker_line(line[start:])
+
+
+def _decode_brief_continuation_lines(value: str) -> str:
+    """Decode goal lines escaped by `formatTaskBrief` (`src/workflow/brief.ts:1213 decodeBriefContinuationLines`)."""
+    return "\n".join(
+        line[1:] if index > 0 and _is_escaped_brief_continuation(line) else line
+        for index, line in enumerate(value.split("\n"))
+    )
 
 
 def extract_task_goal(task_text: str) -> str:
-    """Same rule as `src/workflow/brief.ts:113 extractTaskGoal`: the bare goal with trailing contract fields stripped."""
-    stripped = BRIEF_META_TAIL.sub("", task_text).strip()
-    return stripped or task_text.strip()
+    """Same rule as `src/workflow/brief.ts:1296 extractTaskGoal`: the bare goal with the trailing contract tail cut."""
+    match = BRIEF_META_TAIL.search(task_text)
+    if match is None:
+        return _decode_brief_continuation_lines(task_text).strip()
+    head = task_text[: match.start()]
+    if not head.strip():
+        return task_text.strip()
+    return _decode_brief_continuation_lines(head).strip()
+
+
+def resolve_task_goal(record: dict) -> str:
+    """Same rule as `src/workflow/brief.ts:1274 resolveTaskGoal`: structured `goal` / `brief.goal` first, legacy text last."""
+    goal = record.get("goal")
+    if isinstance(goal, str) and goal.strip():
+        return goal.strip()
+    brief = record.get("brief")
+    if isinstance(brief, dict):
+        brief_goal = brief.get("goal")
+        if isinstance(brief_goal, str) and brief_goal.strip():
+            return brief_goal.strip()
+    text = record.get("text")
+    return extract_task_goal(text) if isinstance(text, str) else ""
 
 
 def read_tasks(cwd: str) -> list[dict]:
-    """Read `.pi/steward/teams/default/tasks.json` (v1/v2 both carry `taskId`/`target`/`text`); empty table when missing."""
+    """Read `.pi/steward/teams/default/tasks.json` (v1/v2 both carry `taskId`/`target`; the goal may also live in `goal`/`brief.goal`); empty table when missing."""
     try:
         with open(os.path.join(cwd, ".pi/steward/teams/default/tasks.json"), encoding="utf-8") as fh:
             raw = json.load(fh)
@@ -570,7 +618,11 @@ def read_tasks(cwd: str) -> list[dict]:
         return []
     tasks = raw.get("tasks") if isinstance(raw, dict) else None
     return [
-        task for task in tasks or [] if isinstance(task, dict) and isinstance(task.get("taskId"), str) and isinstance(task.get("text"), str)
+        task
+        for task in tasks or []
+        if isinstance(task, dict)
+        and isinstance(task.get("taskId"), str)
+        and (isinstance(task.get("text"), str) or bool(resolve_task_goal(task)))
     ]
 
 
@@ -584,13 +636,13 @@ def boss_root_titles(cwd: str) -> list[str]:
     """Goal list of boss's root task (active first); archived after closing, so read it at the hire admission frame."""
     roots = [task for task in read_tasks(cwd) if task.get("target") == "boss"]
     roots.sort(key=lambda task: task.get("state") != "active")
-    return [extract_task_goal(task["text"]) for task in roots]
+    return [resolve_task_goal(task) for task in roots]
 
 
 def boss_task_title(cwd: str) -> str:
     """Task name expected on screen: boss's root task goal (empty without a root task; the caller flags it)."""
     root = boss_root_task(cwd)
-    return extract_task_goal(root["text"]) if root else ""
+    return resolve_task_goal(root) if root else ""
 
 
 def status_task_segment(frame: str) -> str | None:
