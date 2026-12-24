@@ -163,3 +163,101 @@ it("M7d: a get_wf miss carries isError, hits and list states do not", async () =
 	const memberList = await member.execute("member-list", {});
 	expect(!memberList.isError, `the list state without wfId must not carry isError, actual: ${memberList.isError}`).toBeTruthy();
 });
+
+// ---------------------------------------------------------------- fire: quoted codenames with spaces / ambiguity refusal
+it("M7e: /steward fire supports quoted space-bearing codenames and refuses ambiguous unquoted spans", async () => {
+	const fired: string[][] = [];
+	const notices: Array<{ text: string; level?: string }> = [];
+	const rows = [
+		{ name: "w1", codename: "Ada Lovelace", role: "worker", department: "", state: "idle" },
+		{ name: "Ada", codename: "Bob", role: "worker", department: "", state: "idle" },
+		{ name: "Lovelace", codename: "Cy", role: "worker", department: "", state: "idle" },
+	];
+	const deps = {
+		runtime: {
+			lines: () => rows,
+			fire: async (names: string[]) => {
+				fired.push(names);
+				return { ok: true, message: "fired" };
+			},
+			config: { bossDelivery: "steer", language: "en" as "en" | "zh" },
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: root, ui: { notify: (text: string, level?: string) => notices.push({ text, level }), confirm: async () => true } },
+	};
+
+	await runStewardCommand('fire "Ada Lovelace"', deps as unknown as CommandDeps);
+	expect(
+		fired.length === 1 && fired[0]?.length === 1 && fired[0]?.[0] === "w1",
+		`a quoted space-bearing codename must resolve to its internal id and be forwarded once: ${JSON.stringify(fired)}`,
+	).toBeTruthy();
+
+	notices.length = 0;
+	await runStewardCommand("fire Ada Lovelace", deps as unknown as CommandDeps);
+	expect(fired.length, "an ambiguous unquoted fire must not call runtime.fire").toBe(1);
+	expect(notices.length === 1 && notices[0]?.level === "warning", `ambiguous fire must warn: ${JSON.stringify(notices)}`).toBeTruthy();
+	const enMessage = notices[0]?.text ?? "";
+	expect(
+		enMessage.includes("Ada Lovelace") && enMessage.includes("w1") && enMessage.includes("Quote"),
+		`the refusal must name the candidate, its internal id and suggest quoting: ${enMessage}`,
+	).toBeTruthy();
+
+	deps.runtime.config.language = "zh";
+	notices.length = 0;
+	await runStewardCommand("fire Ada Lovelace", deps as unknown as CommandDeps);
+	expect(fired.length, "ambiguous fire in zh must not call runtime.fire").toBe(1);
+	expect(
+		notices.length === 1 && notices[0]?.text.includes("Ada Lovelace") && notices[0]?.text.includes("w1") && notices[0]?.text !== enMessage,
+		`the zh refusal must follow the configured language: ${JSON.stringify(notices)}`,
+	).toBeTruthy();
+	deps.runtime.config.language = "en";
+
+	notices.length = 0;
+	await runStewardCommand('fire "Ada Lovelace" w2', deps as unknown as CommandDeps);
+	expect(fired.at(-1)?.join(",") === "w1,w2", `quoted + plain members must batch: ${JSON.stringify(fired.at(-1))}`).toBeTruthy();
+	await runStewardCommand("fire w1 w2", deps as unknown as CommandDeps);
+	expect(fired.at(-1)?.join(",") === "w1,w2", `unambiguous multi-member fire must stay unchanged: ${JSON.stringify(fired.at(-1))}`).toBeTruthy();
+
+	notices.length = 0;
+	const before = fired.length;
+	await runStewardCommand('fire "Ada Lovelace', deps as unknown as CommandDeps);
+	expect(fired.length === before, "an unclosed quote must not fire anyone").toBe(true);
+	expect(notices.length === 1 && notices[0]?.level === "warning", `an unclosed quote must warn: ${JSON.stringify(notices)}`).toBeTruthy();
+});
+
+it("M7f: multi-space codenames match after whitespace normalization and unquoted spans are refused", async () => {
+	const fired: string[][] = [];
+	const notices: Array<{ text: string; level?: string }> = [];
+	const rows = [
+		{ name: "w9", codename: "Ada  Lovelace", role: "worker", department: "", state: "idle" },
+		{ name: "Ada", codename: "Bob", role: "worker", department: "", state: "idle" },
+		{ name: "Lovelace", codename: "Cy", role: "worker", department: "", state: "idle" },
+	];
+	const deps = {
+		runtime: {
+			lines: () => rows,
+			fire: async (names: string[]) => {
+				fired.push(names);
+				return { ok: true, message: "fired" };
+			},
+			config: { bossDelivery: "steer", language: "en" },
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: root, ui: { notify: (text: string, level?: string) => notices.push({ text, level }), confirm: async () => true } },
+	};
+
+	await runStewardCommand('fire "Ada Lovelace"', deps as unknown as CommandDeps);
+	expect(
+		fired.length === 1 && fired[0]?.length === 1 && fired[0]?.[0] === "w9",
+		`a quoted collapsed codename must resolve to the multi-space member: ${JSON.stringify(fired)}`,
+	).toBeTruthy();
+
+	notices.length = 0;
+	const before = fired.length;
+	await runStewardCommand("fire Ada Lovelace", deps as unknown as CommandDeps);
+	expect(fired.length === before, "an unquoted span matching a multi-space codename must not fire anyone").toBe(true);
+	expect(
+		notices.length === 1 && notices[0]?.level === "warning" && (notices[0]?.text ?? "").includes("w9") && (notices[0]?.text ?? "").includes("Quote"),
+		`the refusal must name the multi-space member and suggest quoting/id: ${JSON.stringify(notices)}`,
+	).toBeTruthy();
+});

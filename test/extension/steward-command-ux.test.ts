@@ -400,3 +400,120 @@ it("cost: the report language follows the config (zh prints the Chinese total li
 	expect(en.includes("Total") && !en.includes("合计"), `the cost report must not print Chinese under an en config: ${en}`).toBeTruthy();
 	expect(zh === en, "the cost report cannot be one shared copy across languages").toBe(false);
 });
+
+it("quoted space-bearing member arguments work for stop, recall, switch, and profile", async () => {
+	const calls: string[] = [];
+	const notices: string[] = [];
+	const deps = {
+		runtime: {
+			lines: () => [{ name: "w1", codename: "Ada Lovelace", role: "worker", department: "", state: "idle" }],
+			departmentLines: () => [],
+			config: { bossDelivery: "steer", language: "en" },
+			stopWork: async (target: string) => {
+				calls.push(`stop:${target}`);
+				return { ok: true, message: "stopped" };
+			},
+			recall: async (target: string, opts?: { department?: boolean }) => {
+				calls.push(`recall:${target}:${opts?.department === true}`);
+				return { ok: true, message: "recalled" };
+			},
+			recalls: () => [],
+			focus: undefined,
+			focusOn: (target?: string) => {
+				calls.push(`focus:${target ?? "boss"}`);
+				return { ok: true, who: target ?? "boss" };
+			},
+			getMemberProfilesText: (opts: { member?: string; module?: string }) => {
+				calls.push(`profile:${opts.member ?? ""}:${opts.module ?? ""}`);
+				return "profiles";
+			},
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: root, hasUI: true, ui: { notify: (text: string) => notices.push(text), confirm: async () => true } },
+		resetAll: () => {},
+		reviewPendingHire: async () => {},
+	};
+
+	await runStewardCommand('stop "Ada Lovelace"', deps as unknown as CommandDeps);
+	await runStewardCommand('recall "Ada Lovelace"', deps as unknown as CommandDeps);
+	await runStewardCommand('switch "Ada Lovelace"', deps as unknown as CommandDeps);
+	await runStewardCommand('switch name:"w1"', deps as unknown as CommandDeps);
+	await runStewardCommand('profile "Ada Lovelace" --module workflow', deps as unknown as CommandDeps);
+	expect(
+		calls.join("|"),
+		`quoted codenames must reach every single-target command: ${calls.join("|")}`,
+	).toBe("stop:w1|recall:w1:false|focus:w1|focus:w1|profile:w1:workflow");
+
+	notices.length = 0;
+	const before = calls.length;
+	await runStewardCommand('stop "Ada Lovelace', deps as unknown as CommandDeps);
+	expect(calls.length === before && notices.length === 1, `an unclosed quote must not stop anyone: ${JSON.stringify(notices)}`).toBe(true);
+});
+
+it("broken team.json: switch boss does not read runtime.lines, and other CLI parsers degrade instead of throwing early", async () => {
+	let linesCalls = 0;
+	const calls: string[] = [];
+	const notices: Array<{ text: string; level?: string }> = [];
+	const deps = {
+		runtime: {
+			lines: () => {
+				linesCalls += 1;
+				throw new Error("invalid JSON in team.json");
+			},
+			departmentLines: () => [],
+			config: { bossDelivery: "steer", language: "en" },
+			focus: "w1",
+			focusOn: (target?: string) => {
+				calls.push(`focus:${target ?? "boss"}`);
+				return { ok: true, who: target ?? "boss" };
+			},
+			stopWork: async (target: string) => {
+				calls.push(`stop:${target}`);
+				return { ok: true, message: "stopped" };
+			},
+			recall: async (target: string) => {
+				calls.push(`recall:${target}`);
+				return { ok: true, message: "recalled" };
+			},
+			recalls: () => [],
+			getMemberProfilesText: (opts: { member?: string }) => {
+				calls.push(`profile:${opts.member ?? ""}`);
+				return "profiles";
+			},
+			compactWork: async (target: string, instructions?: string) => {
+				calls.push(`compact:${target}:${instructions ?? ""}`);
+				return { ok: true, message: "compacted" };
+			},
+			fire: async (names: string[]) => {
+				calls.push(`fire:${names.join(",")}`);
+				return { ok: true, message: "fired" };
+			},
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: root, hasUI: true, ui: { notify: (text: string, level?: string) => notices.push({ text, level }), confirm: async () => true } },
+		resetAll: () => {},
+		reviewPendingHire: async () => {},
+	};
+	const run = (command: string) => runStewardCommand(command, deps as unknown as CommandDeps);
+
+	await run("switch boss");
+	expect(linesCalls, "switch boss must not read runtime.lines").toBe(0);
+	expect(calls.at(-1), `switch boss must still focus boss: ${JSON.stringify(calls)}`).toBe("focus:boss");
+
+	await run('stop "Ada Lovelace"');
+	await run('recall "Ada Lovelace"');
+	await run('profile "Ada Lovelace"');
+	await run('compact "Ada Lovelace" keep notes');
+	await run('fire "Ada Lovelace"');
+	await run("switch w1");
+	expect(
+		calls.slice(-6).join("|"),
+		`commands must degrade to the original identifier when lines() fails: ${calls.join("|")}`,
+	).toBe(
+		"stop:Ada Lovelace|recall:Ada Lovelace|profile:Ada Lovelace|compact:Ada Lovelace:keep notes|fire:Ada Lovelace|focus:w1",
+	);
+
+	notices.length = 0;
+	await expect(run("switch name:w1"), "a name lookup on a broken roster must warn instead of throwing").resolves.toBeUndefined();
+	expect(notices.at(-1)?.level === "error" && (notices.at(-1)?.text ?? "").includes("No such member"), `broken roster name lookup must degrade to an error notice: ${JSON.stringify(notices)}`).toBeTruthy();
+});

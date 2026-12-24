@@ -143,17 +143,24 @@ export class DeptArgsError extends Error {
  * The returned `next` is the index of the first **unconsumed** token after this argument; callers use it to read the note or member names.
  * Syntax errors always throw `DeptArgsError`: such input must never be looked up in the roster as a department name, let alone trigger a write.
  */
-export function readQuotedDeptName(
+function readQuotedToken(
 	flag: string,
 	args: readonly string[],
 	start: number,
-	lang: StewardLanguage = "zh",
+	lang: StewardLanguage,
+	kind: "department" | "member",
 ): { value: string; next: number; quoted: boolean } {
 	const head = args[start] ?? "";
 	const quote = head[0] === '"' || head[0] === "'" ? head[0] : "";
 	const done = (value: string, next: number): { value: string; next: number; quoted: boolean } => {
 		const trimmed = value.trim();
-		if (!trimmed) throw new DeptArgsError(tr(lang, `${flag}: the quoted name is blank; a department name cannot be empty`, `${flag} 的引号里只有空白，部门名不能是空的`));
+		if (!trimmed) {
+			throw new DeptArgsError(
+				kind === "department"
+					? tr(lang, `${flag}: the quoted name is blank; a department name cannot be empty`, `${flag} 的引号里只有空白，部门名不能是空的`)
+					: tr(lang, `${flag}: the quoted name is blank; a member name cannot be empty`, `${flag} 的引号里只有空白，成员名不能是空的`),
+			);
+		}
 		return { value: trimmed, next, quoted: true };
 	};
 	if (!quote) return { value: head.trim(), next: start + 1, quoted: false };
@@ -167,6 +174,266 @@ export function readQuotedDeptName(
 		parts.push(raw);
 	}
 	throw new DeptArgsError(tr(lang, `${flag}: unclosed quote`, `${flag} 的引号没有闭合`));
+}
+
+export function readQuotedDeptName(
+	flag: string,
+	args: readonly string[],
+	start: number,
+	lang: StewardLanguage = "zh",
+): { value: string; next: number; quoted: boolean } {
+	return readQuotedToken(flag, args, start, lang, "department");
+}
+
+/** Reads one possibly space-bearing member name/codename token from `args[start]` (same quoting rules as readQuotedDeptName). */
+export function readQuotedMemberName(
+	flag: string,
+	args: readonly string[],
+	start: number,
+	lang: StewardLanguage = "zh",
+): { value: string; next: number; quoted: boolean } {
+	return readQuotedToken(flag, args, start, lang, "member");
+}
+
+/** Structural roster row needed to resolve member names/codenames while parsing CLI member arguments. */
+export interface MemberArgRosterRow {
+	name: string;
+	codename: string;
+}
+
+/** Read CLI roster rows without turning an unreadable team.json into an early command-handler throw. */
+export function cliMemberRows<T extends MemberArgRosterRow>(runtime: { lines?: () => readonly T[] } | undefined): T[] {
+	try {
+		return [...(runtime?.lines?.() ?? [])];
+	} catch {
+		return [];
+	}
+}
+
+/** Quote-syntax error while parsing member/codename arguments. */
+export class MemberArgsError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "MemberArgsError";
+	}
+}
+
+/** One quote-aware argument token over whitespace-normalized command text. */
+export interface QuotedArgToken {
+	value: string;
+	quoted: boolean;
+	/** Character offset in the source string where the token starts. */
+	start: number;
+	/** Character offset in the source string just past the token. */
+	end: number;
+}
+
+/**
+ * Split `raw` into whitespace-separated tokens while honoring matching single/double quotes that may span tokens
+ * (`"Ada Lovelace"` arrives from parseStewardCommand as `'"Ada' 'Lovelace"'`). `start`/`end` are character offsets in `raw`
+ * so callers can keep free-text instructions verbatim. Unclosed quotes or trailing junk after a closing quote throw MemberArgsError.
+ */
+export function scanQuotedArgs(raw: string, lang: StewardLanguage = "en"): QuotedArgToken[] {
+	const tokens: QuotedArgToken[] = [];
+	let i = 0;
+	while (i < raw.length) {
+		while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+		if (i >= raw.length) break;
+		const start = i;
+		const quote = raw[i] === '"' || raw[i] === "'" ? raw[i]! : "";
+		if (!quote) {
+			while (i < raw.length && !/\s/.test(raw[i]!)) i += 1;
+			tokens.push({ value: raw.slice(start, i), quoted: false, start, end: i });
+			continue;
+		}
+		i += 1;
+		let value = "";
+		let closed = false;
+		while (i < raw.length) {
+			if (raw[i] === quote) {
+				closed = true;
+				i += 1;
+				break;
+			}
+			value += raw[i]!;
+			i += 1;
+		}
+		if (!closed) throw new MemberArgsError(tr(lang, "unclosed quote in member arguments", "成员参数里的引号没有闭合"));
+		if (i < raw.length && !/\s/.test(raw[i]!)) {
+			throw new MemberArgsError(
+				tr(
+					lang,
+					`unexpected characters after the closing quote: ${JSON.stringify(raw.slice(start, i + 1))}`,
+					`引号闭合后还有多余字符：${JSON.stringify(raw.slice(start, i + 1))}`,
+				),
+			);
+		}
+		tokens.push({ value, quoted: true, start, end: i });
+	}
+	return tokens;
+}
+
+/** An existing member whose name/codename contains whitespace and equals `text` (an unquoted token span could be that one member). */
+function normalizeMemberLabel(text: string): string {
+	return text.trim().replace(/\s+/g, " ");
+}
+
+/** Resolve a CLI member identifier to the stable internal name (exact name/codename first, then whitespace-normalized codename). */
+export function resolveMemberIdentifier(rows: readonly MemberArgRosterRow[], text: string): string {
+	const clean = text.trim();
+	if (!clean) return clean;
+	const exactName = rows.find((row) => row.name === clean);
+	if (exactName) return exactName.name;
+	const exactCode = rows.filter((row) => row.codename === clean);
+	if (exactCode.length === 1) return exactCode[0]!.name;
+	if (exactCode.length > 1) return clean;
+	const normalized = normalizeMemberLabel(clean);
+	const fuzzy = rows.filter(
+		(row) => normalizeMemberLabel(row.name) === normalized || normalizeMemberLabel(row.codename) === normalized,
+	);
+	return fuzzy.length === 1 ? fuzzy[0]!.name : clean;
+}
+
+/** An existing member whose name/codename contains whitespace and matches `text` after whitespace normalization. */
+function findSpaceContainingMemberRow(rows: readonly MemberArgRosterRow[], text: string): MemberArgRosterRow | undefined {
+	const clean = normalizeMemberLabel(text);
+	if (!clean || !clean.includes(" ")) return undefined;
+	return rows.find(
+		(row) => normalizeMemberLabel(row.name) === clean || normalizeMemberLabel(row.codename) === clean,
+	);
+}
+
+/** Unwrap one fully quoted argument (e.g. `"Ada Lovelace"`), leaving unquoted text untouched. */
+export function unquoteSingleArg(raw: string, lang: StewardLanguage = "en"): { ok: true; value: string } | { ok: false; message: string } {
+	const trimmed = raw.trim();
+	if (!trimmed.startsWith('"') && !trimmed.startsWith("'")) return { ok: true, value: trimmed };
+	let tokens: QuotedArgToken[];
+	try {
+		tokens = scanQuotedArgs(trimmed, lang);
+	} catch (error) {
+		return { ok: false, message: (error as Error).message };
+	}
+	if (tokens.length !== 1 || !tokens[0]!.quoted) {
+		return {
+			ok: false,
+			message: tr(lang, `unexpected text after the quoted name: ${JSON.stringify(trimmed)}`, `引号名称后还有多余文本：${JSON.stringify(trimmed)}`),
+		};
+	}
+	return { ok: true, value: tokens[0]!.value.trim() };
+}
+
+/** First contiguous run of >=2 unquoted tokens whose joined text equals a member identifier containing whitespace. */
+export function findAmbiguousMemberSpan(
+	tokens: readonly { value: string; quoted: boolean }[],
+	rows: readonly MemberArgRosterRow[],
+): { text: string; member: MemberArgRosterRow } | undefined {
+	for (let i = 0; i < tokens.length; i += 1) {
+		if (tokens[i]!.quoted) continue;
+		let joined = tokens[i]!.value;
+		for (let j = i + 1; j < tokens.length; j += 1) {
+			const next = tokens[j]!;
+			if (next.quoted) break;
+			joined = `${joined} ${next.value}`;
+			const member = findSpaceContainingMemberRow(rows, joined);
+			if (member) return { text: joined, member };
+		}
+	}
+	return undefined;
+}
+
+/** Refusal copy for an unquoted member argument that could be one space-containing codename or several arguments. */
+export function ambiguousMemberArgsMessage(lang: StewardLanguage, text: string, member: MemberArgRosterRow): string {
+	const who = `${member.codename}(${member.name})`;
+	return tr(
+		lang,
+		`Refused: unquoted "${text}" is ambiguous — it matches member "${who}" whose codename contains spaces and could also be split into separate arguments. Quote the codename ("${member.codename}") or use the internal id (${member.name}); no member was changed.`,
+		`已拒绝：未加引号的「${text}」存在歧义——它既匹配含空格的成员「${who}」，也可能被拆成多个参数。请给代号加引号（"${member.codename}"），或改用内部 ID（${member.name}）；未改动任何成员。`,
+	);
+}
+
+/** Parse `/steward fire` arguments with quote support and ambiguity refusal; flags stay for the caller's flag check. */
+export function parseFireArgs(
+	raw: string,
+	rows: readonly MemberArgRosterRow[],
+	lang: StewardLanguage = "en",
+): { ok: true; names: string[]; flags: string[] } | { ok: false; message: string } {
+	let tokens: QuotedArgToken[];
+	try {
+		tokens = scanQuotedArgs(raw, lang);
+	} catch (error) {
+		return { ok: false, message: (error as Error).message };
+	}
+	const flags = tokens.filter((token) => !token.quoted && token.value.startsWith("-")).map((token) => token.value);
+	if (flags.length > 0) return { ok: true, names: [], flags };
+	if (tokens.some((token) => !token.value.trim())) {
+		return { ok: false, message: tr(lang, "member name cannot be empty", "成员名不能为空") };
+	}
+	const ambiguous = findAmbiguousMemberSpan(tokens, rows);
+	if (ambiguous) return { ok: false, message: ambiguousMemberArgsMessage(lang, ambiguous.text, ambiguous.member) };
+	return { ok: true, names: tokens.map((token) => resolveMemberIdentifier(rows, token.value)), flags: [] };
+}
+
+/** Parse `/steward compact <target> [instructions]`: only the first target and unquoted prefix are parsed; instructions stay verbatim free text. */
+export function parseCompactTargetArgs(
+	raw: string,
+	rows: readonly MemberArgRosterRow[],
+	lang: StewardLanguage = "en",
+): { ok: true; target: string; instructions?: string } | { ok: false; message: string } {
+	const input = raw.trimStart();
+	if (!input) return { ok: true, target: "" };
+	const firstChar = input[0]!;
+	if (firstChar === '"' || firstChar === "'") {
+		const quote = firstChar;
+		let i = 1;
+		let value = "";
+		let closed = false;
+		while (i < input.length) {
+			if (input[i] === quote) {
+				closed = true;
+				i += 1;
+				break;
+			}
+			value += input[i]!;
+			i += 1;
+		}
+		if (!closed) return { ok: false, message: tr(lang, "unclosed quote in member arguments", "成员参数里的引号没有闭合") };
+		if (i < input.length && !/\s/.test(input[i]!)) {
+			return {
+				ok: false,
+				message: tr(
+					lang,
+					`unexpected characters after the closing quote: ${JSON.stringify(input.slice(0, i + 1))}`,
+					`引号闭合后还有多余字符：${JSON.stringify(input.slice(0, i + 1))}`,
+				),
+			};
+		}
+		const targetRaw = value.trim();
+		if (!targetRaw) return { ok: false, message: tr(lang, "member name cannot be empty", "成员名不能为空") };
+		const target = targetRaw === "all" ? "all" : resolveMemberIdentifier(rows, targetRaw);
+		const instructions = input.slice(i).trim() || undefined;
+		return { ok: true, target, ...(instructions ? { instructions } : {}) };
+	}
+	let firstEnd = 0;
+	while (firstEnd < input.length && !/\s/.test(input[firstEnd]!)) firstEnd += 1;
+	const firstValue = input.slice(0, firstEnd);
+	if (!firstValue) return { ok: true, target: "" };
+	// Check only the unquoted prefix before instructions: quotes inside the free-text instructions are never parsed/validated.
+	let joined = firstValue;
+	let cursor = firstEnd;
+	while (cursor < input.length) {
+		while (cursor < input.length && /\s/.test(input[cursor]!)) cursor += 1;
+		if (cursor >= input.length) break;
+		if (input[cursor] === '"' || input[cursor] === "'") break;
+		const wordStart = cursor;
+		while (cursor < input.length && !/\s/.test(input[cursor]!)) cursor += 1;
+		const word = input.slice(wordStart, cursor);
+		joined = `${joined} ${word}`;
+		const member = findSpaceContainingMemberRow(rows, joined);
+		if (member) return { ok: false, message: ambiguousMemberArgsMessage(lang, joined, member) };
+	}
+	const target = firstValue === "all" ? "all" : resolveMemberIdentifier(rows, firstValue);
+	const instructions = input.slice(firstEnd).trim() || undefined;
+	return { ok: true, target, ...(instructions ? { instructions } : {}) };
 }
 
 /** The two spellings of `--dept` (plus its Chinese alias in the zh catalog): a bare token, or the `--dept=…` equals form. */
@@ -464,19 +731,37 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 	if (action === "move") {
 		const usage = tr(
 			lang,
-			'Usage: /steward dept move <dept|direct> <member...> (quote department names that contain spaces: /steward dept move "AI Infra" w1 w2)',
-			'用法：/steward dept move <部门名|direct> <成员名...>（带空格的部门名请用引号：/steward dept move "AI Infra" w1 w2）',
+			'Usage: /steward dept move <dept|direct> <member...> (quote department names or member codenames that contain spaces, or use the internal member id: /steward dept move "AI Infra" "Ada Lovelace")',
+			'用法：/steward dept move <部门名|direct> <成员名...>（带空格的部门名或成员代号请用引号，也可直接写内部成员 ID：/steward dept move "AI Infra" "Ada Lovelace"）',
 		);
 		let target: string;
-		let members: string[];
+		let memberEntries: Array<{ value: string; quoted: boolean }>;
 		try {
 			const read = readQuotedDeptName("move", rest, 1, lang);
 			target = read.value;
-			members = rest.slice(read.next).map((token) => token.trim()).filter(Boolean);
+			memberEntries = [];
+			for (let i = read.next; i < rest.length; i += 1) {
+				const token = rest[i] ?? "";
+				if (!token) continue;
+				if (token[0] === '"' || token[0] === "'") {
+					const parsed = readQuotedMemberName("move", rest, i, lang);
+					memberEntries.push({ value: parsed.value, quoted: true });
+					i = parsed.next - 1;
+				} else {
+					memberEntries.push({ value: token.trim(), quoted: false });
+				}
+			}
 		} catch (error) {
 			notify(ctx, `${(error as Error).message}\n${usage}`, "warning");
 			return;
 		}
+		const rows = cliMemberRows(runtime);
+		const ambiguous = findAmbiguousMemberSpan(memberEntries, rows);
+		if (ambiguous) {
+			notify(ctx, `${ambiguousMemberArgsMessage(lang, ambiguous.text, ambiguous.member)}\n${usage}`, "warning");
+			return;
+		}
+		const members = memberEntries.map((entry) => resolveMemberIdentifier(rows, entry.value)).filter(Boolean);
 		if (!target || members.length === 0) {
 			notify(ctx, usage, "warning");
 			return;
@@ -559,13 +844,13 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		const usage = action === "new"
 			? tr(
 				lang,
-				'Usage: /steward dept new <dept> <member> [--parent <parent dept>] (quote department names that contain spaces: /steward dept new "AI Infra" <member>)',
-				'用法：/steward dept new <部门名> <成员名> [--parent <父部门>]（带空格的部门名请用引号：/steward dept new "AI Infra" <成员名>）',
+				'Usage: /steward dept new <dept> <member> [--parent <parent dept>] (quote department names or member codenames that contain spaces, or use the internal member id: /steward dept new "AI Infra" "Ada Lovelace")',
+				'用法：/steward dept new <部门名> <成员名> [--parent <父部门>]（带空格的部门名或成员代号请用引号，也可直接写内部成员 ID：/steward dept new "AI Infra" "Ada Lovelace"）',
 			)
 			: tr(
 				lang,
-				'Usage: /steward dept lead <dept> <member> (quote department names that contain spaces: /steward dept lead "AI Infra" <member>)',
-				'用法：/steward dept lead <部门名> <成员名>（带空格的部门名请用引号：/steward dept lead "AI Infra" <成员名>）',
+				'Usage: /steward dept lead <dept> <member> (quote department names or member codenames that contain spaces, or use the internal member id: /steward dept lead "AI Infra" "Ada Lovelace")',
+				'用法：/steward dept lead <部门名> <成员名>（带空格的部门名或成员代号请用引号，也可直接写内部成员 ID：/steward dept lead "AI Infra" "Ada Lovelace"）',
 			);
 		let name: string;
 		let who: string | undefined;
@@ -574,9 +859,9 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			const read = readQuotedDeptName(action, rest, 1, lang);
 			name = read.value;
 			const tail = rest.slice(read.next).filter((token) => token !== "");
-			const positional: string[] = [];
+			const positional: Array<{ value: string; quoted: boolean }> = [];
 			for (let i = 0; i < tail.length; i += 1) {
-				const token = tail[i]!;
+				const token = tail[i] ?? "";
 				if (action === "new" && PARENT_FLAG.test(token)) {
 					if (i + 1 >= tail.length) throw new DeptArgsError(tr(lang, "--parent needs a parent department name", "--parent 后面要写父部门名"));
 					const parsed = readQuotedDeptName("--parent", tail, i + 1, lang);
@@ -593,20 +878,30 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 					i += parsed.next - 1;
 					continue;
 				}
-				positional.push(token);
+				if (token[0] === '"' || token[0] === "'") {
+					const parsed = readQuotedMemberName(action, tail, i, lang);
+					positional.push({ value: parsed.value, quoted: true });
+					i = parsed.next - 1;
+					continue;
+				}
+				positional.push({ value: token, quoted: false });
 			}
-			// Member names take exactly one token: extra words are unattributable (either the department name's tail or a typo'd second member);
+			const rows = cliMemberRows(runtime);
+			const ambiguous = findAmbiguousMemberSpan(positional, rows);
+			if (ambiguous) throw new DeptArgsError(ambiguousMemberArgsMessage(lang, ambiguous.text, ambiguous.member));
+			// Member names take exactly one argument: extra words are unattributable (either the department name's tail or a typo'd second member);
 			// the old implementation took `rest[2]`, so `dept new AI Infra d2` looked `Infra` up in the roster as a manager.
 			if (positional.length > 1) {
+				const joined = positional.map((item) => item.value).join(" ");
 				throw new DeptArgsError(
 					tr(
 						lang,
-						`Only one member name: the extra words in "${positional.join(" ")}" are ambiguous; quote department names that contain spaces`,
-						`成员名只写一个：「${positional.join(" ")}」里多出来的词归属未知，带空格的部门名请用引号`,
+						`Only one member name: the extra words in "${joined}" are ambiguous; quote department names and member codenames that contain spaces (or use the internal member id)`,
+						`成员名只写一个：「${joined}」里多出来的词归属未知，带空格的部门名和成员代号请用引号（或改用内部成员 ID）`,
 					),
 				);
 			}
-			who = positional[0];
+			who = positional[0] ? resolveMemberIdentifier(rows, positional[0].value) : undefined;
 		} catch (error) {
 			notify(ctx, `${(error as Error).message}\n${usage}`, "warning");
 			return;
@@ -671,7 +966,12 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 		notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
-	const target = restText.trim();
+	const parsedTarget = unquoteSingleArg(restText, lang);
+	if (!parsedTarget.ok) {
+		notify(ctx, parsedTarget.message, "warning");
+		return;
+	}
+	const target = parsedTarget.value ? resolveMemberIdentifier(cliMemberRows(runtime), parsedTarget.value) : "";
 	if (!target) {
 		const list = runtime.recalls();
 		if (list.length === 0) {
@@ -2084,10 +2384,15 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 export function handleSwitchCommand(restText: string, deps: StewardCommandDeps): void {
 	const { runtime, ui, ctx } = deps;
 	const lang = langOf(deps);
-	const want = restText.trim();
+	const parsedWant = unquoteSingleArg(restText, lang);
+	if (!parsedWant.ok) {
+		notify(ctx, parsedWant.message, "warning");
+		return;
+	}
+	const want = parsedWant.value;
 	let target = want;
 	if (!want) {
-		const rows = runtime.lines();
+		const rows = cliMemberRows(runtime);
 		const current = runtime.focus;
 		const who = sanitizeCellText(rows.find((row) => row.name === current)?.codename ?? current ?? "boss");
 		const body = renderRoster(rows, current, runtime.departmentLines?.(), lang);
@@ -2106,19 +2411,30 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 		const order = deptLines?.some((d) => (d.depth ?? 1) > 1 || Boolean(d.parent))
 			? deptLines.map((d) => d.name)
 			: undefined;
-		const roster = [...numberedRoster(runtime.lines(), order).values()].flat();
+		const roster = [...numberedRoster(cliMemberRows(runtime), order).values()].flat();
 		const exact = want.startsWith("name:");
-		const selected = exact ? roster.find(({ member }) => member.name === want.slice(5)) : roster[Number(want) - 1];
+		let exactName = exact ? want.slice(5) : "";
+		if (exact) {
+			const parsedName = unquoteSingleArg(exactName, lang);
+			if (!parsedName.ok) {
+				notify(ctx, parsedName.message, "warning");
+				return;
+			}
+			exactName = parsedName.value;
+		}
+		const selected = exact ? roster.find(({ member }) => member.name === exactName) : roster[Number(want) - 1];
 		if (!selected) {
 			notify(ctx,
 				exact
-					? tr(lang, `No such member: ${sanitizeCellText(want.slice(5))}`, `没有这个成员：${sanitizeCellText(want.slice(5))}`)
+					? tr(lang, `No such member: ${sanitizeCellText(exactName)}`, `没有这个成员：${sanitizeCellText(exactName)}`)
 					: tr(lang, `No member with number ${want}; run /steward status to see the current numbers.`, `没有编号 ${want} 的成员，用 /steward status 查看当前编号。`),
 				"error",
 			);
 			return;
 		}
 		target = selected.member.name;
+	} else {
+		target = want === "boss" ? "boss" : resolveMemberIdentifier(cliMemberRows(runtime), want);
 	}
 	const result = runtime.focusOn(target);
 	if (!result.ok) {

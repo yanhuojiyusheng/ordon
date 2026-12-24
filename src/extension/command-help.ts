@@ -198,6 +198,10 @@ const HELP_ENTRIES = {
 				"Unknown switches (e.g. `--force`) are rejected on the spot with zero side effects instead of being silently treated as a plain suspend.",
 				"不接受任何开关（如 `--force`）：写了未知开关会当场拒绝且零副作用，不会静默当成普通暂离。",
 			),
+			h(
+				'Member codenames containing spaces must be quoted (e.g. `/steward fire "Ada Lovelace"`); an unquoted spelling that could also be read as multiple members is refused with a hint to quote it or use the internal id, so nothing is fired by mistake.',
+				'含空格的成员代号必须加引号（如 `/steward fire "Ada Lovelace"`）；未加引号且同时可能被读成多个成员的写法会被拒绝，并提示加引号或改用内部 ID，不会误开除任何成员。',
+			),
 		],
 		examples: [h("/steward fire w1", "/steward fire w1"), h("/steward fire w1 w2", "/steward fire w1 w2")],
 	},
@@ -234,6 +238,10 @@ const HELP_ENTRIES = {
 			h(
 				'Department names with spaces must be wrapped in double quotes, e.g. `"AI 平台部"`.',
 				"带空格的部门名必须用双引号包裹，例如 `\"AI 平台部\"`。",
+			),
+			h(
+				'Member codenames containing spaces must be quoted as well (e.g. `/steward dept move 研发部 "Ada Lovelace"`); an unquoted span that could mean one member or several is refused with a hint to quote it or use the internal member id.',
+				'含空格的成员代号同样必须加引号（如 `/steward dept move 研发部 "Ada Lovelace"`）；未加引号且可能被读成单个成员或多个成员的写法会被拒绝，并提示加引号或改用内部成员 ID。',
 			),
 			h(
 				"`/steward dept suspend` is temporary whole-department leave; a department with no members cannot be put on leave, so the CLI dissolves it permanently instead (no recall; its department board is deleted). The CLI has no `dissolve` subcommand: the model-side boss/manager `dept({ action: \"dissolve\" })` also retires empty shells, and additionally refuses any with sub-departments, pending handover or unmerged worktrees.",
@@ -319,6 +327,10 @@ const HELP_ENTRIES = {
 			h(
 				"When a member's context grows too long from reuse across tasks, trigger compaction manually and include the highlights that must be kept.",
 				"当成员跨任务复用导致上下文过长时，可手动触发压缩并附带需要保留的重点说明。",
+			),
+			h(
+				'A codename containing spaces must be quoted (e.g. `/steward compact "Ada Lovelace" keep API notes`); an unquoted target that could also be read as a member plus instructions is refused with a hint to quote it or use the internal id, while free-text instructions are preserved verbatim.',
+				'含空格的代号必须加引号（如 `/steward compact "Ada Lovelace" 保留接口说明`）；未加引号的目标若同时可能被读成「成员 + 压缩说明」会被拒绝并提示加引号或改用内部 ID，压缩说明等自由文本原样保留。',
 			),
 		],
 		examples: [

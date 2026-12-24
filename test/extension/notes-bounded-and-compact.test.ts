@@ -741,3 +741,119 @@ it("M13: note helpers, boss/member notes, and task rec.notes redact credentials 
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("session compaction CLI: quoted space-bearing codenames work, ambiguous unquoted targets are refused, and free-text instructions stay verbatim", async () => {
+	const { runStewardCommand } = __load1;
+	const compacted: Array<{ target: string; instructions?: string }> = [];
+	const notices: NoticeRecord[] = [];
+	const rows = [
+		{ name: "w1", codename: "Ada Lovelace", role: "worker", department: "", state: "idle" },
+		{ name: "Ada", codename: "Bob", role: "worker", department: "", state: "idle" },
+		{ name: "w2", codename: "Sam", role: "worker", department: "", state: "idle" },
+	];
+	const deps = {
+		runtime: {
+			lines: () => rows,
+			compactWork: async (target: string, instructions?: string) => {
+				compacted.push({ target, instructions });
+				return { ok: true, message: "compacted" };
+			},
+			config: { bossDelivery: "steer", language: "en" as "en" | "zh" },
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: process.cwd(), ui: { notify: (text: string, level?: string) => notices.push({ text, level }), confirm: async () => true } },
+		resetAll: () => {},
+		reviewPendingHire: async () => {},
+	};
+	const run = (command: string) => runStewardCommand(command, deps as unknown as Parameters<typeof runStewardCommand>[1]);
+
+	await run('compact "Ada Lovelace" keep API notes');
+	expect(
+		compacted.at(-1)?.target === "w1" && compacted.at(-1)?.instructions === "keep API notes",
+		`a quoted space-bearing target must resolve and reach compactWork with its instructions: ${JSON.stringify(compacted.at(-1))}`,
+	).toBeTruthy();
+
+	await run('compact w2 keep "API" notes');
+	expect(
+		compacted.at(-1)?.target === "w2" && compacted.at(-1)?.instructions === 'keep "API" notes',
+		`free-text instructions must stay verbatim (including quotes): ${JSON.stringify(compacted.at(-1))}`,
+	).toBeTruthy();
+
+	await run("compact all keep interface changes");
+	expect(
+		compacted.at(-1)?.target === "all" && compacted.at(-1)?.instructions === "keep interface changes",
+		`the all keyword with instructions must stay unchanged: ${JSON.stringify(compacted.at(-1))}`,
+	).toBeTruthy();
+
+	const beforeAmbiguous = compacted.length;
+	notices.length = 0;
+	await run("compact Ada Lovelace");
+	expect(compacted.length, "an ambiguous unquoted compact target must not reach compactWork").toBe(beforeAmbiguous);
+	const enMessage = notices.at(-1)?.text ?? "";
+	expect(
+		notices.at(-1)?.level === "warning" && enMessage.includes("Ada Lovelace") && enMessage.includes("w1") && enMessage.includes("Quote"),
+		`ambiguous compact must refuse with candidate, internal id and quoting hint: ${JSON.stringify(notices)}`,
+	).toBeTruthy();
+
+	deps.runtime.config.language = "zh";
+	notices.length = 0;
+	await run("compact Ada Lovelace");
+	expect(compacted.length, "ambiguous compact in zh must not reach compactWork").toBe(beforeAmbiguous);
+	expect(
+		notices.at(-1)?.level === "warning" && (notices.at(-1)?.text ?? "").includes("Ada Lovelace") && (notices.at(-1)?.text ?? "").includes("w1") && notices.at(-1)?.text !== enMessage,
+		`the zh refusal must follow the configured language: ${JSON.stringify(notices)}`,
+	).toBeTruthy();
+	deps.runtime.config.language = "en";
+
+	notices.length = 0;
+	const beforeUnclosed = compacted.length;
+	await run('compact "Ada Lovelace keep');
+	expect(compacted.length, "an unclosed quote must not reach compactWork").toBe(beforeUnclosed);
+	expect(notices.at(-1)?.level === "warning", `an unclosed quote must warn: ${JSON.stringify(notices)}`).toBeTruthy();
+});
+
+it("session compaction CLI: unmatched quotes in free-text instructions are accepted and multi-space codenames match after whitespace normalization", async () => {
+	const { runStewardCommand } = __load1;
+	const compacted: Array<{ target: string; instructions?: string }> = [];
+	const notices: NoticeRecord[] = [];
+	const rows = [
+		{ name: "bob", codename: "Bob", role: "worker", department: "", state: "idle" },
+		{ name: "w9", codename: "Ada  Lovelace", role: "worker", department: "", state: "idle" },
+	];
+	const deps = {
+		runtime: {
+			lines: () => rows,
+			compactWork: async (target: string, instructions?: string) => {
+				compacted.push({ target, instructions });
+				return { ok: true, message: "compacted" };
+			},
+			config: { bossDelivery: "steer", language: "en" as "en" | "zh" },
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: process.cwd(), ui: { notify: (text: string, level?: string) => notices.push({ text, level }), confirm: async () => true } },
+		resetAll: () => {},
+		reviewPendingHire: async () => {},
+	};
+	const run = (command: string) => runStewardCommand(command, deps as unknown as Parameters<typeof runStewardCommand>[1]);
+
+	await run('compact bob explain "foo');
+	expect(
+		compacted.at(-1)?.target === "bob" && compacted.at(-1)?.instructions === 'explain "foo',
+		`an unmatched quote inside instructions must be kept verbatim: ${JSON.stringify(compacted.at(-1))}`,
+	).toBeTruthy();
+
+	await run('compact "Ada Lovelace" keep notes');
+	expect(
+		compacted.at(-1)?.target === "w9" && compacted.at(-1)?.instructions === "keep notes",
+		`a quoted collapsed codename must resolve to the multi-space member: ${JSON.stringify(compacted.at(-1))}`,
+	).toBeTruthy();
+
+	notices.length = 0;
+	const before = compacted.length;
+	await run("compact Ada Lovelace");
+	expect(compacted.length === before, "an unquoted span matching a multi-space codename must not compact anyone").toBe(true);
+	expect(
+		notices.at(-1)?.level === "warning" && (notices.at(-1)?.text ?? "").includes("w9") && (notices.at(-1)?.text ?? "").includes("Quote"),
+		`the refusal must name the multi-space member and suggest quoting/id: ${JSON.stringify(notices)}`,
+	).toBeTruthy();
+});

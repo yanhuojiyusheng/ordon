@@ -54,6 +54,7 @@ import { FIRST_BATCH_ALLOWED_TOOLS, type LiveToolRegistrySnapshot } from "../wor
 import { hasActiveGitMergeConflict, isScratchWorktree, isSnapshotWorktree } from "../workflow/worktree.js";
 import { registerBossTools } from "../tools/boss/index.js";
 import {
+	cliMemberRows,
 	collectAvailableSkills,
 	handleClearCommand,
 	handleDeliveryCommand,
@@ -65,9 +66,13 @@ import {
 	handleTeamCommand,
 	handleWorktreeCommand,
 	hireUsage,
+	parseCompactTargetArgs,
+	parseFireArgs,
 	parseHireArgs,
 	renderRoster,
+	resolveMemberIdentifier,
 	sanitizeNotifyText,
+	unquoteSingleArg,
 } from "./commands.js";
 import {
 	formatAllCommandsHelp,
@@ -836,7 +841,16 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				}
 				memberParts.push(token);
 			}
-			const memberFilter = memberParts.join(" ").trim() || undefined;
+			const memberFilterRaw = memberParts.join(" ").trim();
+			let memberFilter: string | undefined = memberFilterRaw || undefined;
+			if (memberFilter) {
+				const parsedMember = unquoteSingleArg(memberFilter, lang);
+				if (!parsedMember.ok) {
+					notify(ctx, parsedMember.message, "warning");
+					return;
+				}
+				memberFilter = parsedMember.value ? resolveMemberIdentifier(cliMemberRows(runtime), parsedMember.value) : undefined;
+			}
 			const text =
 				runtime.getMemberProfilesText?.({
 					member: memberFilter,
@@ -1032,13 +1046,28 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				notify(ctx, t("Usage: /steward stop <name|codename|all>", "用法：/steward stop <成员名|代号|all>"), "warning");
 				return;
 			}
-			const result = await runtime.stopWork(restText);
+			const parsedTarget = unquoteSingleArg(restText, lang);
+			if (!parsedTarget.ok) {
+				notify(ctx, parsedTarget.message, "warning");
+				return;
+			}
+			if (!parsedTarget.value) {
+				notify(ctx, t("Usage: /steward stop <name|codename|all>", "用法：/steward stop <成员名|代号|all>"), "warning");
+				return;
+			}
+			const stopTarget = parsedTarget.value === "all" ? "all" : resolveMemberIdentifier(cliMemberRows(runtime), parsedTarget.value);
+			const result = await runtime.stopWork(stopTarget);
 			// The backend receipt carries `messageZh` (the pre-migration Chinese original); the zh UI echoes it verbatim, en echoes `message`.
 			notify(ctx, pickLang(lang, { en: result.message, zh: result.messageZh ?? result.message }), result.ok ? "info" : "error");
 			return;
 		}
 		case "compact": {
-			const target = rest[0]?.trim();
+			const parsed = parseCompactTargetArgs(restText, cliMemberRows(runtime), lang);
+			if (!parsed.ok) {
+				notify(ctx, parsed.message, "warning");
+				return;
+			}
+			const target = parsed.target;
 			if (!target) {
 				notify(ctx,
 					t(
@@ -1053,31 +1082,34 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				notify(ctx, t("Current runtime does not support compact", "当前运行时不支持 compact"), "error");
 				return;
 			}
-			const instructions = rest.slice(1).join(" ").trim() || undefined;
-			const result = await runtime.compactWork(target, instructions);
+			const result = await runtime.compactWork(target, parsed.instructions);
 			notify(ctx, pickLang(lang, { en: result.message, zh: result.messageZh ?? result.message }), result.ok ? "info" : "error");
 			return;
 		}
 		case "fire": {
 			// Unknown switches must not be dropped silently: `fire --force` or `fire -f` would look like a special departure
 			// took effect when only an ordinary leave happened (and a bare flag would otherwise reach name validation and throw).
-			const flags = rest.filter((tok) => tok.startsWith("-"));
-			if (flags.length > 0) {
+			const parsed = parseFireArgs(restText, cliMemberRows(runtime), lang);
+			if (!parsed.ok) {
+				notify(ctx, parsed.message, "warning");
+				return;
+			}
+			if (parsed.flags.length > 0) {
 				notify(ctx,
 					t(
-						`fire does not accept flags ${flags.join(" ")}; no member was changed.\nUsage: /steward fire <name> [name ...]`,
-						`fire 不支持开关 ${flags.join(" ")}，未改动任何成员。\n用法：/steward fire <name> [name ...]`,
+						`fire does not accept flags ${parsed.flags.join(" ")}; no member was changed.\nUsage: /steward fire <name> [name ...]`,
+						`fire 不支持开关 ${parsed.flags.join(" ")}，未改动任何成员。\n用法：/steward fire <name> [name ...]`,
 					),
 					"warning",
 				);
 				return;
 			}
-			if (!rest[0]) {
+			if (parsed.names.length === 0) {
 				notify(ctx, t("Usage: /steward fire <name> [name ...]", "用法：/steward fire <name> [name ...]"), "warning");
 				return;
 			}
 			try {
-				const result = await runtime.fire(rest);
+				const result = await runtime.fire(parsed.names);
 				if (result.ok) deps.onExternalStateChange?.();
 				notify(ctx, result.message, result.ok ? "info" : "error");
 			} catch (error) {

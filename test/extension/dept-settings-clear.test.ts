@@ -604,3 +604,96 @@ it("/steward dept / recall echo wiring: zh echoes the backend messageZh verbatim
 		}
 	}
 });
+
+it("dept: quoted space-bearing member codenames work and ambiguous unquoted spans are refused before mutation", async () => {
+	const { handleDeptCommand } = __load8;
+	const calls: Array<{ op: string; name?: string; manager?: string; department?: string; members?: string[] }> = [];
+	const notices: Array<{ msg: string; level?: string }> = [];
+	const rows = [
+		{ name: "w1", codename: "Ada Lovelace", role: "worker", department: "", state: "idle" },
+		{ name: "Ada", codename: "Bob", role: "worker", department: "", state: "idle" },
+		{ name: "Lovelace", codename: "Cy", role: "worker", department: "", state: "idle" },
+		{ name: "w2", codename: "Sam", role: "worker", department: "", state: "idle" },
+	];
+	const deps = {
+		ctx: {
+			ui: {
+				notify: (msg: string, level?: string) => notices.push({ msg, level }),
+				confirm: async () => true,
+			},
+		},
+		runtime: {
+			config: { bossDelivery: "auto", language: "en" as "en" | "zh" },
+			lines: () => rows,
+			createDepartment: async (name: string, manager: string) => {
+				calls.push({ op: "create", name, manager });
+				return { ok: true, message: "created" };
+			},
+			moveMembers: async (department: string, members: string[]) => {
+				calls.push({ op: "move", department, members });
+				return { ok: true, message: "moved" };
+			},
+			appointManager: async (department: string, manager: string) => {
+				calls.push({ op: "lead", department, manager });
+				return { ok: true, message: "ok" };
+			},
+		},
+	};
+
+	await handleDeptCommand(["move", "cache", '"Ada', 'Lovelace"', "w2"], deps as unknown as CommandDeps);
+	expect(
+		calls.at(-1)?.op === "move" && calls.at(-1)?.members?.join("|") === "w1|w2",
+		`quoted space-bearing codename + another member must resolve and move together: ${JSON.stringify(calls.at(-1))}`,
+	).toBeTruthy();
+
+	await handleDeptCommand(["new", "cache", '"Ada', 'Lovelace"'], deps as unknown as CommandDeps);
+	expect(
+		calls.at(-1)?.op === "create" && calls.at(-1)?.manager === "w1",
+		`dept new must accept a quoted space-bearing codename and resolve it as manager: ${JSON.stringify(calls.at(-1))}`,
+	).toBeTruthy();
+
+	await handleDeptCommand(["lead", "cache", '"Ada', 'Lovelace"'], deps as unknown as CommandDeps);
+	expect(
+		calls.at(-1)?.op === "lead" && calls.at(-1)?.manager === "w1",
+		`dept lead must accept a quoted space-bearing codename and resolve it as manager: ${JSON.stringify(calls.at(-1))}`,
+	).toBeTruthy();
+
+	const before = calls.length;
+	notices.length = 0;
+	await handleDeptCommand(["move", "cache", "Ada", "Lovelace"], deps as unknown as CommandDeps);
+	expect(calls.length, "an ambiguous unquoted dept move must not reach runtime.moveMembers").toBe(before);
+	const moveWarning = notices.at(-1)?.msg ?? "";
+	expect(
+		notices.at(-1)?.level === "warning" && moveWarning.includes("Ada Lovelace") && moveWarning.includes("w1") && moveWarning.includes("Quote"),
+		`ambiguous move must refuse with candidate, internal id and quoting hint: ${JSON.stringify(notices)}`,
+	).toBeTruthy();
+
+	notices.length = 0;
+	await handleDeptCommand(["new", "cache", "Ada", "Lovelace"], deps as unknown as CommandDeps);
+	expect(calls.length, "an ambiguous unquoted dept new must not reach runtime.createDepartment").toBe(before);
+	expect(
+		notices.at(-1)?.level === "warning" && (notices.at(-1)?.msg ?? "").includes("Ada Lovelace") && (notices.at(-1)?.msg ?? "").includes("w1"),
+		`ambiguous dept new must refuse with candidate and internal id: ${JSON.stringify(notices)}`,
+	).toBeTruthy();
+
+	notices.length = 0;
+	await handleDeptCommand(["move", "cache", "w1", "w2"], deps as unknown as CommandDeps);
+	expect(
+		calls.at(-1)?.op === "move" && calls.at(-1)?.members?.join(",") === "w1,w2",
+		`unambiguous multi-member move must stay unchanged: ${JSON.stringify(calls.at(-1))}`,
+	).toBeTruthy();
+
+	notices.length = 0;
+	const beforeUnclosed = calls.length;
+	await handleDeptCommand(["move", "cache", '"Ada', "Lovelace"], deps as unknown as CommandDeps);
+	expect(calls.length, "an unclosed quote must not reach runtime.moveMembers").toBe(beforeUnclosed);
+	expect(notices.at(-1)?.level === "warning", `an unclosed quote must warn: ${JSON.stringify(notices)}`).toBeTruthy();
+
+	deps.runtime.config.language = "zh";
+	notices.length = 0;
+	await handleDeptCommand(["move", "cache", "Ada", "Lovelace"], deps as unknown as CommandDeps);
+	expect(
+		notices.at(-1)?.level === "warning" && (notices.at(-1)?.msg ?? "").includes("Ada Lovelace") && (notices.at(-1)?.msg ?? "").includes("w1") && notices.at(-1)?.msg !== moveWarning,
+		`the zh ambiguity refusal must follow the configured language: ${JSON.stringify(notices)}`,
+	).toBeTruthy();
+});
