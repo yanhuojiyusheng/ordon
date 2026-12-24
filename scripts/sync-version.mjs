@@ -11,9 +11,16 @@ import { fileURLToPath } from "node:url";
 
 export const README_VERSION_FILES = ["README.md", "README.zh-CN.md"];
 export const CHANGELOG_FILE = "CHANGELOG.md";
-export const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-export const README_STATUS_VERSION_RE =
-	/(Status:\s*\*\*v)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(\*\*)/;
+// SemVer 2.0.0 grammar (https://semver.org/#is-there-a-suggested-regular-expression-regex-to-check-a-semver-string):
+// numeric identifiers forbid leading zeros, dot-separated identifiers must be non-empty, and build
+// identifiers may carry leading zeros (only pre-release numeric identifiers may not).
+const NUMERIC_IDENTIFIER = "(?:0|[1-9][0-9]*)";
+const PRERELEASE_IDENTIFIER = `(?:${NUMERIC_IDENTIFIER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)`;
+const PRERELEASE = `${PRERELEASE_IDENTIFIER}(?:\\.${PRERELEASE_IDENTIFIER})*`;
+const BUILD = "[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*";
+const SEMVER_PATTERN = `${NUMERIC_IDENTIFIER}\\.${NUMERIC_IDENTIFIER}\\.${NUMERIC_IDENTIFIER}(?:-${PRERELEASE})?(?:\\+${BUILD})?`;
+export const SEMVER_RE = new RegExp(`^${SEMVER_PATTERN}$`);
+export const README_STATUS_VERSION_RE = new RegExp(`(Status:\\s*\\*\\*v)(${SEMVER_PATTERN})(\\*\\*)`);
 const UNRELEASED_HEADING_RE = /^##\s+\[?Unreleased\]?\s*$/i;
 const SECTION_HEADING_RE = /^##\s+/;
 

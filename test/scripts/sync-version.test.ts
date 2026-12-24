@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { VERSION } from "../../src/extension/steward.js";
 // @ts-expect-error ESM script without .d.ts declaration
-import { promoteChangelog, syncVersion } from "../../scripts/sync-version.mjs";
+import { promoteChangelog, readRootVersion, SEMVER_RE, syncVersion } from "../../scripts/sync-version.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const syncScript = join(root, "scripts/sync-version.mjs");
@@ -93,6 +93,71 @@ describe("single-source version management", () => {
 		const resInvalid = runSync(["--root", invalidPkg]);
 		expect(resInvalid.ok).toBe(false);
 		expect(resInvalid.output).toContain("Invalid or missing semver");
+	});
+
+	it("accepts exactly SemVer 2.0.0 strings", () => {
+		const valid = [
+			"0.0.0",
+			"1.2.3",
+			"10.20.30",
+			"1.2.3-0",
+			"1.2.3-rc.1",
+			"1.2.3-0.3.7",
+			"1.2.3-x.7.z.92",
+			"1.2.3-alpha-1",
+			"1.2.3-01a",
+			"1.2.3--",
+			"1.2.3+20130313144700",
+			"1.2.3+001",
+			"1.2.3+build-a",
+			"1.2.3-beta+exp.sha.5114f85",
+			"1.0.0-rc.1+build.1",
+		];
+		for (const version of valid) {
+			expect(SEMVER_RE.test(version), version).toBe(true);
+		}
+		const invalid = [
+			"01.2.3",
+			"1.02.3",
+			"1.2.03",
+			"1.2.3-01",
+			"1.2.3-0.01",
+			"1.2.3-01.2",
+			"1.2.3+foo..bar",
+			"1.2.3+foo.",
+			"1.2.3+001..002",
+			"1.2.3-.",
+			"1.2.3-rc..1",
+			"1.2.3-",
+			"1.2.3+",
+			"1.2.3-+build",
+			"1.2",
+			"1.2.3.4",
+			"v1.2.3",
+			"1.2.3 ",
+			"1.2.3+a_b",
+			"1.2.3-rc_1",
+			"",
+		];
+		for (const version of invalid) {
+			expect(SEMVER_RE.test(version), version).toBe(false);
+		}
+	});
+
+	it("fails closed on non-SemVer package.json versions and README markers", () => {
+		for (const bad of ["01.2.3", "1.2.3-01", "1.2.3+foo..bar", "1.2.3-."]) {
+			const dir = makeFixture(bad, "Status: **v0.7.1**\n", "Status: **v0.7.1**\n");
+			expect(() => readRootVersion(dir), bad).toThrow(/Invalid or missing semver/);
+			const res = runSync(["--root", dir]);
+			expect(res.ok, bad).toBe(false);
+			expect(res.output, bad).toContain("Invalid or missing semver");
+			// the README markers stay untouched when package.json is rejected
+			expect(readFileSync(join(dir, "README.md"), "utf8"), bad).toContain("Status: **v0.7.1**");
+		}
+
+		// a README carrying a malformed marker is reported instead of silently rewritten
+		const badMarker = makeFixture("0.7.2", "Status: **v1.2.3+foo..bar**\n", "Status: **v0.7.1**\n");
+		expect(() => syncVersion({ root: badMarker })).toThrow(/README\.md is missing a "Status: \*\*v<semver>\*\*" version marker/);
 	});
 
 	it("promotes non-empty Unreleased entries in CHANGELOG.md on --changelog and stays idempotent", () => {
