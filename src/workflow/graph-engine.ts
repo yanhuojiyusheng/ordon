@@ -59,10 +59,14 @@ import type { DeliverableVerdict } from "./deliverable.js";
 import {
 	compileWorkflowComponents,
 	edgeMatchesOutcome,
+	effectiveEdgeMax,
+	MAX_LOOP_BOUND,
+	MAX_TOTAL_LOOP_RUNS,
 	nodeRequiresExplicitVerdict,
 	validateNodeId,
 	type CompiledComponent,
 	type GraphEdge,
+	type GraphEdgeOutcome,
 	type GraphEdgeState,
 	type GraphEdgeToken,
 	type GraphNodeInput,
@@ -104,6 +108,7 @@ import { sanitizeDeliverableDecisionBrief, type DeliverableDecisionBrief } from 
 import { clearTaskVerification, readAllTaskVerifications } from "./verification-store.js";
 import type { NotificationGuard } from "./wait-barrier.js";
 import { computeActorReadScope } from "./wf-read-model.js";
+import { serializeLiveWorkflowDefinition } from "./wf-snapshot.js";
 import { checkpointSharedWorktreeForStep } from "./worktree-coordinator.js";
 import {
 	canonicalDir,
@@ -147,6 +152,7 @@ export interface UpdateWfResult {
 	target?: string;
 	codename?: string;
 	status?: "blocked" | "error";
+	code?: "PAUSED";
 	warnings?: string[];
 	parallelNotes?: string[];
 	message: string;
@@ -549,6 +555,7 @@ function hasPendingExternal(host: RuntimeHost, wf: GraphWorkflowRecord): boolean
 function clearRoundOutcome(node: GraphNodeRecord): void {
 	delete node.verdict;
 	delete node.blockReason;
+	delete node.blockedLoopEdges;
 	delete node.selfVerifySummary;
 	delete node.risksCount;
 }
@@ -721,6 +728,7 @@ function reenterLoop(
 			!liesOnHeaderCycle(e)
 		) {
 			st.runs = 0;
+			delete st.extraMax;
 		}
 	}
 	const target = ownNode(wf, back.to);
@@ -753,16 +761,27 @@ function routeCompletion(
 	const matched = outs.filter((e) => edgeMatchesOutcome(e, node));
 
 	// Check cycle budget on EVERY matched edge that carries `max=N` (forward OR back!).
+	const exhausted: Array<{ edge: GraphEdge; runs: number; effMax: number }> = [];
 	for (const e of matched) {
-		if (e.max === undefined) continue;
 		const st = edgeState(wf, e);
-		if (st.runs >= e.max) {
-			const reason = `loop limit reached on ${e.from} -> ${e.to} (${st.runs}/${e.max})${failReason ? `: ${failReason}` : ""}`;
-			node.state = "blocked";
-			node.blockReason = reason;
-			fx.blocked.push({ nodeId: node.id, reason });
-			return;
+		const effMax = effectiveEdgeMax(e, st);
+		if (effMax === undefined) continue;
+		if (st.runs >= effMax) {
+			exhausted.push({ edge: e, runs: st.runs, effMax });
 		}
+	}
+	if (exhausted.length > 0) {
+		const first = exhausted[0]!;
+		const extraEdges =
+			exhausted.length > 1
+				? ` (+ ${exhausted.slice(1).map((x) => `${x.edge.from} -> ${x.edge.to} (${x.runs}/${x.effMax})`).join(", ")})`
+				: "";
+		const reason = `loop limit reached on ${first.edge.from} -> ${first.edge.to} (${first.runs}/${first.effMax})${extraEdges}${failReason ? `: ${failReason}` : ""}`;
+		node.state = "blocked";
+		node.blockReason = reason;
+		node.blockedLoopEdges = exhausted.map((x) => x.edge.id);
+		fx.blocked.push({ nodeId: node.id, reason });
+		return;
 	}
 
 	const back = matched.find((e) => e.back);
@@ -770,7 +789,8 @@ function routeCompletion(
 		const st = edgeState(wf, back);
 		st.runs += 1;
 		st.token = "fired";
-		const bound = back.max !== undefined ? `${st.runs}/${back.max}` : `#${st.runs}`;
+		const effMax = effectiveEdgeMax(back, st);
+		const bound = effMax !== undefined ? `${st.runs}/${effMax}` : `#${st.runs}`;
 		const header = `[workflow ${wf.id} · loop ${back.from} → ${back.to} ${bound}]`;
 		const detail = failReason ?? node.outputSummary ?? "";
 		reenterLoop(ctx, wf, back, fx, `${header}\n${redactCommandSecrets(detail)}`.trim());
@@ -1303,8 +1323,11 @@ function formatBlockedCard(host: RuntimeHost, wf: GraphWorkflowRecord, node: Gra
 		const failed = node.gateResults.find((r) => !r.ok);
 		if (failed?.errorSnippet) lines.push(`Error: ${clipText(redactCommandSecrets(failed.errorSnippet), 320, "…")}`);
 	}
+	const isLoopBlocked = Boolean(node.blockedLoopEdges?.length) || /^loop limit reached on\b/i.test(reason);
 	lines.push(
-		`[next] create_wf({ wfId: "${wf.id}", ... }) | finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`,
+		isLoopBlocked
+			? `[next] update_wf({ wfId: "${wf.id}", extendCycles: 2 }) | create_wf({ wfId: "${wf.id}", ... }) | finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`
+			: `[next] create_wf({ wfId: "${wf.id}", ... }) | finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`,
 	);
 	return lines.join("\n");
 }
@@ -3684,6 +3707,108 @@ export async function createWfForHost(
 		return { ok: false, message: "The team is paused; call resume (or /steward resume) before creating workflows." };
 	}
 
+	// 1b) Topology-clone rework (`create_wf({ wfId, context?, ... })` without nodes/target):
+	//     clones the existing workflow's clean definition (resetting all edge counts) for round N+1,
+	//     and optionally applies top-level overrides onto its sole entry agent node.
+	if (req.mode === "rework_clone") {
+		const existing = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
+		if (!existing) {
+			const archived = buildWfHistoryMap(host).get(req.wfId);
+			if (archived) {
+				return {
+					ok: false,
+					message: `Refused: workflow "${req.wfId}" is already ${archived.status} and archived. Omit wfId to start a new workflow.`,
+				};
+			}
+			return { ok: false, message: `Refused: workflow "${req.wfId}" not found.` };
+		}
+		const actorReadScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : findMember(team, actor)?.role);
+		if (!actorReadScope.canOwnWorkflow(existing)) {
+			return { ok: false, message: `Refused: workflow "${req.wfId}" belongs to ${existing.owner}.` };
+		}
+		if (existing.status === "running") {
+			return {
+				ok: false,
+				message: `Refused: workflow "${req.wfId}" is still running (round #${existing.round}). Wait for it to return, amend its running node with update_wf({ wfId: "${req.wfId}", ... }), or cancel it with finish_wf({ wfId: "${req.wfId}", outcome: "cancelled" }).`,
+			};
+		}
+		if (existing.status !== "awaiting_settlement" && existing.status !== "blocked") {
+			return {
+				ok: false,
+				message: `Refused: workflow "${req.wfId}" has status "${existing.status}" and cannot start a rework round.`,
+			};
+		}
+		const { definition } = serializeLiveWorkflowDefinition(existing);
+		const clonedNodes: Record<string, GraphNodeInput> = Object.create(null);
+		for (const [nid, defNode] of Object.entries(definition.nodes)) {
+			const origNode = ownNode(existing, nid);
+			clonedNodes[nid] = {
+				...(defNode.target !== undefined ? { target: defNode.target } : {}),
+				...(defNode.goal !== undefined ? { goal: defNode.goal } : {}),
+				...(defNode.run !== undefined ? { run: [...defNode.run] } : {}),
+				...(origNode?.integration !== undefined ? { integration: origNode.integration } : {}),
+				...(defNode.title !== undefined ? { title: defNode.title } : {}),
+				...(defNode.context !== undefined ? { context: defNode.context } : {}),
+				...(defNode.files !== undefined ? { files: [...defNode.files] } : {}),
+				...(defNode.writeScope !== undefined ? { writeScope: [...defNode.writeScope] } : {}),
+				...(defNode.readOnly !== undefined ? { readOnly: defNode.readOnly } : {}),
+				...(defNode.isolate !== undefined ? { isolate: defNode.isolate } : {}),
+				...(origNode?.contextMode !== undefined ? { contextMode: origNode.contextMode } : {}),
+				...(defNode.independent !== undefined ? { independent: defNode.independent } : {}),
+				...(origNode?.pipe && origNode.pipe !== "summary" ? { pipe: origNode.pipe } : {}),
+			};
+		}
+		const overrideKeys: string[] = [];
+		if (req.title !== undefined) overrideKeys.push("title");
+		if (req.goal !== undefined) overrideKeys.push("goal");
+		if (req.files !== undefined) overrideKeys.push("files");
+		if (req.writeScope !== undefined) overrideKeys.push("writeScope");
+		if (req.context !== undefined) overrideKeys.push("context");
+		if (overrideKeys.length > 0) {
+			const entryAgents = existing.entryNodes.filter((id) => ownNode(existing, id)?.kind === "agent");
+			if (entryAgents.length !== 1) {
+				return {
+					ok: false,
+					message: `Refused: workflow "${existing.id}" has ${entryAgents.length} entry agent node(s) (${entryAgents.join(", ") || "none"}); cannot apply top-level ${overrideKeys.join("/")} unambiguously. Pass nodes explicitly to reshape, or omit top-level overrides to re-run the existing topology verbatim.`,
+				};
+			}
+			const entryNode = clonedNodes[entryAgents[0]!]!;
+			if (req.goal !== undefined) {
+				const cleanGoal = req.goal.trim();
+				if (!cleanGoal) return { ok: false, message: "Refused: create_wf goal must be a non-empty string." };
+				entryNode.goal = cleanGoal;
+			}
+			if (req.title !== undefined) {
+				const cleanTitle = req.title.trim();
+				if (cleanTitle) entryNode.title = cleanTitle;
+				else delete entryNode.title;
+			}
+			if (req.context !== undefined) {
+				const cleanContext = req.context.trim();
+				if (cleanContext) entryNode.context = cleanContext;
+				else delete entryNode.context;
+			}
+			if (req.files !== undefined) entryNode.files = req.files;
+			if (req.writeScope !== undefined) entryNode.writeScope = req.writeScope;
+		}
+		const clonedOutput = Array.isArray(definition.output)
+			? definition.output
+			: definition.output
+				? [definition.output]
+				: undefined;
+		const clonedName = req.name ?? definition.name;
+		req = {
+			mode: "graph",
+			wfId: existing.id,
+			...(clonedName ? { name: clonedName } : {}),
+			nodes: clonedNodes,
+			...(definition.edges?.length ? { edges: definition.edges } : {}),
+			...(clonedOutput?.length ? { output: clonedOutput } : {}),
+			...(req.overrideManager ? { overrideManager: true } : {}),
+			...(req.preview ? { preview: true } : {}),
+		};
+	}
+
 	// 2) Graph mode (covers 1-node shortcut, parallel disconnected nodes/subgraphs, multi-step pipelines, and same-wfId rework round N+1!)
 	// A rework round on an existing workflow resolves targets (notably department pools) in that workflow's own
 	// department scope: boss reworks have the root scope (""), so an eng pool would otherwise be unresolvable.
@@ -3994,7 +4119,297 @@ export async function createWfForHost(
 	};
 }
 
-/** Unified `update_wf`: amend an in-flight running node contract or Boss root objective. Refuses already-returned workflows. */
+const LEGACY_LOOP_BLOCK_RE = /^loop limit reached on ([^\s]+) -> ([^\s]+)\b/i;
+
+function loopBlockedEdgesOfNode(wf: GraphWorkflowRecord, node: GraphNodeRecord): GraphEdge[] {
+	if (node.state !== "blocked") return [];
+	if (node.blockedLoopEdges?.length) {
+		const idSet = new Set(node.blockedLoopEdges);
+		return wf.edges.filter((e) => idSet.has(e.id) && e.from === node.id && e.max !== undefined);
+	}
+	if (node.blockReason) {
+		const m = LEGACY_LOOP_BLOCK_RE.exec(node.blockReason);
+		if (m) {
+			const [, from, to] = m;
+			if (from === node.id && to) {
+				return wf.edges.filter((e) => e.from === from && e.to === to && e.max !== undefined);
+			}
+		}
+	}
+	return [];
+}
+
+function parseExtendEdgeKey(rawKey: string): { from: string; to: string; when?: GraphEdgeOutcome } | undefined {
+	const trimmed = rawKey.trim();
+	const m = /^([^\s]+)\s*(?:->|→)\s*([^\s(]+)(?:\s*\(\s*(always|pass|fail)\s*\))?$/i.exec(trimmed);
+	if (!m) return undefined;
+	const from = m[1]!.trim();
+	const to = m[2]!.trim();
+	const when = m[3] ? (m[3].toLowerCase() as GraphEdgeOutcome) : undefined;
+	return { from, to, ...(when ? { when } : {}) };
+}
+
+function formatEdgeProgress(wf: GraphWorkflowRecord, e: GraphEdge): string {
+	const st = ownEdgeStateOf(wf, e.id);
+	const runs = st?.runs ?? 0;
+	const effMax = effectiveEdgeMax(e, st);
+	return `"${e.from} -> ${e.to}" (${runs}/${effMax ?? "?"})`;
+}
+
+/** Find max-bounded edge(s) lying on a common directed cycle with an unbounded edge (for self-healing hints). */
+function findCycleBoundedEdges(wf: GraphWorkflowRecord, seed: GraphEdge): GraphEdge[] {
+	const adj = new Map<string, string[]>();
+	for (const e of wf.edges) {
+		const list = adj.get(e.from);
+		if (list) list.push(e.to);
+		else adj.set(e.from, [e.to]);
+	}
+	const canReach = (start: string, goal: string): boolean => {
+		if (start === goal) return true;
+		const seen = new Set<string>([start]);
+		const queue = [start];
+		while (queue.length > 0) {
+			const cur = queue.shift()!;
+			for (const next of adj.get(cur) ?? []) {
+				if (next === goal) return true;
+				if (!seen.has(next)) {
+					seen.add(next);
+					queue.push(next);
+				}
+			}
+		}
+		return false;
+	};
+	return wf.edges.filter(
+		(e) => e.max !== undefined && canReach(seed.to, e.from) && canReach(e.to, seed.from),
+	);
+}
+
+interface ExtendEdgeEntry {
+	edge: GraphEdge;
+	delta: number;
+}
+
+function resolveExtendCyclesPlan(
+	wf: GraphWorkflowRecord,
+	extendCycles: number | Record<string, number>,
+	loopBlockedByNode: ReadonlyMap<string, GraphEdge[]>,
+): { ok: true; plan: ExtendEdgeEntry[] } | { ok: false; status: "blocked" | "error"; message: string } {
+	const boundedEdges = wf.edges.filter((e) => e.max !== undefined);
+	if (boundedEdges.length === 0) {
+		return {
+			ok: false,
+			status: "blocked",
+			message: `Refused: workflow "${wf.id}" has no max-bounded loop edges to extend.`,
+		};
+	}
+
+	const validateDelta = (val: unknown, label: string): number | string => {
+		if (typeof val !== "number" || !Number.isInteger(val) || val < 1 || val > MAX_LOOP_BOUND) {
+			return `extendCycles ${label} must be an integer between 1 and ${MAX_LOOP_BOUND}.`;
+		}
+		return val;
+	};
+
+	const planByEdgeId = new Map<string, ExtendEdgeEntry>();
+
+	if (typeof extendCycles === "number") {
+		const delta = validateDelta(extendCycles, "value");
+		if (typeof delta === "string") return { ok: false, status: "error", message: `Refused: ${delta}` };
+		let targets: GraphEdge[] = [];
+		if (wf.status === "blocked") {
+			const seen = new Set<string>();
+			for (const edges of loopBlockedByNode.values()) {
+				for (const e of edges) {
+					if (!seen.has(e.id)) {
+						seen.add(e.id);
+						targets.push(e);
+					}
+				}
+			}
+		} else {
+			const exhausted = boundedEdges.filter((e) => {
+				const st = ownEdgeStateOf(wf, e.id);
+				const effMax = effectiveEdgeMax(e, st);
+				return effMax !== undefined && (st?.runs ?? 0) >= effMax;
+			});
+			if (exhausted.length > 0) {
+				targets = exhausted;
+			} else if (boundedEdges.length === 1) {
+				targets = [boundedEdges[0]!];
+			} else {
+				return {
+					ok: false,
+					status: "error",
+					message: `Workflow "${wf.id}" has multiple bounded loop edges (${boundedEdges.map((e) => formatEdgeProgress(wf, e)).join(", ")}); specify extendCycles as a map { "from -> to": N }.`,
+				};
+			}
+		}
+		for (const edge of targets) planByEdgeId.set(edge.id, { edge, delta });
+	} else if (extendCycles && typeof extendCycles === "object" && !Array.isArray(extendCycles)) {
+		const entries = Object.entries(extendCycles);
+		if (entries.length === 0) {
+			return {
+				ok: false,
+				status: "error",
+				message: 'Refused: extendCycles map must specify at least one edge (e.g. { "from -> to": 2 }).',
+			};
+		}
+		for (const [rawKey, rawVal] of entries) {
+			const delta = validateDelta(rawVal, `for "${rawKey}"`);
+			if (typeof delta === "string") return { ok: false, status: "error", message: `Refused: ${delta}` };
+			const parsed = parseExtendEdgeKey(rawKey);
+			if (!parsed) {
+				return {
+					ok: false,
+					status: "error",
+					message: `Refused: invalid extendCycles edge key "${rawKey}" (expected "from -> to"). Bounded loop edges: ${boundedEdges.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`,
+				};
+			}
+			const matchedAny = wf.edges.filter(
+				(e) => e.from === parsed.from && e.to === parsed.to && (parsed.when === undefined || e.when === parsed.when),
+			);
+			if (matchedAny.length === 0) {
+				return {
+					ok: false,
+					status: "error",
+					message: `Refused: edge "${rawKey}" not found in workflow "${wf.id}". Bounded loop edges: ${boundedEdges.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`,
+				};
+			}
+			const matchedBounded = matchedAny.filter((e) => e.max !== undefined);
+			if (matchedBounded.length === 0) {
+				const cycleBounds = findCycleBoundedEdges(wf, matchedAny[0]!);
+				const hint =
+					cycleBounds.length > 0
+						? `the cycle bound is on ${cycleBounds.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`
+						: `bounded loop edges in "${wf.id}": ${boundedEdges.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`;
+				return {
+					ok: false,
+					status: "error",
+					message: `Refused: edge "${parsed.from} -> ${parsed.to}" carries no max bound; ${hint}`,
+				};
+			}
+			for (const edge of matchedBounded) {
+				const prev = planByEdgeId.get(edge.id);
+				const combined = (prev?.delta ?? 0) + delta;
+				if (combined > MAX_LOOP_BOUND) {
+					return {
+						ok: false,
+						status: "error",
+						message: `Refused: extendCycles for "${edge.from} -> ${edge.to}" exceeds the single-call maximum of +${MAX_LOOP_BOUND}.`,
+					};
+				}
+				planByEdgeId.set(edge.id, { edge, delta: combined });
+			}
+		}
+	} else {
+		return {
+			ok: false,
+			status: "error",
+			message: `Refused: extendCycles must be an integer 1..${MAX_LOOP_BOUND} or a map { "from -> to": 1..${MAX_LOOP_BOUND} }.`,
+		};
+	}
+
+	const plan = [...planByEdgeId.values()];
+	for (const { edge, delta } of plan) {
+		const st = ownEdgeStateOf(wf, edge.id);
+		const currentEff = effectiveEdgeMax(edge, st)!;
+		const nextEff = currentEff + delta;
+		if (nextEff > MAX_TOTAL_LOOP_RUNS) {
+			return {
+				ok: false,
+				status: "blocked",
+				message: `Refused: extending "${edge.from} -> ${edge.to}" by +${delta} would reach ${nextEff} total loop runs (hard per-round ceiling is ${MAX_TOTAL_LOOP_RUNS}). Stop to redesign or start round #${wf.round + 1} via create_wf({ wfId: "${wf.id}", ... }).`,
+			};
+		}
+	}
+
+	if (wf.status === "blocked") {
+		const uncovered: string[] = [];
+		for (const [nodeId, edges] of loopBlockedByNode.entries()) {
+			for (const e of edges) {
+				const st = ownEdgeStateOf(wf, e.id);
+				const runs = st?.runs ?? 0;
+				const currentEff = effectiveEdgeMax(e, st)!;
+				const granted = planByEdgeId.get(e.id)?.delta ?? 0;
+				if (runs >= currentEff + granted) {
+					uncovered.push(`node "${nodeId}" (${formatEdgeProgress(wf, e)})`);
+				}
+			}
+		}
+		if (uncovered.length > 0) {
+			return {
+				ok: false,
+				status: "blocked",
+				message: `Refused: extendCycles leaves loop-blocked edge(s) still exhausted: ${uncovered.join(", ")}. Extend every exhausted edge together so the workflow can resume cleanly.`,
+			};
+		}
+	}
+
+	return { ok: true, plan };
+}
+
+function extractBlockedFailReason(node: GraphNodeRecord): string | undefined {
+	if (node.gateResults?.length) {
+		const summary = formatGateSummary(node.gateResults);
+		const failed = node.gateResults.find((r) => !r.ok);
+		if (failed?.errorSnippet) return `${summary}\n${failed.errorSnippet}`;
+		if (summary) return summary;
+	}
+	if (node.outputSummary?.trim()) return node.outputSummary.trim();
+	if (node.blockReason) {
+		const idx = node.blockReason.indexOf("): ");
+		if (idx >= 0) {
+			const tail = node.blockReason.slice(idx + 3).trim();
+			if (tail) return tail;
+		}
+	}
+	return undefined;
+}
+
+function checkBossNodeUpdateGate(
+	host: RuntimeHost,
+	team: Team,
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
+	override: boolean,
+): string | undefined {
+	const liveTarget =
+		(node.taskId ? host.assignedTasks.get(node.taskId)?.target : undefined) ??
+		node.assignedMember ??
+		node.target;
+	const blocked = liveTarget ? checkBossDirectCommandGate(team, liveTarget, "update_wf", override) : undefined;
+	if (blocked) return blocked;
+	const targetPool =
+		(node.target?.trim() ? resolvePoolInScope(team, node.target, wf.ownerDepartment) : undefined) ??
+		(liveTarget?.trim().toLowerCase().startsWith("pool:") ? poolBy(team, liveTarget) : undefined);
+	if (targetPool) {
+		return checkBossDirectPoolGate(team, targetPool, "update_wf", override);
+	}
+	return undefined;
+}
+
+function applyNodeContractPatch(
+	cur: GraphNodeRecord,
+	params: BossUpdateWfParams | MemberUpdateWfParams,
+	parsedWriteScope: WriteScopeEntry[] | undefined,
+	now: number,
+): void {
+	if (params.title !== undefined) {
+		if (params.title.trim()) cur.title = params.title.trim();
+		else delete cur.title;
+	}
+	if (params.goal !== undefined) cur.goal = params.goal.trim();
+	if (params.files !== undefined) cur.files = params.files;
+	if (parsedWriteScope !== undefined) cur.writeScope = parsedWriteScope;
+	if (params.context !== undefined) {
+		if (params.context.trim()) cur.context = params.context.trim();
+		else delete cur.context;
+	}
+	cur.updatedAt = now;
+}
+
+/** Unified `update_wf`: amend an in-flight running node contract (or Boss root) or extend bounded loop budgets (auto-resuming loop-blocked workflows). */
 export async function updateWfForHost(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
@@ -4018,7 +4433,17 @@ export async function updateWfForHost(
 	} catch (error) {
 		return { ok: false, status: "error", message: `update_wf failed: ${(error as Error).message}` };
 	}
+	if (params.goal !== undefined && !params.goal.trim()) {
+		return { ok: false, status: "error", message: "update_wf goal must be a non-empty string." };
+	}
 
+	const hasContractPatch =
+		params.title !== undefined ||
+		params.goal !== undefined ||
+		params.files !== undefined ||
+		parsedWriteScope !== undefined ||
+		params.context !== undefined;
+	const hasExtendCycles = params.extendCycles !== undefined;
 	const patch: TaskPatchInput = {
 		...(params.title !== undefined ? { title: params.title } : {}),
 		...(params.goal !== undefined ? { goal: params.goal } : {}),
@@ -4032,6 +4457,13 @@ export async function updateWfForHost(
 	if (rootRow && rootRow.target === "boss") {
 		if (actor !== "boss") {
 			return { ok: false, status: "blocked", message: "Refused: only boss can update the boss root workflow." };
+		}
+		if (hasExtendCycles) {
+			return {
+				ok: false,
+				status: "error",
+				message: "Refused: extendCycles only applies to workflow graphs with bounded loops, not the boss root objective.",
+			};
 		}
 		const updated = await hooks.updateTask("boss", cleanId, patch, options?.actorGeneration);
 		if (!updated.ok) return { ok: false, status: updated.status ?? "error", message: updated.message };
@@ -4054,7 +4486,8 @@ export async function updateWfForHost(
 	if (!actorReadScope.canOwnWorkflow(wf)) {
 		return { ok: false, status: "blocked", message: `Refused: workflow "${cleanId}" belongs to ${wf.owner}.` };
 	}
-	if (wf.status !== "running") {
+
+	if (wf.status !== "running" && wf.status !== "blocked") {
 		return {
 			ok: false,
 			status: "blocked",
@@ -4062,15 +4495,295 @@ export async function updateWfForHost(
 		};
 	}
 
+	const loopBlockedByNode = new Map<string, GraphEdge[]>();
+	if (wf.status === "blocked") {
+		if (!hasExtendCycles) {
+			return {
+				ok: false,
+				status: "blocked",
+				message: `Refused: workflow "${cleanId}" is "blocked" (not running). Pass extendCycles to resume a loop-blocked workflow, or call create_wf({ wfId: "${cleanId}", ... }) to start rework round #${wf.round + 1}.`,
+			};
+		}
+		if (host.isPaused) {
+			return {
+				ok: false,
+				status: "blocked",
+				code: "PAUSED",
+				wfId: cleanId,
+				message: "The team is paused; call resume (or /steward resume) before resuming a loop-blocked workflow.",
+			};
+		}
+		const blockedNodes = wf.nodeOrder
+			.map((id) => ownNode(wf, id))
+			.filter((n): n is GraphNodeRecord => Boolean(n && n.state === "blocked"));
+		if (blockedNodes.length === 0) {
+			return {
+				ok: false,
+				status: "blocked",
+				message: `Refused: workflow "${cleanId}" is blocked with no resumable loop-blocked node; start rework round #${wf.round + 1} via create_wf({ wfId: "${cleanId}", ... }).`,
+			};
+		}
+		for (const bn of blockedNodes) {
+			const edges = loopBlockedEdgesOfNode(wf, bn);
+			if (edges.length === 0) {
+				return {
+					ok: false,
+					status: "blocked",
+					message: `Refused: workflow "${cleanId}" is blocked on node "${bn.id}" by a non-loop failure (${bn.blockReason ?? "unknown"}); extendCycles can only resume loop-limit blocks. Call create_wf({ wfId: "${cleanId}", ... }) or finish_wf({ wfId: "${cleanId}", outcome: "cancelled" }).`,
+				};
+			}
+			loopBlockedByNode.set(bn.id, edges);
+		}
+	}
+
+	let extendPlan: ExtendEdgeEntry[] | undefined;
+	if (hasExtendCycles) {
+		const resolved = resolveExtendCyclesPlan(wf, params.extendCycles!, loopBlockedByNode);
+		if (!resolved.ok) return { ok: false, status: resolved.status, wfId: cleanId, message: resolved.message };
+		extendPlan = resolved.plan;
+	}
+
+	const override = actor === "boss" && (params as BossUpdateWfParams).overrideManager === true;
+	const explicitNodeId = params.nodeId?.trim() || undefined;
+
+	// 2a) Loop-blocked workflow unlock (`blocked -> running`) with optional atomic node contract patch
+	if (wf.status === "blocked" && extendPlan) {
+		let targetNode: GraphNodeRecord | undefined;
+		if (explicitNodeId || hasContractPatch) {
+			if (explicitNodeId) {
+				targetNode = ownNode(wf, explicitNodeId);
+				if (!targetNode) {
+					return { ok: false, status: "error", message: `Node "${explicitNodeId}" not found in workflow "${cleanId}".` };
+				}
+				if (targetNode.kind !== "agent") {
+					return {
+						ok: false,
+						status: "blocked",
+						message: `Node "${targetNode.id}" in workflow "${cleanId}" is a "${targetNode.kind}" node (only agent nodes accept contract fields via update_wf).`,
+					};
+				}
+			} else {
+				const uniqueTargets = [
+					...new Set(
+						extendPlan
+							.map((entry) => ownNode(wf, entry.edge.to))
+							.filter((n): n is GraphNodeRecord => Boolean(n && n.kind === "agent"))
+							.map((n) => n.id),
+					),
+				];
+				if (uniqueTargets.length === 1) {
+					targetNode = ownNode(wf, uniqueTargets[0]!);
+				} else {
+					return {
+						ok: false,
+						status: "error",
+						message: `Workflow "${cleanId}" has ${uniqueTargets.length} unlocked agent loop target(s) (${uniqueTargets.join(", ") || "none"}); specify nodeId to apply contract amendments alongside extendCycles.`,
+					};
+				}
+			}
+		}
+
+		if (actor === "boss") {
+			const gateNodes = new Map<string, GraphNodeRecord>();
+			if (targetNode) gateNodes.set(targetNode.id, targetNode);
+			for (const entry of extendPlan) {
+				const dest = ownNode(wf, entry.edge.to);
+				if (dest && dest.kind === "agent") gateNodes.set(dest.id, dest);
+			}
+			for (const gn of gateNodes.values()) {
+				const blocked = checkBossNodeUpdateGate(host, team, wf, gn, override);
+				if (blocked) return { ok: false, status: "blocked", message: blocked };
+			}
+		}
+
+		const now = Date.now();
+		const ctx: EngineCtx = {
+			host,
+			wfHistoryMap: buildWfHistoryMap(host),
+			taskHistoryMap: buildTaskHistoryMap(host),
+			now,
+		};
+		const fx = newEffects();
+		const unlockResult = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			if (options?.actorGeneration !== undefined) {
+				const liveGeneration = verifyActorGeneration(host.reload(), actor, options.actorGeneration);
+				if (!liveGeneration.ok) {
+					return {
+						ok: false as const,
+						status: "blocked" as const,
+						message: liveGeneration.reason ?? "Refused: the member session belongs to a previous generation",
+					};
+				}
+			}
+			const liveWf = ownWorkflow(ledger, cleanId);
+			if (!liveWf || liveWf.status !== "blocked") {
+				return {
+					ok: false as const,
+					status: "blocked" as const,
+					message: `Workflow "${cleanId}" changed state concurrently; refresh with get_wf.`,
+				};
+			}
+			const liveBlockedNodes = liveWf.nodeOrder
+				.map((id) => ownNode(liveWf, id))
+				.filter((n): n is GraphNodeRecord => Boolean(n && n.state === "blocked"));
+			if (liveBlockedNodes.length === 0) {
+				return {
+					ok: false as const,
+					status: "blocked" as const,
+					message: `Workflow "${cleanId}" has no blocked node left to resume; refresh with get_wf.`,
+				};
+			}
+			const liveLoopBlocked = new Map<string, GraphEdge[]>();
+			for (const bn of liveBlockedNodes) {
+				const edges = loopBlockedEdgesOfNode(liveWf, bn);
+				if (edges.length === 0) {
+					return {
+						ok: false as const,
+						status: "blocked" as const,
+						message: `Refused: node "${bn.id}" is blocked by a non-loop failure (${bn.blockReason ?? "unknown"}).`,
+					};
+				}
+				liveLoopBlocked.set(bn.id, edges);
+			}
+			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, liveLoopBlocked);
+			if (!rechecked.ok) return rechecked;
+
+			const extendedSummaries: string[] = [];
+			for (const { edge, delta } of rechecked.plan) {
+				const st = edgeState(liveWf, edge);
+				st.extraMax = (st.extraMax ?? 0) + delta;
+				extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+			}
+
+			if (targetNode && hasContractPatch) {
+				const cur = ownNode(liveWf, targetNode.id);
+				if (!cur || cur.kind !== "agent") {
+					return {
+						ok: false as const,
+						status: "blocked" as const,
+						message: `Node "${targetNode.id}" disappeared while updating workflow "${cleanId}".`,
+					};
+				}
+				applyNodeContractPatch(cur, params, parsedWriteScope, now);
+			}
+
+			for (const bn of liveBlockedNodes) {
+				const failReason = extractBlockedFailReason(bn);
+				bn.state = bn.verdict === "fail" ? "failed" : bn.verdict === "pass" ? "passed" : "done";
+				delete bn.blockReason;
+				delete bn.blockedLoopEdges;
+				bn.updatedAt = now;
+				routeCompletion(ctx, liveWf, bn, fx, failReason);
+			}
+
+			liveWf.status = "running";
+			delete liveWf.enteredSettlementAt;
+			liveWf.updatedAt = now;
+			advanceInLock(ctx, liveWf, fx, false);
+			markDirty();
+			return { ok: true as const, extendedSummaries };
+		});
+
+		if (!unlockResult.ok) {
+			return { ok: false, status: unlockResult.status, wfId: cleanId, message: unlockResult.message };
+		}
+
+		evictStaleWorkflowNotifications(host, wf);
+		const unlockedSnap = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+		if (unlockedSnap) clearAutoReleasePendingForWorkflow(host, unlockedSnap);
+
+		const fxOut = await executeEffects(host, hooks, cleanId, fx, {
+			inline: true,
+			actor,
+			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
+		});
+		const afterSnap = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+		const patchTag = targetNode && hasContractPatch ? ` · amended node "${targetNode.id}"` : "";
+		const header = `Resumed ${cleanId} (extended ${unlockResult.extendedSummaries.join(", ")}${patchTag}):`;
+		const body = afterSnap ? renderGraph(host, afterSnap, afterSnap.isSingleShortcut === true) : "";
+		return {
+			ok: true,
+			wfId: cleanId,
+			...(targetNode ? { nodeId: targetNode.id } : {}),
+			...(fxOut.warnings.length ? { warnings: fxOut.warnings } : {}),
+			...(fxOut.parallelNotes.length ? { parallelNotes: fxOut.parallelNotes } : {}),
+			message: [header, body, ...fxOut.notes].filter(Boolean).join("\n"),
+		};
+	}
+
+	// 2b) Running workflow: pure `extendCycles` (no nodeId and no contract patch)
+	if (extendPlan && !explicitNodeId && !hasContractPatch) {
+		if (actor === "boss") {
+			for (const entry of extendPlan) {
+				const dest = ownNode(wf, entry.edge.to);
+				if (dest && dest.kind === "agent") {
+					const blocked = checkBossNodeUpdateGate(host, team, wf, dest, override);
+					if (blocked) return { ok: false, status: "blocked", message: blocked };
+				}
+			}
+		}
+		const extResult = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			if (options?.actorGeneration !== undefined) {
+				const liveGeneration = verifyActorGeneration(host.reload(), actor, options.actorGeneration);
+				if (!liveGeneration.ok) {
+					return {
+						ok: false as const,
+						status: "blocked" as const,
+						message: liveGeneration.reason ?? "Refused: the member session belongs to a previous generation",
+					};
+				}
+			}
+			const liveWf = ownWorkflow(ledger, cleanId);
+			if (!liveWf || liveWf.status !== "running") {
+				return {
+					ok: false as const,
+					status: "blocked" as const,
+					message: `Workflow "${cleanId}" changed state concurrently; refresh with get_wf.`,
+				};
+			}
+			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
+			if (!rechecked.ok) return rechecked;
+			const summaries: string[] = [];
+			for (const { edge, delta } of rechecked.plan) {
+				const st = edgeState(liveWf, edge);
+				st.extraMax = (st.extraMax ?? 0) + delta;
+				summaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+			}
+			liveWf.updatedAt = Date.now();
+			markDirty();
+			return { ok: true as const, summaries };
+		});
+		if (!extResult.ok) {
+			return { ok: false, status: extResult.status, wfId: cleanId, message: extResult.message };
+		}
+		return {
+			ok: true,
+			wfId: cleanId,
+			message: `Extended loop budget on ${cleanId}: ${extResult.summaries.join(", ")}.`,
+		};
+	}
+
+	// 2c) Running workflow: node contract patch (with optional concurrent `extendCycles`)
 	const runningAgents = wf.nodeOrder
 		.map((id) => ownNode(wf, id))
 		.filter((n): n is GraphNodeRecord => Boolean(n && n.kind === "agent" && n.state === "running" && n.taskId));
-	const explicitNodeId = params.nodeId?.trim() || undefined;
 	const targetNode = explicitNodeId
 		? ownNode(wf, explicitNodeId)
 		: runningAgents.length === 1
 			? runningAgents[0]
-			: undefined;
+			: extendPlan && runningAgents.length === 0
+				? (() => {
+						const uniqueTargets = [
+							...new Set(
+								extendPlan
+									.map((entry) => ownNode(wf, entry.edge.to))
+									.filter((n): n is GraphNodeRecord => Boolean(n && n.kind === "agent"))
+									.map((n) => n.id),
+							),
+						];
+						return uniqueTargets.length === 1 ? ownNode(wf, uniqueTargets[0]!) : undefined;
+					})()
+				: undefined;
 
 	if (!targetNode) {
 		if (explicitNodeId) {
@@ -4089,7 +4802,15 @@ export async function updateWfForHost(
 			message: `Workflow "${cleanId}" has multiple running agent nodes (${runningAgents.map((n) => n.id).join(", ")}); specify nodeId.`,
 		};
 	}
-	if (targetNode.kind !== "agent" || targetNode.state !== "running" || !targetNode.taskId) {
+	if (targetNode.kind !== "agent") {
+		return {
+			ok: false,
+			status: "blocked",
+			message: `Node "${targetNode.id}" in workflow "${cleanId}" is "${targetNode.state}" (only running agent nodes can be amended via update_wf).`,
+		};
+	}
+	const isRunningAgent = targetNode.state === "running" && Boolean(targetNode.taskId);
+	if (!isRunningAgent && !extendPlan) {
 		return {
 			ok: false,
 			status: "blocked",
@@ -4097,29 +4818,81 @@ export async function updateWfForHost(
 		};
 	}
 	if (actor === "boss") {
-		const liveTarget = host.assignedTasks.get(targetNode.taskId)?.target ?? targetNode.assignedMember ?? targetNode.target;
-		const override = (params as BossUpdateWfParams).overrideManager === true;
-		const blocked = liveTarget ? checkBossDirectCommandGate(team, liveTarget, "update_wf", override) : undefined;
+		const blocked = checkBossNodeUpdateGate(host, team, wf, targetNode, override);
 		if (blocked) return { ok: false, status: "blocked", message: blocked };
-		// A pool node whose task is still waiting in the shared queue stores the pseudo-target `pool:<name>` (not a member),
-		// so the member gate above cannot see the department behind it. Resolve the pool in this workflow's own department
-		// scope (with a fail-closed `pool:` fallback) and apply the direct-pool skip-level gate as well.
-		const targetPool =
-			(targetNode.target?.trim() ? resolvePoolInScope(team, targetNode.target, wf.ownerDepartment) : undefined) ??
-			(liveTarget?.trim().toLowerCase().startsWith("pool:") ? poolBy(team, liveTarget) : undefined);
-		if (targetPool) {
-			const poolBlocked = checkBossDirectPoolGate(team, targetPool, "update_wf", override);
-			if (poolBlocked) return { ok: false, status: "blocked", message: poolBlocked };
+		if (extendPlan) {
+			for (const entry of extendPlan) {
+				const dest = ownNode(wf, entry.edge.to);
+				if (dest && dest.kind === "agent" && dest.id !== targetNode.id) {
+					const destBlocked = checkBossNodeUpdateGate(host, team, wf, dest, override);
+					if (destBlocked) return { ok: false, status: "blocked", message: destBlocked };
+				}
+			}
 		}
 	}
 
-	const targetTaskId = targetNode.taskId;
+	// Non-running agent node pre-patch alongside `extendCycles` (takes effect on its next loop activation)
+	if (!isRunningAgent && extendPlan) {
+		const now = Date.now();
+		const prePatch = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			if (options?.actorGeneration !== undefined) {
+				const liveGeneration = verifyActorGeneration(host.reload(), actor, options.actorGeneration);
+				if (!liveGeneration.ok) {
+					return {
+						ok: false as const,
+						status: "blocked" as const,
+						message: liveGeneration.reason ?? "Refused: the member session belongs to a previous generation",
+					};
+				}
+			}
+			const liveWf = ownWorkflow(ledger, cleanId);
+			if (!liveWf || liveWf.status !== "running") {
+				return {
+					ok: false as const,
+					status: "blocked" as const,
+					message: `Workflow "${cleanId}" changed state concurrently; refresh with get_wf.`,
+				};
+			}
+			const cur = ownNode(liveWf, targetNode.id);
+			if (!cur || cur.kind !== "agent") {
+				return {
+					ok: false as const,
+					status: "blocked" as const,
+					message: `Node "${targetNode.id}" disappeared while updating workflow "${cleanId}".`,
+				};
+			}
+			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
+			if (!rechecked.ok) return rechecked;
+			const summaries: string[] = [];
+			for (const { edge, delta } of rechecked.plan) {
+				const st = edgeState(liveWf, edge);
+				st.extraMax = (st.extraMax ?? 0) + delta;
+				summaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+			}
+			if (hasContractPatch) applyNodeContractPatch(cur, params, parsedWriteScope, now);
+			liveWf.updatedAt = now;
+			markDirty();
+			return { ok: true as const, summaries };
+		});
+		if (!prePatch.ok) {
+			return { ok: false, status: prePatch.status, wfId: cleanId, nodeId: targetNode.id, message: prePatch.message };
+		}
+		return {
+			ok: true,
+			wfId: cleanId,
+			nodeId: targetNode.id,
+			message: `Updated ${cleanId} (node "${targetNode.id}" queued for next activation; extended ${prePatch.summaries.join(", ")}).`,
+		};
+	}
+
+	const targetTaskId = targetNode.taskId!;
 	const res = await hooks.updateTask(actor, targetTaskId, patch, options?.actorGeneration);
 	if (!res.ok) return { ok: false, status: res.status ?? "error", message: res.message };
 
-	// Mirror updated fields onto the workflow node record, unless the node settled or was rebuilt during the await; a same-name
-	// rehire during the await also refuses the mirror, so a stale session cannot mutate the rehired generation's workflow.
+	// Mirror updated fields (and any concurrent `extendCycles`) onto the workflow node record, unless the node settled or was rebuilt during the await;
+	// a same-name rehire during the await also refuses the mirror, so a stale session cannot mutate the rehired generation's workflow.
 	let mirrorStale: string | undefined;
+	let extendedSummaries: string[] = [];
 	const mirrored = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		if (options?.actorGeneration !== undefined) {
 			const liveGeneration = verifyActorGeneration(host.reload(), actor, options.actorGeneration);
@@ -4132,19 +4905,22 @@ export async function updateWfForHost(
 		if (!liveWf || liveWf.status !== "running") return false;
 		const cur = ownNode(liveWf, targetNode.id);
 		if (!cur || cur.state !== "running" || cur.taskId !== targetTaskId) return false;
-		if (params.title !== undefined) {
-			if (params.title.trim()) cur.title = params.title.trim();
-			else delete cur.title;
+		if (extendPlan) {
+			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
+			if (!rechecked.ok) {
+				mirrorStale = rechecked.message;
+				return false;
+			}
+			extendedSummaries = [];
+			for (const { edge, delta } of rechecked.plan) {
+				const st = edgeState(liveWf, edge);
+				st.extraMax = (st.extraMax ?? 0) + delta;
+				extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+			}
 		}
-		if (params.goal !== undefined) cur.goal = params.goal.trim();
-		if (params.files !== undefined) cur.files = params.files;
-		if (parsedWriteScope !== undefined) cur.writeScope = parsedWriteScope;
-		if (params.context !== undefined) {
-			if (params.context.trim()) cur.context = params.context.trim();
-			else delete cur.context;
-		}
-		cur.updatedAt = Date.now();
-		liveWf.updatedAt = cur.updatedAt;
+		const now = Date.now();
+		applyNodeContractPatch(cur, params, parsedWriteScope, now);
+		liveWf.updatedAt = now;
 		markDirty();
 		return true;
 	});
@@ -4161,6 +4937,7 @@ export async function updateWfForHost(
 		};
 	}
 
+	const extSuffix = extendedSummaries.length > 0 ? ` (extended ${extendedSummaries.join(", ")})` : "";
 	return {
 		ok: true,
 		wfId: cleanId,
@@ -4170,7 +4947,7 @@ export async function updateWfForHost(
 		codename: res.codename,
 		...(res.warnings ? { warnings: res.warnings } : {}),
 		...(res.parallelNotes ? { parallelNotes: res.parallelNotes } : {}),
-		message: `Updated ${cleanId} (node "${targetNode.id}" · ${res.codename}): ${res.message}`,
+		message: `Updated ${cleanId} (node "${targetNode.id}" · ${res.codename})${extSuffix}: ${res.message}`,
 	};
 }
 

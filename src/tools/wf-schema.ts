@@ -182,7 +182,7 @@ const commonUpdateWfProps = {
 	nodeId: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Running node id (auto-binds when single agent node is running)",
+			description: "Agent node id to amend (auto-binds to sole running node, or sole unlocked loop target when extending a loop-blocked workflow)",
 		}),
 	),
 	title: Type.Optional(Type.String({ description: "New title <=20 chars (empty clears)" })),
@@ -190,10 +190,25 @@ const commonUpdateWfProps = {
 	files: Type.Optional(Type.Array(Type.String(), { description: "New read-only paths ([] clears)" })),
 	writeScope: Type.Optional(writeScopeShorthandSchema),
 	context: Type.Optional(Type.String({ description: "New extra facts (empty clears)" })),
+	extendCycles: Type.Optional(
+		Type.Union(
+			[
+				Type.Integer({ minimum: 1, maximum: MAX_LOOP_BOUND }),
+				Type.Record(
+					Type.String({ minLength: 1 }),
+					Type.Integer({ minimum: 1, maximum: MAX_LOOP_BOUND }),
+				),
+			],
+			{
+				description:
+					'Add 1..5 extra loop iterations (integer extends exhausted/sole loop edge(s); or map { "from -> to": 1..5 }). Auto-resumes loop-blocked workflows.',
+			},
+		),
+	),
 };
 
 export const bossUpdateWfParametersSchema = Type.Object({
-	wfId: Type.String({ minLength: 1, description: "Running wfId (or Boss root wfId)" }),
+	wfId: Type.String({ minLength: 1, description: "Running or loop-blocked wfId (or Boss root wfId)" }),
 	...commonUpdateWfProps,
 	overrideManager: Type.Optional(
 		Type.Boolean({ description: "Emergency bypass of sitting manager's direct-chain gate" }),
@@ -201,7 +216,7 @@ export const bossUpdateWfParametersSchema = Type.Object({
 });
 
 export const memberUpdateWfParametersSchema = Type.Object({
-	wfId: Type.String({ minLength: 1, description: "Running wfId you own" }),
+	wfId: Type.String({ minLength: 1, description: "Running or loop-blocked wfId you own" }),
 	...commonUpdateWfProps,
 });
 export type BossUpdateWfParams = Static<typeof bossUpdateWfParametersSchema>;
@@ -380,12 +395,14 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 export function updateWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {
 	return scope === "boss"
 		? {
-				description: "[model-only] Amend the contract of a running workflow node (or Boss root) in-flight; use create_wf({ wfId, ... }) for returned workflows.",
-				promptSnippet: "Amend a running workflow node contract or Boss root in-flight.",
+				description:
+					"[model-only] Amend a running workflow node (or Boss root) in-flight, or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows while keeping prior outputs/feedback); use create_wf({ wfId, ... }) for round N+1 rework.",
+				promptSnippet: "Amend a running workflow node/Boss root or extend loop cycles (auto-resumes loop-blocked workflows).",
 			}
 		: {
-				description: "[model-only] Amend the contract of a running workflow node you own in-flight; use create_wf({ wfId, ... }) for returned workflows.",
-				promptSnippet: "Amend a running workflow node contract you own.",
+				description:
+					"[model-only] Amend a running workflow node you own in-flight, or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows while keeping prior outputs/feedback); use create_wf({ wfId, ... }) for round N+1 rework.",
+				promptSnippet: "Amend a running workflow node or extend loop cycles on a workflow you own.",
 			};
 }
 
@@ -505,6 +522,18 @@ export type NormalizedCreateWfRequest =
 			preview?: boolean;
 			/** True when normalized from the 1-node shortcut (controls crisp receipt formatting). */
 			isSingleShortcut?: boolean;
+	  }
+	| {
+			mode: "rework_clone";
+			wfId: string;
+			name?: string;
+			title?: string;
+			goal?: string;
+			files?: string[];
+			writeScope?: string[];
+			context?: string;
+			overrideManager?: boolean;
+			preview?: boolean;
 	  };
 
 /**
@@ -590,6 +619,37 @@ export function normalizeCreateWfRequest(
 	}
 
 	if (!hasTargetField) {
+		if (wfId) {
+			if (raw.edges !== undefined || raw.output !== undefined) {
+				throw new Error(
+					"create_wf cannot pass edges or output without nodes when cloning an existing wfId; omit edges/output to re-run the existing topology, or pass nodes + edges to reshape it.",
+				);
+			}
+			if (
+				parentWfId ||
+				raw.readOnly !== undefined ||
+				raw.isolate !== undefined ||
+				raw.contextMode !== undefined ||
+				raw.independent !== undefined
+			) {
+				throw new Error(
+					"create_wf({ wfId, ... }) topology-clone rework only accepts name, title, goal, files, writeScope, context, preview, and overrideManager; pass nodes explicitly to change topology or execution mode.",
+				);
+			}
+			const topOverride = (raw as BossCreateWfParams).overrideManager === true;
+			return {
+				mode: "rework_clone",
+				wfId,
+				...(name ? { name } : {}),
+				...(raw.title !== undefined ? { title: raw.title } : {}),
+				...(raw.goal !== undefined ? { goal: raw.goal } : {}),
+				...(raw.files !== undefined ? { files: raw.files } : {}),
+				...(raw.writeScope !== undefined ? { writeScope: raw.writeScope } : {}),
+				...(raw.context !== undefined ? { context: raw.context } : {}),
+				...(topOverride ? { overrideManager: true } : {}),
+				...(raw.preview === true ? { preview: true } : {}),
+			};
+		}
 		throw new Error(
 			"create_wf requires either { nodes, edges?, output? } (graph workspace) or { target, goal, ... } (1-node shortcut).",
 		);

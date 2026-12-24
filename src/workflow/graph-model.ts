@@ -62,6 +62,8 @@ export const MAX_GRAPH_NODES = 128;
 export const MAX_GRAPH_EDGES = 512;
 export const MAX_RUN_COMMANDS = 8;
 export const MAX_LOOP_BOUND = 5;
+/** Hard cumulative per-edge loop run ceiling within a single round (static `edge.max` + all `update_wf({ extendCycles })` additions). */
+export const MAX_TOTAL_LOOP_RUNS = 20;
 
 /** Model/tool-side node input (kind inferred from `run` vs `target`). */
 export interface GraphNodeInput {
@@ -109,8 +111,23 @@ export type GraphEdgeToken = "none" | "fired" | "skipped";
 
 export interface GraphEdgeState {
 	token: GraphEdgeToken;
-	/** Number of times this edge has fired in the current round (checked against `max`). */
+	/** Number of times this edge has fired in the current round (checked against `effectiveEdgeMax`). */
 	runs: number;
+	/** Extra loop iterations granted via `update_wf({ extendCycles })` in this round (keeps static `edge.max` clean for definition export). */
+	extraMax?: number;
+}
+
+/** Effective loop limit for an edge in the current round (`edge.max + (state.extraMax ?? 0)`). */
+export function effectiveEdgeMax(
+	edge: Pick<GraphEdge, "max">,
+	state?: Pick<GraphEdgeState, "extraMax">,
+): number | undefined {
+	if (edge.max === undefined) return undefined;
+	const extra =
+		typeof state?.extraMax === "number" && Number.isFinite(state.extraMax) && state.extraMax > 0
+			? Math.floor(state.extraMax)
+			: 0;
+	return edge.max + extra;
 }
 
 export interface GraphNodeRecord {
@@ -149,6 +166,8 @@ export interface GraphNodeRecord {
 	/** Bounded, M13-redacted structured deliverable brief captured at `deliver` time (for on-demand `get_wf` extraction). */
 	deliverableBrief?: DeliverableDecisionBrief;
 	blockReason?: string;
+	/** Edge id(s) whose loop limit caused this node to block (cleared on unlock or loop reset). */
+	blockedLoopEdges?: string[];
 	/** Edge id that triggered the current loop activation (for piping feedback). */
 	enteredVia?: string;
 	updatedAt: number;
@@ -316,12 +335,13 @@ export function archivedTopologyOf(
 		nodes,
 		edges: wf.edges.map((e) => {
 			const st = wf.edgeStates[e.id];
+			const effMax = effectiveEdgeMax(e, st);
 			return {
 				from: e.from,
 				to: e.to,
 				when: e.when,
 				back: e.back,
-				...(e.max !== undefined ? { max: e.max } : {}),
+				...(effMax !== undefined ? { max: effMax } : {}),
 				...(e.ref ? { ref: e.ref } : {}),
 				...(st && st.token !== "none" ? { token: st.token } : {}),
 				...(st?.runs ? { runs: st.runs } : {}),
@@ -1424,6 +1444,8 @@ function sanitizeStoredNode(
 	if (files) node.files = files;
 	const historyTaskIds = stringList(n.historyTaskIds);
 	if (historyTaskIds) node.historyTaskIds = historyTaskIds;
+	const blockedLoopEdges = stringList(n.blockedLoopEdges);
+	if (blockedLoopEdges) node.blockedLoopEdges = blockedLoopEdges;
 	const run = stringList(n.run);
 	if (run) node.run = run;
 	const writeScope = sanitizeStoredWriteScope(n.writeScope);
@@ -1553,9 +1575,14 @@ export function sanitizeStoredWorkflow(
 	}
 	for (const e of edges) {
 		const st = Object.hasOwn(rawStates, e.id) ? (rawStates[e.id] as Partial<GraphEdgeState> | undefined) : undefined;
+		const extraMax =
+			typeof st?.extraMax === "number" && Number.isFinite(st.extraMax) && st.extraMax > 0
+				? Math.floor(st.extraMax)
+				: 0;
 		edgeStates[e.id] = {
 			token: st?.token === "fired" || st?.token === "skipped" ? st.token : "none",
 			runs: storedFiniteOr(st?.runs, 0),
+			...(extraMax > 0 ? { extraMax } : {}),
 		};
 	}
 

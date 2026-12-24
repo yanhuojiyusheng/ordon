@@ -1332,3 +1332,218 @@ describe("loop re-entry preserves bounds on edges shared by overlapping cycles",
 		expect(wf()!.nodes.z!.activations, "z must have run only twice").toBe(2);
 	});
 });
+
+describe("update_wf extendCycles and create_wf topology-clone rework", () => {
+	it("resumes a loop-blocked workflow via update_wf({ extendCycles, context, writeScope }) without rerunning upstream nodes and keeps format=definition valid", async () => {
+		const h = makeHarness("steward-extend-cycles-", [
+			{ name: "r0", codename: "Scout", role: "reviewer" },
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Lin", role: "reviewer" },
+		]);
+
+		const created = await h.rt.createWf("boss", {
+			name: "repair-loop",
+			nodes: {
+				recon: { target: "r0", goal: "Inspect baseline", readOnly: true },
+				repair: { target: "w1", goal: "Fix a.ts", writeScope: ["a.ts"] },
+				inspect: { target: "r1", goal: "Verify fix", readOnly: true },
+			},
+			edges: [
+				"recon -> repair",
+				"repair -> inspect",
+				"inspect -> repair (fail, max=1)",
+			],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId];
+
+		// 1) recon completes once
+		await h.waitForMemberRunning("r0");
+		expect(h.deliverAs("r0", wf()!.nodes.recon!.taskId!, "Baseline notes", { verdict: "pass" }).ok).toBe(true);
+
+		// 2) repair attempt #1 -> inspect fails -> loop fires 1/1 -> repair attempt #2 -> inspect fails -> blocked!
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId)!;
+		expect(
+			h.deliverAs("w1", wf()!.nodes.repair!.taskId!, "Attempt 1", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "a.ts"), "export const a = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		expect(h.deliverAs("r1", wf()!.nodes.inspect!.taskId!, "Still broken #1", { verdict: "fail" }).ok).toBe(true);
+
+		await h.waitForMemberRunning("w1");
+		expect(
+			h.deliverAs("w1", wf()!.nodes.repair!.taskId!, "Attempt 2", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "a.ts"), "export const a = 3;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		expect(h.deliverAs("r1", wf()!.nodes.inspect!.taskId!, "Need parseTeam helper in b.ts", { verdict: "fail" }).ok).toBe(true);
+
+		await waitFor(() => wf()?.status === "blocked", 10_000, "workflow loop-blocked");
+		expect(wf()!.nodes.inspect!.blockedLoopEdges?.length).toBe(1);
+		expect(
+			h.bossReceipts.some((r) => r.includes("[WF BLOCKED]") && r.includes(`update_wf({ wfId: "${wfId}", extendCycles: 2 })`)),
+			`blocked card must advertise update_wf extendCycles hint: ${JSON.stringify(h.bossReceipts)}`,
+		).toBe(true);
+
+		// 3) Unlock via update_wf({ wfId, extendCycles: 2, context, writeScope }) — auto-binds nodeId to "repair"!
+		const unlocked = await h.rt.updateWf("boss", {
+			wfId,
+			extendCycles: 2,
+			context: "Reuse parseTeam instead of duplicating logic",
+			writeScope: ["a.ts", "b.ts"],
+		});
+		expect(unlocked.ok, unlocked.message).toBe(true);
+		expect(unlocked.nodeId).toBe("repair");
+
+		await h.waitForMemberRunning("w1");
+		const snapAfterUnlock = wf()!;
+		expect(snapAfterUnlock.status).toBe("running");
+		expect(snapAfterUnlock.nodes.recon!.activations, "upstream recon must NOT re-run").toBe(1);
+		expect(snapAfterUnlock.nodes.repair!.activations).toBe(3);
+		const backEdge = snapAfterUnlock.edges.find((e) => e.from === "inspect" && e.to === "repair")!;
+		expect(backEdge.max, "static edge.max must stay untouched for definition replay").toBe(1);
+		expect(snapAfterUnlock.edgeStates[backEdge.id]?.extraMax).toBe(2);
+		expect(snapAfterUnlock.edgeStates[backEdge.id]?.runs).toBe(2);
+
+		// Newly dispatched repair step task carries BOTH inspect's failure feedback AND the amended context + 2/3 counter.
+		const repairTask = h.rt.assignedTasks.get(snapAfterUnlock.nodes.repair!.taskId!);
+		expect(repairTask?.text).toContain("Need parseTeam helper in b.ts");
+		expect(repairTask?.text).toContain("Reuse parseTeam instead of duplicating logic");
+		expect(repairTask?.text).toContain("2/3");
+
+		// format="definition" must keep static max=1 and replay cleanly in create_wf({ preview: true }).
+		const defJson = h.rt.getWfText("boss", { wfId, format: "definition" });
+		const parsedDef = JSON.parse(defJson) as { definition: Record<string, unknown> };
+		const previewReplay = await h.rt.createWf("boss", {
+			...parsedDef.definition,
+			preview: true,
+		} as Parameters<typeof h.rt.createWf>[1]);
+		expect(previewReplay.ok, previewReplay.message).toBe(true);
+
+		// 4) repair uses expanded writeScope (b.ts) and inspect passes -> awaiting_settlement!
+		expect(
+			h.deliverAs("w1", wf()!.nodes.repair!.taskId!, "Updated b.ts cleanly", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "b.ts"), "export const b = 99;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		expect(h.deliverAs("r1", wf()!.nodes.inspect!.taskId!, "LGTM", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => wf()?.status === "awaiting_settlement", 10_000, "awaiting_settlement after extended loop");
+
+		// 5) update_wf(extendCycles) on awaiting_settlement must stay refused.
+		const onSettling = await h.rt.updateWf("boss", { wfId, extendCycles: 1 });
+		expect(onSettling.ok).toBe(false);
+
+		// 6) Round #2 via create_wf({ wfId, context }) without nodes/target clones the exact topology & resets edge counts!
+		const clonePreview = await h.rt.createWf("boss", { wfId, context: "Second-round polish", preview: true });
+		expect(clonePreview.ok, clonePreview.message).toBe(true);
+		expect(clonePreview.preview).toBe(true);
+
+		const round2 = await h.rt.createWf("boss", { wfId, context: "Second-round polish" });
+		expect(round2.ok, round2.message).toBe(true);
+		expect(round2.round).toBe(2);
+		const snapR2 = wf()!;
+		expect(snapR2.nodeOrder).toEqual(["recon", "repair", "inspect"]);
+		const backR2 = snapR2.edges.find((e) => e.from === "inspect" && e.to === "repair")!;
+		expect(backR2.max).toBe(1);
+		expect(snapR2.edgeStates[backR2.id]?.runs).toBe(0);
+		expect(snapR2.edgeStates[backR2.id]?.extraMax).toBeUndefined();
+		expect(snapR2.nodes.recon!.context).toBe("Second-round polish");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("enforces fail-closed guards (non-loop block, paused, cumulative ceiling, self-healing edge hint) and unlocks forward max edges", async () => {
+		const h = makeHarness("steward-extend-guards-", [
+			{ name: "r1", codename: "A1", role: "reviewer" },
+			{ name: "r2", codename: "A2", role: "reviewer" },
+			{ name: "r3", codename: "A3", role: "reviewer" },
+			{ name: "r4", codename: "A4", role: "reviewer" },
+			{ name: "w1", codename: "Fix", role: "worker" },
+		]);
+
+		// A) Non-loop blocked workflow (unhandled fail gate) must be refused by update_wf(extendCycles).
+		const nonLoop = await h.rt.createWf("boss", {
+			nodes: {
+				work: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] },
+				gate: { run: ["node -e 'process.exit(1)'"] },
+			},
+			edges: ["work -> gate"],
+		});
+		expect(nonLoop.ok, nonLoop.message).toBe(true);
+		const nonLoopId = nonLoop.wfId!;
+		await h.waitForMemberRunning("w1");
+		expect(h.deliverAs("w1", readWorkflowLedger(h.paths).workflows[nonLoopId]!.nodes.work!.taskId!, "done").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[nonLoopId]?.status === "blocked",
+			10_000,
+			"non-loop gate blocked",
+		);
+		const refuseNonLoop = await h.rt.updateWf("boss", { wfId: nonLoopId, extendCycles: 2 });
+		expect(refuseNonLoop.ok).toBe(false);
+		expect(refuseNonLoop.message).toMatch(/non-loop failure/i);
+		expect((await h.rt.finishWf("boss", { wfId: nonLoopId, outcome: "cancelled" })).ok).toBe(true);
+
+		// B) Forward max edge on an overlapping cycle + self-healing hint + cumulative ceiling + paused guard.
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				h: { target: "r1", goal: "Header", readOnly: true },
+				y: { target: "r2", goal: "Mid", readOnly: true },
+				z: { target: "r3", goal: "Check", readOnly: true },
+				e: { target: "r4", goal: "Exit", readOnly: true },
+			},
+			edges: [
+				"h -> y",
+				"y -> z (max=1)",
+				"z -> h (fail)",
+				"z -> e (pass)",
+			],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId];
+
+		// Self-healing hint when caller names an unbounded back-edge on the cycle while running.
+		const wrongEdge = await h.rt.updateWf("boss", { wfId, extendCycles: { "z -> h": 2 } });
+		expect(wrongEdge.ok).toBe(false);
+		expect(wrongEdge.message).toContain("carries no max bound");
+		expect(wrongEdge.message).toContain("y -> z");
+
+		// Drive until forward edge y -> z (1/1) exhausts and blocks y.
+		await h.waitForMemberRunning("r1");
+		expect(h.deliverAs("r1", wf()!.nodes.h!.taskId!, "h1", { verdict: "pass" }).ok).toBe(true);
+		await h.waitForMemberRunning("r2");
+		expect(h.deliverAs("r2", wf()!.nodes.y!.taskId!, "y1", { verdict: "pass" }).ok).toBe(true);
+		await h.waitForMemberRunning("r3");
+		expect(h.deliverAs("r3", wf()!.nodes.z!.taskId!, "z1 fail", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+		expect(h.deliverAs("r1", wf()!.nodes.h!.taskId!, "h2", { verdict: "pass" }).ok).toBe(true);
+		await h.waitForMemberRunning("r2");
+		expect(h.deliverAs("r2", wf()!.nodes.y!.taskId!, "y2", { verdict: "pass" }).ok).toBe(true);
+
+		await waitFor(() => wf()?.status === "blocked", 10_000, "forward max edge blocked");
+		expect(wf()!.nodes.y!.state).toBe("blocked");
+		expect(wf()!.nodes.y!.blockReason).toContain("loop limit reached on y -> z (1/1)");
+
+		// Unlock forward max edge via update_wf({ extendCycles: 2 }) -> immediately activates z!
+		const resumed = await h.rt.updateWf("boss", { wfId, extendCycles: 2 });
+		expect(resumed.ok, resumed.message).toBe(true);
+		await h.waitForMemberRunning("r3");
+		expect(wf()!.status).toBe("running");
+		expect(wf()!.nodes.z!.state).toBe("running");
+
+		// Preemptive running extension up to hard ceiling MAX_TOTAL_LOOP_RUNS (20), then refused past 20.
+		for (let i = 0; i < 3; i++) {
+			expect((await h.rt.updateWf("boss", { wfId, extendCycles: 5 })).ok).toBe(true); // 3 -> 8 -> 13 -> 18
+		}
+		const overCap = await h.rt.updateWf("boss", { wfId, extendCycles: 3 }); // 18 + 3 = 21 > 20
+		expect(overCap.ok).toBe(false);
+		expect(overCap.message).toContain("20");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+});

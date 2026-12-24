@@ -136,7 +136,15 @@ function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 	const edgeStates = emptyRecord<GraphEdgeState>();
 	for (const [id, st] of Object.entries(wf.edgeStates ?? {})) {
 		if (isPrototypeUnsafeKey(id)) continue;
-		edgeStates[id] = { token: st.token, runs: st.runs };
+		const extraMax =
+			typeof st.extraMax === "number" && Number.isFinite(st.extraMax) && st.extraMax > 0
+				? Math.floor(st.extraMax)
+				: 0;
+		edgeStates[id] = {
+			token: st.token,
+			runs: st.runs,
+			...(extraMax > 0 ? { extraMax } : {}),
+		};
 	}
 	let redactedNotes: Record<string, string[]> | undefined;
 	if (wf.notes && typeof wf.notes === "object" && !Array.isArray(wf.notes)) {

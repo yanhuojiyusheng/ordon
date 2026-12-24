@@ -10,11 +10,12 @@
 
 import type { Team } from "../../team/types.js";
 import type { WriteScopeEntry } from "../../workflow/brief.js";
-import type {
-	GraphArchivedTopology,
-	GraphRoundNodeSummary,
-	GraphWorkflowHistoryRecord,
-	GraphWorkflowRecord,
+import {
+	effectiveEdgeMax,
+	type GraphArchivedTopology,
+	type GraphRoundNodeSummary,
+	type GraphWorkflowHistoryRecord,
+	type GraphWorkflowRecord,
 } from "../../workflow/graph-model.js";
 import { redactCommandSecrets } from "../../workflow/report.js";
 import type { ViewTaskItem, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
@@ -74,16 +75,20 @@ function liveWorkflow(wf: GraphWorkflowRecord, L: Labeler, startedAt: ReadonlyMa
 	const entry = new Set(wf.entryNodes);
 	const output = new Set(wf.outputNodes);
 	const edgeById = new Map(wf.edges.map((e) => [e.id, e]));
-	const edges: ViewWfEdge[] = wf.edges.map((e) => ({
-		from: e.from,
-		to: e.to,
-		when: e.when,
-		back: e.back,
-		...(e.max !== undefined ? { max: e.max } : {}),
-		...(e.ref ? { ref: flat(e.ref) } : {}),
-		token: wf.edgeStates[e.id]?.token ?? "none",
-		runs: wf.edgeStates[e.id]?.runs ?? 0,
-	}));
+	const edges: ViewWfEdge[] = wf.edges.map((e) => {
+		const st = wf.edgeStates[e.id];
+		const effMax = effectiveEdgeMax(e, st);
+		return {
+			from: e.from,
+			to: e.to,
+			when: e.when,
+			back: e.back,
+			...(effMax !== undefined ? { max: effMax } : {}),
+			...(e.ref ? { ref: flat(e.ref) } : {}),
+			token: st?.token ?? "none",
+			runs: st?.runs ?? 0,
+		};
+	});
 	const nodes: ViewWfNode[] = [];
 	for (const id of wf.nodeOrder) {
 		const n = wf.nodes[id];

@@ -7,6 +7,7 @@
  */
 
 import {
+	effectiveEdgeMax,
 	type GraphEdge,
 	type GraphNodeRecord,
 	type GraphWorkflowRecord,
@@ -86,8 +87,10 @@ function describeNode(node: GraphNodeRecord, isOutput: boolean, extra?: string):
 function edgeLine(edge: GraphEdge, wf: Pick<GraphWorkflowRecord, "edgeStates">): string {
 	const label = edge.when === "always" ? "" : edge.when;
 	const ref = edge.ref ? `#${edge.ref}` : "";
-	const runs = wf.edgeStates[edge.id]?.runs ?? 0;
-	const bound = edge.max !== undefined ? ` ${runs}/${edge.max}` : edge.back && runs > 0 ? ` ×${runs}` : "";
+	const st = wf.edgeStates[edge.id];
+	const runs = st?.runs ?? 0;
+	const effMax = effectiveEdgeMax(edge, st);
+	const bound = effMax !== undefined ? ` ${runs}/${effMax}` : edge.back && runs > 0 ? ` ×${runs}` : "";
 	const arrow = edge.back ? "↺" : "→";
 	return `${ref}─${label}${arrow} ${edge.to}${bound}`;
 }
