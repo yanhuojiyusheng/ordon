@@ -40,11 +40,17 @@ export function createUpdateWfTool(
 			const errorCode: StewardErrorCode | undefined = !res.ok && runtime.isPaused && res.code === "PAUSED"
 				? "PAUSED"
 				: undefined;
-			const warnBlock = res.warnings?.length
-				? `\n[Potential write overlap]\n${res.warnings.map((w) => `- ${w}`).join("\n")}`
+			// The runtime embeds these blocks in `message` on some paths (in-flight topology patch, loop-unlock resume) and
+			// reports them only through `warnings`/`parallelNotes` on others (running-node contract patch, batch). Append just
+			// the lines missing from the message so every warning is shown exactly once and never dropped.
+			const messageLines = new Set(res.message.split("\n"));
+			const missingWarnings = (res.warnings ?? []).filter((w) => !messageLines.has(`- ${w}`));
+			const missingParallel = (res.parallelNotes ?? []).filter((n) => !messageLines.has(`- ${n}`));
+			const warnBlock = missingWarnings.length
+				? `\n[Potential write overlap]\n${missingWarnings.map((w) => `- ${w}`).join("\n")}`
 				: "";
-			const parallelBlock = res.parallelNotes?.length
-				? `\n[Same-file parallel (disjoint symbols)]\n${res.parallelNotes.map((n) => `- ${n}`).join("\n")}`
+			const parallelBlock = missingParallel.length
+				? `\n[Same-file parallel (disjoint symbols)]\n${missingParallel.map((n) => `- ${n}`).join("\n")}`
 				: "";
 			return {
 				content: [{ type: "text", text: `${res.message}${warnBlock}${parallelBlock}` }],
