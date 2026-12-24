@@ -131,6 +131,35 @@ describe("analyze-tokens session attribution", () => {
 		);
 		expect(byAgent).toEqual([expect.objectContaining({ name: "fix-one", codename: "Ada / Core" })]);
 	});
+
+	it("attributes legacy sessions/<name>/<generation>.jsonl files when scanning from the team root", () => {
+		// Regression: `--sessions <teamDir>` yields `sessions/lin/2.jsonl`, whose numeric stem used to be mistaken for
+		// the member name (`2`) instead of the directory member `lin` (generation 2).
+		const project = mkdtempSync(join(tmpdir(), "analyze-tokens-"));
+		try {
+			const teamDir = join(project, ".pi/steward/teams/t1");
+			const legacyDir = join(teamDir, "sessions", "lin");
+			mkdirSync(legacyDir, { recursive: true });
+			writeFileSync(
+				join(teamDir, "team.json"),
+				JSON.stringify({ members: { lin: { codename: "Lin", role: "worker", generation: 2 } } }),
+			);
+			writeFileSync(
+				join(legacyDir, "2.jsonl"),
+				`${JSON.stringify({ type: "message", message: { role: "assistant", usage: { input: 10, output: 5 } } })}\n`,
+			);
+			const out = execFileSync(
+				"node",
+				[script, "--cwd", project, "--team", "t1", "--sessions", teamDir, "--json"],
+				{ cwd: root, encoding: "utf8" },
+			);
+			const summary = JSON.parse(out).summary as { byAgent: Attributed[] };
+			expect(summary.byAgent).toEqual([expect.objectContaining({ name: "lin", codename: "Lin", role: "worker" })]);
+			expect(summary.byAgent.some((entry) => entry.name === "2")).toBe(false);
+		} finally {
+			rmSync(project, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("analyze-tokens offline communication edge attribution", () => {

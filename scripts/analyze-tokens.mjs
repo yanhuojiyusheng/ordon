@@ -750,9 +750,15 @@ function inferSessionAgent(filePath, rootDir, teamLookup) {
 	const rel = rootDir ? relative(rootDir, filePath).replace(/\\/g, "/") : basename(filePath);
 	let name = basename(filePath, ".jsonl");
 	let generation;
+	// Legacy per-directory layout `sessions/<name>/<generation>.jsonl`: scanning from the team/project root keeps a
+	// `sessions/` prefix in `rel`, so the member name comes from the directory segment, never from the numeric stem.
+	const sessionsNestedMatch = /(?:^|\/)sessions\/([^/]+)\/(\d+)\.jsonl$/.exec(absFile.replace(/\\/g, "/"));
 	const slashMatch = /^([^/]+)\/(\d+)\.jsonl$/.exec(rel);
 	const dotMatch = /^(.+)\.(\d+)\.jsonl$/.exec(basename(filePath));
-	if (slashMatch) {
+	if (sessionsNestedMatch) {
+		name = sessionsNestedMatch[1];
+		generation = Number.parseInt(sessionsNestedMatch[2], 10);
+	} else if (slashMatch) {
 		name = slashMatch[1];
 		generation = Number.parseInt(slashMatch[2], 10);
 	} else if (dotMatch) {
