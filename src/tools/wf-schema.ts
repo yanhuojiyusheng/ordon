@@ -35,15 +35,16 @@ const contextModeSchema = Type.Enum(["continue", "fresh", "distilled"], {
 });
 const bareContextModeSchema = Type.Enum(["continue", "fresh", "distilled"]);
 
-// Shared Agent fields (10 total, 100% isomorphic between top-level 1-node shortcut and `nodes[nodeId]`).
-// Documented once at top level (`describe=true`) and bare inside `wfNodeInputSchema` (`describe=false`).
+// Shared Agent fields (11 total, 100% isomorphic between `nodes[nodeId]` and top-level 1-node shortcut).
+// Documented once inside `wfNodeInputSchema` (`describe=true`) so graph mode carries primary schema weight;
+// top-level shortcut fields stay bare (`describe=false`) aside from a concise `[single]` target hint.
 function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 	const d = (description: string) => (describe ? { description } : {});
 	return {
 		target: Type.Optional(
 			Type.String({
 				minLength: 1,
-				...(describe && targetDescription ? { description: targetDescription } : {}),
+				...(targetDescription ? { description: targetDescription } : {}),
 			}),
 		),
 		goal: Type.Optional(
@@ -83,7 +84,7 @@ const runCommandsSchema = Type.Union(
 
 export const wfNodeInputSchema = Type.Object(
 	{
-		...makeAgentStepProps(false),
+		...makeAgentStepProps(true, 'Member, department (routes to its manager), or in-scope pool (no "owner"/"boss")'),
 		run: Type.Optional(runCommandsSchema),
 		integration: Type.Optional(
 			Type.Enum(["on-overlap", "always", "never"], {
@@ -132,6 +133,19 @@ const outputSchema = Type.Union(
 );
 
 const commonCreateWfProps = {
+	nodes: Type.Optional(
+		Type.Record(Type.String(), wfNodeInputSchema, {
+			description:
+				"[graph] Map of nodeId -> Agent step | { run } gate. Disconnected subgraphs launch parallel independent workflows; connected read-only branches run in parallel, while connected writers share one wt/<wfId> serially or on opposite pass/fail branches.",
+		}),
+	),
+	edges: Type.Optional(
+		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
+			description:
+				'[graph] Directed edge(s) (string or array; no "owner"). Multiple incoming edges form a join barrier piping upstream outputs; default guard is pass from { run }/readOnly (including read-only upstream wfId/task; use (always) to join regardless of verdict) and always from writers; cycles require max=1..5.',
+		}),
+	),
+	output: Type.Optional(outputSchema),
 	wfId: Type.Optional(
 		Type.String({
 			minLength: 1,
@@ -148,19 +162,6 @@ const commonCreateWfProps = {
 	parentWfId: Type.Optional(
 		Type.String({ minLength: 1, description: "Explicit parent wfId (required if multiple active parents)" }),
 	),
-	nodes: Type.Optional(
-		Type.Record(Type.String(), wfNodeInputSchema, {
-			description:
-				"[graph] Map of nodeId -> Agent step | { run } gate. Disconnected subgraphs launch parallel independent workflows; connected read-only branches run in parallel, while connected writers share one wt/<wfId> serially or on opposite pass/fail branches.",
-		}),
-	),
-	edges: Type.Optional(
-		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
-			description:
-				'[graph] Directed edge(s) (string or array; no "owner"). Multiple incoming edges form a join barrier piping upstream outputs; default guard is pass from { run }/readOnly (including read-only upstream wfId/task; use (always) to join regardless of verdict) and always from writers; cycles require max=1..5.',
-		}),
-	),
-	output: Type.Optional(outputSchema),
 	preview: Type.Optional(
 		Type.Boolean({
 			description: "Dry-run compile & validate without creating workflows, worktrees, or dispatching tasks",
@@ -170,7 +171,10 @@ const commonCreateWfProps = {
 
 export const bossCreateWfParametersSchema = Type.Object({
 	...commonCreateWfProps,
-	...makeAgentStepProps(true, '[single] "boss" (root goal), member, department (routes to its manager), or in-scope pool'),
+	...makeAgentStepProps(
+		false,
+		'[single] "boss" (root goal), member, department, or pool (1-hop shortcut; accepts same step fields as nodes[id])',
+	),
 	overrideManager: Type.Optional(
 		Type.Boolean({ description: "Emergency bypass of sitting manager's direct-chain gate" }),
 	),
@@ -178,7 +182,10 @@ export const bossCreateWfParametersSchema = Type.Object({
 
 export const memberCreateWfParametersSchema = Type.Object({
 	...commonCreateWfProps,
-	...makeAgentStepProps(true, "[single] Direct subordinate, sub-department/sibling department (routes to its manager), peer, or dept pool"),
+	...makeAgentStepProps(
+		false,
+		"[single] Direct subordinate, dept, peer, or pool (1-hop shortcut; accepts same step fields as nodes[id])",
+	),
 });
 
 export type BossCreateWfParams = Static<typeof bossCreateWfParametersSchema>;

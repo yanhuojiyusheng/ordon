@@ -1,5 +1,5 @@
-- **`create_wf` topology**: Each manual hop burns a full turn — wire known handoffs, joins, and bounded loops into `{ nodes, edges }` (no `owner`/`boss`) to run across agents without waking you, keeping only open decisions local. Use `{ target, goal }` for {{singleShortcutScope}}:
-  - **Parallel**: Disconnected subgraphs get own `wfId`s (disjoint `writeScope`).
-  - **Chains & joins**: `a -> b -> c` (shared `wt/<wfId>`); `["p1 -> s (always)", "p2 -> s (always)"]`; `<wfId>[#ref] -> next` / `refs`.
-  - **Branches & loops**: 0-token `{ run }` or `pass`/`fail` (`probe -> fix (fail)`, `t -> a (pass)` / `b (fail)`, `max=1..5`; slow suites: `bg_task`).
-  - **Evolving**: Compose known stages early; `update_wf` amends contracts, unstarted nodes/edges, or `extendCycles`; `wfId` reworks/reshapes (never `talk`); `fromWfId` clones.
+- **`create_wf` topology**: Each manual hop burns a full turn — once probes settle boundaries, wire known handoffs, joins, and bounded loops into `{ nodes, edges }` (no `owner`/`boss`; **outputs & fail logs/verdicts auto-pipe** to downstream and loop-retry nodes with 0 wake-ups). Use `{ target, goal }` only for {{singleShortcutScope}}:
+  - **Parallel subgraphs**: Put disconnected nodes or closed-loop subgraphs in one `{ nodes, edges }` call (own `wfId`s, disjoint `writeScope`).
+  - **Chains & joins**: `draft -> polish` (shared `wt/<wfId>`); `["p1 -> synth (always)", "p2 -> synth (always)"]`; `<wfId>[/node|#ref] -> next` or `refs`.
+  - **Gates & loops**: 0-token `{ run }` + review (`work -> check -> eval`, `check -> work (fail, max=2)`, `eval -> work (fail, max=2)`; slow suites: `bg_task`).
+  - **Adapt**: `update_wf` amends contracts, unstarted nodes/edges, or `extendCycles`; `wfId` reworks/reshapes (never `talk`); `fromWfId` clones templates.

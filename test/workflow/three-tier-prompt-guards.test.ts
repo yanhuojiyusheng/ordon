@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { BOSS_PROMPT } from "../../src/prompts/boss.ts";
 import { ROLE_PROMPTS } from "../../src/prompts/roles.ts";
+import { bossCreateWfParametersSchema, memberCreateWfParametersSchema, wfNodeInputSchema } from "../../src/tools/wf-schema.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { departmentBy, moveInto, moveMemberToDirect } from "../../src/team/department.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -228,12 +229,29 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		expect(md).toContain("independent: true");
 		expect(md).toContain("{ run }");
 		expect(md).toContain("Each manual hop burns a full turn");
-		expect(md).toContain("a -> b -> c");
-		expect(md).toContain("<wfId>[#ref] -> next");
-		expect(md).toContain("probe -> fix (fail)");
+		expect(md).toContain("auto-pipe");
+		expect(md).toContain("draft -> polish");
+		expect(md).toContain("<wfId>[/node|#ref] -> next");
+		expect(md).toContain("work -> check -> eval");
 		expect(md).toContain("context-aware");
 		expect(md).toContain("zero-bias");
 		expect(md).not.toContain("rework_task");
+	}
+
+	// Graph-first schema weight: full Agent step descriptions live inside `nodes[id]` (`wfNodeInputSchema`),
+	// while top-level shortcut parameters lead with `nodes`/`edges` and keep non-target shortcut fields bare.
+	const nodeProps = wfNodeInputSchema.properties as Record<string, { description?: string }>;
+	expect(nodeProps.target?.description).toBeTruthy();
+	expect(nodeProps.goal?.description).toBeTruthy();
+	expect(nodeProps.writeScope?.description).toBeTruthy();
+	expect(nodeProps.refs?.description).toBeTruthy();
+	for (const schema of [bossCreateWfParametersSchema, memberCreateWfParametersSchema]) {
+		const keys = Object.keys(schema.properties);
+		expect(keys.slice(0, 3)).toEqual(["nodes", "edges", "output"]);
+		const props = schema.properties as Record<string, { description?: string }>;
+		expect(props.target?.description).toContain("[single]");
+		expect(props.goal?.description).toBeUndefined();
+		expect(props.writeScope?.description).toBeUndefined();
 	}
 });
 
