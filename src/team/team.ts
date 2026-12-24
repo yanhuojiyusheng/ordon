@@ -1,14 +1,14 @@
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.js";
-import { type NotPromise, withPathLock, withStateLock } from "../project/lock.js";
-import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
-import { STANDING_EXPLORER_CAP_HINT, alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture, migrateDirect } from "./department.js";
-import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.js";
-import { redactCommandSecrets } from "../workflow/report.js";
-import { readRegularFileDetailedSync, readRegularFileSync } from "../workflow/safe-read-file.js";
-import { isPoolRole, type MemberPool } from "./types.js";
-import { isRole, isStaffRole, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
+import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.ts";
+import { type NotPromise, withPathLock, withStateLock } from "../project/lock.ts";
+import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.ts";
+import { STANDING_EXPLORER_CAP_HINT, alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture, migrateDirect } from "./department.ts";
+import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.ts";
+import { redactCommandSecrets } from "../workflow/report.ts";
+import { readRegularFileDetailedSync, readRegularFileSync } from "../workflow/safe-read-file.ts";
+import { isPoolRole, type MemberPool } from "./types.ts";
+import { isRole, isStaffRole, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.ts";
 
 /** Thrown when the team.json structure is invalid. */
 export class TeamError extends Error {
@@ -545,6 +545,9 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 	return team;
 }
 
+/** The roster-read slice of `StewardPaths` (`loadTeam` / `normalizeSessionFiles` read nothing else). */
+export type RosterReadPaths = Pick<StewardPaths, "projectRoot" | "teamName" | "root" | "team" | "members">;
+
 /**
  * Read the roster; returns an empty team when the file does not exist.
  *
@@ -555,7 +558,28 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
  * rewrites it to the project root automatically. Why write it back instead of only fixing empty teams: nobody in the repo ever read this field,
  * yet it really is "which project this roster belongs to", and a wrong value left behind only ambushes future readers.
  */
-export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
+export function loadTeam(
+	paths: StewardPaths,
+	warnings?: string[],
+	options: { adoptLegacySessions?: boolean } = {},
+): Team {
+	return readTeam(paths, warnings, options);
+}
+
+/**
+ * Read and normalize the roster in one pass for a disk-side reader (`get_wf` in Rack): the same `parseTeam` +
+ * `migrateDirect` + `alignDepartments` + `alignPools` + `normalizeSessionFiles` pipeline as `loadTeam`, accepting the
+ * narrow `RosterReadPaths` slice and skipping legacy-session file adoption so the read never writes.
+ */
+export function loadRosterForRead(paths: RosterReadPaths): Team {
+	return readTeam(paths, [], { adoptLegacySessions: false });
+}
+
+function readTeam(
+	paths: RosterReadPaths,
+	warnings?: string[],
+	options: { adoptLegacySessions?: boolean } = {},
+): Team {
 	const read = readRegularFileDetailedSync(paths.team);
 	if (!read.ok && read.reason === "missing") {
 		const empty = emptyTeam(paths.projectRoot);
@@ -599,7 +623,7 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 	migrateDirect(team);
 	alignDepartments(team, collected);
 	alignPools(team, collected);
-	normalizeSessionFiles(team, paths, collected);
+	normalizeSessionFiles(team, paths, collected, options);
 	return team;
 }
 
@@ -610,7 +634,12 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
  * `sessions/a.2.jsonl`, task t-20261201120839-7f3c8c297501): after reading from disk it is recomputed against the current roster,
  * keeping the old path when ownership can be proven and yielding to the split-directory layout when it cannot. Old files stay in place, never moved, changed or deleted.
  */
-export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?: string[]): void {
+export function normalizeSessionFiles(
+	team: Team,
+	paths: Pick<StewardPaths, "root" | "members">,
+	warnings?: string[],
+	options: { adoptLegacySessions?: boolean } = {},
+): void {
 	// Snapshot pre-normalization folder claims across active members and recall entries so a contested path
 	// shared by two identities (e.g. an active member and a recall entry both pointing at `members/a-g2/session.jsonl`)
 	// is refused symmetrically for both sides instead of handing it to whichever side is normalized second.
@@ -628,15 +657,16 @@ export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?
 	for (const member of Object.values(team.members)) noteClaimant(member.name, member.sessionFile);
 	for (const entry of team.recalls ?? []) noteClaimant(entry.name, entry.member.sessionFile);
 
+	const adoptLegacySessions = options.adoptLegacySessions !== false;
 	for (const member of Object.values(team.members)) {
 		const recordedDir = recordedMemberDirName(member.sessionFile || undefined);
 		const contested = Boolean(recordedDir && (recordedClaimants.get(recordedDir)?.size ?? 0) > 1);
-		normalizeMemberSessionFile(team, paths, member, { contested, warnings });
+		normalizeMemberSessionFile(team, paths, member, { contested, warnings, adoptLegacySessions });
 	}
 	for (const entry of team.recalls ?? []) {
 		const recordedDir = recordedMemberDirName(entry.member.sessionFile);
 		const contested = Boolean(recordedDir && (recordedClaimants.get(recordedDir)?.size ?? 0) > 1);
-		normalizeMemberSessionFile(team, paths, entry.member, { contested, warnings });
+		normalizeMemberSessionFile(team, paths, entry.member, { contested, warnings, adoptLegacySessions });
 	}
 }
 
@@ -653,11 +683,11 @@ export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?
  */
 export function normalizeMemberSessionFile(
 	team: Team,
-	paths: StewardPaths,
+	paths: Pick<StewardPaths, "root" | "members">,
 	member: Member,
-	options: { contested?: boolean; warnings?: string[] } = {},
+	options: { contested?: boolean; warnings?: string[]; adoptLegacySessions?: boolean } = {},
 ): string {
-	const { contested = false, warnings } = options;
+	const { contested = false, warnings, adoptLegacySessions = true } = options;
 	try {
 		const generation = member.generation ?? 1;
 		const recorded = member.sessionFile || undefined;
@@ -680,7 +710,8 @@ export function normalizeMemberSessionFile(
 			member.codename,
 			{ department: member.department, role: member.role },
 		);
-		if (legacy.kind === "legacy") migrateLegacySession(member.name, legacy.path, canonical, warnings);
+		// Disk-side read-only readers (Rack) skip the adoption copy: they only need the normalized path.
+		if (legacy.kind === "legacy" && adoptLegacySessions) migrateLegacySession(member.name, legacy.path, canonical, warnings);
 		member.sessionFile = canonical;
 		// A usable path clears the marker: a repaired sessions root must restore the member without a manual roster edit.
 		if (member.sessionFileUnavailable) delete member.sessionFileUnavailable;

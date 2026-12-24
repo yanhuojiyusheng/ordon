@@ -10,4 +10,4 @@ export {
 	readRegularFileDetailedSync,
 	readRegularFileSync,
 	type RegularFileReadResult,
-} from "./report.js";
+} from "./report.ts";

@@ -9,8 +9,10 @@
  */
 
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PAUSE_STATE_FILE, WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, verificationFileRel, worktreeIndexFileRel } from "../project/state-paths.ts";
+import { memberDirName, memberPathInside } from "../project/paths.ts";
+import { loadRosterForRead } from "../team/team.ts";
 import { actingVacantDeptsOfActor, isSameOrDescendantDepartmentLike } from "../team/dept-tree.ts";
 import { deriveTaskTitle, normalizeLiteralPath, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
 import { readContainedDeliverableBody } from "../workflow/deliverable.ts";
@@ -687,15 +689,8 @@ function findParentInHistory(stewardRoot: string, parentId: string): DiskHistory
 export function actingVacantDeptsOf(stewardRoot: string, memberName: string, role: string): Set<string> {
 	if (role !== "manager") return new Set<string>();
 	try {
-		const teamPath = join(stewardRoot, "team.json");
-		// Non-blocking read: a FIFO/special byte at team.json counts as absent (no acting departments).
-		const teamText = readRegularFileSync(teamPath);
-		if (teamText === undefined) return new Set<string>();
-		const rawTeam = JSON.parse(teamText) as {
-			departments?: Array<{ name?: string; manager?: string; parent?: string }>;
-			members?: Record<string, { name?: string; role?: string; department?: string }>;
-		};
-		return actingVacantDeptsOfActor(rawTeam ?? {}, memberName, role);
+		// Normalized roster view (`readDiskTeamJson`) so legacy department aliases / roles match `loadTeam`.
+		return actingVacantDeptsOfActor(readDiskTeamJson(stewardRoot), memberName, role);
 	} catch {
 		// A failed team.json read does not block basic get_task / wait.
 		return new Set<string>();
@@ -752,15 +747,16 @@ function resolveDiskWorktreePath(stewardRoot: string, wtId: string | undefined):
 	if (indexText !== undefined) {
 		try {
 			const rec = JSON.parse(indexText) as { path?: unknown };
-			if (typeof rec.path === "string" && rec.path.trim() && existsSync(rec.path)) {
-				return rec.path;
+			if (typeof rec.path === "string" && rec.path.trim()) {
+				const candidate = diskStatePathInside(stewardRoot, rec.path.trim());
+				if (candidate && existsSync(candidate)) return candidate;
 			}
 		} catch {
 			// Fall back to canonical team worktree directory below.
 		}
 	}
-	const fallback = join(stewardRoot, "worktrees", wtId);
-	return existsSync(fallback) ? fallback : undefined;
+	const fallback = diskStatePathInside(stewardRoot, join(stewardRoot, "worktrees", wtId));
+	return fallback && existsSync(fallback) ? fallback : undefined;
 }
 
 function readDiskWorkflowVerifications(
@@ -866,19 +862,55 @@ function readDiskWorktreeIndexEntry(
 	if (text === undefined) return undefined;
 	try {
 		const parsed = JSON.parse(text) as Record<string, unknown>;
+		// Worktree/department `path` and `parentPath` must resolve via real path inside the team state root (Host
+		// `loadWorktreesDetailed` drops escaping member worktrees), so settlement diff/fingerprint probes and integration
+		// previews never read or run git against an outside repository. `root` is different: a real record stores the
+		// project repository root, which legitimately lives outside the team state, so it is validated against the
+		// trusted project root derived from the steward-root context instead.
+		const containedPath = (value: unknown): string | undefined =>
+			typeof value === "string" && value.trim() ? diskStatePathInside(stewardRoot, value.trim()) : undefined;
+		const path = containedPath(parsed.path);
+		const parentPath = containedPath(parsed.parentPath);
+		const root = resolveDiskIndexProjectRoot(stewardRoot, parsed.root);
 		return {
 			...(typeof parsed.taskId === "string" ? { taskId: parsed.taskId } : {}),
 			...(typeof parsed.kind === "string" ? { kind: parsed.kind } : {}),
 			...(typeof parsed.department === "string" ? { department: parsed.department } : {}),
-			...(typeof parsed.root === "string" ? { root: parsed.root } : {}),
-			...(typeof parsed.path === "string" ? { path: parsed.path } : {}),
+			...(root ? { root } : {}),
+			...(path ? { path } : {}),
 			...(typeof parsed.branch === "string" ? { branch: parsed.branch } : {}),
 			...(typeof parsed.base === "string" ? { base: parsed.base } : {}),
-			...(typeof parsed.parentPath === "string" ? { parentPath: parsed.parentPath } : {}),
+			...(parentPath ? { parentPath } : {}),
 		};
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * Resolve a worktree-index `root` against the trusted project root taken from the steward-root context
+ * (`projectRootFromStewardRoot`): a recorded root is kept only when it is that project root or a real repository root
+ * containing it (`worktree.ts` records `repoRoot(anchor)`); a missing/escaping/arbitrary path falls back to the trusted
+ * project root. This keeps the default-team / boss-direct workflow settlement drift working (its `driftTargetDir`
+ * falls back to `root`) without trusting index data for the repository location.
+ */
+function resolveDiskIndexProjectRoot(stewardRoot: string, rawRoot: unknown): string | undefined {
+	const trusted = projectRootFromStewardRoot(stewardRoot);
+	const candidate = typeof rawRoot === "string" && rawRoot.trim() ? resolve(stewardRoot, rawRoot.trim()) : undefined;
+	if (candidate) {
+		try {
+			const candidateReal = realpathSync(candidate);
+			if (!trusted) return candidate;
+			const trustedReal = realpathSync(trusted);
+			if (candidateReal === trustedReal) return candidate;
+			const rel = relative(candidateReal, trustedReal);
+			const containsProject = rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+			if (containsProject && existsSync(join(candidateReal, ".git"))) return candidate;
+		} catch {
+			// Non-existent or unreadable recorded root: fall back to the trusted project root.
+		}
+	}
+	return trusted;
 }
 
 function canonicalDiskPath(dir: string): string {
@@ -912,8 +944,9 @@ function findDiskDeptWorktreeInfo(
 			const dept = typeof parsed.department === "string" ? parsed.department.trim() : "";
 			const wtPath = typeof parsed.path === "string" ? parsed.path.trim() : "";
 			const branch = typeof parsed.branch === "string" ? parsed.branch.trim() : "";
-			if (dept === clean && wtPath && existsSync(wtPath)) {
-				return { path: wtPath, ...(branch ? { branch } : {}) };
+			const contained = wtPath ? diskStatePathInside(stewardRoot, wtPath) : undefined;
+			if (dept === clean && contained && existsSync(contained)) {
+				return { path: contained, ...(branch ? { branch } : {}) };
 			}
 		} catch {
 			// Skip unreadable entries.
@@ -1183,18 +1216,20 @@ function inspectDiskSubDeptDeliveryReport(
 			const parsed = JSON.parse(text) as Record<string, unknown>;
 			if (parsed.kind !== "department") continue;
 			const dept = typeof parsed.department === "string" ? parsed.department.trim() : "";
-			const wtPath = typeof parsed.path === "string" ? parsed.path.trim() : "";
+			// Same state-root real-path containment as `readDiskWorktreeIndexEntry` (escaping department worktrees are ignored).
+			const wtPathRaw = typeof parsed.path === "string" ? parsed.path.trim() : "";
+			const wtPath = wtPathRaw ? (diskStatePathInside(stewardRoot, wtPathRaw) ?? "") : "";
+			const parentPathRaw = typeof parsed.parentPath === "string" ? parsed.parentPath.trim() : "";
+			const parentPath = parentPathRaw ? diskStatePathInside(stewardRoot, parentPathRaw) : undefined;
 			if (dept === subDeptName) {
 				const branch = typeof parsed.branch === "string" ? parsed.branch.trim() : "";
 				const taskId = typeof parsed.taskId === "string" ? parsed.taskId.trim() : "";
-				if (branch) {
+				if (branch && wtPath) {
 					subRec = {
 						taskId: taskId || `dept-${subDeptName}`,
 						path: wtPath,
 						branch,
-						...(typeof parsed.parentPath === "string" && parsed.parentPath.trim()
-							? { parentPath: parsed.parentPath.trim() }
-							: {}),
+						...(parentPath ? { parentPath } : {}),
 					};
 				}
 			} else if (myDept && dept === myDept && wtPath && existsSync(wtPath)) {
@@ -1327,7 +1362,7 @@ function compactDiskReadySnippet(raw: unknown, maxChars: number): string | undef
 function resolveDiskTaskWorktreeConflict(
 	stewardRoot: string,
 	taskId: string,
-	memberSessionFile?: string,
+	memberDir?: string,
 ): string | undefined {
 	const rel = worktreeIndexFileRel(taskId);
 	const indexFile = rel ? join(stewardRoot, rel) : "";
@@ -1337,18 +1372,110 @@ function resolveDiskTaskWorktreeConflict(
 		try {
 			const rec = JSON.parse(indexText) as { path?: unknown; kind?: unknown };
 			if (rec.kind === "department") return undefined;
-			if (typeof rec.path === "string" && rec.path.trim() && existsSync(rec.path)) {
-				return fastWorktreeConflictMarker(rec.path);
+			if (typeof rec.path === "string" && rec.path.trim()) {
+				const candidate = diskStatePathInside(stewardRoot, rec.path.trim());
+				if (candidate && existsSync(candidate)) return fastWorktreeConflictMarker(candidate);
 			}
 		} catch {
 			// Best-effort conflict inspection must never block get_task.
 		}
 	}
-	if (memberSessionFile) {
-		const candidate = join(dirname(resolve(stewardRoot, memberSessionFile)), "worktrees", taskId);
-		if (existsSync(candidate)) return fastWorktreeConflictMarker(candidate);
+	if (memberDir) {
+		const candidate = diskMemberPathInside(stewardRoot, join(memberDir, "worktrees", taskId));
+		if (candidate && existsSync(candidate)) return fastWorktreeConflictMarker(candidate);
 	}
 	return undefined;
+}
+
+/**
+ * A member-scoped path that must stay real-path inside the team's `members/` root (mirrors Host
+ * `memberScopedPath`/`pathWithinMembers`): a leaf or parent symlink pointing outside the team state returns
+ * `undefined`, so a disk-side read treats the file/directory as absent instead of following it.
+ */
+function diskMemberPathInside(stewardRoot: string, candidate: string): string | undefined {
+	return memberPathInside({ root: stewardRoot, members: join(stewardRoot, "members") }, candidate) ? candidate : undefined;
+}
+
+/**
+ * A worktree-index path that must stay real-path inside the team state root (mirrors Host `loadWorktreesDetailed`'s
+ * `pathWithinState` + member containment): an entry whose directory is a symlink pointing outside the team state is
+ * dropped, so a disk-side conflict/fingerprint probe never reads `.git`/`MERGE_HEAD` from outside the team state.
+ */
+function diskStatePathInside(stewardRoot: string, candidate: string): string | undefined {
+	try {
+		const stateReal = realpathSync(stewardRoot);
+		const resolved = resolve(stewardRoot, candidate);
+		const candidateReal = realpathSync(resolved);
+		const rel = relative(stateReal, candidateReal);
+		if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+		return resolved;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Single-read normalized roster view for disk-side readers: runs Host `loadTeam` once per read (the same
+ * `parseTeam` + `migrateDirect` + `alignDepartments` + `alignPools` + `normalizeSessionFiles` pipeline the host runs,
+ * with legacy session-file adoption skipped so a read stays side-effect free), so Rack sees exactly the roster Host
+ * loads — valid members only, roles/departments/session paths normalized, department seats and parents aligned — instead
+ * of duplicating that normalization or re-reading the file per member.
+ */
+function readDiskTeamJson(stewardRoot: string): DiskTeamJson {
+	const paths = {
+		root: stewardRoot,
+		team: join(stewardRoot, "team.json"),
+		members: join(stewardRoot, "members"),
+		projectRoot: projectRootFromStewardRoot(stewardRoot) ?? stewardRoot,
+		teamName: basename(stewardRoot),
+	};
+	try {
+		const team = loadRosterForRead(paths);
+		return { members: team.members, departments: team.departments, pools: team.pools };
+	} catch {
+		// Missing/corrupt roster: keep the disk-side readers' empty-roster tolerance.
+		return {};
+	}
+}
+
+/**
+ * Resolve a member's canonical `members/<dir>` directory from the normalized roster (`readDiskTeamJson`): `loadRosterForRead`
+ * already normalized the recorded session path (honoring a recorded in-`members/` file such as `members/<dir>/alt.jsonl`
+ * while legacy flat/contested/retired recordings resolve to canonical `members/<dir>/session.jsonl`), so the session
+ * file's directory is the canonical member directory. Only an unavailable session path falls back to the pure
+ * metadata naming (`memberDirName`), with no extra roster read. Every candidate directory must pass Host
+ * `memberPathInside` (real-path containment under `members/`), mirroring `memberDir`'s `MemberPathEscapeError` guard:
+ * a `members/<dir>` or `members/` symlink pointing outside the team state makes the directory unavailable instead of
+ * letting a disk-side read follow it.
+ */
+function createDiskMemberDirResolver(stewardRoot: string, diskTeam: DiskTeamJson): (name: string) => string | undefined {
+	const membersRoot = join(stewardRoot, "members");
+	const rosterPaths = { root: stewardRoot, members: membersRoot };
+	const cache = new Map<string, string | undefined>();
+	return (name: string): string | undefined => {
+		if (cache.has(name)) return cache.get(name);
+		const record = diskTeam.members?.[name];
+		let dir: string | undefined;
+		if (record) {
+			const sessionFile = typeof record.sessionFile === "string" && record.sessionFile.trim() ? record.sessionFile.trim() : "";
+			if (sessionFile) {
+				const candidate = dirname(resolve(stewardRoot, sessionFile));
+				dir = memberPathInside(rosterPaths, candidate) ? candidate : undefined;
+			} else {
+				try {
+					const candidate = join(
+						membersRoot,
+						memberDirName(name, record.generation ?? 1, record.codename, { department: record.department, role: record.role }),
+					);
+					dir = memberPathInside(rosterPaths, candidate) ? candidate : undefined;
+				} catch {
+					dir = undefined;
+				}
+			}
+		}
+		cache.set(name, dir);
+		return dir;
+	};
 }
 
 function formatDiskAge(ms: number): string {
@@ -1362,28 +1489,17 @@ function formatDiskAge(ms: number): string {
 
 function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskRecord[]): string {
 	if (delegated.length === 0) return "[READY]\n(no tasks awaiting acceptance or blocked)";
-	let members: Record<string, { role?: string; sessionFile?: string }> = {};
-	try {
-		const teamPath = join(stewardRoot, "team.json");
-		// Non-blocking read: a FIFO/special placeholder at team.json counts as no metadata.
-		const teamText = readRegularFileSync(teamPath);
-		if (teamText !== undefined) {
-			const parsed = JSON.parse(teamText) as {
-				members?: Record<string, { role?: string; sessionFile?: string }>;
-			};
-			if (parsed?.members && typeof parsed.members === "object") members = parsed.members;
-		}
-	} catch {
-		// Best-effort metadata lookup.
-	}
+	const diskTeam = readDiskTeamJson(stewardRoot);
+	const members = diskTeam.members ?? {};
+	const memberDirOf = createDiskMemberDirResolver(stewardRoot, diskTeam);
 
 	const statusCache = new Map<string, { state?: string; taskId?: string; note?: string } | undefined>();
 	const statusOf = (name: string): { state?: string; taskId?: string; note?: string } | undefined => {
 		if (statusCache.has(name)) return statusCache.get(name);
 		let status: { state?: string; taskId?: string; note?: string } | undefined;
-		const sessionRel = members[name]?.sessionFile;
-		if (typeof sessionRel === "string" && sessionRel.trim()) {
-			const file = join(dirname(resolve(stewardRoot, sessionRel)), "status.json");
+		const memberDir = memberDirOf(name);
+		const file = memberDir ? diskMemberPathInside(stewardRoot, join(memberDir, "status.json")) : undefined;
+		if (file) {
 			// Non-blocking read: a FIFO/special placeholder at status.json counts as no status.
 			const statusText = readRegularFileSync(file);
 			if (statusText !== undefined) {
@@ -1446,7 +1562,7 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 			cleanDiskReadyLine(rec.title, 28) ??
 			cleanDiskReadyLine(resolveTaskGoal(rec) || rec.text, 28);
 		const memberInfo = members[target];
-		const conflict = resolveDiskTaskWorktreeConflict(stewardRoot, taskId, memberInfo?.sessionFile);
+		const conflict = resolveDiskTaskWorktreeConflict(stewardRoot, taskId, memberDirOf(target));
 		const liveStatus = statusOf(target);
 		const stalledNote =
 			(liveStatus?.state === "stuck" || liveStatus?.state === "dead") &&
@@ -1625,22 +1741,12 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 	return lines.join("\n");
 }
 
-function readDiskTeamMemberSessionFiles(stewardRoot: string): Record<string, { role?: string; sessionFile?: string }> {
-	let members: Record<string, { role?: string; sessionFile?: string }> = {};
-	try {
-		const teamPath = join(stewardRoot, "team.json");
-		// Non-blocking read: a FIFO/special placeholder at team.json counts as no metadata.
-		const teamText = readRegularFileSync(teamPath);
-		if (teamText !== undefined) {
-			const parsed = JSON.parse(teamText) as {
-				members?: Record<string, { role?: string; sessionFile?: string }>;
-			};
-			if (parsed?.members && typeof parsed.members === "object") members = parsed.members;
-		}
-	} catch {
-		// Best-effort metadata lookup.
-	}
-	return members;
+function readDiskTeamMemberMeta(stewardRoot: string): {
+	members: Record<string, { role?: string; sessionFile?: string; generation?: number }>;
+	memberDirOf: (name: string) => string | undefined;
+} {
+	const diskTeam = readDiskTeamJson(stewardRoot);
+	return { members: diskTeam.members ?? {}, memberDirOf: createDiskMemberDirResolver(stewardRoot, diskTeam) };
 }
 
 function formatDiskMergeReadyFinishItems(
@@ -1659,7 +1765,7 @@ function formatDiskMergeReadyFinishItems(
 }
 
 function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskTaskRecord[]): string {
-	const members = readDiskTeamMemberSessionFiles(stewardRoot);
+	const { members, memberDirOf } = readDiskTeamMemberMeta(stewardRoot);
 	const mergeReady: Array<{ taskId: string; workflowId?: string; hasWorktree: boolean; line: string; createdAt: number }> = [];
 	const rework: Array<{ line: string; createdAt: number }> = [];
 	const needsDecision: Array<{ line: string; priority: number; createdAt: number }> = [];
@@ -1722,7 +1828,7 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 			continue;
 		}
 
-		const conflict = resolveDiskTaskWorktreeConflict(stewardRoot, taskId, members[target]?.sessionFile);
+		const conflict = resolveDiskTaskWorktreeConflict(stewardRoot, taskId, memberDirOf(target));
 		if (conflict) {
 			needsDecision.push({
 				line: `  ${[taskId, target, ...(label ? [label] : []), `git conflict (${conflict})`].join("  ")}`,
@@ -1871,47 +1977,20 @@ function formatDiskMemberProfiles(
 		temporary?: boolean;
 		sessionFile?: string;
 	}
-	interface DiskTeamDept {
-		name?: string;
-		manager?: string;
-		parent?: string;
-	}
-	let rawDepts: DiskTeamDept[] = [];
-	let members: Record<string, DiskTeamMember> = {};
-	try {
-		const teamPath = join(stewardRoot, "team.json");
-		// Non-blocking read: a FIFO/special placeholder at team.json counts as no metadata.
-		const teamText = readRegularFileSync(teamPath);
-		if (teamText !== undefined) {
-			const rawTeam = JSON.parse(teamText) as {
-				departments?: DiskTeamDept[];
-				members?: Record<string, DiskTeamMember>;
-			};
-			if (Array.isArray(rawTeam?.departments)) rawDepts = rawTeam.departments;
-			if (rawTeam?.members && typeof rawTeam.members === "object") members = rawTeam.members;
-		}
-	} catch {
-		// Best-effort team.json read.
-	}
-	// Legacy team.json files may carry padded department names/parents: normalize once here so deptMap,
-	// descendant walks, direct sub-manager matching and display sorting all share canonical keys; blank names are dropped.
-	const depts: Array<{ name: string; manager?: string; parent?: string }> = [];
-	for (const d of rawDepts) {
-		if (!d || typeof d.name !== "string") continue;
-		const name = d.name.trim();
-		if (!name) continue;
-		const manager = typeof d.manager === "string" ? d.manager.trim() : "";
-		depts.push({
-			name,
-			...(manager ? { manager } : {}),
-			...(typeof d.parent === "string" ? { parent: d.parent.trim() } : {}),
-		});
-	}
+	const diskTeam = readDiskTeamJson(stewardRoot);
+	const members: Record<string, DiskTeamMember> = diskTeam.members ?? {};
+	const memberDirOf = createDiskMemberDirResolver(stewardRoot, diskTeam);
+	// `loadTeam` already trimmed department names/parents and aligned the manager seats.
+	const depts = (diskTeam.departments ?? []).map((d) => ({
+		name: (d.name ?? "").trim(),
+		manager: typeof d.manager === "string" ? d.manager.trim() : "",
+		parent: typeof d.parent === "string" ? d.parent.trim() : "",
+	}));
 
-	const liveStatusOf = (m: DiskTeamMember): string => {
-		const sessionRel = m.sessionFile;
-		if (typeof sessionRel === "string" && sessionRel.trim()) {
-			const file = join(dirname(resolve(stewardRoot, sessionRel)), "status.json");
+	const liveStatusOf = (name: string): string => {
+		const memberDir = memberDirOf(name);
+		const file = memberDir ? diskMemberPathInside(stewardRoot, join(memberDir, "status.json")) : undefined;
+		if (file) {
 			// Non-blocking read: a FIFO/special placeholder at status.json counts as idle.
 			const statusText = readRegularFileSync(file);
 			if (statusText !== undefined) {
@@ -1944,11 +2023,11 @@ function formatDiskMemberProfiles(
 	const toSubject = (name: string, m: DiskTeamMember): ProfileSubject => {
 		const mRole = m.role || "worker";
 		const mDept = (m.department ?? "").trim();
+		const mGeneration = typeof m.generation === "number" && m.generation >= 1 ? Math.floor(m.generation) : 1;
 		let deptModules: ProfileSubject["deptModules"];
 		if (mRole === "manager" && mDept) {
 			const subtree = Object.entries(members)
 				.filter(([, other]) => {
-					if (other.role === "boss") return false;
 					const od = (other.department ?? "").trim();
 					return od === mDept || (Boolean(od) && isDescendant(od, mDept));
 				})
@@ -1960,10 +2039,12 @@ function formatDiskMemberProfiles(
 			if (Object.keys(agg).length > 0) deptModules = agg;
 		}
 		let sessionContext: ProfileSubject["sessionContext"];
-		const sessionRel = typeof m.sessionFile === "string" ? m.sessionFile.trim() : "";
-		if (sessionRel) {
+		// `loadTeam` already normalized the recorded session path (a recorded in-`members/` file such as
+		// `members/<dir>/alt.jsonl` is preserved; legacy flat/contested/retired recordings resolve to canonical).
+		const sessionRel = typeof m.sessionFile === "string" && m.sessionFile.trim() ? m.sessionFile.trim() : undefined;
+		const sessionPath = sessionRel ? resolve(stewardRoot, sessionRel) : undefined;
+		if (sessionPath) {
 			try {
-				const sessionPath = resolve(stewardRoot, sessionRel);
 				const contextWindow = resolveContextWindow ? sessionContextWindowOf(sessionPath, resolveContextWindow) : undefined;
 				sessionContext = inspectMemberSessionContext(sessionPath, contextWindow !== undefined ? { contextWindow } : undefined);
 			} catch {
@@ -1975,9 +2056,9 @@ function formatDiskMemberProfiles(
 			codename: m.codename?.trim() || name,
 			role: mRole,
 			...(mDept ? { department: mDept } : {}),
-			generation: typeof m.generation === "number" && m.generation >= 1 ? Math.floor(m.generation) : 1,
+			generation: mGeneration,
 			...(m.temporary === true ? { temporary: true } : {}),
-			liveStatus: liveStatusOf(m),
+			liveStatus: liveStatusOf(name),
 			...(sessionContext ? { sessionContext } : {}),
 			...(deptModules ? { deptModules } : {}),
 		};
@@ -2037,7 +2118,7 @@ function formatDiskMemberProfiles(
 	const visibleEntries: Array<[string, DiskTeamMember]> = [];
 	const visibleNames = new Set<string>();
 	for (const [otherName, m] of Object.entries(members)) {
-		if (otherName === memberName || m.role === "boss") continue;
+		if (otherName === memberName) continue;
 		const otherDept = (m.department ?? "").trim();
 		const isDirectReport = Boolean(myDept) && otherDept === myDept;
 		const isDirectSubMgr = directSubManagers.has(otherName);
@@ -2050,7 +2131,7 @@ function formatDiskMemberProfiles(
 
 	if (memberQuery) {
 		const matched = findByNameOrCodename(memberQuery);
-		if (!matched || matched[1].role === "boss") {
+		if (!matched) {
 			return `${PROFILE_NOT_FOUND_PREFIX}${memberQuery}`;
 		}
 		const [targetName, targetRec] = matched;
@@ -2102,23 +2183,14 @@ interface DiskTeamJson {
 	}>;
 }
 
-function readDiskTeamJson(stewardRoot: string): DiskTeamJson {
-	const text = readRegularFileSync(join(stewardRoot, "team.json"));
-	if (!text) return {};
-	try {
-		const parsed = JSON.parse(text) as DiskTeamJson;
-		return parsed && typeof parsed === "object" ? parsed : {};
-	} catch {
-		return {};
-	}
-}
-
 function readDiskMemberLiveStatus(
 	stewardRoot: string,
-	sessionRel: string | undefined,
+	memberDir: string | undefined,
 ): { state?: string; taskId?: string; lastEventAt?: number; activityPhase?: string } | undefined {
-	if (!sessionRel?.trim()) return undefined;
-	const statusText = readRegularFileSync(join(dirname(resolve(stewardRoot, sessionRel)), "status.json"));
+	if (!memberDir) return undefined;
+	const file = diskMemberPathInside(stewardRoot, join(memberDir, "status.json"));
+	if (!file) return undefined;
+	const statusText = readRegularFileSync(file);
 	if (!statusText) return undefined;
 	try {
 		const parsed = JSON.parse(statusText) as {
@@ -2362,10 +2434,11 @@ function buildDiskOverviewJsonSnapshot(input: {
 		}
 	}
 	const pauseState = parsePauseStateJson(readRegularFileSync(join(stewardRoot, PAUSE_STATE_FILE)), rawMembers);
+	const memberDirOf = createDiskMemberDirResolver(stewardRoot, diskTeam);
 	const liveStatusCache = new Map<string, ReturnType<typeof readDiskMemberLiveStatus>>();
 	const liveStatusOfMember = (name: string): ReturnType<typeof readDiskMemberLiveStatus> => {
 		if (!liveStatusCache.has(name)) {
-			liveStatusCache.set(name, readDiskMemberLiveStatus(stewardRoot, rawMembers[name]?.sessionFile));
+			liveStatusCache.set(name, readDiskMemberLiveStatus(stewardRoot, memberDirOf(name)));
 		}
 		return liveStatusCache.get(name);
 	};

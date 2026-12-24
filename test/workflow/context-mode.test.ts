@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { sessionFile, stewardPaths } from "../../src/project/paths.js";
+import { memberDir, sessionFile, stewardPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import {
 	CONTEXT_RESET_TYPE,
@@ -258,7 +258,28 @@ it("cold on-disk fresh & distilled resets switch to a parentless root branch whi
 
 it("rack profile telemetry resolves the session model context window from the latest model_change", () => {
 	const root = makeTempDir("steward-ctx-rack-telemetry-");
-	const sessionPath = join(root, "sessions", "hai.jsonl");
+	// Legacy flat-sessionFile roster scenario: the on-disk `team.json` still records the pre-layout flat path
+	// (`sessions/<name>.jsonl`), while the real transcript lives in the canonical member directory the host writes
+	// (`members/<department>-<role>-<codename>-<name>/session.jsonl`). The Rack profile reader must resolve that
+	// canonical session file instead of reading `sessions/`.
+	writeFileSync(
+		join(root, "team.json"),
+		JSON.stringify({
+			departments: [],
+			members: {
+				hai: {
+					name: "hai",
+					codename: "Hai",
+					role: "worker",
+					department: "",
+					generation: 1,
+					sessionFile: "sessions/hai.jsonl",
+				},
+			},
+		}),
+		"utf8",
+	);
+	const sessionPath = join(memberDir({ root, members: join(root, "members") }, "hai", 1), "session.jsonl");
 	makeSampleSessionJsonl(sessionPath, { taskTurns: 1, compactions: 0, contextTokens: 48_000 });
 	const lines = readFileSync(sessionPath, "utf8").split("\n");
 	// Session model metadata is header-adjacent and not part of the active message branch.
@@ -275,14 +296,6 @@ it("rack profile telemetry resolves the session model context window from the la
 		}),
 	);
 	writeFileSync(sessionPath, lines.join("\n"), "utf8");
-	writeFileSync(
-		join(root, "team.json"),
-		JSON.stringify({
-			departments: [],
-			members: { hai: { name: "hai", codename: "Hai", role: "worker", sessionFile: "sessions/hai.jsonl" } },
-		}),
-		"utf8",
-	);
 
 	const resolved: Array<[string, string]> = [];
 	const view = readMemberTasksFromDisk(

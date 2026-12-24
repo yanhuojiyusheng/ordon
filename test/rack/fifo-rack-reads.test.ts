@@ -98,7 +98,7 @@ describe("FIFO-safe rack reads", () => {
 			team,
 			JSON.stringify({
 				departments: [{ name: "core", manager: "m1", parent: "" }],
-				members: { m1: { name: "m1", role: "manager", department: "core" } },
+				members: { m1: { name: "m1", codename: "Mia", role: "manager", department: "core", generation: 1 } },
 			}),
 			"utf8",
 		);

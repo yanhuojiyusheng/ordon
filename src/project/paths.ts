@@ -2,11 +2,11 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { readRegularFileSync } from "../workflow/safe-read-file.js";
-import { replaceFileAtomic } from "./atomic-file.js";
-import { withStateLock } from "./lock.js";
+import { readRegularFileSync } from "../workflow/safe-read-file.ts";
+import { replaceFileAtomic } from "./atomic-file.ts";
+import { withStateLock } from "./lock.ts";
 
-import { LEGACY_STEWARD_DIR, PAUSE_STATE_FILE, STEWARD_DIR, STEWARD_LOCK_DIR } from "./state-paths.js";
+import { LEGACY_STEWARD_DIR, PAUSE_STATE_FILE, STEWARD_DIR, STEWARD_LOCK_DIR } from "./state-paths.ts";
 
 export { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR };
 /** Default team name (with no name chosen, state lives in `.pi/steward/teams/default/`). */

@@ -440,7 +440,7 @@ it("manager get_task(section='ready'): reads BLOCKED (conflict/failed/blocker/st
 	saveTeam(paths, team);
 
 	// Set up a synthetic conflicted worktree in worktree-index for `t-conf`
-	const fakeWt = join(dir, "fake-wt");
+	const fakeWt = join(paths.root, "fake-wt");
 	const fakeGitDir = join(dir, "fake-gitdir");
 	mkdirSync(fakeWt, { recursive: true });
 	mkdirSync(fakeGitDir, { recursive: true });

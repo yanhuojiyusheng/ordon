@@ -1,9 +1,9 @@
-import { reviveDepartment, TeamError } from "./team.js";
+import { reviveDepartment, TeamError } from "./team.ts";
 import type { StewardPaths } from "../project/paths.js";
 import type { StewardLanguage } from "../i18n/index.js";
-import { actingSuperiorOfDepartmentLike, activeManagerOfDepartmentLike } from "./dept-tree.js";
-import { poolsInScope } from "./pool.js";
-import { DEFAULT_CONFIG, type Department, type Member, type Role, type Team } from "./types.js";
+import { actingSuperiorOfDepartmentLike, activeManagerOfDepartmentLike } from "./dept-tree.ts";
+import { poolsInScope } from "./pool.ts";
+import { DEFAULT_CONFIG, type Department, type Member, type Role, type Team } from "./types.ts";
 
 /**
  * Departments: who works where and who reports to whom.
