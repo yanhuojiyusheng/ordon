@@ -174,11 +174,17 @@ export function previewDepartmentLinearUnits(options: {
 	wfHistory?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
 }): IntegrationPreviewResult {
 	const { targetDir, deptRecord, departmentName, wfHistory } = options;
-	const branchRefusal = checkMergeTargetBranch(
-		targetDir,
-		deptRecord.base,
-		isNestedDepartmentTarget(targetDir, deptRecord),
-	);
+	// An unfinished Git operation (e.g. a rebase) leaves the target on a detached HEAD. The preview reports that state
+	// through `targetPrecondition` and the linear merge refuses it first, so skip the derived branch refusal here;
+	// otherwise the preview would emit a misleading "switch back to <branch>" hint.
+	const pending = pendingGitState(targetDir);
+	const branchRefusal = pending
+		? undefined
+		: checkMergeTargetBranch(
+			targetDir,
+			deptRecord.base,
+			isNestedDepartmentTarget(targetDir, deptRecord),
+		);
 	const report = inspectDepartmentDeliveryUnits({ targetDir, deptRecord, departmentName, wfHistory });
 	const targetPrecondition = inspectIntegrationCheckoutPrecondition(targetDir);
 	const sourcePrecondition = existsSync(deptRecord.path)

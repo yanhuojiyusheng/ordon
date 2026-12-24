@@ -2377,6 +2377,14 @@ export function checkMergeTargetBranch(
 ): BilingualMessage | undefined {
 	const targetLabel = isNestedTarget ? "the parent department worktree" : "the main directory";
 	const targetLabelZh = isNestedTarget ? "上级部门工作树" : "主目录";
+	// Legacy records can carry an empty baseline: refuse with an explicit missing-baseline message instead of
+	// rendering an empty expected branch into the switch-back wording.
+	if (!expectedBase.trim()) {
+		return {
+			en: `${targetLabel} cannot be checked: this worktree has no baseline branch record; check the branch and merge manually first.`,
+			zh: `无法校验${targetLabelZh}：该工作树缺少基线分支记录；请先核对分支并手动合并。`,
+		};
+	}
 	if (!existsSync(targetDir)) {
 		return {
 			en: `${targetLabel} does not exist (${targetDir}); cannot merge back into ${expectedBase}.`,

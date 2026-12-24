@@ -26,6 +26,7 @@ import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { WorktreeEvent } from "../../src/workflow/runtime-types.ts";
+import { previewDepartmentLinearUnits } from "../../src/workflow/dept-delivery-units.ts";
 
 /** Manager receipt records: the case uses them to check the escalation conversation content. */
 type Reply = { actor: string; text: string };
@@ -795,6 +796,72 @@ it("nested merge target locking: merging is refused while the target worktree is
 		} finally {
 			await rt.stopAndWait();
 		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("linear department preview stays a preview during an in-progress rebase and omits the detached-HEAD switch-back hint", () => {
+	const dir = freshRepo("wt-linear-preview-rebase");
+	try {
+		const deptId = wt.departmentWorktreeId("eng");
+		const record = wt.createWorktree({
+			root: dir,
+			taskId: deptId,
+			kind: "department",
+			department: "eng",
+			owner: "boss",
+			assigner: "boss",
+		});
+		execFileSync("git", ["checkout", "--detach", "HEAD"], { cwd: dir });
+		mkdirSync(join(dir, ".git", "rebase-merge"), { recursive: true });
+		try {
+			const preview = previewDepartmentLinearUnits({ targetDir: dir, deptRecord: record, departmentName: "eng" });
+			expect(preview.error ?? "", "the preview must not emit the detached-HEAD branch refusal")
+				.not.toContain("detached HEAD");
+			expect(preview.error ?? "", "the preview must not tell the reader to switch back to a branch")
+				.not.toContain("switch back to");
+			expect(preview.text, "the unfinished rebase stays visible through the target precondition")
+				.toContain("Target: pending rebase");
+			expect(preview.text, "the preview text must not carry the misleading switch-back hint")
+				.not.toContain("switch back to");
+		} finally {
+			rmSync(join(dir, ".git", "rebase-merge"), { recursive: true, force: true });
+			execFileSync("git", ["checkout", "main"], { cwd: dir });
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("empty legacy baseline refuses with an explicit missing-baseline message instead of blank branch wording", () => {
+	const dir = freshRepo("wt-empty-baseline");
+	try {
+		const rootRefusal = wt.checkMergeTargetBranch(dir, "", false);
+		expect(rootRefusal?.en, "an empty baseline must not render blank branch wording").toContain("no baseline branch record");
+		expect(rootRefusal?.en ?? "").not.toContain("the baseline is  ");
+		expect(rootRefusal?.zh ?? "").toContain("缺少基线分支记录");
+		const nestedRefusal = wt.checkMergeTargetBranch(dir, "   ", true);
+		expect(nestedRefusal?.en ?? "").toContain("parent department worktree");
+		expect(nestedRefusal?.en ?? "").toContain("no baseline branch record");
+
+		const deptId = wt.departmentWorktreeId("eng");
+		const record = wt.createWorktree({
+			root: dir,
+			taskId: deptId,
+			kind: "department",
+			department: "eng",
+			owner: "boss",
+			assigner: "boss",
+		});
+		const preview = previewDepartmentLinearUnits({
+			targetDir: dir,
+			deptRecord: { ...record, base: "" },
+			departmentName: "eng",
+		});
+		expect(preview.ok, `a base-less legacy record must be refused in the linear preview: ${preview.error}`).toBe(false);
+		expect(preview.error ?? "").toContain("no baseline branch record");
+		expect(preview.text).not.toContain("the baseline is  ");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
