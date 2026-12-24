@@ -278,20 +278,25 @@ function normalizeMemberLabel(text: string): string {
 	return text.trim().replace(/\s+/g, " ");
 }
 
-/** Resolve a CLI member identifier to the stable internal name (exact name/codename first, then whitespace-normalized codename). */
-export function resolveMemberIdentifier(rows: readonly MemberArgRosterRow[], text: string): string {
+/** Resolve an existing member row from exact name/codename first, then whitespace-normalized name/codename. */
+export function findMemberIdentifier(rows: readonly MemberArgRosterRow[], text: string): MemberArgRosterRow | undefined {
 	const clean = text.trim();
-	if (!clean) return clean;
+	if (!clean) return undefined;
 	const exactName = rows.find((row) => row.name === clean);
-	if (exactName) return exactName.name;
+	if (exactName) return exactName;
 	const exactCode = rows.filter((row) => row.codename === clean);
-	if (exactCode.length === 1) return exactCode[0]!.name;
-	if (exactCode.length > 1) return clean;
+	if (exactCode.length === 1) return exactCode[0];
+	if (exactCode.length > 1) return undefined;
 	const normalized = normalizeMemberLabel(clean);
 	const fuzzy = rows.filter(
 		(row) => normalizeMemberLabel(row.name) === normalized || normalizeMemberLabel(row.codename) === normalized,
 	);
-	return fuzzy.length === 1 ? fuzzy[0]!.name : clean;
+	return fuzzy.length === 1 ? fuzzy[0] : undefined;
+}
+
+/** Resolve a CLI member identifier to the stable internal name (exact name/codename first, then whitespace-normalized codename). */
+export function resolveMemberIdentifier(rows: readonly MemberArgRosterRow[], text: string): string {
+	return findMemberIdentifier(rows, text)?.name ?? text.trim();
 }
 
 /** An existing member whose name/codename contains whitespace and matches `text` after whitespace normalization. */
@@ -304,9 +309,12 @@ function findSpaceContainingMemberRow(rows: readonly MemberArgRosterRow[], text:
 }
 
 /** Unwrap one fully quoted argument (e.g. `"Ada Lovelace"`), leaving unquoted text untouched. */
-export function unquoteSingleArg(raw: string, lang: StewardLanguage = "en"): { ok: true; value: string } | { ok: false; message: string } {
+export function unquoteSingleArg(
+	raw: string,
+	lang: StewardLanguage = "en",
+): { ok: true; value: string; quoted: boolean } | { ok: false; message: string } {
 	const trimmed = raw.trim();
-	if (!trimmed.startsWith('"') && !trimmed.startsWith("'")) return { ok: true, value: trimmed };
+	if (!trimmed.startsWith('"') && !trimmed.startsWith("'")) return { ok: true, value: trimmed, quoted: false };
 	let tokens: QuotedArgToken[];
 	try {
 		tokens = scanQuotedArgs(trimmed, lang);
@@ -319,7 +327,7 @@ export function unquoteSingleArg(raw: string, lang: StewardLanguage = "en"): { o
 			message: tr(lang, `unexpected text after the quoted name: ${JSON.stringify(trimmed)}`, `引号名称后还有多余文本：${JSON.stringify(trimmed)}`),
 		};
 	}
-	return { ok: true, value: tokens[0]!.value.trim() };
+	return { ok: true, value: tokens[0]!.value.trim(), quoted: true };
 }
 
 /** First contiguous run of >=2 unquoted tokens whose joined text equals a member identifier containing whitespace. */

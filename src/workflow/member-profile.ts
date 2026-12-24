@@ -1512,19 +1512,22 @@ export function enrichMemberTaskMetrics(
 }
 
 /**
- * Reset/clear member profiles (`target === "all"` wipes all profiles; otherwise clears every generation of that member name).
+ * Reset/clear member profiles (`target === "all"` wipes all profiles unless `options.onlyMember` is set; otherwise clears every
+ * generation of that member name). `options.onlyMember` keeps a member literally named `all`/`ALL` from wiping the whole store
+ * when the CLI quoted that name.
  * Leaves `task-history.jsonl` and cost metrics completely intact, and writes the JSON file so backfilled history never resurrects.
  */
 export function resetMemberProfiles(
 	storage: MemberProfileStoragePaths,
 	target: "all" | string,
+	options: { onlyMember?: boolean } = {},
 ): { clearedCount: number } {
 	return withPathLock({ locks: storage.lockDir }, MEMBER_PROFILES_LOCK_FILE, () => {
 		const store = readStoreForMutation(storage.profilesPath, storage.historyPaths, {
 			metricsPaths: storage.metricsPaths,
 		});
 		let clearedCount = 0;
-		if (target === "all") {
+		if (target === "all" && options.onlyMember !== true) {
 			clearedCount = Object.keys(store.profiles).length;
 			store.profiles = {};
 		} else {

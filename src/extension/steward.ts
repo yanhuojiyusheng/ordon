@@ -56,6 +56,7 @@ import { registerBossTools } from "../tools/boss/index.js";
 import {
 	cliMemberRows,
 	collectAvailableSkills,
+	findMemberIdentifier,
 	handleClearCommand,
 	handleDeliveryCommand,
 	handleDeptCommand,
@@ -84,6 +85,7 @@ import {
 import { pickLang, type BilingualText } from "../i18n/index.js";
 import { readPlanEntry, writePlanEntry, type PlanEntry } from "./plan-entry.js";
 import { compactMalformedToolArgErrors, LiveContext } from "./retention.js";
+import { MemberProfilesStoreError, profileStorageOf, resetMemberProfiles } from "../workflow/member-profile.js";
 import { StewardUI } from "../tui/ui.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 
@@ -420,7 +422,18 @@ export interface StewardCommandDeps {
 		focus: string | undefined;
 		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string; messageZh?: string };
 		config: { bossDelivery: string } & Partial<import("../team/types.js").StewardConfig>;
-		paths: { config: string; projectConfig?: string; plan: string; planDraft: string; root: string; teamName?: string };
+		paths: {
+			config: string;
+			projectConfig?: string;
+			plan: string;
+			planDraft: string;
+			root: string;
+			teamName?: string;
+			memberProfiles?: string;
+			locks?: string;
+			taskHistory?: string;
+			metrics?: string;
+		};
 		updateConfig?(
 			patch: import("../project/config.js").ConfigPatch,
 			options?: { scope?: import("../project/config.js").ConfigScope; globalConfigPath?: string },
@@ -634,6 +647,57 @@ function notifyReport(
 	if (ctx.hasUI === false) process.stderr.write(`${body}\n`);
 }
 
+/** Reset only profiles whose internal member name is literally `all` (case variants included), never the wipe-all branch. */
+function resetLiteralAllMemberProfile(
+	runtime: StewardCommandDeps["runtime"],
+	memberName: string,
+	lang: StewardLanguage,
+): { ok: boolean; target: string; clearedCount: number; message: string } {
+	const paths = runtime.paths;
+	if (!paths.memberProfiles || !paths.locks || !paths.taskHistory) {
+		return {
+			ok: false,
+			target: memberName,
+			clearedCount: 0,
+			message: pickLang(lang, {
+				en: `Refused: cannot reset the profile of member "${memberName}" without full runtime paths; no profile was changed.`,
+				zh: `已拒绝：缺少完整运行路径，无法重置成员「${memberName}」的履历；未改动任何履历。`,
+			}),
+		};
+	}
+	try {
+		const storage = profileStorageOf({
+			memberProfiles: paths.memberProfiles,
+			locks: paths.locks,
+			taskHistory: paths.taskHistory,
+			...(paths.metrics ? { metrics: paths.metrics } : {}),
+			root: paths.root,
+		});
+		const { clearedCount } = resetMemberProfiles(storage, memberName, { onlyMember: true });
+		return {
+			ok: true,
+			target: memberName,
+			clearedCount,
+			message: pickLang(lang, {
+				en: clearedCount > 0
+					? `Cleared profile for ${memberName} (task-history.jsonl preserved).`
+					: `Profile for ${memberName} is now empty (0 prior entries cleared).`,
+				zh: clearedCount > 0
+					? `已清除 ${memberName} 的成员履历（共清除 ${clearedCount} 条，已保留 task-history.jsonl）。`
+					: `已清除 ${memberName} 的成员履历（共清除 0 条，已保留 task-history.jsonl）。`,
+			}),
+		};
+	} catch (error) {
+		if (!(error instanceof MemberProfilesStoreError)) throw error;
+		return {
+			ok: false,
+			target: memberName,
+			clearedCount: 0,
+			message: `Cannot reset member profiles (${error.reason === "unsupported-version" ? "unsupported store version" : "corrupt store"}): ${error.message}. The existing member-profiles.json was left untouched; repair or remove it manually, then retry.`,
+		};
+	}
+}
+
 export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ui, ctx } = deps;
 	const lang = currentLang(runtime.config);
@@ -785,8 +849,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "profile": {
 			const action = (rest[0] ?? "").toLowerCase();
 			if (action === "reset" || action === "clear") {
-				const target = rest.slice(1).join(" ").trim();
-				if (!target) {
+				const rawTarget = rest.slice(1).join(" ").trim();
+				if (!rawTarget) {
 					notify(
 						ctx,
 						t(
@@ -797,7 +861,28 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					);
 					return;
 				}
-				const res = runtime.resetMemberProfiles?.(target);
+				const parsedTarget = unquoteSingleArg(rawTarget, lang);
+				if (!parsedTarget.ok) {
+					notify(ctx, parsedTarget.message, "warning");
+					return;
+				}
+				const isAllKeyword = !parsedTarget.quoted && parsedTarget.value.toLowerCase() === "all";
+				const rows = cliMemberRows(runtime);
+				const matchedMember = isAllKeyword ? undefined : findMemberIdentifier(rows, parsedTarget.value);
+				if (!isAllKeyword && !matchedMember && parsedTarget.quoted && parsedTarget.value.toLowerCase() === "all") {
+					notify(ctx,
+						t(
+							'No active member with id or codename "all"; a quoted "all" only targets that member and never clears every profile. Remove the quotes to clear everyone.',
+							'没有 ID 或代号为「all」的在岗成员；带引号的 "all" 只指向该成员，绝不会清空全员履历。要清空全员请去掉引号直接写 all。',
+						),
+						"warning",
+					);
+					return;
+				}
+				const target = isAllKeyword ? "all" : matchedMember ? matchedMember.name : resolveMemberIdentifier(rows, parsedTarget.value);
+				const res = !isAllKeyword && matchedMember && matchedMember.name.toLowerCase() === "all"
+					? resetLiteralAllMemberProfile(runtime, matchedMember.name, lang)
+					: runtime.resetMemberProfiles?.(target);
 				if (!res) {
 					notify(ctx, t("Profile reset is unavailable in this runtime.", "当前运行时不支持重置成员履历。"), "error");
 					return;
@@ -806,8 +891,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					notify(ctx, res.message, "warning");
 					return;
 				}
+				const wipeAll = isAllKeyword && res.target === "all";
 				const zhMsg =
-					res.target === "all"
+					wipeAll
 						? `已清空全队 ${res.clearedCount} 份成员履历（已保留 task-history.jsonl 与成本账单）。`
 						: `已清除 ${res.target} 的成员履历（共清除 ${res.clearedCount} 条，已保留 task-history.jsonl）。`;
 				notify(ctx, t(res.message, zhMsg), "info");
