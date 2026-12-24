@@ -28,6 +28,8 @@
 
 ### Fixed
 
+- Allowed hiring and expanding standing `explorer` pools via `hire({ pools })` (exempting pooled explorers from the standalone `<= 1` per-tier standing explorer cap while keeping standalone explorers capped).
+- Surfaced forward-edge loop bounds (`runs/max`) on both the workflow graph canvas and the selected-node inspector in `/steward view` so limits placed on forward `fail` edges remain visible even when the closing back edge has no `max`.
 - Prevented stale review verdicts, including `reviewOfVersion: 0` reviews created before a deliverable existed, from applying to later deliverable versions.
 - Aligned Rack's legacy task-ledger merge with Host: preserved `generation`/`run`, lifted legacy `sender`/`acceptedAt` fields, and rejected malformed `reviewVerdict` records.
 - Disambiguated space-containing member codenames in `/steward` commands instead of splitting them into multiple member names.

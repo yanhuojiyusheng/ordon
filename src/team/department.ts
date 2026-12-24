@@ -423,20 +423,20 @@ export function markTemporaryDepartmentManagerDeparture(team: Team, dept: Depart
 	}
 }
 
-/** Single-source error suffix for the standing-explorer per-tier uniqueness guard (temporary explorers are exempt and may scale in pools). */
+/** Single-source error suffix for the standalone standing-explorer per-tier uniqueness guard (pooled and temporary explorers are exempt). */
 export const STANDING_EXPLORER_CAP_HINT =
-	"keep at most 1 explorer (standing) per department or tier and queue tasks serially (use reviewer for context-aware shards, or a temporary: true explorer pool for parallel blind bursts)";
+	"keep at most 1 explorer (standing, outside pools) per department or tier and queue tasks serially (use reviewer for context-aware shards, or an explorer pool — standing or temporary: true — for parallel blind bursts)";
 
 /** Move a member out of its department and back under boss's direct command (if it was the manager, the department is left vacant and the member is demoted to worker). */
 export function moveMemberToDirect(team: Team, member: Member): void {
-	// Temporary explorers are exempt from the per-scope uniqueness rule, exactly as on the hiring path
-	// (validateHireMembers ignores both existing and incoming `temporary === true` explorers).
+	// Temporary and pooled explorers are exempt from the per-scope standalone uniqueness rule, matching `validateHireMembers`.
 	if (member.role === "explorer" && member.temporary !== true) {
 		const existing = Object.values(team.members).find(
 			(other) =>
 				other.name !== member.name &&
 				other.role === "explorer" &&
 				other.temporary !== true &&
+				!other.pool &&
 				departmentOf(other) === DIRECT,
 		);
 		if (existing) {
@@ -529,14 +529,14 @@ export function moveInto(team: Team, department: Department, member: Member, rol
 			"",
 		);
 	}
-	// Temporary explorers are exempt from the per-scope uniqueness rule, exactly as on the hiring path
-	// (validateHireMembers ignores both existing and incoming `temporary === true` explorers).
+	// Temporary and pooled explorers are exempt from the per-scope standalone uniqueness rule, matching `validateHireMembers`.
 	if (effectiveRole === "explorer" && member.temporary !== true) {
 		const existing = Object.values(team.members).find(
 			(other) =>
 				other.name !== member.name &&
 				other.role === "explorer" &&
 				other.temporary !== true &&
+				!other.pool &&
 				departmentOf(other) === department.name,
 		);
 		if (existing) {

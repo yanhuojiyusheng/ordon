@@ -634,7 +634,9 @@ export class RosterController {
 			else explorerOwners.set(dept, new Set([name]));
 		};
 		for (const member of Object.values(disk.members)) {
-			if (member.role === "explorer" && member.temporary !== true) addExplorer(departmentOf(member), member.name);
+			if (member.role === "explorer" && member.temporary !== true && !member.pool) {
+				addExplorer(departmentOf(member), member.name);
+			}
 		}
 		for (const [dept, plan] of plannedNewDepartments ?? []) {
 			for (const name of plan.explorers ?? []) {
@@ -888,12 +890,13 @@ export class RosterController {
 							message: `Refused: pool "${poolName}" references unhired member "${rawMemberName}".`,
 						};
 					}
-					// Inherit authoritative role, department, and temporary flag from the target pool before hiring commits.
+					// Inherit authoritative role, department, temporary flag, and target pool before hiring commits.
 					inputMatch.role = role;
 					if (scopeDept) inputMatch.department = scopeDept;
 					else delete inputMatch.department;
 					if (temporary) inputMatch.temporary = true;
 					else delete inputMatch.temporary;
+					inputMatch.pool = poolName;
 
 					assignedPoolMembers.add(rawMemberName);
 					pooledHiredNames.add(rawMemberName);
@@ -925,7 +928,7 @@ export class RosterController {
 				}
 				if (inp.role === "manager" && inp.temporary === true) temporaryManagers.add(d);
 				const explorers = prev?.explorers ? [...prev.explorers] : [];
-				if (inp.role === "explorer" && inp.temporary !== true) explorers.push(inp.name);
+				if (inp.role === "explorer" && inp.temporary !== true && !inp.pool?.trim()) explorers.push(inp.name);
 				planned.set(d, {
 					parent: prev?.parent ?? inp.parentDepartment?.trim() ?? (applicant?.department || undefined),
 					explorers,

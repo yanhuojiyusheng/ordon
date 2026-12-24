@@ -144,6 +144,7 @@ function stageHire(
 				...(cloneFocus ? { cloneFocus } : { cloneFocus: undefined }),
 				...(input.temporary === true ? { temporary: true } : { temporary: undefined }),
 				...(typeof input.departmentTemporary === "boolean" ? { departmentTemporary: input.departmentTemporary } : { departmentTemporary: undefined }),
+				...(input.pool?.trim() ? { pool: input.pool.trim() } : { pool: undefined }),
 			};
 		});
 		validateHireMembers(host.team, host.paths, pending);

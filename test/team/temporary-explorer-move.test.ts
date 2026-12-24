@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { departmentBy, moveInto, moveMemberToDirect } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam, TeamError } from "../../src/team/team.js";
+import { flattenHireParams } from "../../src/tools/hire-schema.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { trackRuntime } from "../helpers/fixture.js";
 import { initGitRepo, rtOf } from "../workflow/_task-model-fixture.js";
@@ -189,5 +190,113 @@ describe("temporary explorer exemption on the move paths", () => {
 		team = loadTeam(paths);
 		expect(team.members.orphan).toBeUndefined();
 		expect(team.members.p3!.department).toBe("other");
+	});
+
+	it("standing explorer pools are exempt from the standalone <=1 standing explorer cap on both boss direct tier and departments", async () => {
+		const dir = initGitRepo("steward-standing-explorer-pool-");
+		dirs.push(dir);
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const rawRt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		trackRuntime(rawRt);
+		const rt = rtOf(rawRt);
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+
+		// 1) Boss creates a standing explorer pool with 2+ members directly via `hire({ pools })` (no `temporary: true`).
+		const bossPoolFlat = flattenHireParams(
+			{
+				pools: [
+					{
+						name: "audit",
+						role: "explorer",
+						members: [
+							{ name: "explorer1", codename: "Lin" },
+							{ name: "explorer2", codename: "Bo" },
+						],
+					},
+				],
+			},
+			"boss",
+		);
+		expect(bossPoolFlat.ok).toBe(true);
+		if (!bossPoolFlat.ok) return;
+		const poolRes = await rt.hireWithExistingMoves(
+			bossPoolFlat.inputs,
+			bossPoolFlat.existingMoves,
+			undefined,
+			undefined,
+			bossPoolFlat.poolAttachments,
+		);
+		expect(poolRes.ok, poolRes.message).toBe(true);
+
+		let team = loadTeam(paths);
+		expect(team.pools?.find((p) => p.name === "audit")?.members).toEqual(["explorer1", "explorer2"]);
+		expect(team.members.explorer1?.pool).toBe("audit");
+		expect(team.members.explorer2?.pool).toBe("audit");
+		expect(team.members.explorer1?.temporary).toBeUndefined();
+
+		// 2) Expanding that standing explorer pool with another explorer also succeeds.
+		const expandFlat = flattenHireParams(
+			{
+				pools: [{ name: "audit", members: [{ name: "explorer3", codename: "Nia" }] }],
+			},
+			"boss",
+		);
+		expect(expandFlat.ok).toBe(true);
+		if (!expandFlat.ok) return;
+		const expandRes = await rt.hireWithExistingMoves(
+			expandFlat.inputs,
+			expandFlat.existingMoves,
+			undefined,
+			undefined,
+			expandFlat.poolAttachments,
+		);
+		expect(expandRes.ok, expandRes.message).toBe(true);
+		team = loadTeam(paths);
+		expect(team.pools?.find((p) => p.name === "audit")?.members).toEqual(["explorer1", "explorer2", "explorer3"]);
+
+		// 3) Boss may still hire 1 standalone standing explorer alongside the pool, while a 2nd standalone is refused.
+		const standalone1 = await rt.hire([{ name: "scout1", codename: "Scout", role: "explorer" }]);
+		expect(standalone1.ok, standalone1.message).toBe(true);
+		const standalone2 = await rt.hire([{ name: "scout2", codename: "Probe", role: "explorer" }]);
+		expect(standalone2.ok).toBe(false);
+		expect(standalone2.message).toMatch(/boss direct tier already has explorer "scout1"/);
+
+		// 4) A sitting department manager can also hire a standing multi-member explorer pool inside their department.
+		const deptHire = await rt.hire([
+			{ name: "mgr1", codename: "Mia", role: "manager", department: "qa" },
+		]);
+		expect(deptHire.ok, deptHire.message).toBe(true);
+		const deptPoolFlat = flattenHireParams(
+			{
+				pools: [
+					{
+						name: "qa-recon",
+						role: "explorer",
+						members: [
+							{ name: "qex1", codename: "Qi" },
+							{ name: "qex2", codename: "Yan" },
+						],
+					},
+				],
+			},
+			"member",
+		);
+		expect(deptPoolFlat.ok).toBe(true);
+		if (!deptPoolFlat.ok) return;
+		const mgrGen = loadTeam(paths).members.mgr1!.generation ?? 1;
+		const deptPoolRes = await rt.hireWithExistingMoves(
+			deptPoolFlat.inputs.map((i) => ({ ...i, role: "explorer" as const })),
+			deptPoolFlat.existingMoves,
+			{ name: "mgr1", generation: mgrGen, department: "qa" },
+			undefined,
+			deptPoolFlat.poolAttachments,
+		);
+		expect(deptPoolRes.ok, deptPoolRes.message).toBe(true);
+		team = loadTeam(paths);
+		const qaPool = team.pools?.find((p) => p.name === "qa-recon");
+		expect(qaPool?.department).toBe("qa");
+		expect(qaPool?.members).toEqual(["qex1", "qex2"]);
 	});
 });

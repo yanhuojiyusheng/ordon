@@ -31,6 +31,8 @@ export interface HireRequestMember {
 	temporary?: boolean;
 	/** Explicit temporary flag for the target department when creating/joining via `departments[]`. */
 	departmentTemporary?: boolean;
+	/** Optional target homogeneous pool name when hiring directly via `hire({ pools })`. */
+	pool?: string;
 }
 
 export interface HireApplicant {

@@ -1176,13 +1176,15 @@ export function validateHireMembers(
 		model?: string;
 		thinkingLevel?: string;
 		temporary?: boolean;
+		pool?: string;
 	}>,
 ): void {
 	const names = new Set<string>();
 	const codes = new Map<string, string>();
 	const explorersByDept = new Map<string, string>();
 	for (const existing of Object.values(team.members)) {
-		if (existing.role === "explorer" && existing.temporary !== true) {
+		// Pooled and temporary explorers are exempt from the standalone per-tier standing explorer cap.
+		if (existing.role === "explorer" && existing.temporary !== true && !existing.pool) {
 			explorersByDept.set((existing.department ?? "").trim(), existing.name);
 		}
 	}
@@ -1234,7 +1236,7 @@ export function validateHireMembers(
 				paths.team,
 			);
 		}
-		if (input.role === "explorer" && input.temporary !== true) {
+		if (input.role === "explorer" && input.temporary !== true && !input.pool?.trim()) {
 			const deptKey = (input.department ?? "").trim();
 			const existingExplorer = explorersByDept.get(deptKey);
 			if (existingExplorer) {
@@ -1298,6 +1300,7 @@ export function hireMembers(
 		thinkingLevel?: ThinkingLevel;
 		temporary?: boolean;
 		departmentTemporary?: boolean;
+		pool?: string;
 	}>,
 ): Member[] {
 	validateHireMembers(team, paths, inputs);
@@ -1474,14 +1477,14 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 			"",
 		);
 	}
-	// Temporary explorers are exempt from the uniqueness rule, exactly as on the hiring path (validateHireMembers ignores both
-	// existing and incoming `temporary === true` explorers): a temporary explorer neither blocks a recall nor is blocked by one.
+	// Temporary and pooled explorers are exempt from the standalone uniqueness rule, matching `validateHireMembers`.
 	if (entry.member.role === "explorer" && entry.member.temporary !== true) {
 		const existingExplorer = Object.values(team.members).find(
 			(other) =>
 				other.name !== entry.name &&
 				other.role === "explorer" &&
 				other.temporary !== true &&
+				!other.pool &&
 				departmentOf(other) === finalDepartment,
 		);
 		if (existingExplorer) {
