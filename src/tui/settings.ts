@@ -679,6 +679,8 @@ function stepDurationMs(currentMs: number, meta: DurationSettingMeta, delta: -1 
 	const cur = Math.max(0, Math.floor(currentMs));
 	if (delta > 0) {
 		if (cur <= 0) return Math.min(meta.maxMs, meta.stepMs);
+		// A configured value above the panel ceiling must never be pulled back down to maxMs by an arrow press.
+		if (cur >= meta.maxMs) return cur;
 		if (meta.unitMs >= 60_000 && cur < 60_000) {
 			const nextStop = SUB_MINUTE_STOPS_MS.find((s) => s > cur);
 			return Math.min(meta.maxMs, nextStop ?? 60_000);
@@ -708,7 +710,9 @@ function stepDurationMs(currentMs: number, meta: DurationSettingMeta, delta: -1 
 		}
 		return meta.allowZeroOff ? 0 : Math.max(meta.minMs, cur);
 	}
-	// Sub-second value on a seconds-based non-zero setting (e.g. `stallTimeoutMs = 500ms`): do not bump upward on `←`.
+	// Sub-second value on a seconds-based setting: an allow-zero setting steps down to Off at its minimum
+	// (e.g. `notifyCoalesceMs = 500ms`), while a non-zero setting keeps the value (e.g. `stallTimeoutMs = 500ms`).
+	if (meta.allowZeroOff) return cur <= meta.minMs ? 0 : meta.minMs;
 	return cur;
 }
 
@@ -737,12 +741,18 @@ function stepNumericValue(spec: NumericSettingSpec, current: number, delta: -1 |
 	if (spec.allowZeroOff) {
 		if (delta > 0) {
 			if (current === 0) return spec.min;
+			if (current > spec.max) return current;
 			return Math.min(spec.max, current + spec.step);
 		}
 		if (current <= 0) return 0;
 		if (current <= spec.min) return 0;
+		if (current > spec.max) return Math.max(spec.max, current - spec.step);
 		return Math.max(spec.min, current - spec.step);
 	}
+	// Configured values may sit outside the panel's [min, max] range (e.g. CLI-set maxDepartmentDepth):
+	// stepping toward the range approaches the boundary by one step, never jumps straight to it.
+	if (current > spec.max) return delta > 0 ? current : Math.max(spec.max, current - spec.step);
+	if (current < spec.min) return delta < 0 ? current : Math.min(spec.min, current + spec.step);
 	return Math.max(spec.min, Math.min(spec.max, current + delta * spec.step));
 }
 

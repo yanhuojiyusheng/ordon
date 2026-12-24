@@ -128,7 +128,9 @@ function createPanelHarness(initial: Partial<StewardConfig>) {
 				...(patch.maxTaskDurationMs !== undefined ? { maxTaskDurationMs: patch.maxTaskDurationMs } : {}),
 				...(patch.waitTimeoutMs !== undefined ? { waitTimeoutMs: patch.waitTimeoutMs } : {}),
 				...(patch.stallTimeoutMs !== undefined ? { stallTimeoutMs: patch.stallTimeoutMs } : {}),
+				...(patch.notifyCoalesceMs !== undefined ? { notifyCoalesceMs: patch.notifyCoalesceMs } : {}),
 				...(patch.cloneInlineTokenLimit !== undefined ? { cloneInlineTokenLimit: patch.cloneInlineTokenLimit } : {}),
+				...(patch.maxDepartmentDepth !== undefined ? { maxDepartmentDepth: patch.maxDepartmentDepth } : {}),
 				...(patch.growthApprovalThreshold !== undefined ? { growthApprovalThreshold: patch.growthApprovalThreshold } : {}),
 				memberCompaction: {
 					...cfg.memberCompaction,
@@ -278,6 +280,44 @@ it("settings/tui-numeric: maxTaskDurationMs, stallTimeoutMs, and non-exact maxTo
 	h.panel.handleInput("\r");
 	expect(h.getConfig().memberCompaction.maxTokens, "unchanged Enter must not silently round 12_500 to 13_000").toBe(12_500);
 	expect(h.patches.length).toBe(patchesBeforeTokens);
+});
+
+it("settings/tui-numeric: arrow stepping never resets out-of-range configured numeric and duration values", () => {
+	const h = createPanelHarness({ maxDepartmentDepth: 1_000_000, stallTimeoutMs: 10_000_000 });
+
+	// Numeric: above the panel ceiling (6) -> Right is a no-op and Left decrements from the real value,
+	// never jumping back down to the panel max.
+	h.selectByLabel("Max Department Depth");
+	const beforeNumeric = h.patches.length;
+	h.panel.handleInput("\x1b[C");
+	expect(h.getConfig().maxDepartmentDepth, "Right must keep an over-ceiling numeric value").toBe(1_000_000);
+	expect(h.patches.length, "Right on an over-ceiling value must not write a clamp").toBe(beforeNumeric);
+	h.panel.handleInput("\x1b[D");
+	expect(h.getConfig().maxDepartmentDepth, "Left must decrement the real value instead of clamping to max").toBe(999_999);
+
+	// Duration: above the panel ceiling (3600s) -> Right is a no-op and Left decrements by stepMs.
+	h.selectByLabel("Stall Alert Silence Timeout (s)");
+	const beforeDuration = h.patches.length;
+	h.panel.handleInput("\x1b[C");
+	expect(h.getConfig().stallTimeoutMs, "Right must keep an over-ceiling duration value").toBe(10_000_000);
+	expect(h.patches.length, "Right on an over-ceiling duration must not write a clamp").toBe(beforeDuration);
+	h.panel.handleInput("\x1b[D");
+	expect(h.getConfig().stallTimeoutMs, "Left must decrement the real duration instead of clamping to max").toBe(9_970_000);
+});
+
+it("settings/tui-duration: Left from 500ms turns notifyCoalesceMs off, while non-zero stallTimeoutMs stays put", () => {
+	const h = createPanelHarness({ notifyCoalesceMs: 500, stallTimeoutMs: 500 });
+
+	h.selectByLabel("Delivery Coalesce Window (s)");
+	h.panel.handleInput("\x1b[D");
+	expect(h.getConfig().notifyCoalesceMs, "allowZeroOff setting at minMs must step down to Off").toBe(0);
+	expect(h.patches.at(-1)?.notifyCoalesceMs, "the patch must write 0/Off").toBe(0);
+
+	h.selectByLabel("Stall Alert Silence Timeout (s)");
+	const beforeStall = h.patches.length;
+	h.panel.handleInput("\x1b[D");
+	expect(h.getConfig().stallTimeoutMs, "non-zero setting at 500ms keeps its value").toBe(500);
+	expect(h.patches.length, "non-zero setting must not write a patch on Left").toBe(beforeStall);
 });
 
 it("settings/waitTimeoutMs: supports CLI/TUI editing, config layering, member rack hot-read, and wait tool execution", async () => {
