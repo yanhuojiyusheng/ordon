@@ -2220,4 +2220,51 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect(readWorkflowLedger(h.paths).workflows[deptWfId]!.topologyVersion).toBe(2);
 		expect((await h.rt.finishWf("m1", { wfId: deptWfId, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("keeps untouched run nodes compilable when update_wf adds a successor or create_wf clones the graph", async () => {
+		const h = makeHarness("steward-run-node-patch-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			name: "Order + gate",
+			nodes: {
+				order: { target: "w1", goal: "Place order", writeScope: ["a.ts"] },
+				ot: { run: ["echo order-ok"] },
+			},
+			edges: ["order -> ot", "ot -> order (fail, max=2)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+
+		// Add successor `ov` without re-declaring the untouched run node `ot` (it keeps its waiting state).
+		const patch = {
+			wfId,
+			nodes: { ov: { target: "w2", goal: "Handle order gate pass", writeScope: ["b.ts"] } },
+			edges: ["order -> ot", "ot -> order (fail, max=2)", "ot -> ov (pass)", "ov -> order (fail, max=1)"],
+			output: ["ov"],
+		};
+		const preview = await h.rt.updateWf("boss", { ...patch, preview: true });
+		expect(preview.ok, preview.message).toBe(true);
+		const applied = await h.rt.updateWf("boss", patch);
+		expect(applied.ok, applied.message).toBe(true);
+		const wf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wf.nodes.ot!.kind).toBe("run");
+		expect(wf.nodes.ot!.state).toBe("waiting");
+		expect(wf.nodes.ov!.state).toBe("waiting");
+		expect(wf.outputNodes).toEqual(["ov"]);
+
+		// Cloning the live graph via fromWfId recompiles every inherited node, including the untouched run node.
+		const liveClone = await h.rt.createWf("boss", { fromWfId: wfId, name: "Order + gate live clone" });
+		expect(liveClone.ok, liveClone.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[liveClone.wfId!]!.nodes.ot!.kind).toBe("run");
+		expect((await h.rt.finishWf("boss", { wfId: liveClone.wfId!, outcome: "cancelled" })).ok).toBe(true);
+
+		// A cancelled copy still archives the topology; cloning it back via fromWfId must compile the run node too.
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+		const clone = await h.rt.createWf("boss", { fromWfId: wfId, name: "Order + gate clone" });
+		expect(clone.ok, clone.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[clone.wfId!]!.nodes.ot!.kind).toBe("run");
+		expect((await h.rt.finishWf("boss", { wfId: clone.wfId!, outcome: "cancelled" })).ok).toBe(true);
+	});
 });

@@ -446,7 +446,9 @@ function cloneLiveWorkflowDefinitionNodes(existing: GraphWorkflowRecord): {
 			...(defNode.isolate !== undefined ? { isolate: defNode.isolate } : {}),
 			...(origNode?.contextMode !== undefined ? { contextMode: origNode.contextMode } : {}),
 			...(defNode.independent !== undefined ? { independent: defNode.independent } : {}),
-			...(origNode?.pipe && origNode.pipe !== "summary" ? { pipe: origNode.pipe } : {}),
+			// `pipe` is an agent-only field: run nodes carry `pipe: "none"` in the record, and re-injecting it here would make
+			// untouched run nodes fail compileNode ("only accepts run and integration") on any graph edit or clone.
+			...(defNode.run === undefined && origNode?.pipe && origNode.pipe !== "summary" ? { pipe: origNode.pipe } : {}),
 			...(defNode.refs !== undefined ? { refs: [...defNode.refs] } : {}),
 		};
 	}
@@ -555,7 +557,9 @@ function cloneArchivedWorkflowDefinitionNodes(hist: GraphWorkflowHistoryRecord):
 			...(defNode.isolate !== undefined ? { isolate: defNode.isolate } : {}),
 			...(origNode?.contextMode !== undefined ? { contextMode: origNode.contextMode } : {}),
 			...(defNode.independent !== undefined ? { independent: defNode.independent } : {}),
-			...(origNode?.pipe && origNode.pipe !== "summary" ? { pipe: origNode.pipe } : {}),
+			// `pipe` is an agent-only field: run nodes carry `pipe: "none"` in the record, and re-injecting it here would make
+			// untouched run nodes fail compileNode ("only accepts run and integration") on any graph edit or clone.
+			...(defNode.run === undefined && origNode?.pipe && origNode.pipe !== "summary" ? { pipe: origNode.pipe } : {}),
 			...(defNode.refs !== undefined ? { refs: [...defNode.refs] } : {}),
 		};
 	}

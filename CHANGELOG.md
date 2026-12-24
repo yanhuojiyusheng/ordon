@@ -38,6 +38,11 @@
 - Refused linear department merges when the target checkout is on a different baseline branch or occupied by an active target resident or main-directory writer.
 - Resolved task IDs beyond the recent history window when waking external edges, resolving refs, and rendering archived or late-settled task titles.
 - Deduplicated `update_wf` write-overlap and same-file parallel warnings so each warning appears once in the tool result.
+- Kept untouched `{ run }` nodes compilable when `update_wf` edits an existing workflow graph or `create_wf` clones/carries one over via `fromWfId` (their `pipe: "none"` record field is no longer fed back as an agent input).
+- Made nested sub-department integration previews and snapshots resolve the same target and forced `--no-ff` merge policy as the real merge, refusing `squash` instead of previewing a strategy the merge would reject.
+- Reported an in-progress Git rebase/merge as the blocking operation in linear department merge previews instead of the misleading "switch back to master" detached-HEAD hint.
+- Preserved `[Same-file parallel (disjoint symbols)]` notes on task contract updates for `waitingDependency` tasks, matching the active and pool branches.
+- Accepted quoted space-bearing member identifiers in `/steward profile reset` (with unclosed quotes refused without clearing anyone), matching the other single-target CLI commands.
 - Treated a same-content deliverable naming the next `expectedVersion` as a new submission instead of replaying the committed version.
 - Surfaced archived workflow node `goal` and `writeScope` in the workflow view instead of blanking them.
 - Fixed TUI settings arrow stepping for values above the panel maximum, off-able sub-second durations, and out-of-range configured values.
