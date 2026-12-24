@@ -123,3 +123,112 @@ it("member RPC batch create_wf: accepts empty-goal independent: true explorer it
 		await rt.settlePending();
 	}
 });
+
+it("member RPC update_wf graph patch reports the overlap warning block exactly once like the boss tool", async () => {
+	const dir = initGitRepo("steward-member-rpc-update-dedupe-");
+	const paths = stewardPaths(dir);
+	mkdirSync(paths.root, { recursive: true });
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "Mia", role: "manager", department: "eng" },
+		{ name: "w1", codename: "Bai", role: "worker", department: "eng" },
+		{ name: "w2", codename: "Yan", role: "worker", department: "eng" },
+		{ name: "w3", codename: "Hai", role: "worker", department: "eng" },
+	]);
+	team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1", "w2", "w3"] }];
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-member-rpc-update-dedupe", deliverToBoss: () => {} });
+	trackRuntime(rt);
+	const releasePool = stubGatedPool(rt);
+	const waiters: Record<string, Array<() => void>> = {};
+	rt.pool.runTask = async (member: string) => {
+		await new Promise<void>((resolve) => {
+			(waiters[member] ??= []).push(resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+	const releaseOne = (member: string): void => {
+		waiters[member]?.shift()?.();
+	};
+	const rpc = rpcCallerOf(rt);
+	try {
+		const active = await rpc("m1", {
+			kind: "create_wf",
+			requestId: "req-active",
+			generation: 1,
+			target: "w1",
+			goal: "Edit other.ts",
+			writeScope: ["other.ts"],
+		});
+		expect(active.ok, active.text).toBe(true);
+
+		const queued = await rpc("m1", {
+			kind: "create_wf",
+			requestId: "req-queued",
+			generation: 1,
+			nodes: {
+				a: { target: "w2", goal: "Prepare scaffold", writeScope: ["app.ts"] },
+				r: { target: "w3", goal: "Inspect repo", readOnly: true },
+				c: { target: "w2", goal: "Edit other.ts in scope", writeScope: ["other.ts"] },
+			},
+			edges: ["a -> r", "a -> c", "r -> c"],
+		});
+		expect(queued.ok, queued.text).toBe(true);
+		const ledger = readWorkflowLedger(paths).workflows;
+		const wfB = Object.values(ledger).find((wf) => wf.owner === "m1" && Boolean(wf.nodes.a) && Boolean(wf.nodes.c));
+		expect(wfB, "the queued workflow must exist in the ledger").toBeTruthy();
+		const waitFor = async (predicate: () => boolean, label: string): Promise<void> => {
+			const deadline = Date.now() + 5_000;
+			while (Date.now() < deadline) {
+				if (predicate()) return;
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
+			throw new Error(`timed out waiting for ${label}`);
+		};
+		const nodeOf = (nodeId: string) => {
+			const wf = readWorkflowLedger(paths).workflows[wfB!.id];
+			return wf?.nodes[nodeId];
+		};
+		await waitFor(() => Boolean(nodeOf("a")?.taskId), "node a dispatch");
+		const delivered = await rpc("w2", {
+			kind: "deliver",
+			requestId: "req-deliver-a",
+			generation: 1,
+			taskId: nodeOf("a")!.taskId!,
+			fields: { summary: "Prepared scaffold.", verdict: "pass" },
+			body: "## Summary\n\nPrepared scaffold.",
+			expectedVersion: 1,
+		});
+		expect(delivered.ok, delivered.text).toBe(true);
+		releaseOne("w2");
+		await waitFor(() => Boolean(nodeOf("r")?.taskId), "node r dispatch after a completes");
+
+		// Dropping r -> c makes c ready while r is still running and w1 still edits other.ts, so the runtime patches
+		// the graph and dispatches c with an embedded write-overlap warning.
+		const originalUpdateWf = rt.updateWf.bind(rt);
+		let rawMessage = "";
+		rt.updateWf = async (...args) => {
+			const result = await originalUpdateWf(...args);
+			rawMessage = result.message;
+			return result;
+		};
+		const patched = await rpc("m1", {
+			kind: "update_wf",
+			requestId: "req-patch",
+			generation: 1,
+			wfId: wfB!.id,
+			edges: ["a -> r", "a -> c"],
+		});
+		expect(patched.ok, patched.text).toBe(true);
+		expect(rawMessage, "precondition: the runtime message already embeds the overlap block").toContain("[Potential write overlap]");
+		expect(patched.text).toContain("other.ts");
+		expect(patched.text.split("[Potential write overlap]").length - 1, `the overlap warning block must appear exactly once: ${patched.text}`).toBe(1);
+	} finally {
+		for (const list of Object.values(waiters)) {
+			for (const resolve of list) resolve();
+		}
+		releasePool();
+		await rt.settlePending(1_000);
+	}
+});

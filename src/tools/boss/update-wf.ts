@@ -3,6 +3,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
 import type { UpdateWfItemResult } from "../../workflow/graph-engine.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { appendMissingUpdateWfNotes } from "../../workflow/wf-warning-notes.js";
 import type { StewardErrorCode } from "../../workflow/wf-snapshot.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 import { bossUpdateWfParametersSchema, updateWfToolDocs } from "../wf-schema.js";
@@ -43,17 +44,9 @@ export function createUpdateWfTool(
 			// The runtime embeds these blocks in `message` on some paths (in-flight topology patch, loop-unlock resume) and
 			// reports them only through `warnings`/`parallelNotes` on others (running-node contract patch, batch). Append just
 			// the lines missing from the message so every warning is shown exactly once and never dropped.
-			const messageLines = new Set(res.message.split("\n"));
-			const missingWarnings = (res.warnings ?? []).filter((w) => !messageLines.has(`- ${w}`));
-			const missingParallel = (res.parallelNotes ?? []).filter((n) => !messageLines.has(`- ${n}`));
-			const warnBlock = missingWarnings.length
-				? `\n[Potential write overlap]\n${missingWarnings.map((w) => `- ${w}`).join("\n")}`
-				: "";
-			const parallelBlock = missingParallel.length
-				? `\n[Same-file parallel (disjoint symbols)]\n${missingParallel.map((n) => `- ${n}`).join("\n")}`
-				: "";
+			const text = appendMissingUpdateWfNotes(res.message, res.warnings, res.parallelNotes);
 			return {
-				content: [{ type: "text", text: `${res.message}${warnBlock}${parallelBlock}` }],
+				content: [{ type: "text", text }],
 				details: {
 					ok: res.ok,
 					...(res.wfId ? { wfId: res.wfId } : {}),

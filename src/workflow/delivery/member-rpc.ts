@@ -8,6 +8,7 @@ import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../
 import { ownWorkflow, readWorkflowLedger, workflowWorktreeOwnershipBlockReason } from "../graph-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import { stripMessageZh, type MessageZh } from "../message-zh.js";
+import { appendMissingUpdateWfNotes } from "../wf-warning-notes.js";
 import type { DeliverOutcome } from "../runtime-delivery.js";
 import {
 	messageFrom,
@@ -153,15 +154,9 @@ async function executeMemberUpdateWf(
 	}
 	const { kind: _k, requestId: _r, generation: _g, ...params } = event;
 	const res = await host.updateWf(actor.name, params, { actorGeneration: actor.generation });
-	const warnBlock = res.warnings?.length
-		? `\n[Potential write overlap]\n${res.warnings.map((w) => `- ${w}`).join("\n")}`
-		: "";
-	const parallelBlock = res.parallelNotes?.length
-		? `\n[Same-file parallel (disjoint symbols)]\n${res.parallelNotes.map((n) => `- ${n}`).join("\n")}`
-		: "";
 	return {
 		ok: res.ok,
-		text: `${res.message}${warnBlock}${parallelBlock}`,
+		text: appendMissingUpdateWfNotes(res.message, res.warnings, res.parallelNotes),
 		details: {
 			...(res.wfId ? { wfId: res.wfId } : {}),
 			...(res.nodeId ? { nodeId: res.nodeId } : {}),
