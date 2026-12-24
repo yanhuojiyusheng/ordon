@@ -1145,7 +1145,8 @@ export default function (pi: ExtensionAPI) {
 	 * Class A (model-visible text) is always English only and never goes through here; class B (human-visible) goes through `t()`, which returns `{en, zh}`.
 	 */
 	const lang = (): StewardLanguage => currentLang(runtime?.config);
-	const t = (en: string, zh: string): string => pickLang(lang(), { en, zh });
+	const t = (en: string, zh: string, language: StewardLanguage = lang()): string =>
+		pickLang(language, { en, zh });
 	/**
 	 * Language for command handlers: `/steward -h` must answer help before the runtime exists,
 	 * so use `runtime.config` when a runtime exists, otherwise read the language from disk and fall back to `en` when it cannot be read.
@@ -1436,6 +1437,8 @@ export default function (pi: ExtensionAPI) {
 		const previous = runtime;
 		const previousSessionId = runtimeSessionId;
 		const previousCwd = previous?.cwd;
+		// Capture the language before `runtime` is cleared: the cleanup diagnostics below are human-visible and must keep the user's configured language.
+		const previousLang = currentLang(previous?.config);
 		cancelBossWait();
 		clearBossWakingGuard();
 		syncBossCodemode(false);
@@ -1485,11 +1488,13 @@ export default function (pi: ExtensionAPI) {
 				t(
 					"Failed to clean up the old runtime's UI; the old instance reference is released.",
 					"旧运行实例界面清理失败，已释放旧实例引用。",
+					previousLang,
 				),
 				{
 					detail: t(
 						`Old session: ${previousSessionId ?? "(not recorded)"}; old cwd: ${previousCwd ?? "(not recorded)"}`,
 						`旧会话：${previousSessionId ?? "(未记录)"}；旧目录：${previousCwd ?? "(未记录)"}`,
+						previousLang,
 					),
 					error: uiFailures[0],
 				},
@@ -1673,6 +1678,7 @@ export default function (pi: ExtensionAPI) {
 		// Persist undelivered boss buffered receipts before switching teams, so they are restored and replayed automatically when switching back.
 		runtime?.persistBossBuffer();
 		const previous = detachRuntime();
+		const previousLang = currentLang(previous?.config);
 		try {
 			await previous?.stopAndWait();
 		} catch (error) {
@@ -1680,11 +1686,16 @@ export default function (pi: ExtensionAPI) {
 			if (previous) {
 				logRuntimeWarning(
 					previous.paths,
-					t(`Old runtime failed to stop; switching to team "${normalized}" continues.`, `旧运行实例停机失败，已继续切换团队「${normalized}」。`),
+					t(
+						`Old runtime failed to stop; switching to team "${normalized}" continues.`,
+						`旧运行实例停机失败，已继续切换团队「${normalized}」。`,
+						previousLang,
+					),
 					{
 						detail: t(
 							`Team before switch: ${prevTeam}; target team: ${normalized}`,
 							`切换前团队：${prevTeam}；目标团队：${normalized}`,
+							previousLang,
 						),
 						error,
 					},
@@ -1768,14 +1779,15 @@ export default function (pi: ExtensionAPI) {
 			const staleSessionId = runtimeSessionId;
 			const staleCwd = runtime.cwd;
 			const stale = runtime;
+			const staleLang = currentLang(stale.config);
 			try {
 				detachRuntime();
 				await stale?.stopAndWait();
 			} catch (error) {
 				// UI detachment is already handled separately by detachRuntime; only the unconfirmed shutdown remains here.
 				if (stale) {
-					logRuntimeWarning(stale.paths, t("Failed to clean up the old runtime on session/cwd switch; handoff continues.", "切换会话或目录时清理旧运行实例失败，已继续会话交接。"), {
-						detail: t(`Old session: ${staleSessionId ?? "(not recorded)"}; new session: ${sessionId ?? "(not recorded)"}; old cwd: ${staleCwd ?? "(not recorded)"}`, `旧会话：${staleSessionId ?? "(未记录)"}；新会话：${sessionId ?? "(未记录)"}；旧目录：${staleCwd ?? "(未记录)"}`),
+					logRuntimeWarning(stale.paths, t("Failed to clean up the old runtime on session/cwd switch; handoff continues.", "切换会话或目录时清理旧运行实例失败，已继续会话交接。", staleLang), {
+						detail: t(`Old session: ${staleSessionId ?? "(not recorded)"}; new session: ${sessionId ?? "(not recorded)"}; old cwd: ${staleCwd ?? "(not recorded)"}`, `旧会话：${staleSessionId ?? "(未记录)"}；新会话：${sessionId ?? "(未记录)"}；旧目录：${staleCwd ?? "(未记录)"}`, staleLang),
 						error,
 					});
 				}
@@ -1955,6 +1967,7 @@ export default function (pi: ExtensionAPI) {
 			runtime.persistBossBuffer();
 		}
 		const previous = detachRuntime();
+		const previousLang = currentLang(previous?.config);
 		lastCtx = undefined;
 		// Write the handoff to disk before shutting down: `stopAndWait()` rejects when rack does not confirm exit within 4s,
 		// and doing it after would lose the whole snapshot (in-flight tasks, paused plans, boss pending buffer) with the reload.
@@ -1964,8 +1977,8 @@ export default function (pi: ExtensionAPI) {
 		} catch (error) {
 			// Same as above: an unconfirmed shutdown only affects process reclamation and must not block session close/reload; but it must not be silent either.
 			if (previous) {
-				logRuntimeWarning(previous.paths, t("Runtime failed to stop; session close and reload continue.", "运行实例停机失败，会话关闭与 reload 继续。"), {
-					detail: t(`Close reason: ${event?.reason ?? "unknown"}; session: ${sessionId ?? ctx?.sessionManager?.getSessionId?.() ?? "(not recorded)"}`, `关闭原因：${event?.reason ?? "unknown"}；会话：${sessionId ?? ctx?.sessionManager?.getSessionId?.() ?? "(未记录)"}`),
+				logRuntimeWarning(previous.paths, t("Runtime failed to stop; session close and reload continue.", "运行实例停机失败，会话关闭与 reload 继续。", previousLang), {
+					detail: t(`Close reason: ${event?.reason ?? "unknown"}; session: ${sessionId ?? ctx?.sessionManager?.getSessionId?.() ?? "(not recorded)"}`, `关闭原因：${event?.reason ?? "unknown"}；会话：${sessionId ?? ctx?.sessionManager?.getSessionId?.() ?? "(未记录)"}`, previousLang),
 					error,
 				});
 			}

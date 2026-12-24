@@ -1561,3 +1561,139 @@ it("reload: when the host rejects the handoff restore view the old reminder is k
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+// ---------------------------------------------------------------- detach/switch cleanup diagnostics keep the configured language
+it("cleanup diagnostics: UI-cleanup and stop-failure warnings must keep the configured zh language after detach", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { default: install } = __load4;
+	const { createTeamDir } = __load0;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-detach-lang-")));
+	const paths = stewardPaths(dir);
+	saveTeam(paths, loadTeam(paths));
+	writeFileSync(paths.projectConfig, `${JSON.stringify({ language: "zh" }, null, 2)}\n`, "utf8");
+	const crashFile = join(dir, "crash", "crash.log");
+	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
+	const prevGlobalEnv = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	process.env.PI_STEWARD_CRASH_LOG = crashFile;
+	process.env.PI_STEWARD_GLOBAL_CONFIG = "none";
+	const origStart = StewardRuntime.prototype.start;
+	const origStopAndWait = StewardRuntime.prototype.stopAndWait;
+	const started: Array<InstanceType<typeof StewardRuntime>> = [];
+	let rejectStop = false;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		started.push(this);
+		return origStart.apply(this, args);
+	};
+	StewardRuntime.prototype.stopAndWait = function patchedStopAndWait(...args) {
+		if (rejectStop) return Promise.reject(new Error("rack did not confirm exit within 4s"));
+		return origStopAndWait.apply(this, args);
+	};
+	const handlers = new Map<string, Handler>();
+	const commands = new Map<string, { handler: Handler }>();
+	const pi: ExtensionApiStub = {
+		on: (name: string, fn: Handler) => {
+			handlers.set(name, fn);
+		},
+		registerCommand: (name: string, def: { handler: Handler }) => {
+			commands.set(name, def);
+		},
+		registerTool: () => {},
+		registerShortcut: () => {},
+		appendEntry: () => {},
+		sendUserMessage: () => {},
+	};
+	// The stub's setEditorComponent throws when restoring the previous editor: attach enters the mode and ui.exit throws,
+	// so detachRuntime records a UI-cleanup diagnostic.
+	const ctxFor = (sessionId: string) => ({
+		reason: "startup",
+		cwd: dir,
+		hasUI: true,
+		mode: "tui",
+		ui: {
+			notify: () => {},
+			setStatus: () => {},
+			setWidget: () => {},
+			setFooter: () => {},
+			getEditorComponent: () => undefined,
+			setEditorComponent: (component: unknown) => {
+				if (typeof component !== "function") throw new TypeError("setEditorComponent is not a function");
+			},
+			setTitle: () => {},
+			theme: { fg: (_color: unknown, text: string) => text },
+		},
+		sessionManager: {
+			getSessionId: () => sessionId,
+			getEntries: () => [],
+			getBranch: () => [],
+			getSessionFile: () => join(dir, "s.jsonl"),
+		},
+	});
+	const warningBlocks = () => {
+		if (!existsSync(crashFile)) return [];
+		return readFileSync(crashFile, "utf8")
+			.split(/^===== /m)
+			.filter((block) => block.includes("[runtime-warning]"));
+	};
+	try {
+		install(asExtension(pi));
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctxFor("sess-zh-a"));
+		await commands.get("steward")?.handler("attach", ctxFor("sess-zh-a"));
+		expect(started.length, "setup: attach should start the zh instance first").toBe(1);
+		rejectStop = true;
+		const beforeSession = warningBlocks().length;
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctxFor("sess-zh-b"));
+		const sessionBlocks = warningBlocks().slice(beforeSession);
+		expect(
+			sessionBlocks.some((block) => block.includes("旧运行实例界面清理失败")),
+			`a UI-cleanup failure under a zh config must keep the Chinese diagnostic: ${JSON.stringify(sessionBlocks)}`,
+		).toBeTruthy();
+		expect(
+			sessionBlocks.some((block) => block.includes("切换会话或目录时清理旧运行实例失败")),
+			`a session-switch stop failure under a zh config must keep the Chinese diagnostic: ${JSON.stringify(sessionBlocks)}`,
+		).toBeTruthy();
+		expect(
+			!sessionBlocks.some((block) => block.includes("Failed to clean up the old runtime") || block.includes("Old session:")),
+			`cleanup diagnostics under a zh config must not fall back to English: ${JSON.stringify(sessionBlocks)}`,
+		).toBeTruthy();
+		createTeamDir(dir, "beta");
+		await commands.get("steward")?.handler("status", ctxFor("sess-zh-b"));
+		const beforeSwitch = warningBlocks().length;
+		await commands.get("steward")?.handler("team use beta", ctxFor("sess-zh-b"));
+		const switchBlocks = warningBlocks().slice(beforeSwitch);
+		expect(
+			switchBlocks.some((block) => block.includes("旧运行实例停机失败，已继续切换团队「beta」")),
+			`a team-switch stop failure under a zh config must keep the Chinese diagnostic: ${JSON.stringify(switchBlocks)}`,
+		).toBeTruthy();
+		expect(
+			switchBlocks.some((block) => block.includes("切换前团队：default；目标团队：beta")),
+			`the team-switch warning detail must stay Chinese: ${JSON.stringify(switchBlocks)}`,
+		).toBeTruthy();
+		const beforeClose = warningBlocks().length;
+		await hookOf(handlers, "session_shutdown")({ reason: "shutdown" }, ctxFor("sess-zh-b"));
+		const closeBlocks = warningBlocks().slice(beforeClose);
+		expect(
+			closeBlocks.some((block) => block.includes("运行实例停机失败，会话关闭与 reload 继续")),
+			`a shutdown stop failure under a zh config must keep the Chinese diagnostic: ${JSON.stringify(closeBlocks)}`,
+		).toBeTruthy();
+		expect(
+			closeBlocks.some((block) => block.includes("关闭原因：shutdown；会话：sess-zh-b")),
+			`the shutdown warning detail must stay Chinese: ${JSON.stringify(closeBlocks)}`,
+		).toBeTruthy();
+	} finally {
+		rejectStop = false;
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// Stopping again is a no-op.
+			}
+		}
+		StewardRuntime.prototype.start = origStart;
+		StewardRuntime.prototype.stopAndWait = origStopAndWait;
+		if (prevCrashEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
+		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
+		if (prevGlobalEnv === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
+		else process.env.PI_STEWARD_GLOBAL_CONFIG = prevGlobalEnv;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
