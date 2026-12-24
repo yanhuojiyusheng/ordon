@@ -23,6 +23,12 @@ import type { AcceptanceCheckResult, AcceptanceIntegrationMode } from "./accepta
 import { parseWriteScopeShorthand, type WriteScopeEntry } from "./brief.ts";
 import { sanitizeDeliverableDecisionBrief, type DeliverableDecisionBrief } from "./deliverable.ts";
 import { containsGitPushCommand } from "./git-push-guard.ts";
+import {
+	computeNonGitArtifactsDigest,
+	computeWorktreeContentDigest,
+	type NonGitArtifactDigestNode,
+	type WorktreeFingerprintOptions,
+} from "./worktree-fingerprint.ts";
 
 export const FORBIDDEN_OWNER_ENDPOINT = "owner";
 const RESERVED_NODE_IDS = new Set(["__proto__", "constructor", "prototype"]);
@@ -174,7 +180,146 @@ export interface GraphNodeRecord {
 	blockedLoopEdges?: string[];
 	/** Edge id that triggered the current loop activation (for piping feedback). */
 	enteredVia?: string;
+	/** Content digest observed when this node completed (write: post-checkpoint; run/readOnly: start===end). */
+	artifactDigest?: string;
+	/** Monotonic readable content revision number corresponding to `artifactDigest` (e.g. 4 -> `"c4"`). */
+	artifactRev?: number;
+	/** Content digest sampled when a run/readOnly node started (detects concurrent edits during execution). */
+	startArtifactDigest?: string;
+	/** True when workflow content mutated while this run/readOnly node was running (`startDigest !== endDigest`). */
+	artifactStaleOnComplete?: boolean;
 	updatedAt: number;
+}
+
+export const MAX_CONTENT_REVISIONS = 32;
+
+export interface GraphContentRevision {
+	rev: number;
+	digest: string;
+	at: number;
+}
+
+export type NodeContentFreshness = "fresh" | "stale" | "unknown";
+
+/** Format a positive content revision number as `"cN"`. */
+export function formatContentRev(rev: number | undefined): string | undefined {
+	return typeof rev === "number" && Number.isFinite(rev) && rev > 0 ? `c${Math.floor(rev)}` : undefined;
+}
+
+/** Look up the monotonic revision number (`cN`) already assigned to `digest`, if any. */
+export function lookupWorkflowContentRev(
+	wf: Pick<GraphWorkflowRecord, "contentRevisions">,
+	digest: string | undefined,
+): number | undefined {
+	if (!digest || !wf.contentRevisions?.length) return undefined;
+	for (let i = wf.contentRevisions.length - 1; i >= 0; i -= 1) {
+		const entry = wf.contentRevisions[i]!;
+		if (entry.digest === digest) return entry.rev;
+	}
+	return undefined;
+}
+
+/** Return the most recently recorded content revision on `wf`. */
+export function latestWorkflowContentRevision(
+	wf: Pick<GraphWorkflowRecord, "contentRevisions">,
+): GraphContentRevision | undefined {
+	const list = wf.contentRevisions;
+	return list && list.length > 0 ? list[list.length - 1] : undefined;
+}
+
+/**
+ * Record `digest` on `wf`'s monotonic content revision ledger (reusing the same `cN` when an
+ * identical digest was already observed — e.g. no-op round or exact revert). Capped at 32 entries.
+ */
+export function recordWorkflowContentRevision(
+	wf: Pick<GraphWorkflowRecord, "contentSeq" | "contentRevisions">,
+	digest: string | undefined,
+	now: number,
+): number | undefined {
+	const clean = digest?.trim();
+	if (!clean) return undefined;
+	const existing = lookupWorkflowContentRev(wf, clean);
+	if (existing !== undefined) return existing;
+	const maxRev = (wf.contentRevisions ?? []).reduce((m, r) => Math.max(m, r.rev), 0);
+	const nextRev = Math.max(wf.contentSeq ?? 0, maxRev) + 1;
+	wf.contentSeq = nextRev;
+	const list = wf.contentRevisions ? [...wf.contentRevisions] : [];
+	list.push({ rev: nextRev, digest: clean, at: now });
+	wf.contentRevisions = list.length > MAX_CONTENT_REVISIONS ? list.slice(-MAX_CONTENT_REVISIONS) : list;
+	return nextRev;
+}
+
+/** True when a workflow tracks mutable content (either via a Git worktree or via non-readOnly write nodes). */
+export function workflowHasMutableContent(wf: Pick<GraphWorkflowRecord, "worktreeId" | "nodeOrder" | "nodes">): boolean {
+	if (wf.worktreeId) return true;
+	for (const id of wf.nodeOrder) {
+		const n = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
+		if (n && n.kind === "agent" && n.readOnly !== true) return true;
+	}
+	return false;
+}
+
+/**
+ * Compute the live content digest for a workflow:
+ * - When `worktreePath` is provided (or `wf.worktreeId` is set): uses `computeWorktreeContentDigest`
+ *   (`git:<HEAD^{tree}>` when clean, `dirty:<sha256>` when dirty, `undefined` when missing/unreadable).
+ * - Otherwise (non-Git / worktree-less pipeline with write nodes): aggregates write nodes' deliverable
+ *   hashes and declared literal `writeScope`/`files` target file hashes (`artifact:<sha256>`).
+ */
+export function computeWorkflowContentDigest(
+	wf: Pick<GraphWorkflowRecord, "worktreeId" | "nodeOrder" | "nodes">,
+	options: {
+		worktreePath?: string;
+		worktreeProbe?: WorktreeFingerprintOptions;
+		projectRoot?: string;
+		membersRoot?: string;
+	} = {},
+): string | undefined {
+	if (wf.worktreeId || options.worktreePath) {
+		if (!options.worktreePath) return undefined;
+		return computeWorktreeContentDigest(options.worktreePath, options.worktreeProbe);
+	}
+	const writeNodes: NonGitArtifactDigestNode[] = [];
+	for (const id of wf.nodeOrder) {
+		const n = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
+		if (!n || n.kind !== "agent" || n.readOnly === true || n.state === "skipped") continue;
+		const targetFiles: string[] = [];
+		for (const f of n.files ?? []) targetFiles.push(f);
+		for (const ws of n.writeScope ?? []) {
+			if (typeof ws === "string") targetFiles.push(ws);
+			else {
+				if (ws.file) targetFiles.push(ws.file);
+				if (ws.path) targetFiles.push(ws.path);
+			}
+		}
+		writeNodes.push({
+			nodeId: n.id,
+			...(n.outputPath ? { outputPath: n.outputPath } : {}),
+			...(n.outputSummary ? { outputSummary: n.outputSummary } : {}),
+			...(targetFiles.length > 0 ? { targetFiles } : {}),
+		});
+	}
+	return computeNonGitArtifactsDigest(writeNodes, {
+		...(options.projectRoot ? { projectRoot: options.projectRoot } : {}),
+		...(options.membersRoot ? { membersRoot: options.membersRoot } : {}),
+	});
+}
+
+/**
+ * Evaluate objective three-state freshness (`"fresh" | "stale" | "unknown"`) of a completed
+ * `{ run }` gate or read-only evaluation node against the workflow's live content digest.
+ */
+export function evaluateNodeContentFreshness(
+	wf: Pick<GraphWorkflowRecord, "round" | "baseSync" | "worktreeId">,
+	node: Pick<GraphNodeRecord, "kind" | "artifactDigest" | "artifactStaleOnComplete">,
+	liveDigest: string | undefined,
+): NodeContentFreshness {
+	if (node.artifactStaleOnComplete === true) return "stale";
+	if (node.kind === "run" && isWorkflowVerificationStaleAfterSync(wf)) return "stale";
+	const live = liveDigest?.trim() || undefined;
+	const stamped = node.artifactDigest?.trim() || undefined;
+	if (!live || !stamped) return "unknown";
+	return stamped === live ? "fresh" : "stale";
 }
 
 export interface GraphRoundNodeSummary {
@@ -229,6 +374,10 @@ export interface GraphWorkflowRecord {
 	reworkCount: number;
 	/** Shared pipeline worktree id (`wf.id`) once any write node allocates a worktree. */
 	worktreeId?: string;
+	/** Monotonic content revision counter (`1 -> "c1"`, `2 -> "c2"`, ...). */
+	contentSeq?: number;
+	/** Bounded content digest -> revision mapping (newest last, capped at `MAX_CONTENT_REVISIONS`). */
+	contentRevisions?: GraphContentRevision[];
 	/** Most recent baseline sync metadata for this workflow's worktree (objective provenance; marks prior-round checks stale). */
 	baseSync?: GraphWorkflowBaseSync;
 	/** Workflow-scoped shared board (<= 2,000 chars, M13 redacted; survives inner loops and rework rounds, auto-cleaned on archive). */
@@ -1496,6 +1645,8 @@ function sanitizeStoredNode(
 		"selfVerifySummary",
 		"blockReason",
 		"enteredVia",
+		"artifactDigest",
+		"startArtifactDigest",
 	] as const) {
 		if (typeof n[key] === "string") node[key] = n[key];
 	}
@@ -1516,8 +1667,11 @@ function sanitizeStoredNode(
 	if (run) node.run = run;
 	const writeScope = sanitizeStoredWriteScope(n.writeScope);
 	if (writeScope) node.writeScope = writeScope;
-	for (const key of ["readOnly", "isolate", "independent"] as const) {
+	for (const key of ["readOnly", "isolate", "independent", "artifactStaleOnComplete"] as const) {
 		if (typeof n[key] === "boolean") node[key] = n[key];
+	}
+	if (typeof n.artifactRev === "number" && Number.isFinite(n.artifactRev) && n.artifactRev > 0) {
+		node.artifactRev = Math.floor(n.artifactRev);
 	}
 	if (typeof n.contextMode === "string" && STORED_VALID_CONTEXT_MODES.has(n.contextMode)) {
 		node.contextMode = n.contextMode as ContextMode;
@@ -1736,6 +1890,25 @@ export function sanitizeStoredWorkflow(
 		}
 	}
 
+	let contentRevisions: GraphContentRevision[] | undefined;
+	if (Array.isArray(rec.contentRevisions)) {
+		const cleanRevs: GraphContentRevision[] = [];
+		for (const item of rec.contentRevisions) {
+			if (!storedIsPlainObject(item)) continue;
+			const rev = typeof item.rev === "number" && Number.isFinite(item.rev) && item.rev > 0 ? Math.floor(item.rev) : 0;
+			const digest = typeof item.digest === "string" ? item.digest.trim() : "";
+			const at = storedFiniteOr(item.at, now);
+			if (rev > 0 && digest) cleanRevs.push({ rev, digest, at });
+		}
+		if (cleanRevs.length > 0) {
+			contentRevisions = cleanRevs.length > MAX_CONTENT_REVISIONS ? cleanRevs.slice(-MAX_CONTENT_REVISIONS) : cleanRevs;
+		}
+	}
+	const contentSeq =
+		typeof rec.contentSeq === "number" && Number.isFinite(rec.contentSeq) && rec.contentSeq > 0
+			? Math.floor(rec.contentSeq)
+			: contentRevisions?.reduce((m, r) => Math.max(m, r.rev), 0) || undefined;
+
 	return {
 		ok: true,
 		workflow: {
@@ -1748,6 +1921,8 @@ export function sanitizeStoredWorkflow(
 			round,
 			reworkCount,
 			...(typeof rec.worktreeId === "string" && rec.worktreeId.trim() ? { worktreeId: rec.worktreeId.trim() } : {}),
+			...(contentSeq ? { contentSeq } : {}),
+			...(contentRevisions ? { contentRevisions } : {}),
 			...(baseSync ? { baseSync } : {}),
 			...(board ? { board } : {}),
 			...(notes ? { notes } : {}),

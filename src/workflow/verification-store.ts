@@ -102,6 +102,7 @@ export function recordTaskVerification(
 		normalizedCommand,
 		relCwd,
 		fingerprint: entry.fingerprint.trim(),
+		...(entry.contentDigest?.trim() ? { contentDigest: entry.contentDigest.trim() } : {}),
 		ok: entry.ok,
 		exitCode: entry.exitCode,
 		durationMs: Math.max(0, Math.floor(entry.durationMs)),
@@ -154,6 +155,68 @@ export function recordTaskVerification(
 	} catch {
 		// Best-effort verification cache write (including lock contention) must never block execution.
 		return readTaskVerification(paths, taskId);
+	}
+}
+
+/**
+ * Rebind verification entries recorded on a dirty working tree immediately prior to a step
+ * checkpoint commit (`checkpointSharedWorktreeForStep`) onto the exact post-commit Git tree digest
+ * and fingerprint.
+ *
+ * Only entries whose `contentDigest === preDigest` (or `fingerprint === preFingerprint`) are rebound:
+ * if the worker modified files *after* running a check and before calling `deliver()`, the pre-commit
+ * digest differs and the stale check stays accurately stale.
+ */
+export function rebindVerificationEntriesAfterCheckpoint(
+	paths: Pick<StewardPaths, "root"> & Partial<Pick<StewardPaths, "locks">>,
+	taskIds: readonly string[],
+	opts: {
+		preFingerprint?: string;
+		postFingerprint?: string;
+		preDigest?: string;
+		postDigest?: string;
+	},
+): number {
+	const ids = [...new Set(taskIds.map((id) => id.trim()).filter(Boolean))];
+	if (ids.length === 0) return 0;
+	const preFp = opts.preFingerprint?.trim() || undefined;
+	const postFp = opts.postFingerprint?.trim() || undefined;
+	const preDigest = opts.preDigest?.trim() || undefined;
+	const postDigest = opts.postDigest?.trim() || undefined;
+	if ((!preFp && !preDigest) || (!postFp && !postDigest)) return 0;
+	try {
+		return withFileLock(verificationLockPath(paths), () => {
+			let updatedCount = 0;
+			for (const taskId of ids) {
+				const file = verificationFileOf(paths.root, taskId);
+				if (!existsSync(file)) continue;
+				const current = readTaskVerification(paths, taskId);
+				if (current.entries.length === 0) continue;
+				let changed = false;
+				const nextEntries = current.entries.map((entry) => {
+					const matched =
+						(preDigest !== undefined && entry.contentDigest === preDigest) ||
+						(preFp !== undefined && entry.fingerprint === preFp);
+					if (!matched) return entry;
+					changed = true;
+					updatedCount += 1;
+					return {
+						...entry,
+						...(postFp ? { fingerprint: postFp } : {}),
+						...(postDigest ? { contentDigest: postDigest } : {}),
+					};
+				});
+				if (!changed) continue;
+				try {
+					writeJsonAtomic(file, { ...current, entries: nextEntries });
+				} catch {
+					// Best-effort rebind must never block step settlement.
+				}
+			}
+			return updatedCount;
+		});
+	} catch {
+		return 0;
 	}
 }
 

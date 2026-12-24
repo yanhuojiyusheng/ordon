@@ -289,3 +289,162 @@ export function computeWorktreeContentFingerprint(
 
 	return hash.digest("hex");
 }
+
+/**
+ * Strip the scheme prefix (`git:` / `dirty:` / `artifact:`) from a content digest and return
+ * a compact 8-character identifier suitable for human-readable status headers.
+ */
+export function shortContentDigest(digest: string | undefined): string {
+	if (!digest) return "";
+	const colon = digest.indexOf(":");
+	const raw = colon >= 0 ? digest.slice(colon + 1) : digest;
+	return raw.slice(0, 8);
+}
+
+/**
+ * Pure read-only content digest for a Git worktree (never writes `.git/objects` or mutates `.git/index`):
+ * - Clean working tree: `git:<HEAD^{tree}>` (exact same Git Tree SHA surfaced in `[CONTENT IDENTITY]`).
+ * - Dirty working tree: `dirty:<sha256>` covering `HEAD^{tree}`, porcelain status, staged/unstaged diffs,
+ *   and untracked project files (excluding Steward state dirs and excluding runtime `ENV:` / lockfiles).
+ * - Missing directory or failed Git probe: `undefined` (Fail-Closed).
+ */
+export function computeWorktreeContentDigest(
+	worktreePath: string,
+	options?: WorktreeFingerprintOptions,
+): string | undefined {
+	if (!worktreePath || !existsSync(worktreePath)) return undefined;
+	let head = options?.headSha && HEX_OID_RE.test(options.headSha) ? options.headSha : undefined;
+	let isKnownClean = options?.clean === true && head !== undefined;
+
+	if (!isKnownClean) {
+		const probe = probeWorktreeCleanState(worktreePath);
+		if (probe) {
+			head = probe.headSha;
+			isKnownClean = probe.clean;
+		}
+	}
+
+	const treeSha = runGitText(worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])?.trim();
+	if (!treeSha || !HEX_OID_RE.test(treeSha)) return undefined;
+
+	if (isKnownClean) {
+		return `git:${treeSha}`;
+	}
+
+	const statusRes = runGitText(worktreePath, ["status", "--porcelain=v1", "--untracked-files=all", "--", ...STATE_PATHSPECS]);
+	if (statusRes === undefined) return undefined;
+	if (statusRes === "") {
+		return `git:${treeSha}`;
+	}
+
+	const untrackedRes = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...STATE_PATHSPECS]);
+	if (untrackedRes === undefined) return undefined;
+
+	const hash = createHash("sha256");
+	hash.update(`TREE:${treeSha}\n`);
+	hash.update(`STATUS:${statusRes}\n`);
+	hash.update("STAGED:");
+	if (!hashGitOutputInto(worktreePath, ["diff", "--cached", "--full-index", "--", ...STATE_PATHSPECS], hash)) return undefined;
+	hash.update("\nUNSTAGED:");
+	if (!hashGitOutputInto(worktreePath, ["diff", "--full-index", "--", ...STATE_PATHSPECS], hash)) return undefined;
+	hash.update("\n");
+
+	const canonicalRoot = resolve(worktreePath);
+	const untracked = splitGitNulPaths(untrackedRes).sort();
+	for (const relPath of untracked) {
+		const abs = resolve(canonicalRoot, relPath);
+		if (!isPathWithinRoot(canonicalRoot, abs)) continue;
+		try {
+			const st = lstatSync(abs);
+			if (st.isSymbolicLink()) {
+				hash.update(`UNTRACKED_LINK:${relPath}\0${readlinkSync(abs)}\n`);
+			} else if (st.isFile()) {
+				hash.update(`UNTRACKED_FILE:${relPath}\0${st.size}\0`);
+				hashFileContentInto(hash, abs);
+				hash.update("\n");
+			}
+		} catch {
+			return undefined;
+		}
+	}
+	return `dirty:${hash.digest("hex")}`;
+}
+
+export interface NonGitArtifactDigestNode {
+	nodeId: string;
+	outputPath?: string;
+	outputSummary?: string;
+	targetFiles?: readonly string[];
+}
+
+/**
+ * Pure read-only content digest for non-Git / worktree-less workflows (prose, translation,
+ * research/design drafts) that have at least one write node.
+ *
+ * Aggregates every write node's persisted deliverable file bytes (or summary fallback) plus any
+ * declared literal target files contained within `projectRoot` into a deterministic `artifact:<sha256>`.
+ */
+export function computeNonGitArtifactsDigest(
+	nodes: readonly NonGitArtifactDigestNode[],
+	options?: { projectRoot?: string; membersRoot?: string },
+): string | undefined {
+	if (nodes.length === 0) return undefined;
+	const hash = createHash("sha256");
+	let hasAnyContent = false;
+	const canonicalProject = options?.projectRoot ? resolve(options.projectRoot) : undefined;
+	const canonicalMembers = options?.membersRoot ? resolve(options.membersRoot) : undefined;
+
+	for (const item of nodes) {
+		hash.update(`NODE:${item.nodeId}\0`);
+		if (item.outputPath) {
+			const resolvedOut = resolve(item.outputPath);
+			const allowed = !canonicalMembers || isPathWithinRoot(canonicalMembers, resolvedOut);
+			if (allowed) {
+				try {
+					const st = lstatSync(resolvedOut);
+					if (st.isFile()) {
+						hash.update(`DELIV_FILE:${st.size}\0`);
+						hashFileContentInto(hash, resolvedOut);
+						hash.update("\n");
+						hasAnyContent = true;
+					} else if (item.outputSummary) {
+						hash.update(`DELIV_SUMMARY:${item.outputSummary}\n`);
+						hasAnyContent = true;
+					}
+				} catch {
+					if (item.outputSummary) {
+						hash.update(`DELIV_SUMMARY:${item.outputSummary}\n`);
+						hasAnyContent = true;
+					}
+				}
+			}
+		} else if (item.outputSummary) {
+			hash.update(`DELIV_SUMMARY:${item.outputSummary}\n`);
+			hasAnyContent = true;
+		}
+
+		if (canonicalProject && item.targetFiles?.length) {
+			const sortedFiles = [...new Set(item.targetFiles.map((f) => f.trim()).filter(Boolean))].sort();
+			for (const rel of sortedFiles) {
+				if (rel.includes("*") || rel.endsWith("/")) continue;
+				const abs = resolve(canonicalProject, rel);
+				if (!isPathWithinRoot(canonicalProject, abs)) continue;
+				try {
+					const st = lstatSync(abs);
+					if (st.isFile()) {
+						hash.update(`TARGET_FILE:${rel}\0${st.size}\0`);
+						hashFileContentInto(hash, abs);
+						hash.update("\n");
+						hasAnyContent = true;
+					} else if (st.isSymbolicLink()) {
+						hash.update(`TARGET_LINK:${rel}\0${readlinkSync(abs)}\n`);
+						hasAnyContent = true;
+					}
+				} catch {
+					hash.update(`TARGET_MISSING:${rel}\n`);
+				}
+			}
+		}
+	}
+	return hasAnyContent ? `artifact:${hash.digest("hex")}` : undefined;
+}

@@ -31,6 +31,8 @@ export interface WorktreeVerificationEntry {
 	relCwd: string;
 	/** SHA-256 fingerprint of HEAD + staged/unstaged diffs + untracked files + lockfiles + runtime env captured after exit. */
 	fingerprint: string;
+	/** Optional pure content digest (`git:<treeSha>` or `dirty:<sha256>`) decoupled from runtime env / commit metadata. */
+	contentDigest?: string;
 	ok: boolean;
 	exitCode: number | null;
 	durationMs: number;
@@ -1041,6 +1043,7 @@ export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId:
 					: normalizeVerificationCommand(e.command),
 			relCwd: typeof e.relCwd === "string" && e.relCwd.trim() ? e.relCwd.trim() : ".",
 			fingerprint: e.fingerprint.trim(),
+			...(typeof e.contentDigest === "string" && e.contentDigest.trim() ? { contentDigest: e.contentDigest.trim() } : {}),
 			ok: e.ok,
 			exitCode: typeof e.exitCode === "number" || e.exitCode === null ? e.exitCode : null,
 			durationMs: typeof e.durationMs === "number" && Number.isFinite(e.durationMs) && e.durationMs >= 0 ? e.durationMs : 0,

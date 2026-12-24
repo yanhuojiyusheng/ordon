@@ -10,7 +10,11 @@
 
 import type { AcceptanceCheckSummaryEntry } from "./acceptance.ts";
 import {
+	evaluateNodeContentFreshness,
+	formatContentRev,
 	isWorkflowVerificationStaleAfterSync,
+	latestWorkflowContentRevision,
+	lookupWorkflowContentRev,
 	nodeRequiresExplicitVerdict,
 	type GraphNodeRecord,
 	type GraphWorkflowRecord,
@@ -22,6 +26,7 @@ import {
 	type WorktreeVerificationEntry,
 } from "./verification.ts";
 import { relOutputPath as projectRelativePath } from "./wf-snapshot.ts";
+import { shortContentDigest } from "./worktree-fingerprint.ts";
 
 export interface SettlementDiffInfo {
 	files: number;
@@ -52,6 +57,10 @@ export interface SettlementWorkflowInput {
 	verificationEntries?: readonly WorktreeVerificationEntry[];
 	/** Live worktree content fingerprint (distinguishes fresh vs STALE ledger entries). */
 	liveFingerprint?: string;
+	/** Live workflow content digest (`git:<treeSha>`, `dirty:<sha256>`, or `artifact:<sha256>`). */
+	liveContentDigest?: string;
+	/** True when a worktree-backed workflow's live content could not be read (fail-closed `unknown`). */
+	contentDigestUnreadable?: boolean;
 }
 
 const ownNodeOf = (wf: GraphWorkflowRecord, id: string): GraphNodeRecord | undefined =>
@@ -84,18 +93,40 @@ function formatRuntimeChecks(
 	wf: GraphWorkflowRecord,
 	entries: readonly WorktreeVerificationEntry[] | undefined,
 	liveFingerprint: string | undefined,
+	liveContentDigest: string | undefined,
+	contentDigestUnreadable: boolean | undefined,
 ): string {
 	const freshItems: Array<{ ok: boolean; text: string }> = [];
 	const coveredRunCommands = new Set<string>();
 	const roundChecksStale = isWorkflowVerificationStaleAfterSync(wf);
+	const liveDigest = liveContentDigest?.trim() || undefined;
+	const currentRev = lookupWorkflowContentRev(wf, liveDigest) ?? latestWorkflowContentRevision(wf)?.rev;
+	const currentLabel = formatContentRev(currentRev) ?? (liveDigest ? shortContentDigest(liveDigest) : undefined);
 	let staleCount = 0;
+	let unknownCount = 0;
+	const staleDetails: string[] = [];
 
 	for (const id of wf.nodeOrder) {
 		const node = ownNodeOf(wf, id);
 		if (!node || node.kind !== "run" || !node.gateResults?.length) continue;
+		const hasDigestStamp = Boolean(node.artifactDigest || node.artifactStaleOnComplete);
+		const runFreshness = contentDigestUnreadable
+			? "unknown"
+			: roundChecksStale
+				? "stale"
+				: hasDigestStamp
+					? evaluateNodeContentFreshness(wf, node, liveDigest)
+					: "fresh";
 		for (const r of node.gateResults) {
-			if (roundChecksStale) {
+			if (runFreshness === "unknown") {
+				unknownCount += 1;
+				continue;
+			}
+			if (runFreshness === "stale") {
 				staleCount += 1;
+				const revLabel = formatContentRev(node.artifactRev);
+				const tag = revLabel ? `${node.id} @${revLabel}` : node.id;
+				if (!staleDetails.includes(tag)) staleDetails.push(tag);
 				continue;
 			}
 			const normCmd = normalizeVerificationCommand(r.command);
@@ -120,8 +151,25 @@ function formatRuntimeChecks(
 
 	const ledgerFresh: WorktreeVerificationEntry[] = [];
 	for (const entry of latestByKey.values()) {
-		const isFresh = !liveFp || entry.fingerprint === liveFp;
-		if (!isFresh) {
+		if (contentDigestUnreadable) {
+			unknownCount += 1;
+			continue;
+		}
+		let freshness: "fresh" | "stale" | "unknown";
+		if (liveDigest && entry.contentDigest) {
+			freshness = entry.contentDigest === liveDigest ? "fresh" : "stale";
+		} else if (liveFp) {
+			freshness = entry.fingerprint === liveFp ? "fresh" : "stale";
+		} else if (wf.worktreeId) {
+			freshness = "unknown";
+		} else {
+			freshness = liveDigest ? "unknown" : "fresh";
+		}
+		if (freshness === "unknown") {
+			unknownCount += 1;
+			continue;
+		}
+		if (freshness === "stale") {
 			staleCount += 1;
 			continue;
 		}
@@ -144,7 +192,14 @@ function formatRuntimeChecks(
 
 	if (freshItems.length === 0) {
 		if (staleCount > 0) {
+			if (staleDetails.length > 0 && currentLabel) {
+				const detailText = `${staleDetails.slice(0, 2).join(", ")}${staleDetails.length > 2 ? `, +${staleDetails.length - 2}` : ""}`;
+				return `stale (${detailText}, current ${currentLabel})`;
+			}
 			return `stale (${staleCount} prior ${staleCount === 1 ? "run" : "runs"})`;
+		}
+		if (unknownCount > 0) {
+			return `unknown (${unknownCount} ${unknownCount === 1 ? "run" : "runs"}, content unreadable)`;
 		}
 		return "none";
 	}
@@ -152,7 +207,8 @@ function formatRuntimeChecks(
 	const shown = freshItems.slice(0, 3).map((item) => item.text);
 	const overflow = freshItems.length > 3 ? ` +${freshItems.length - 3}` : "";
 	const staleTail = staleCount > 0 ? ` (+${staleCount} stale)` : "";
-	return `${shown.join(" · ")}${overflow}${staleTail}`;
+	const unknownTail = unknownCount > 0 ? ` (+${unknownCount} unknown)` : "";
+	return `${shown.join(" · ")}${overflow}${staleTail}${unknownTail}`;
 }
 
 function formatSelfReportedChecks(wf: GraphWorkflowRecord): string {
@@ -174,9 +230,31 @@ function formatSelfReportedChecks(wf: GraphWorkflowRecord): string {
 function formatEvalStatus(
 	wf: GraphWorkflowRecord,
 	formatMember: (name: string) => string,
+	liveContentDigest: string | undefined,
+	contentDigestUnreadable: boolean | undefined,
 ): { text: string; hasReportedVerdict: boolean } {
 	const parts: string[] = [];
 	let hasReportedVerdict = false;
+	const liveDigest = liveContentDigest?.trim() || undefined;
+	const currentRev = lookupWorkflowContentRev(wf, liveDigest) ?? latestWorkflowContentRevision(wf)?.rev;
+	const currentLabel = formatContentRev(currentRev) ?? (liveDigest ? shortContentDigest(liveDigest) : undefined);
+
+	const staleSuffixOf = (node: GraphNodeRecord): string => {
+		if (node.artifactStaleOnComplete) {
+			return currentLabel ? ` · STALE, mutated during eval, current ${currentLabel}` : " · STALE, mutated during eval";
+		}
+		if (!node.artifactDigest) return "";
+		if (contentDigestUnreadable) {
+			const rev = formatContentRev(node.artifactRev);
+			return rev ? ` @${rev} · freshness unknown` : " · freshness unknown";
+		}
+		if (!liveDigest) return "";
+		if (node.artifactDigest === liveDigest) return "";
+		const rev = formatContentRev(node.artifactRev);
+		const atPart = rev ? ` @${rev}` : "";
+		return `${atPart} · STALE${currentLabel ? `, current ${currentLabel}` : ""}`;
+	};
+
 	for (const id of wf.nodeOrder) {
 		const node = ownNodeOf(wf, id);
 		if (!node || node.kind !== "agent" || node.state === "skipped") continue;
@@ -185,10 +263,10 @@ function formatEvalStatus(
 		const who = node.assignedMember ? formatMember(node.assignedMember) : (node.target ?? node.id);
 		if (node.verdict === "pass" || node.state === "passed") {
 			hasReportedVerdict = true;
-			parts.push(`pass (${who})`);
+			parts.push(`pass (${who}${staleSuffixOf(node)})`);
 		} else if (node.verdict === "fail" || node.state === "failed") {
 			hasReportedVerdict = true;
-			parts.push(`fail (${who})`);
+			parts.push(`fail (${who}${staleSuffixOf(node)})`);
 		} else if (node.state === "blocked") {
 			parts.push(`blocked (${node.id})`);
 		} else if (node.state !== "done") {
@@ -302,11 +380,17 @@ export function renderAwaitingSettlementWorkflowsBlock(inputs: readonly Settleme
 				: "";
 		lines.push(`    Writers: ${writers}${outputPart}`);
 
-		const observedChecks = formatRuntimeChecks(wf, item.verificationEntries, item.liveFingerprint);
+		const observedChecks = formatRuntimeChecks(
+			wf,
+			item.verificationEntries,
+			item.liveFingerprint,
+			item.liveContentDigest,
+			item.contentDigestUnreadable,
+		);
 		const reportedChecks = formatSelfReportedChecks(wf);
 		lines.push(`    Observed: ${observedChecks} · Reported: ${reportedChecks}`);
 
-		const evalInfo = formatEvalStatus(wf, formatMember);
+		const evalInfo = formatEvalStatus(wf, formatMember, item.liveContentDigest, item.contentDigestUnreadable);
 		const evalLabel = evalInfo.hasReportedVerdict ? "Evaluation [reported]" : "Evaluation";
 		const driftPart = item.drift ? ` · Base drift: ${formatDriftStatus(item.drift)}` : "";
 		const syncPart = wf.baseSync?.conflictPending

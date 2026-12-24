@@ -6,13 +6,20 @@ import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
-import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.js";
+import { computeWorktreeContentDigest, computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.js";
 import { normalizeDeliverableFields } from "../../src/workflow/deliverable.js";
-import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.js";
+import {
+	computeWorkflowContentDigest,
+	evaluateNodeContentFreshness,
+	recordWorkflowContentRevision,
+	type GraphWorkflowRecord,
+} from "../../src/workflow/graph-model.js";
+import { renderWorkflowGraph } from "../../src/workflow/graph-render.js";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { renderAwaitingSettlementWorkflowsBlock } from "../../src/workflow/settlement-summary.js";
-import { recordTaskVerification } from "../../src/workflow/verification-store.js";
+import { readTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.js";
+import { serializeLiveWorkflowForJson } from "../../src/workflow/wf-snapshot.js";
 
 async function waitFor(pred: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
@@ -455,5 +462,356 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(diskView).not.toContain("merge: true");
 		expect(diskView).toContain("Observed: stale (1 prior run) · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
 		expect(diskView).toContain("Observed: none · Reported: ✓ pnpm vitest run b.test.ts (3 passed)");
+	});
+
+	it("E2E: stamps c1->c2 revisions across write -> check({run}) + eval -> polish, marks stale checks/evals across Host/Rack views, rebinds worker self-test across checkpoint, and appends stale audit note on finish_wf(merge: true)", async () => {
+		const dir = initGitRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "Yan", role: "worker", department: "" },
+			{ name: "r1", codename: "Rev", role: "reviewer", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const gates = new Map<string, (v: { status: "done" | "failed"; text: string }) => void>();
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => {};
+		rt.pool.setMemberWriteScope = async () => {};
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+		rt.pool.runTask = async (member: string) =>
+			await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+				gates.set(member, resolve);
+			});
+
+		const deliver = async (
+			memberName: string,
+			taskId: string,
+			fields: { summary: string; verdict?: "pass" | "fail" },
+		) => {
+			const sender = rt.reload().members[memberName]!;
+			const res = await rt.handleMemberRpc(memberName, {
+				kind: "deliver",
+				requestId: `req-${taskId}-${memberName}`,
+				generation: sender.generation ?? 1,
+				taskId,
+				expectedVersion: 1,
+				fields: normalizeDeliverableFields(fields),
+				body: `## Summary\n${fields.summary}\n`,
+			});
+			expect(res.ok, res.text).toBe(true);
+			const done = gates.get(memberName);
+			if (done) {
+				gates.delete(memberName);
+				done({ status: "done", text: fields.summary });
+			}
+		};
+
+		// Graph: write -> check ({ run }) -> eval (readOnly) -> polish (write)
+		// `check` and `eval` both pass at c1; then `polish` modifies a file advancing content to c2!
+		const created = await rt.createWf("boss", {
+			name: "Content revision tracking",
+			nodes: {
+				write: { target: "w1", goal: "Initial implementation" },
+				check: { run: ["node -e 'process.exit(0)'"] },
+				eval: { target: "r1", goal: "Evaluate c1", readOnly: true },
+				polish: { target: "w1", goal: "Post-eval polish edit" },
+			},
+			edges: ["write -> check", "check -> eval (pass)", "eval -> polish (pass)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfIds?.[0]!;
+
+		await waitFor(() => Boolean(readWorkflowLedger(paths).workflows[wfId]?.nodes.write?.taskId), 5_000, "write dispatched");
+		const wtPath = rt.worktreeOf(wfId)!.path;
+		const writeTaskId = readWorkflowLedger(paths).workflows[wfId]!.nodes.write!.taskId!;
+
+		// Worker edits a.ts, runs a host-observed check BEFORE deliver (dirty working tree!),
+		// then delivers WITHOUT further edits -> checkpoint rebind MUST preserve freshness!
+		writeFileSync(join(wtPath, "a.ts"), "export const a = 100;\n");
+		const preFp = computeWorktreeContentFingerprint(wtPath)!;
+		const preDigest = computeWorktreeContentDigest(wtPath)!;
+		expect(preDigest.startsWith("dirty:")).toBe(true);
+		recordTaskVerification(paths, writeTaskId, {
+			command: "pnpm vitest run test/a.test.ts",
+			relCwd: ".",
+			fingerprint: preFp,
+			contentDigest: preDigest,
+			ok: true,
+			exitCode: 0,
+			durationMs: 250,
+			source: "worker",
+			actor: "w1",
+			summary: [{ name: "vitest", status: "5 passed" }],
+			at: Date.now(),
+		});
+
+		await deliver("w1", writeTaskId, { summary: "Implemented a=100" });
+
+		// Wait until `check` ({ run }) finishes and `eval` is dispatched.
+		await waitFor(
+			() => Boolean(readWorkflowLedger(paths).workflows[wfId]?.nodes.eval?.taskId),
+			10_000,
+			"check passed and eval dispatched",
+		);
+		const wfAtC1 = readWorkflowLedger(paths).workflows[wfId]!;
+		expect(wfAtC1.nodes.write!.artifactRev).toBe(1);
+		expect(wfAtC1.nodes.write!.artifactDigest?.startsWith("git:")).toBe(true);
+		expect(wfAtC1.nodes.check!.artifactRev).toBe(1);
+		expect(wfAtC1.nodes.check!.artifactDigest).toBe(wfAtC1.nodes.write!.artifactDigest);
+
+		// Verify checkpoint rebound the worker's pre-deliver test pass onto the exact post-commit git tree digest!
+		const reboundLedger = readTaskVerification(paths, writeTaskId);
+		expect(reboundLedger.entries[0]?.contentDigest).toBe(wfAtC1.nodes.write!.artifactDigest);
+		const singleAtC1Json = JSON.parse(rt.getWfText("boss", { wfId, format: "json", include: ["diff"] })) as {
+			workflow: {
+				currentRevision?: { rev?: string; digest: string };
+				nodes: Array<{ id: string; artifactRev?: string; freshness?: string }>;
+				settlement?: { runtimeChecks?: { passed: number; stale: number; freshness: string } };
+			};
+		};
+		expect(singleAtC1Json.workflow.currentRevision).toEqual({
+			rev: "c1",
+			digest: wfAtC1.nodes.write!.artifactDigest,
+		});
+		expect(singleAtC1Json.workflow.nodes.find((n) => n.id === "check")?.freshness).toBe("fresh");
+		// Worker's pre-deliver vitest pass survived checkpoint commit as FRESH (not falsely invalidated to stale)!
+		expect(singleAtC1Json.workflow.settlement?.runtimeChecks?.stale).toBe(0);
+		expect(singleAtC1Json.workflow.settlement?.runtimeChecks?.passed).toBeGreaterThanOrEqual(2);
+
+		// Eval passes on c1 -> polish is dispatched.
+		const evalTaskId = wfAtC1.nodes.eval!.taskId!;
+		await deliver("r1", evalTaskId, { summary: "Looks good at c1", verdict: "pass" });
+		await waitFor(
+			() => Boolean(readWorkflowLedger(paths).workflows[wfId]?.nodes.polish?.taskId),
+			5_000,
+			"polish dispatched",
+		);
+
+		// Polish edits a.ts again and delivers -> advances content to c2!
+		const polishTaskId = readWorkflowLedger(paths).workflows[wfId]!.nodes.polish!.taskId!;
+		writeFileSync(join(wtPath, "a.ts"), "export const a = 200;\n");
+		await deliver("w1", polishTaskId, { summary: "Polished to a=200" });
+
+		await waitFor(
+			() => readWorkflowLedger(paths).workflows[wfId]?.status === "awaiting_settlement",
+			10_000,
+			"workflow awaiting settlement at c2",
+		);
+
+		const wfAtC2 = readWorkflowLedger(paths).workflows[wfId]!;
+		expect(wfAtC2.contentSeq).toBe(2);
+		expect(wfAtC2.nodes.polish!.artifactRev).toBe(2);
+		expect(wfAtC2.nodes.check!.artifactRev).toBe(1);
+		expect(wfAtC2.nodes.eval!.artifactRev).toBe(1);
+
+		// 1) Single-workflow ASCII topology view shows Content: c2 and flags check & eval as STALE!
+		const singleText = rt.getWfText("boss", { wfId });
+		expect(singleText).toContain("Content: c2 (");
+		expect(singleText).toContain("@c1 · STALE (current c2)");
+
+		// 2) Batch ready dossier flags BOTH Observed ({ run }) and Evaluation as STALE (no green check!).
+		const readyText = rt.getWfText("boss", { section: "ready" });
+		expect(readyText).toContain("Observed: stale (check @c1, current c2)");
+		expect(readyText).toContain("Evaluation [reported]: pass (Rev(r1) @c1 · STALE, current c2)");
+
+		// 3) Host JSON and Rack disk JSON emit identical currentRevision & stale freshness!
+		const hostJson = JSON.parse(rt.getWfText("boss", { wfId, format: "json" })) as {
+			workflow: {
+				currentRevision?: { rev?: string; digest: string };
+				nodes: Array<{ id: string; artifactRev?: string; artifactDigest?: string; freshness?: string }>;
+				settlement?: {
+					runtimeChecks?: { passed: number; failed: number; stale: number; freshness: string };
+					evaluation?: { status: string; provenance: string; artifactRev?: string; freshness?: string };
+				};
+			};
+		};
+		const diskJson = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "boss", "manager", wfId, 1, undefined, undefined, undefined, "json"),
+		) as typeof hostJson;
+
+		for (const payload of [hostJson, diskJson]) {
+			expect(payload.workflow.currentRevision).toEqual({
+				rev: "c2",
+				digest: wfAtC2.nodes.polish!.artifactDigest,
+			});
+			expect(payload.workflow.nodes.find((n) => n.id === "check")?.freshness).toBe("stale");
+			expect(payload.workflow.nodes.find((n) => n.id === "eval")?.freshness).toBe("stale");
+			expect(payload.workflow.settlement?.runtimeChecks?.freshness).toBe("stale");
+			expect(payload.workflow.settlement?.runtimeChecks?.passed).toBe(0);
+			expect(payload.workflow.settlement?.evaluation).toMatchObject({
+				status: "pass",
+				provenance: "reported",
+				artifactRev: "c1",
+				freshness: "stale",
+			});
+		}
+
+		// 4) finish_wf({ merge: true }) does NOT hard-block on stale checks/evals,
+		// but objectively appends the stale audit note to the merge receipt.
+		const finished = await rt.finishWf("boss", { wfId, merge: true });
+		expect(finished.ok, finished.message).toBe(true);
+		expect(finished.message).toContain("Note: landed at c2 with stale check (check @c1) and stale evaluation (eval @c1)");
+	});
+
+	it("supports non-Git artifact revisions (c1 -> c2), exact-revert revision reuse, concurrent-mutation staleness, and Fail-Closed unknown on unreadable worktrees", () => {
+		const tmpDir = mkdtempSync(join(tmpdir(), "steward-nongit-rev-"));
+		tempDirs.push(tmpDir);
+		const draftPath = join(tmpDir, "draft.v1.md");
+		const polishPath = join(tmpDir, "polish.v1.md");
+		writeFileSync(draftPath, "# Draft v1\nInitial chapter translation.\n");
+
+		const now = Date.now();
+		const wf: GraphWorkflowRecord = {
+			version: 3,
+			id: "wf-prose",
+			name: "Book translation",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: ["w1"],
+			entryNodes: ["draft"],
+			outputNodes: ["polish"],
+			status: "awaiting_settlement",
+			nodeOrder: ["draft", "eval", "polish"],
+			nodes: {
+				draft: {
+					id: "draft",
+					kind: "agent",
+					state: "done",
+					pipe: "summary",
+					target: "w1",
+					assignedMember: "w1",
+					outputPath: draftPath,
+					outputSummary: "Draft v1",
+					activations: 1,
+					updatedAt: now,
+				},
+				eval: {
+					id: "eval",
+					kind: "agent",
+					state: "passed",
+					pipe: "summary",
+					target: "r1",
+					assignedMember: "r1",
+					readOnly: true,
+					verdict: "pass",
+					activations: 1,
+					updatedAt: now,
+				},
+				polish: {
+					id: "polish",
+					kind: "agent",
+					state: "waiting",
+					pipe: "summary",
+					target: "w1",
+					activations: 0,
+					updatedAt: now,
+				},
+			},
+			edges: [
+				{ id: "e1", from: "draft", to: "eval", when: "always", pipe: "summary", back: false },
+				{ id: "e2", from: "eval", to: "polish", when: "pass", pipe: "summary", back: false },
+			],
+			edgeStates: {},
+			edgeSeq: 2,
+			activitySeq: 2,
+			createdAt: now,
+			roundStartedAt: now,
+			updatedAt: now,
+		};
+
+		// c1: draft + eval pass at c1
+		const d1 = computeWorkflowContentDigest(wf, { projectRoot: tmpDir, membersRoot: tmpDir })!;
+		expect(d1.startsWith("artifact:")).toBe(true);
+		const rev1 = recordWorkflowContentRevision(wf, d1, now)!;
+		expect(rev1).toBe(1);
+		wf.nodes.draft!.artifactDigest = d1;
+		wf.nodes.draft!.artifactRev = rev1;
+		wf.nodes.eval!.artifactDigest = d1;
+		wf.nodes.eval!.artifactRev = rev1;
+		expect(evaluateNodeContentFreshness(wf, wf.nodes.eval!, d1)).toBe("fresh");
+
+		// c2: polish delivers refined chapter -> eval flips to STALE (current c2)
+		writeFileSync(polishPath, "# Polished v2\nRefined terminology.\n");
+		wf.nodes.polish!.state = "done";
+		wf.nodes.polish!.outputPath = polishPath;
+		wf.nodes.polish!.outputSummary = "Polished v2";
+		const d2 = computeWorkflowContentDigest(wf, { projectRoot: tmpDir, membersRoot: tmpDir })!;
+		expect(d2).not.toBe(d1);
+		const rev2 = recordWorkflowContentRevision(wf, d2, now + 1000)!;
+		expect(rev2).toBe(2);
+		wf.nodes.polish!.artifactDigest = d2;
+		wf.nodes.polish!.artifactRev = rev2;
+
+		const graphText = renderWorkflowGraph(wf, { liveDigest: d2 });
+		expect(graphText).toContain("Content: c2 (");
+		expect(graphText).toContain("@c1 · STALE (current c2)");
+
+		const readyText = renderAwaitingSettlementWorkflowsBlock([{ wf, liveContentDigest: d2 }]).join("\n");
+		expect(readyText).toContain("Evaluation [reported]: pass (r1 @c1 · STALE, current c2)");
+
+		// Exact revert to d1 reuses c1 (no duplicate c3!) and restores eval freshness.
+		expect(recordWorkflowContentRevision(wf, d1, now + 2000)).toBe(1);
+		expect(wf.contentSeq).toBe(2);
+		expect(evaluateNodeContentFreshness(wf, wf.nodes.eval!, d1)).toBe("fresh");
+
+		// Concurrent mutation during eval (`artifactStaleOnComplete: true`) stays STALE even when digest matches!
+		wf.nodes.eval!.artifactStaleOnComplete = true;
+		expect(evaluateNodeContentFreshness(wf, wf.nodes.eval!, d1)).toBe("stale");
+
+		// Fail-Closed `unknown` when a worktree-backed workflow's directory is missing/unreadable!
+		const unreadableWf: GraphWorkflowRecord = {
+			...wf,
+			id: "wf-unreadable-rev",
+			worktreeId: "wf-unreadable-rev",
+			nodes: {
+				...wf.nodes,
+				eval: { ...wf.nodes.eval!, artifactStaleOnComplete: false },
+				check: {
+					id: "check",
+					kind: "run",
+					state: "passed",
+					pipe: "summary",
+					run: ["pnpm test"],
+					verdict: "pass",
+					gateResults: [{ command: "pnpm test", ok: true, exitCode: 0, durationMs: 100 }],
+					artifactDigest: "git:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					artifactRev: 1,
+					activations: 1,
+					updatedAt: now,
+				},
+			},
+			nodeOrder: ["draft", "check", "eval"],
+		};
+		const unreadableSummary = renderAwaitingSettlementWorkflowsBlock([
+			{ wf: unreadableWf, contentDigestUnreadable: true },
+		]).join("\n");
+		expect(unreadableSummary).toContain("Observed: unknown (1 run, content unreadable)");
+		expect(unreadableSummary).toContain("Evaluation [reported]: pass (r1 @c1 · freshness unknown)");
+
+		const unreadableGraph = renderWorkflowGraph(unreadableWf, { liveDigest: null });
+		expect(unreadableGraph).toContain("Content: unknown");
+		expect(unreadableGraph).toContain("@c1 · freshness unknown");
+
+		const unreadableJson = serializeLiveWorkflowForJson(unreadableWf, {
+			now,
+			settlementInput: { wf: unreadableWf, contentDigestUnreadable: true },
+		});
+		expect(unreadableJson.contentFreshness).toBe("unknown");
+		expect(unreadableJson.settlement?.runtimeChecks?.freshness).toBe("unknown");
+		expect(unreadableJson.settlement?.evaluation?.freshness).toBe("unknown");
 	});
 });

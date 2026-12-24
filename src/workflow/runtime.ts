@@ -83,6 +83,7 @@ import type { VizEvent } from "../tui/view/types.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 import {
 	AcceptanceRunner,
+	computeWorktreeContentDigest,
 	computeWorktreeContentFingerprint,
 	observeMemberVerificationForHost,
 } from "./acceptance-runner.js";
@@ -3368,6 +3369,7 @@ export class StewardRuntime {
 						task.endDirty === undefined ||
 						!endDirtiness.ok;
 					const verificationScope = cleanThroughout ? "git_tree" : "working_dir";
+					const contentDigest = computeWorktreeContentDigest(snapWt.path);
 					const bgSummary = extractBgCheckSummary(`${task.command}\n${receiptText}`, task.exitCode);
 					recordTaskVerification(
 						this.paths,
@@ -3376,6 +3378,7 @@ export class StewardRuntime {
 							command: task.command,
 							relCwd: ".",
 							fingerprint: fp,
+							...(contentDigest ? { contentDigest } : {}),
 							ok: task.status === "passed",
 							exitCode: task.exitCode ?? null,
 							durationMs: Math.max(0, (task.finishedAt ?? Date.now()) - task.startedAt),
@@ -3419,11 +3422,13 @@ export class StewardRuntime {
 			const commitMatches = !task.startFullCommit || !task.endFullCommit || task.startFullCommit === task.endFullCommit;
 			const fingerprintMatches = Boolean(fp && task.startFingerprint && fp === task.startFingerprint);
 			if (fp && task.startFingerprint && commitMatches && fingerprintMatches) {
+				const contentDigest = computeWorktreeContentDigest(task.dir);
 				const bgSummary = extractBgCheckSummary(`${task.command}\n${receiptText}`, task.exitCode);
 				recordTaskVerification(this.paths, task.taskId, {
 					command: task.command,
 					relCwd: ".",
 					fingerprint: fp,
+					...(contentDigest ? { contentDigest } : {}),
 					ok: task.status === "passed",
 					exitCode: task.exitCode ?? null,
 					durationMs: Math.max(0, (task.finishedAt ?? Date.now()) - task.startedAt),

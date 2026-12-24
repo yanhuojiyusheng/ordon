@@ -8,11 +8,18 @@
 
 import {
 	effectiveEdgeMax,
+	evaluateNodeContentFreshness,
+	formatContentRev,
+	latestWorkflowContentRevision,
+	lookupWorkflowContentRev,
+	type GraphContentRevision,
 	type GraphEdge,
 	type GraphNodeRecord,
+	type GraphWorkflowBaseSync,
 	type GraphWorkflowRecord,
 	isVerdictNode,
 } from "./graph-model.ts";
+import { shortContentDigest } from "./worktree-fingerprint.ts";
 
 export const GRAPH_BADGE_LEGEND =
 	"✓ done/passed · ● running · ○ waiting · ✗ blocked · ⊘ skipped/cancelled";
@@ -67,7 +74,48 @@ export function topologicalNodeOrder(wf: Pick<GraphWorkflowRecord, "nodeOrder" |
 	return order;
 }
 
-function describeNode(node: GraphNodeRecord, isOutput: boolean, extra?: string): string {
+function formatNodeRevisionSuffix(
+	wf: Pick<GraphWorkflowRecord, "round" | "baseSync" | "worktreeId" | "contentRevisions">,
+	node: GraphNodeRecord,
+	liveDigest: string | null | undefined,
+): string | undefined {
+	if (node.state === "waiting" || node.state === "running" || node.state === "skipped" || node.state === "cancelled") {
+		return undefined;
+	}
+	const isWrite = node.kind === "agent" && node.readOnly !== true;
+	const revLabel = formatContentRev(node.artifactRev);
+	if (isWrite) {
+		return revLabel;
+	}
+	// Run gate or read-only agent node (evaluator / reviewer / explorer)
+	if (!node.artifactDigest && !node.artifactRev && !node.artifactStaleOnComplete) {
+		return undefined;
+	}
+	const currentDigest = liveDigest === undefined ? latestWorkflowContentRevision(wf)?.digest : (liveDigest ?? undefined);
+	const currentRev = lookupWorkflowContentRev(wf, currentDigest);
+	const currentLabel = formatContentRev(currentRev) ?? (currentDigest ? shortContentDigest(currentDigest) : undefined);
+
+	if (node.artifactStaleOnComplete) {
+		return currentLabel ? `STALE (mutated during run, current ${currentLabel})` : "STALE (mutated during run)";
+	}
+	const freshness = evaluateNodeContentFreshness(wf, node, currentDigest);
+	if (freshness === "stale") {
+		const at = revLabel ? `@${revLabel} · ` : "";
+		return `${at}STALE (${currentLabel ? `current ${currentLabel}` : "content changed"})`;
+	}
+	if (freshness === "unknown") {
+		return revLabel ? `@${revLabel} · freshness unknown` : "freshness unknown";
+	}
+	return revLabel ? `@${revLabel}` : undefined;
+}
+
+function describeNode(
+	wf: Pick<GraphWorkflowRecord, "round" | "baseSync" | "worktreeId" | "contentRevisions">,
+	node: GraphNodeRecord,
+	isOutput: boolean,
+	extra?: string,
+	liveDigest?: string | null,
+): string {
 	const parts: string[] = [];
 	if (node.kind === "agent") {
 		parts.push(`${node.target ?? "?"}${node.readOnly ? " (ro)" : ""}`);
@@ -78,6 +126,8 @@ function describeNode(node: GraphNodeRecord, isOutput: boolean, extra?: string):
 	if (extra) parts.push(extra);
 	if (node.taskId) parts.push(node.taskId);
 	if (node.verdict) parts.push(node.verdict);
+	const revSuffix = formatNodeRevisionSuffix(wf, node, liveDigest);
+	if (revSuffix) parts.push(revSuffix);
 	if (isOutput) parts.push("exit");
 	if (node.activations > 1) parts.push(`×${node.activations}`);
 	if (node.state === "blocked" && node.blockReason) parts.push(`BLOCKED: ${clip(node.blockReason, 80)}`);
@@ -102,6 +152,13 @@ export interface RenderGraphOptions {
 	legend?: boolean;
 	/** When true, render 1-node pipelines as a single compact line. */
 	compactSingle?: boolean;
+	/**
+	 * Live content digest sampled by the caller:
+	 * - `string`: current live digest (`git:<treeSha>`, `dirty:<sha256>`, or `artifact:<sha256>`)
+	 * - `null`: caller probed a tracked worktree and it was missing/unreadable (fail-closed `unknown`)
+	 * - `undefined`: caller did not probe live content (uses recorded `wf.contentRevisions` if any)
+	 */
+	liveDigest?: string | null;
 }
 
 /**
@@ -178,19 +235,40 @@ export function renderWorkflowGraph(
 		| "nodeOrder"
 		| "edges"
 		| "edgeStates"
-	>,
+	> & {
+		contentSeq?: number;
+		contentRevisions?: GraphContentRevision[];
+		baseSync?: GraphWorkflowBaseSync;
+	},
 	options: RenderGraphOptions = {},
 ): string {
 	const roundTag = wf.round > 1 ? ` · round #${wf.round} (${wf.reworkCount} rework)` : "";
 	const wtTag = wf.worktreeId ? ` · wt:${wf.worktreeId}` : "";
 	const contribTag = wf.contributors.length > 0 ? ` · writers: ${wf.contributors.join(", ")}` : "";
+	const contentTag = (() => {
+		if (options.liveDigest === null) {
+			return wf.worktreeId ? " · Content: unknown" : "";
+		}
+		const latest = latestWorkflowContentRevision(wf);
+		if (typeof options.liveDigest === "string" && options.liveDigest) {
+			const rev = lookupWorkflowContentRev(wf, options.liveDigest);
+			const short = shortContentDigest(options.liveDigest);
+			if (rev !== undefined) return ` · Content: c${rev} (${short})`;
+			if (latest) return ` · Content: ${short} (modified after c${latest.rev})`;
+			return "";
+		}
+		if (latest) {
+			return ` · Content: c${latest.rev} (${shortContentDigest(latest.digest)})`;
+		}
+		return "";
+	})();
 
 	if (options.compactSingle && wf.nodeOrder.length === 1 && wf.edges.length === 0) {
 		const only = wf.nodes[wf.nodeOrder[0]!]!;
-		return `[${wf.id}${wf.name ? ` · ${wf.name}` : ""}] ${wf.status}${roundTag}${wtTag} · ${nodeBadge(only)} ${describeNode(only, false, options.describe?.(only))}`;
+		return `[${wf.id}${wf.name ? ` · ${wf.name}` : ""}] ${wf.status}${roundTag}${wtTag}${contentTag} · ${nodeBadge(only)} ${describeNode(wf, only, false, options.describe?.(only), options.liveDigest)}`;
 	}
 
-	const lines: string[] = [`[${wf.id}${wf.name ? ` · ${wf.name}` : ""}] ${wf.status}${roundTag}${wtTag}${contribTag}`];
+	const lines: string[] = [`[${wf.id}${wf.name ? ` · ${wf.name}` : ""}] ${wf.status}${roundTag}${wtTag}${contribTag}${contentTag}`];
 	if (wf.entryNodes.length > 0) {
 		lines.push(`  entry → ${wf.entryNodes.join(", ")}`);
 	}
@@ -208,7 +286,7 @@ export function renderWorkflowGraph(
 		const node = wf.nodes[id];
 		if (!node) continue;
 		const isOut = outputSet.has(id);
-		lines.push(`  ${nodeBadge(node)} ${id.padEnd(width)}  ${describeNode(node, isOut, options.describe?.(node))}`);
+		lines.push(`  ${nodeBadge(node)} ${id.padEnd(width)}  ${describeNode(wf, node, isOut, options.describe?.(node), options.liveDigest)}`);
 		const outs = wf.edges.filter((e) => e.from === id);
 		const rows = outs.map((e) => edgeLine(e, wf));
 		const hasNormalOut = outs.some((e) => e.when === "pass" || e.when === "always");

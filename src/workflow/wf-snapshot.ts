@@ -17,13 +17,18 @@ import {
 	type DeliverableVerificationItem,
 } from "./deliverable.ts";
 import {
+	evaluateNodeContentFreshness,
+	formatContentRev,
 	isWorkflowVerificationStaleAfterSync,
+	latestWorkflowContentRevision,
+	lookupWorkflowContentRev,
 	nodeRequiresExplicitVerdict,
 	type GraphEdge,
 	type GraphNodeRecord,
 	type GraphWorkflowBaseSync,
 	type GraphWorkflowHistoryRecord,
 	type GraphWorkflowRecord,
+	type NodeContentFreshness,
 } from "./graph-model.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
 import type { SettlementWorkflowInput } from "./settlement-summary.ts";
@@ -38,8 +43,8 @@ import { isTrustworthyVerificationCommand } from "./verification.ts";
  */
 export type FactProvenance = "observed" | "reported" | "derived" | "unknown";
 
-/** Validity/freshness of observed verification checks relative to the live worktree content fingerprint. */
-export type FactFreshness = "fresh" | "stale" | "mixed" | "none";
+/** Validity/freshness of observed verification checks relative to the live workflow content digest/fingerprint. */
+export type FactFreshness = "fresh" | "stale" | "mixed" | "unknown" | "none";
 
 /** Stable machine-readable restriction/error codes surfaced by runtime guards and `get_wf({ section: "capabilities" })`. */
 export type StewardErrorCode =
@@ -113,6 +118,12 @@ export interface GetWfJsonNode {
 	deliverable?: DeliverableDecisionBrief;
 	/** Full persisted deliverable Markdown body (populated only when include=["deliverables"]). */
 	deliverableBody?: string;
+	/** Readable monotonic content revision bound to this node (e.g. `"c4"`). */
+	artifactRev?: string;
+	/** Content digest bound to this node when it completed. */
+	artifactDigest?: string;
+	/** Objective freshness of this completed check/eval node relative to the workflow's live content. */
+	freshness?: NodeContentFreshness;
 	activations: number;
 	updatedAt: number;
 }
@@ -137,9 +148,22 @@ export interface GetWfJsonSettlement {
 	/** Set to `"unknown"` when the workflow has a worktree whose diff could not be observed. */
 	diffStatus?: "unknown";
 	drift?: { aheadCommits: number; diverged: boolean; overlappingFiles: string[]; summary?: string; provenance: "observed" };
-	runtimeChecks?: { passed: number; failed: number; stale: number; provenance: "observed"; freshness: FactFreshness };
+	runtimeChecks?: {
+		passed: number;
+		failed: number;
+		stale: number;
+		unknown?: number;
+		provenance: "observed";
+		freshness: FactFreshness;
+	};
 	selfReportedChecks?: string;
-	evaluation?: { status: "pass" | "fail" | "pending" | "blocked"; provenance: "reported" };
+	evaluation?: {
+		status: "pass" | "fail" | "pending" | "blocked";
+		provenance: "reported";
+		artifactRev?: string;
+		artifactDigest?: string;
+		freshness?: NodeContentFreshness;
+	};
 }
 
 export interface GetWfJsonIntegrationItem {
@@ -199,6 +223,10 @@ export interface GetWfJsonWorkflow {
 	round: number;
 	reworkCount: number;
 	hasWorktree: boolean;
+	/** Current workflow content revision (`{ rev: "c5", digest: "git:..." }`), when tracked and readable. */
+	currentRevision?: { rev?: string; digest: string };
+	/** Set to `"unknown"` when a tracked worktree's live content could not be inspected. */
+	contentFreshness?: "unknown";
 	baseSync?: GraphWorkflowBaseSync & { checksStale: boolean };
 	contributors: string[];
 	createdAt: number;
@@ -844,13 +872,28 @@ function summarizeRuntimeChecks(input: SettlementWorkflowInput): GetWfJsonSettle
 	let passed = 0;
 	let failed = 0;
 	let stale = 0;
+	let unknown = 0;
 	const coveredRunCmds = new Set<string>();
 	const roundChecksStale = isWorkflowVerificationStaleAfterSync(input.wf);
+	const liveDigest = input.liveContentDigest?.trim() || undefined;
+	const unreadable = input.contentDigestUnreadable === true;
 	for (const id of input.wf.nodeOrder) {
 		const n = Object.hasOwn(input.wf.nodes, id) ? input.wf.nodes[id] : undefined;
 		if (!n || n.kind !== "run" || !n.gateResults?.length) continue;
+		const hasDigestStamp = Boolean(n.artifactDigest || n.artifactStaleOnComplete);
+		const runFreshness = unreadable
+			? "unknown"
+			: roundChecksStale
+				? "stale"
+				: hasDigestStamp
+					? evaluateNodeContentFreshness(input.wf, n, liveDigest)
+					: "fresh";
 		for (const r of n.gateResults) {
-			if (roundChecksStale) {
+			if (runFreshness === "unknown") {
+				unknown += 1;
+				continue;
+			}
+			if (runFreshness === "stale") {
 				stale += 1;
 				continue;
 			}
@@ -868,8 +911,25 @@ function summarizeRuntimeChecks(input: SettlementWorkflowInput): GetWfJsonSettle
 		if (!prev || entry.at >= prev.at) latestByKey.set(key, entry);
 	}
 	for (const entry of latestByKey.values()) {
-		const isFresh = !liveFp || entry.fingerprint === liveFp;
-		if (!isFresh) {
+		if (unreadable) {
+			unknown += 1;
+			continue;
+		}
+		let freshness: "fresh" | "stale" | "unknown";
+		if (liveDigest && entry.contentDigest) {
+			freshness = entry.contentDigest === liveDigest ? "fresh" : "stale";
+		} else if (liveFp) {
+			freshness = entry.fingerprint === liveFp ? "fresh" : "stale";
+		} else if (input.wf.worktreeId) {
+			freshness = "unknown";
+		} else {
+			freshness = liveDigest ? "unknown" : "fresh";
+		}
+		if (freshness === "unknown") {
+			unknown += 1;
+			continue;
+		}
+		if (freshness === "stale") {
 			stale += 1;
 			continue;
 		}
@@ -877,31 +937,75 @@ function summarizeRuntimeChecks(input: SettlementWorkflowInput): GetWfJsonSettle
 		if (entry.ok) passed += 1;
 		else failed += 1;
 	}
-	if (passed === 0 && failed === 0 && stale === 0) return undefined;
-	const freshness: FactFreshness = stale === 0 ? "fresh" : passed + failed === 0 ? "stale" : "mixed";
-	return { passed, failed, stale, provenance: "observed", freshness };
+	if (passed === 0 && failed === 0 && stale === 0 && unknown === 0) return undefined;
+	const freshTotal = passed + failed;
+	const freshness: FactFreshness =
+		unknown > 0 && freshTotal === 0 && stale === 0
+			? "unknown"
+			: stale === 0 && unknown === 0
+				? "fresh"
+				: freshTotal === 0 && unknown === 0
+					? "stale"
+					: "mixed";
+	return {
+		passed,
+		failed,
+		stale,
+		...(unknown > 0 ? { unknown } : {}),
+		provenance: "observed",
+		freshness,
+	};
 }
 
-function summarizeEvaluation(wf: GraphWorkflowRecord): GetWfJsonSettlement["evaluation"] {
+function summarizeEvaluation(
+	wf: GraphWorkflowRecord,
+	liveContentDigest?: string,
+	contentDigestUnreadable?: boolean,
+): GetWfJsonSettlement["evaluation"] {
 	let hasPass = false;
 	let hasFail = false;
 	let hasBlocked = false;
 	let hasPending = false;
+	const evalNodes: GraphNodeRecord[] = [];
 	for (const id of wf.nodeOrder) {
 		const node = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
 		if (!node || node.kind !== "agent" || node.state === "skipped") continue;
 		const isEval = node.verdict !== undefined || nodeRequiresExplicitVerdict(wf, node);
 		if (!isEval) continue;
+		evalNodes.push(node);
 		if (node.verdict === "fail" || node.state === "failed") hasFail = true;
 		else if (node.verdict === "pass" || node.state === "passed") hasPass = true;
 		else if (node.state === "blocked") hasBlocked = true;
 		else if (node.state !== "done") hasPending = true;
 	}
-	if (hasFail) return { status: "fail", provenance: "reported" };
-	if (hasBlocked) return { status: "blocked", provenance: "reported" };
-	if (hasPending) return { status: "pending", provenance: "reported" };
-	if (hasPass) return { status: "pass", provenance: "reported" };
-	return undefined;
+	const status = hasFail ? "fail" : hasBlocked ? "blocked" : hasPending ? "pending" : hasPass ? "pass" : undefined;
+	if (!status) return undefined;
+	const stampedNodes = evalNodes.filter(
+		(n) =>
+			(n.verdict === "pass" || n.verdict === "fail" || n.state === "passed" || n.state === "failed") &&
+			(n.artifactDigest !== undefined || n.artifactStaleOnComplete === true),
+	);
+	if (stampedNodes.length === 0) {
+		return { status, provenance: "reported" };
+	}
+	const liveDigest = liveContentDigest?.trim() || undefined;
+	const latestEval = stampedNodes[stampedNodes.length - 1]!;
+	const freshnesses = stampedNodes.map((n) =>
+		contentDigestUnreadable ? "unknown" : evaluateNodeContentFreshness(wf, n, liveDigest),
+	);
+	const freshness: NodeContentFreshness = freshnesses.includes("stale")
+		? "stale"
+		: freshnesses.includes("unknown")
+			? "unknown"
+			: "fresh";
+	const revLabel = formatContentRev(latestEval.artifactRev);
+	return {
+		status,
+		provenance: "reported",
+		...(revLabel ? { artifactRev: revLabel } : {}),
+		...(latestEval.artifactDigest ? { artifactDigest: latestEval.artifactDigest } : {}),
+		freshness,
+	};
 }
 
 function buildWorkflowJsonOutput(
@@ -994,9 +1098,18 @@ export function serializeLiveWorkflowForJson(
 		includeDeliverableBodies?: boolean;
 		includeNotesFor?: { actor: string; isOwner: boolean };
 		settlementInput?: SettlementWorkflowInput;
+		liveContentDigest?: string;
+		contentDigestUnreadable?: boolean;
 	},
 ): GetWfJsonWorkflow {
 	const includeStructured = options.includeOutput === true || options.includeDeliverableBodies === true;
+	const liveDigest =
+		(options.liveContentDigest ?? options.settlementInput?.liveContentDigest)?.trim() || undefined;
+	const contentUnreadable =
+		options.contentDigestUnreadable === true || options.settlementInput?.contentDigestUnreadable === true;
+	const effectiveDigest = contentUnreadable ? undefined : (liveDigest ?? latestWorkflowContentRevision(wf)?.digest);
+	const currentRevNum = lookupWorkflowContentRev(wf, effectiveDigest);
+	const currentRevLabel = formatContentRev(currentRevNum);
 	const nodes: GetWfJsonNode[] = [];
 	for (const id of wf.nodeOrder) {
 		const n: GraphNodeRecord | undefined = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
@@ -1009,6 +1122,19 @@ export function serializeLiveWorkflowForJson(
 		const deliverableBody =
 			options.includeDeliverableBodies && options.membersRoot
 				? readContainedDeliverableBody(options.membersRoot, n.outputPath)
+				: undefined;
+		const nodeRevLabel = formatContentRev(n.artifactRev);
+		const isCheckOrReadOnly = n.kind === "run" || n.readOnly === true;
+		const nodeFreshness: NodeContentFreshness | undefined =
+			isCheckOrReadOnly &&
+			(n.artifactDigest !== undefined || n.artifactStaleOnComplete === true) &&
+			n.state !== "waiting" &&
+			n.state !== "running" &&
+			n.state !== "skipped" &&
+			n.state !== "cancelled"
+				? contentUnreadable
+					? "unknown"
+					: evaluateNodeContentFreshness(wf, n, effectiveDigest)
 				: undefined;
 		nodes.push({
 			id: n.id,
@@ -1025,6 +1151,9 @@ export function serializeLiveWorkflowForJson(
 			...(typeof n.risksCount === "number" && n.risksCount > 0 ? { risksCount: n.risksCount } : {}),
 			...(deliverable ? { deliverable } : {}),
 			...(deliverableBody ? { deliverableBody } : {}),
+			...(nodeRevLabel ? { artifactRev: nodeRevLabel } : {}),
+			...(n.artifactDigest ? { artifactDigest: n.artifactDigest } : {}),
+			...(nodeFreshness ? { freshness: nodeFreshness } : {}),
 			activations: n.activations,
 			updatedAt: n.updatedAt,
 		});
@@ -1045,7 +1174,7 @@ export function serializeLiveWorkflowForJson(
 	if (options.settlementInput) {
 		const s = options.settlementInput;
 		const runtimeChecks = summarizeRuntimeChecks(s);
-		const evaluation = summarizeEvaluation(wf);
+		const evaluation = summarizeEvaluation(wf, liveDigest, contentUnreadable);
 		const selfReports = wf.nodeOrder
 			.map((id) => (Object.hasOwn(wf.nodes, id) ? wf.nodes[id]?.selfVerifySummary?.trim() : undefined))
 			.filter((x): x is string => Boolean(x));
@@ -1101,6 +1230,16 @@ export function serializeLiveWorkflowForJson(
 		round: wf.round,
 		reworkCount: wf.reworkCount,
 		hasWorktree: Boolean(wf.worktreeId),
+		...(effectiveDigest
+			? {
+					currentRevision: {
+						...(currentRevLabel ? { rev: currentRevLabel } : {}),
+						digest: effectiveDigest,
+					},
+				}
+			: contentUnreadable
+				? { contentFreshness: "unknown" as const }
+				: {}),
 		...(wf.baseSync
 			? {
 					baseSync: {

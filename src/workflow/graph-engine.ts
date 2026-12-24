@@ -58,12 +58,18 @@ import {
 import type { DeliverableVerdict } from "./deliverable.js";
 import {
 	compileWorkflowComponents,
+	computeWorkflowContentDigest,
 	edgeMatchesOutcome,
 	effectiveEdgeMax,
+	evaluateNodeContentFreshness,
+	formatContentRev,
+	lookupWorkflowContentRev,
 	MAX_LOOP_BOUND,
 	MAX_TOTAL_LOOP_RUNS,
 	nodeRequiresExplicitVerdict,
+	recordWorkflowContentRevision,
 	validateNodeId,
+	workflowHasMutableContent,
 	type CompiledComponent,
 	type GraphEdge,
 	type GraphEdgeOutcome,
@@ -788,6 +794,62 @@ function clearRoundOutcome(node: GraphNodeRecord): void {
 	delete node.blockedLoopEdges;
 	delete node.selfVerifySummary;
 	delete node.risksCount;
+	delete node.artifactDigest;
+	delete node.artifactRev;
+	delete node.startArtifactDigest;
+	delete node.artifactStaleOnComplete;
+}
+
+export function sampleWorkflowLiveDigest(host: RuntimeHost, wf: GraphWorkflowRecord): string | undefined {
+	if (wf.worktreeId) {
+		const wt = host.worktreeOf(wf.worktreeId);
+		if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return undefined;
+		return computeWorkflowContentDigest(wf, { worktreePath: wt.path });
+	}
+	if (!workflowHasMutableContent(wf)) return undefined;
+	return computeWorkflowContentDigest(wf, {
+		projectRoot: host.paths.projectRoot,
+		membersRoot: host.paths.members,
+	});
+}
+
+function buildStaleSettlementAuditNote(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+): string | undefined {
+	if (!workflowHasMutableContent(wf)) return undefined;
+	const liveDigest = sampleWorkflowLiveDigest(host, wf);
+	const currentRev =
+		lookupWorkflowContentRev(wf, liveDigest) ??
+		wf.contentRevisions?.[wf.contentRevisions.length - 1]?.rev;
+	const currentLabel = formatContentRev(currentRev);
+	const staleChecks: string[] = [];
+	const staleEvals: string[] = [];
+	for (const id of wf.nodeOrder) {
+		const n = ownNode(wf, id);
+		if (!n || n.state === "skipped" || n.state === "waiting" || n.state === "cancelled") continue;
+		if (n.kind === "run" && n.gateResults?.length) {
+			const freshness = evaluateNodeContentFreshness(wf, n, liveDigest);
+			if (freshness === "stale") {
+				const revLabel = formatContentRev(n.artifactRev);
+				staleChecks.push(revLabel ? `${n.id} @${revLabel}` : n.id);
+			}
+			continue;
+		}
+		if (n.kind === "agent" && n.readOnly && (n.verdict !== undefined || nodeRequiresExplicitVerdict(wf, n))) {
+			const freshness = evaluateNodeContentFreshness(wf, n, liveDigest);
+			if (freshness === "stale") {
+				const revLabel = formatContentRev(n.artifactRev);
+				staleEvals.push(revLabel ? `${n.id} @${revLabel}` : n.id);
+			}
+		}
+	}
+	if (staleChecks.length === 0 && staleEvals.length === 0) return undefined;
+	const parts: string[] = [];
+	if (staleChecks.length > 0) parts.push(`stale check (${staleChecks.join(", ")})`);
+	if (staleEvals.length > 0) parts.push(`stale evaluation (${staleEvals.join(", ")})`);
+	const atPart = currentLabel ? ` at ${currentLabel}` : "";
+	return `Note: landed${atPart} with ${parts.join(" and ")}`;
 }
 
 function activateNode(
@@ -1447,9 +1509,15 @@ function describeForRender(host: RuntimeHost): (node: GraphNodeRecord) => string
 }
 
 export function renderGraph(host: RuntimeHost, wf: GraphWorkflowRecord, compactSingle = false): string {
+	let liveDigest: string | null | undefined;
+	if (wf.worktreeId || wf.contentRevisions?.length) {
+		const sampled = sampleWorkflowLiveDigest(host, wf);
+		liveDigest = sampled ?? (wf.worktreeId ? null : undefined);
+	}
 	return renderWorkflowGraph(wf, {
 		describe: describeForRender(host),
 		compactSingle,
+		...(liveDigest !== undefined ? { liveDigest } : {}),
 	});
 }
 
@@ -2089,6 +2157,13 @@ async function dispatchAgent(
 				return false;
 			}
 			cur.taskId = res.taskId;
+			if (cur.readOnly === true && workflowHasMutableContent(liveWf)) {
+				const startDigest = sampleWorkflowLiveDigest(host, liveWf);
+				if (startDigest) {
+					recordWorkflowContentRevision(liveWf, startDigest, Date.now());
+					cur.startArtifactDigest = startDigest;
+				}
+			}
 			if (!cur.assignedMember && !res.waitingPool && res.target && !res.target.startsWith("pool:")) {
 				cur.assignedMember = res.target;
 			}
@@ -2256,6 +2331,7 @@ function launchRun(
 	}
 
 	emitRunLaunchViz(host, wf, node, commands, triggerSender);
+	const runStartDigest = sampleWorkflowLiveDigest(host, wf);
 
 	const ownerOwnWorktreesDir = wf.owner !== "boss" ? workflowOwnerOwnWorktreesDir(host, wf.owner) : undefined;
 	const nonBossSandboxWrap =
@@ -2322,12 +2398,27 @@ function launchRun(
 				}
 			}
 		}
-		await applyRunOutcome(host, hooks, wfId, nodeId, activation, (n) => {
+		const runEndDigest = sampleWorkflowLiveDigest(host, wf);
+		await applyRunOutcome(host, hooks, wfId, nodeId, activation, (n, liveWf, now) => {
 			n.verdict = ok ? "pass" : "fail";
 			n.state = ok ? "passed" : "failed";
-			n.evaluatedVersion = wf.round;
+			n.evaluatedVersion = liveWf.round;
 			n.gateResults = results;
 			n.outputSummary = formatGateSummary(results);
+			if (runStartDigest && runEndDigest && runStartDigest !== runEndDigest) {
+				n.artifactStaleOnComplete = true;
+				delete n.artifactDigest;
+				delete n.artifactRev;
+			} else if (runEndDigest) {
+				const rev = recordWorkflowContentRevision(liveWf, runEndDigest, now);
+				n.artifactDigest = runEndDigest;
+				if (rev !== undefined) n.artifactRev = rev;
+				delete n.artifactStaleOnComplete;
+			} else {
+				delete n.artifactDigest;
+				delete n.artifactRev;
+				delete n.artifactStaleOnComplete;
+			}
 			return ok ? undefined : failReason || "Run command failed.";
 		});
 	})().catch((error) => {
@@ -2347,7 +2438,7 @@ async function applyRunOutcome(
 	wfId: string,
 	nodeId: string,
 	activation: number,
-	apply: (node: GraphNodeRecord) => string | undefined,
+	apply: (node: GraphNodeRecord, wf: GraphWorkflowRecord, now: number) => string | undefined,
 ): Promise<void> {
 	const ctx: EngineCtx = {
 		host,
@@ -2362,7 +2453,7 @@ async function applyRunOutcome(
 		if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.activations !== activation) {
 			return undefined;
 		}
-		const failReason = apply(node);
+		const failReason = apply(node, wf, ctx.now);
 		const ok = node.verdict === "pass";
 		const detail = ok ? node.outputSummary : failReason || node.outputSummary;
 		node.updatedAt = ctx.now;
@@ -2811,6 +2902,38 @@ export function onWorkflowTaskDeliveredForHost(
 		node.updatedAt = ctx.now;
 		if (!node.readOnly && !wf.contributors.includes(input.sender.name)) {
 			wf.contributors.push(input.sender.name);
+		}
+		if (workflowHasMutableContent(wf)) {
+			const endDigest = sampleWorkflowLiveDigest(host, wf);
+			if (node.readOnly) {
+				const startDigest = node.startArtifactDigest;
+				if (startDigest && endDigest && startDigest !== endDigest) {
+					node.artifactStaleOnComplete = true;
+					delete node.artifactDigest;
+					delete node.artifactRev;
+				} else if (endDigest) {
+					const rev = recordWorkflowContentRevision(wf, endDigest, ctx.now);
+					node.artifactDigest = endDigest;
+					if (rev !== undefined) node.artifactRev = rev;
+					delete node.artifactStaleOnComplete;
+				} else {
+					delete node.artifactDigest;
+					delete node.artifactRev;
+					delete node.artifactStaleOnComplete;
+				}
+				delete node.startArtifactDigest;
+			} else {
+				if (endDigest) {
+					const rev = recordWorkflowContentRevision(wf, endDigest, ctx.now);
+					node.artifactDigest = endDigest;
+					if (rev !== undefined) node.artifactRev = rev;
+				} else {
+					delete node.artifactDigest;
+					delete node.artifactRev;
+				}
+				delete node.artifactStaleOnComplete;
+				delete node.startArtifactDigest;
+			}
 		}
 		markDirty();
 		if (node.state !== "running") return "refreshed" as const;
@@ -5764,9 +5887,11 @@ export async function finishWfForHost(
 			}
 			let merged = false;
 			let mergeNote = "";
+			let staleAuditNote: string | undefined;
 
 			if (hasLiveWt && wt) {
 				if (entry.merge === true) {
+					staleAuditNote = buildStaleSettlementAuditNote(host, wf);
 					const firstWrite = wf.nodeOrder.map((id) => ownNode(wf, id)).find((n) => n && isWriteNode(n));
 					const derivedTitle = deriveTaskTitle(wf.name ?? firstWrite?.title, firstWrite?.goal ?? wf.id);
 					const commitMsg = redactCommandSecrets(
@@ -5897,7 +6022,11 @@ export async function finishWfForHost(
 				}
 			}
 			const releaseNotes = await finishArchivedWorkflowCloseout(host, hooks, archivedSnapshot ?? wf, actor);
-			const tempSuffix = releaseNotes.length > 0 ? `\n${releaseNotes.join("\n")}` : "";
+			const extraLines = [
+				...(merged && staleAuditNote ? [staleAuditNote] : []),
+				...releaseNotes,
+			];
+			const tempSuffix = extraLines.length > 0 ? `\n${extraLines.join("\n")}` : "";
 			results.push({
 				wfId: entry.wfId,
 				ok: true,

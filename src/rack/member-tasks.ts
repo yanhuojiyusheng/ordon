@@ -18,7 +18,13 @@ import { deriveTaskTitle, normalizeLiteralPath, normalizeTaskTitle, resolveTaskG
 import { readContainedDeliverableBody } from "../workflow/deliverable.ts";
 import { formatDepartmentOutputsForReady, inspectDepartmentDeliveryUnits, runGit, type DepartmentDeliveryReport } from "../workflow/dept-unit-inspect.ts";
 import { sanitizeWorktreeLandings, type WorktreeLandingRecord } from "../workflow/worktree-git-state.ts";
-import { sanitizeStoredWorkflow, type GraphWorkflowHistoryRecord, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
+import {
+	computeWorkflowContentDigest,
+	sanitizeStoredWorkflow,
+	workflowHasMutableContent,
+	type GraphWorkflowHistoryRecord,
+	type GraphWorkflowRecord,
+} from "../workflow/graph-model.ts";
 import { renderWorkflowGraph, renderWorkflowSummaryLine } from "../workflow/graph-render.ts";
 import {
 	aggregateDepartmentModules,
@@ -87,7 +93,11 @@ import {
 	createSettlementDriftBatchCache,
 	type SettlementDriftBatchCache,
 } from "../workflow/integration-drift.ts";
-import { computeWorktreeContentFingerprint, probeWorktreeCleanState } from "../workflow/worktree-fingerprint.ts";
+import {
+	computeWorktreeContentDigest,
+	computeWorktreeContentFingerprint,
+	probeWorktreeCleanState,
+} from "../workflow/worktree-fingerprint.ts";
 import { fastWorktreeConflictMarker, PROJECT_PATHS } from "../workflow/worktree-git-state.ts";
 import {
 	classifyWorkflowStepRow,
@@ -790,8 +800,24 @@ function formatDiskWorkflowDetail(
 	stewardRoot: string,
 	includeDeliverables = false,
 ): string {
-	const lines: string[] = [renderWorkflowGraph(wf)];
 	const projectRoot = projectRootFromStewardRoot(stewardRoot);
+	const membersRoot = join(stewardRoot, "members");
+	let liveDigest: string | null | undefined;
+	if (wf.worktreeId || wf.contentRevisions?.length) {
+		const wtPath = wf.worktreeId ? resolveDiskWorktreePath(stewardRoot, wf.worktreeId) : undefined;
+		const sampled = wf.worktreeId
+			? wtPath
+				? computeWorktreeContentDigest(wtPath)
+				: undefined
+			: workflowHasMutableContent(wf)
+				? computeWorkflowContentDigest(wf, {
+						...(projectRoot ? { projectRoot } : {}),
+						membersRoot,
+					})
+				: undefined;
+		liveDigest = sampled ?? (wf.worktreeId ? null : undefined);
+	}
+	const lines: string[] = [renderWorkflowGraph(wf, liveDigest !== undefined ? { liveDigest } : {})];
 	lines.push(
 		`Owner: ${wf.owner}${wf.ownerDepartment ? ` (${wf.ownerDepartment})` : ""} · Round: #${wf.round} (${wf.reworkCount} rework)${wf.parentWfId ? ` · Parent: ${wf.parentWfId}` : ""}`,
 	);
@@ -1098,6 +1124,26 @@ function buildDiskSettlementWorkflowInput(
 		wtPath && verEntries.length > 0
 			? computeWorktreeContentFingerprint(wtPath, probe ? { headSha: probe.headSha, clean: probe.clean } : undefined)
 			: undefined;
+	const projectRoot = projectRootFromStewardRoot(stewardRoot);
+	const membersRoot = join(stewardRoot, "members");
+	let liveContentDigest: string | undefined;
+	let contentDigestUnreadable = false;
+	if (wtPath && wtEntry?.kind !== "department") {
+		liveContentDigest = computeWorktreeContentDigest(
+			wtPath,
+			probe ? { headSha: probe.headSha, clean: probe.clean } : undefined,
+		);
+		if (!liveContentDigest && wf.worktreeId) {
+			contentDigestUnreadable = true;
+		}
+	} else if (wf.worktreeId) {
+		contentDigestUnreadable = true;
+	} else if (workflowHasMutableContent(wf)) {
+		liveContentDigest = computeWorkflowContentDigest(wf, {
+			...(projectRoot ? { projectRoot } : {}),
+			membersRoot,
+		});
+	}
 
 	const deptLookupKey = wtEntry?.department?.trim() || wf.ownerDepartment?.trim() || "";
 	const getDeptWtPath = (): string | undefined => {
@@ -1167,7 +1213,6 @@ function buildDiskSettlementWorkflowInput(
 			: undefined;
 
 	const rawMembers = diskTeam.members ?? {};
-	const projectRoot = projectRootFromStewardRoot(stewardRoot);
 	return {
 		wf,
 		...(projectRoot ? { projectRoot } : {}),
@@ -1189,6 +1234,8 @@ function buildDiskSettlementWorkflowInput(
 			: {}),
 		...(verEntries.length > 0 ? { verificationEntries: verEntries } : {}),
 		...(liveFingerprint ? { liveFingerprint } : {}),
+		...(liveContentDigest ? { liveContentDigest } : {}),
+		...(contentDigestUnreadable ? { contentDigestUnreadable: true } : {}),
 	};
 }
 

@@ -17,7 +17,8 @@ import {
 } from "./dept-delivery-units.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 import { formatIntegrationDriftBlock } from "./acceptance.js";
-import { computeIntegrationDrift } from "./acceptance-runner.js";
+import { computeIntegrationDrift, computeWorktreeContentDigest, computeWorktreeContentFingerprint } from "./acceptance-runner.js";
+import { rebindVerificationEntriesAfterCheckpoint } from "./verification-store.js";
 import {
 	formatIntegrationPreview,
 	previewWorktreeIntegration,
@@ -112,7 +113,7 @@ export function checkpointSharedWorktreeForStep(input: {
 	host: {
 		worktreeOf(taskId: string): WorktreeRecord | undefined;
 		onWarning(message: string): void;
-		paths?: Pick<StewardPaths, "workflows" | "locks">;
+		paths?: Pick<StewardPaths, "workflows" | "locks"> & Partial<Pick<StewardPaths, "root">>;
 	};
 	worktreeId: string | undefined;
 	workflowId: string | undefined;
@@ -126,6 +127,8 @@ export function checkpointSharedWorktreeForStep(input: {
 	if (!worktreeId || readOnly || workflowNodeKind === "eval") return;
 	const sharedWt = host.worktreeOf(worktreeId);
 	if (!sharedWt || isDepartmentWorktree(sharedWt) || !existsSync(sharedWt.path)) return;
+	const preFingerprint = computeWorktreeContentFingerprint(sharedWt.path);
+	const preDigest = computeWorktreeContentDigest(sharedWt.path);
 	const cp = checkpointWorktreeCommit(
 		sharedWt.path,
 		`steward(${workflowId ?? worktreeId}/${workflowNodeId ?? taskId ?? "step"}): ${senderName} checkpoint`,
@@ -133,6 +136,23 @@ export function checkpointSharedWorktreeForStep(input: {
 	if (!cp.ok) {
 		host.onWarning(`Workflow ${workflowId ?? worktreeId} step checkpoint commit failed: ${cp.reason}`);
 		return;
+	}
+	if (cp.committed && host.paths?.root && (preFingerprint || preDigest)) {
+		const postFingerprint = computeWorktreeContentFingerprint(sharedWt.path);
+		const postDigest = computeWorktreeContentDigest(sharedWt.path);
+		const targetTaskIds = [taskId, workflowId].filter((id): id is string => Boolean(id?.trim()));
+		if (targetTaskIds.length > 0 && (postFingerprint || postDigest)) {
+			rebindVerificationEntriesAfterCheckpoint(
+				{ root: host.paths.root, locks: host.paths.locks },
+				targetTaskIds,
+				{
+					...(preFingerprint ? { preFingerprint } : {}),
+					...(postFingerprint ? { postFingerprint } : {}),
+					...(preDigest ? { preDigest } : {}),
+					...(postDigest ? { postDigest } : {}),
+				},
+			);
+		}
 	}
 	if (cp.mergeCompleted && workflowId && host.paths) {
 		try {

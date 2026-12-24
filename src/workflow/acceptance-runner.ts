@@ -48,11 +48,12 @@ import {
 } from "./verification.js";
 import { recordTaskVerification } from "./verification-store.js";
 import { isDepartmentWorktree, projectWorktreeNodeModules, type WorktreeRecord } from "./worktree.js";
-import { computeWorktreeContentFingerprint, isPathWithinRoot } from "./worktree-fingerprint.ts";
+import { computeWorktreeContentDigest, computeWorktreeContentFingerprint, isPathWithinRoot } from "./worktree-fingerprint.ts";
 import { PROJECT_PATHS } from "./worktree-git-state.ts";
 
 export {
 	computeIntegrationDrift,
+	computeWorktreeContentDigest,
 	computeWorktreeContentFingerprint,
 	computeWorktreeDrift,
 	isPathWithinRoot,
@@ -977,12 +978,14 @@ export function observeMemberVerificationForHost(
 	const relCwd = canonicalCwd === canonicalBase ? "." : relative(canonicalBase, canonicalCwd).replace(/\\/g, "/");
 	const fingerprint = computeWorktreeContentFingerprint(canonicalBase);
 	if (!fingerprint) return;
+	const contentDigest = computeWorktreeContentDigest(canonicalBase);
 	const exitCode = event.ok ? 0 : 1;
 	const summary = extractBgCheckSummary(`${event.command}\n${event.outputTail ?? ""}`, exitCode);
 	recordTaskVerification(host.paths, ledgerTaskId, {
 		command: event.command,
 		relCwd,
 		fingerprint,
+		...(contentDigest ? { contentDigest } : {}),
 		ok: event.ok,
 		exitCode,
 		durationMs: event.durationMs,

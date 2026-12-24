@@ -11,7 +11,7 @@ import { childDepartments, isDescendantDepartment } from "../team/department.js"
 import { poolsInScope } from "../team/pool.js";
 import type { Member } from "../team/types.js";
 import type { BossGetWfParams, MemberGetWfParams } from "../tools/wf-schema.js";
-import { computeIntegrationDrift, computeWorktreeContentFingerprint } from "./acceptance-runner.js";
+import { computeIntegrationDrift, computeWorktreeContentDigest, computeWorktreeContentFingerprint } from "./acceptance-runner.js";
 import { createSettlementDriftBatchCache, type SettlementDriftBatchCache } from "./integration-drift.js";
 import { probeWorktreeCleanState } from "./worktree-fingerprint.js";
 import { deriveTaskTitle } from "./brief.js";
@@ -26,7 +26,9 @@ import {
 	type WorkflowEngineHooks,
 } from "./graph-engine.js";
 import {
+	computeWorkflowContentDigest,
 	isWorkflowVerificationStaleAfterSync,
+	workflowHasMutableContent,
 	type GraphWorkflowHistoryRecord,
 	type GraphWorkflowRecord,
 } from "./graph-model.js";
@@ -226,6 +228,8 @@ function buildSettlementWorkflowInput(
 	let diff: SettlementWorkflowInput["diff"];
 	let drift: SettlementWorkflowInput["drift"];
 	let liveFingerprint: string | undefined;
+	let liveContentDigest: string | undefined;
+	let contentDigestUnreadable = false;
 
 	if (hasLiveWt && wt) {
 		const deptName = host.resolveWorktreeDepartment(wt);
@@ -291,6 +295,20 @@ function buildSettlementWorkflowInput(
 				probe ? { headSha: probe.headSha, clean: probe.clean } : undefined,
 			);
 		}
+		liveContentDigest = computeWorktreeContentDigest(
+			wt.path,
+			probe ? { headSha: probe.headSha, clean: probe.clean } : undefined,
+		);
+		if (!liveContentDigest && wf.worktreeId) {
+			contentDigestUnreadable = true;
+		}
+	} else if (wf.worktreeId) {
+		contentDigestUnreadable = true;
+	} else if (workflowHasMutableContent(wf)) {
+		liveContentDigest = computeWorkflowContentDigest(wf, {
+			projectRoot: host.paths.projectRoot,
+			membersRoot: host.paths.members,
+		});
 	}
 
 	return {
@@ -301,6 +319,8 @@ function buildSettlementWorkflowInput(
 		...(drift ? { drift } : {}),
 		...(verificationEntries.length > 0 ? { verificationEntries } : {}),
 		...(liveFingerprint ? { liveFingerprint } : {}),
+		...(liveContentDigest ? { liveContentDigest } : {}),
+		...(contentDigestUnreadable ? { contentDigestUnreadable: true } : {}),
 	};
 }
 
