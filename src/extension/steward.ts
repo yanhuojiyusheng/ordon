@@ -2507,6 +2507,7 @@ export default function (pi: ExtensionAPI) {
 				kind: "system",
 				summary: `${t("Wait timeout", "等待到期")}${suffix}`,
 			});
+			markBossWaking();
 			pi.sendMessage(
 				{ customType: "steward-wait", content: wakeMsg, display: true },
 				{ triggerTurn: true, deliverAs: "followUp" },
@@ -2525,7 +2526,9 @@ export default function (pi: ExtensionAPI) {
 				});
 				if (!stalled || stalled.targets.length === 0) return;
 				cancelBossWait();
-				runtime?.releaseWaitBarrier("boss", "interrupted", true);
+				const flushed = runtime?.releaseWaitBarrier("boss", "interrupted", true);
+				// A released barrier batch (delivered or parked) already owns the boss wake: sending the stall card as well would wake the boss twice for one stall.
+				if (flushed?.delivered || flushed?.parked) return;
 				const capacityFooter = runtime?.formatCapacityFooter("boss", { forceFull: true }) ?? "";
 				const wakeMsg = `${stalled.text}${capacityFooter}`;
 				viewFeed.pushMessage({
@@ -2534,6 +2537,7 @@ export default function (pi: ExtensionAPI) {
 					kind: "system",
 					summary: `${t("Stall wakeup", "无活动超时唤醒")} (${stalled.targets.map((s) => s.codename).join(", ")})`,
 				});
+				markBossWaking();
 				pi.sendMessage(
 					{ customType: "steward-wait", content: wakeMsg, display: true },
 					{ triggerTurn: true, deliverAs: "followUp" },

@@ -6,12 +6,14 @@ import * as __load0 from "../../src/tools/wait.ts";
 import * as __load1 from "../../src/workflow/handover.ts";
 import * as __load4 from "../../src/workflow/report.ts";
 import * as __load2 from "../../src/workflow/wait-barrier.ts";
+import * as __load6 from "../../src/extension/steward.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
-import { BossDeliveryRecord, MemberMessage, TOOL_CTX, deferred, eventOfKind, hireStaff, internals, isWellFormed, mustIndex, toolDetails } from "./_receipt-fixture.ts";
+import { BossDeliveryRecord, MemberMessage, TOOL_CTX, deferred, eventOfKind, hireStaff, internals, isWellFormed, mustGet, mustIndex, toolDetails } from "./_receipt-fixture.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import type { WaitRequest } from "../../src/workflow/wait-barrier.ts";
 import type { TaskOutcome } from "../../src/rack/host.ts";
@@ -686,6 +688,164 @@ it("checkBossWait explicit tasks match armWaitBarrier: with cross-department run
 		gates.get("w3").resolve();
 		runtime.stop();
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("boss wait timers: timeout/stall wakes mark boss running before Pi preflight and a released barrier batch suppresses the duplicate stall wake", async () => {
+	const { default: registerSteward } = __load6;
+	const dir = mkdtempSync(join(tmpdir(), "steward-boss-wait-timers-"));
+	const origStart = StewardRuntime.prototype.start;
+	const captured: StewardRuntime[] = [];
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	const savedWaitSec = process.env.PI_STEWARD_WAIT_SECONDS;
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker" }]);
+		saveTeam(paths, team);
+
+		const handlers = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
+		const tools = new Map<string, { execute(...args: unknown[]): Promise<{ terminate?: boolean }> }>();
+		const sent: Array<{ message: { customType?: string; content?: string }; options?: { triggerTurn?: boolean } }> = [];
+		const userMsgs: string[] = [];
+		const pi = {
+			registerCommand: () => {},
+			registerTool: (def: { name: string; execute(...args: unknown[]): Promise<{ terminate?: boolean }> }) => {
+				tools.set(def.name, def);
+			},
+			on: (ev: string, fn: (payload: unknown, ctx: unknown) => unknown) => {
+				const list = handlers.get(ev) ?? [];
+				list.push(fn);
+				handlers.set(ev, list);
+			},
+			sendMessage: (
+				message: { customType?: string; content?: string },
+				options?: { triggerTurn?: boolean },
+			) => {
+				sent.push({ message, options });
+			},
+			sendUserMessage: (text: string) => {
+				userMsgs.push(text);
+			},
+			getActiveTools: () => [],
+			setActiveTools: () => {},
+			appendEntry: () => {},
+		};
+		registerSteward(pi as unknown as ExtensionAPI);
+		const ctx = {
+			cwd: dir,
+			hasUI: false,
+			isIdle: () => true,
+			hasPendingMessages: () => false,
+			sessionManager: {
+				getSessionId: () => "sess-wait-timers",
+				getBranch: () => [],
+				getEntries: () => [],
+				getSessionFile: () => join(dir, "session.jsonl"),
+			},
+			ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {} },
+		};
+		const emit = async (ev: string, payload: unknown) => {
+			for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
+		};
+		const waitTool = mustGet(tools, "wait", "boss wait tool");
+		const armBossWait = async (params: Record<string, unknown>, beforeSettle?: (rt: StewardRuntime) => void) => {
+			await emit("turn_start", {});
+			// Simulate a talk sent in this turn so wait() has a live source to watch.
+			await emit("tool_execution_end", { toolName: "talk", isError: false });
+			const result = await waitTool.execute("w1", params, undefined, undefined, ctx);
+			expect(result.terminate, "wait must end the current turn").toBe(true);
+			const rt = captured.at(-1);
+			if (!rt) throw new Error("wait execution should boot the steward runtime");
+			// Keep one member running so the wait graph has a live edge instead of tripping the orphan-wait guard.
+			rt.tracker.begin("w1", "t-1");
+			beforeSettle?.(rt);
+			await emit("agent_settled", { aborted: false });
+			return rt;
+		};
+		const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+		try {
+			process.env.PI_STEWARD_WAIT_SECONDS = "60";
+			const stallText =
+				"[STALLED] Member Alex (w1) may be stuck (task t-1) · 1m without activity\n\nLast operation:\n  model request started";
+			const stubStall = (rt: StewardRuntime) => {
+				rt.findIdleStalledTargets = () => ({
+					targets: [
+						{
+							member: "w1",
+							codename: "Alex",
+							taskId: "t-1",
+							silentMs: 60_000,
+							lastOperation: "model request started",
+							processAlive: true,
+							requestOpen: true,
+							compacting: false,
+						},
+					],
+					text: stallText,
+				});
+			};
+
+			// 1) Plain wait with idleTimeoutMs: the stall wake fires (no barrier batch), and bossState flips running before Pi's async preflight.
+			const rt1 = await armBossWait({ idleTimeoutMs: 1_000 }, stubStall);
+			await delay(650);
+			expect(
+				sent.length === 1 && sent[0]?.message.customType === "steward-wait" && String(sent[0]?.message.content).includes(stallText),
+				`the stall timer should send one stall wake card: ${JSON.stringify(sent)}`,
+			).toBeTruthy();
+			expect(rt1.bossState, `the stall wake must mark boss running before Pi preflight, actual ${rt1.bossState}`).toBe("running");
+
+			// 2) Merged wait (events barrier) already buffered a routine receipt: releasing it delivers a batch, so the stall timer must not send a second wake.
+			sent.length = 0;
+			userMsgs.length = 0;
+			const rt2 = await armBossWait({ events: ["delivery"], idleTimeoutMs: 1_000 }, (rt) => {
+				stubStall(rt);
+				expect(
+					rt.announceToBoss("buffered routine progress", false, { eventType: "progress", deferrable: true }),
+					"precondition: the progress receipt must be buffered by the events barrier",
+				).toBe(false);
+			});
+			await delay(650);
+			expect(
+				userMsgs.length === 1 && userMsgs[0]?.includes("buffered routine progress"),
+				`releasing the barrier must deliver the buffered batch once: ${JSON.stringify(userMsgs)}`,
+			).toBeTruthy();
+			expect(sent.length, `the released batch already woke the boss, so no duplicate stall wake may be sent: ${JSON.stringify(sent)}`).toBe(0);
+			expect(rt2.bossState, `the released batch wake must leave boss running, actual ${rt2.bossState}`).toBe("running");
+
+			// 2b) A merged wait barrier with no buffered receipt releases nothing, so the stall card must still be sent once.
+			sent.length = 0;
+			userMsgs.length = 0;
+			const rt2b = await armBossWait({ events: ["delivery"], idleTimeoutMs: 1_000 }, stubStall);
+			await delay(650);
+			expect(
+				sent.length === 1 && String(sent[0]?.message.content).includes(stallText) && userMsgs.length === 0,
+				`an empty barrier release must still deliver the stall card: ${JSON.stringify({ sent, userMsgs })}`,
+			).toBeTruthy();
+			expect(rt2b.bossState, `the stall card wake must mark boss running, actual ${rt2b.bossState}`).toBe("running");
+
+			// 3) Fallback timeout wake also marks boss running before sending.
+			sent.length = 0;
+			userMsgs.length = 0;
+			process.env.PI_STEWARD_WAIT_SECONDS = "0.05";
+			const rt3 = await armBossWait({});
+			await delay(150);
+			expect(
+				sent.length === 1 && sent[0]?.message.customType === "steward-wait" && String(sent[0]?.message.content).includes("Wait timeout"),
+				`the timeout timer should send one timeout wake card: ${JSON.stringify(sent)}`,
+			).toBeTruthy();
+			expect(rt3.bossState, `the timeout wake must mark boss running before Pi preflight, actual ${rt3.bossState}`).toBe("running");
+		} finally {
+			await emit("session_shutdown", { reason: "exit" });
+		}
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		if (savedWaitSec === undefined) delete process.env.PI_STEWARD_WAIT_SECONDS;
+		else process.env.PI_STEWARD_WAIT_SECONDS = savedWaitSec;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
