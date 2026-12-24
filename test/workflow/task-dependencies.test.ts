@@ -916,3 +916,56 @@ it("auto-runnable dependent detection allows a diamond delivered DAG and still b
 		tracking: [],
 	});
 });
+
+it("update_wf on a waitingDependency task keeps disjoint-symbol parallelNotes instead of dropping them", async () => {
+	const dir = freshGitRepo("task-deps-waiting-parallel-notes");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-deps-waiting-parallel-notes",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	hireMembers(rt.team, rt.paths, [
+		{ name: "bai", codename: "Bai", role: "worker", department: "" },
+		{ name: "le", codename: "Le", role: "worker", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	rt.pool.runTask = async () => {
+		await gate;
+		return { status: "done", text: "done" };
+	};
+	rt.start();
+	try {
+		const active = await rt.createTask("bai", "Edit foo symbol in store", undefined, undefined, {
+			title: "Active symbol edit",
+			writeScope: ["src/store.ts#foo"],
+		});
+		const waiting = await rt.createTask("le", "Edit bar symbol in store", undefined, undefined, {
+			title: "Waiting symbol edit",
+			writeScope: ["src/store.ts#bar"],
+			dependsOn: [{ taskId: active.taskId, condition: "delivered" }],
+		});
+		expect(waiting.waitingDependency, `precondition: the second task must wait on its dependency: ${JSON.stringify(waiting)}`).toBe(true);
+
+		const updated = await rt.updateTask("boss", waiting.taskId, { writeScope: ["src/store.ts#bar"] });
+		if (!updated.ok) throw new Error(`updateTask should succeed: ${updated.message}`);
+		expect(updated.warnings ?? []).toEqual([]);
+		const notes = updated.parallelNotes ?? [];
+		expect(
+			notes.length > 0 && notes[0]!.includes(active.taskId) && notes[0]!.includes("foo") && notes[0]!.includes("bar"),
+			`a waitingDependency update must keep its disjoint-symbol parallelNotes: ${JSON.stringify(updated)}`,
+		).toBeTruthy();
+	} finally {
+		release();
+		await rt.settlePending(2_000);
+	}
+});

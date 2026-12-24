@@ -303,6 +303,7 @@ export async function updateTaskForHost(
 			codename,
 			state: liveUpdated.state,
 			...(warnings.length ? { warnings } : {}),
+			...(parallelNotes.length ? { parallelNotes } : {}),
 			message: `Task ${cleanId} of ${codename} (waiting on dependencies) updated; the revised contract will take effect automatically once its dependencies are satisfied.${warnNote}`,
 		};
 	}
