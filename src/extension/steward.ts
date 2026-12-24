@@ -116,6 +116,8 @@ const RECOVERY_TEAM_ACTIONS = new Set(["list", "ls", "use", "switch", "delete", 
 
 export function isRecoveryTeamCommand(args: string): boolean {
 	const tokens = args.trim().split(/\s+/).filter(Boolean);
+	// `/steward wipe` and `/steward reset` are the supported top-level aliases of `/steward team clear`.
+	if (tokens[0] === "wipe" || tokens[0] === "reset") return true;
 	if (tokens[0] !== "team") return false;
 	// A bare `/steward team` is the listing.
 	return RECOVERY_TEAM_ACTIONS.has((tokens[1] ?? "list").toLowerCase());
