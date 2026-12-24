@@ -3,6 +3,13 @@ import { redactCommandSecrets } from "../../src/workflow/report.ts";
 
 const SECRET = "{{SECRET_jsonYaml01}}";
 
+// Budget CPU time, not wall clock, so parallel vitest scheduling cannot fail the linearity checks.
+// Prefer thread CPU time; older runtimes fall back to process-wide `process.cpuUsage()` (microseconds).
+function cpuNowMs(): number {
+	const usage = typeof process.threadCpuUsage === "function" ? process.threadCpuUsage() : process.cpuUsage();
+	return (usage.user + usage.system) / 1000;
+}
+
 describe("redactCommandSecrets JSON/YAML colon credentials", () => {
 	it("masks quoted JSON credential values across common key spellings while preserving non-credential fields and structure", () => {
 		const raw = JSON.stringify({
@@ -364,20 +371,20 @@ describe("redactCommandSecrets JSON/YAML colon credentials", () => {
 
 	it("stays linear on long unbroken and malformed-brace lines", () => {
 		const huge = `${'a'.repeat(40_000)}: 1`;
-		const started = performance.now();
+		const started = cpuNowMs();
 		expect(redactCommandSecrets(huge)).toBe(huge);
-		const elapsedUnbroken = performance.now() - started;
-		expect(elapsedUnbroken, `40KB unbroken line took ${elapsedUnbroken.toFixed(1)}ms`).toBeLessThan(500);
+		const elapsedUnbroken = cpuNowMs() - started;
+		expect(elapsedUnbroken, `40KB unbroken line took ${elapsedUnbroken.toFixed(1)}ms CPU`).toBeLessThan(500);
 
 		for (const [name, line] of [
 			["token:{", "token:{".repeat(15_000)],
 			["token:a{", "token:a{".repeat(15_000)],
 			["placeholder braces", "password:{{".repeat(10_000)],
 		] as const) {
-			const t0 = performance.now();
+			const t0 = cpuNowMs();
 			redactCommandSecrets(line);
-			const elapsed = performance.now() - t0;
-			expect(elapsed, `${name} x ${line.length}b took ${elapsed.toFixed(1)}ms`).toBeLessThan(500);
+			const elapsed = cpuNowMs() - t0;
+			expect(elapsed, `${name} x ${line.length}b took ${elapsed.toFixed(1)}ms CPU`).toBeLessThan(500);
 		}
 	});
 
@@ -430,10 +437,10 @@ describe("redactCommandSecrets JSON/YAML colon credentials", () => {
 		expect(redactCommandSecrets(redacted)).toBe(redacted);
 
 		const malformed = String.raw`{\"token\":\"${"\\".repeat(20_000)}`;
-		const started = performance.now();
+		const started = cpuNowMs();
 		redactCommandSecrets(malformed);
-		const elapsed = performance.now() - started;
-		expect(elapsed, `malformed escaped-quote line took ${elapsed.toFixed(1)}ms`).toBeLessThan(500);
+		const elapsed = cpuNowMs() - started;
+		expect(elapsed, `malformed escaped-quote line took ${elapsed.toFixed(1)}ms CPU`).toBeLessThan(500);
 	});
 });
 
