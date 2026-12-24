@@ -315,10 +315,23 @@ check("L1: README version matches package.json / src/extension/steward.ts", () =
 	);
 	assert(
 		typeof pkg.scripts?.version === "string" &&
-			pkg.scripts.version.includes("scripts/sync-version.mjs") &&
-			pkg.scripts.version.includes("scripts/sync-docs.mjs"),
-		"package.json scripts.version must invoke scripts/sync-version.mjs and scripts/sync-docs.mjs",
+			pkg.scripts.version.includes("scripts/sync-version.mjs --changelog") &&
+			pkg.scripts.version.includes("scripts/sync-docs.mjs") &&
+			pkg.scripts.version.includes("CHANGELOG.md"),
+		"package.json scripts.version must invoke scripts/sync-version.mjs --changelog, scripts/sync-docs.mjs, and stage CHANGELOG.md",
 	);
+	assert(
+		Array.isArray(pkg.files) && pkg.files.includes("CHANGELOG.md"),
+		"package.json files must include CHANGELOG.md so Pi Extension Updates can display release notes",
+	);
+	assert(existsSync(join(root, "CHANGELOG.md")), "CHANGELOG.md must exist at repository root");
+	if (existsSync(join(root, "CHANGELOG.md"))) {
+		const changelog = read("CHANGELOG.md");
+		assert(
+			/^#\s+Changelog\b/m.test(changelog) && /^##\s+\[Unreleased\]\s*$/m.test(changelog),
+			"CHANGELOG.md must start with '# Changelog' and maintain an '## [Unreleased]' heading",
+		);
+	}
 	const { version, drifted } = syncVersion({ root, check: true });
 	assert(
 		drifted.length === 0,

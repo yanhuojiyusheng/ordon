@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { VERSION } from "../../src/extension/steward.js";
+// @ts-expect-error ESM script without .d.ts declaration
+import { promoteChangelog, syncVersion } from "../../scripts/sync-version.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const syncScript = join(root, "scripts/sync-version.mjs");
@@ -91,5 +93,70 @@ describe("single-source version management", () => {
 		const resInvalid = runSync(["--root", invalidPkg]);
 		expect(resInvalid.ok).toBe(false);
 		expect(resInvalid.output).toContain("Invalid or missing semver");
+	});
+
+	it("promotes non-empty Unreleased entries in CHANGELOG.md on --changelog and stays idempotent", () => {
+		const dir = makeFixture("0.8.8", "Status: **v0.8.7**\n", "Status: **v0.8.7**\n");
+		writeFileSync(
+			join(dir, "CHANGELOG.md"),
+			[
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### New Features",
+				"",
+				"- **Pool queue view**: inspect FIFO queue order directly inside `/steward view`.",
+				"",
+				"## [0.8.7] - 2026-12-24",
+				"",
+				"### Fixed",
+				"",
+				"- Previous fix.",
+				"",
+			].join("\n"),
+			"utf8",
+		);
+
+		const promoted = syncVersion({ root: dir, changelog: true, date: "2026-12-24" });
+		expect(promoted.changelogStatus).toBe("promoted");
+		expect(promoted.updated).toContain("CHANGELOG.md");
+
+		const after = readFileSync(join(dir, "CHANGELOG.md"), "utf8");
+		expect(after).toContain("# Changelog\n\n## [Unreleased]\n\n## [0.8.8] - 2026-12-24\n\n### New Features");
+		expect(after).toContain("## [0.8.7] - 2026-12-24");
+
+		// Re-running is idempotent when version heading already exists
+		expect(promoteChangelog({ root: dir, version: "0.8.8", date: "2026-12-25" })).toBe("already-present");
+
+		// Empty Unreleased section is left untouched
+		const emptyDir = makeFixture("0.8.9", "Status: **v0.8.9**\n", "Status: **v0.8.9**\n");
+		const emptyRaw = "# Changelog\n\n## [Unreleased]\n\n## [0.8.8] - 2026-12-24\n\n- Old\n";
+		writeFileSync(join(emptyDir, "CHANGELOG.md"), emptyRaw, "utf8");
+		expect(promoteChangelog({ root: emptyDir, version: "0.8.9", date: "2026-12-25" })).toBe("empty-unreleased");
+		expect(readFileSync(join(emptyDir, "CHANGELOG.md"), "utf8")).toBe(emptyRaw);
+
+		// Missing heading / missing file return explicit statuses
+		const noHeadingDir = makeFixture("0.8.9", "Status: **v0.8.9**\n", "Status: **v0.8.9**\n");
+		writeFileSync(join(noHeadingDir, "CHANGELOG.md"), "# Changelog\n\n## [0.8.8] - 2026-12-24\n", "utf8");
+		expect(promoteChangelog({ root: noHeadingDir, version: "0.8.9", date: "2026-12-25" })).toBe("no-unreleased");
+
+		const missingFileDir = makeFixture("0.8.9", "Status: **v0.8.9**\n", "Status: **v0.8.9**\n");
+		expect(promoteChangelog({ root: missingFileDir, version: "0.8.9", date: "2026-12-25" })).toBe("missing");
+
+		// CLI --changelog promotes and preserves CRLF line endings
+		const cliDir = makeFixture("0.9.0", "Status: **v0.8.9**\n", "Status: **v0.8.9**\n");
+		writeFileSync(
+			join(cliDir, "CHANGELOG.md"),
+			"# Changelog\r\n\r\n## [Unreleased]\r\n\r\n### Added\r\n\r\n- Added CLI test.\r\n",
+			"utf8",
+		);
+		const cliRes = runSync(["--changelog", "--root", cliDir]);
+		expect(cliRes.ok).toBe(true);
+		expect(cliRes.output).toContain("CHANGELOG.md");
+		const cliAfter = readFileSync(join(cliDir, "CHANGELOG.md"), "utf8");
+		expect(cliAfter).toMatch(
+			/^# Changelog\r\n\r\n## \[Unreleased\]\r\n\r\n## \[0\.9\.0\] - \d{4}-\d{2}-\d{2}\r\n\r\n### Added\r\n/,
+		);
 	});
 });
