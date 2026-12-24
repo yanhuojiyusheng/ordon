@@ -6,7 +6,7 @@ A multi-agent collaboration plugin for [pi](https://pi.dev): the foreground sess
 
 > **Let the model handle judgment, planning, creation, and acceptance; let the program handle recording, synchronization, scheduling, and repetitive operations.**
 
-Status: **v0.8.6** — hierarchical teams (boss → manager → worker/reviewer/explorer), members with codenames, bulk hire/fire, a shared board, per-turn state injection, a **single-line status bar** interface (no full-screen frame, no proxying the footer), `/steward <any text>` to start a task, `/steward cost` to inspect spend, and **`Task` contracts decoupled from `Plan` self-drive**: everyone shares a popup-free three-state `plan` tool, and hiring joins directly within `maxTeamSize` (no approval popups). State lives in `.pi/steward/`.
+Status: **v0.8.7** — hierarchical teams (boss → manager → worker/reviewer/explorer), members with codenames, bulk hire/fire, a shared board, per-turn state injection, a **single-line status bar** interface (no full-screen frame, no proxying the footer), `/steward <any text>` to start a task, `/steward cost` to inspect spend, and **`Task` contracts decoupled from `Plan` self-drive**: everyone shares a popup-free three-state `plan` tool, and hiring joins directly within `maxTeamSize` (no approval popups). State lives in `.pi/steward/`.
 
 ## Install
 
