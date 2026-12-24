@@ -6,6 +6,7 @@
  * `test/rack/strip-types-import-graph.test.ts`) and loads each module under `--experimental-strip-types`.
  */
 
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -94,9 +95,13 @@ export const STRIP_TYPES_MODULES = [
 	"src/rack/rack.ts",
 ];
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const selfPath = fileURLToPath(import.meta.url);
+const root = resolve(dirname(selfPath), "..");
+const entry = process.argv[1];
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// `import.meta.main` is Node's own verdict (symlink-aware); older runtimes fall back to canonical real paths, and
+// the `existsSync` guard keeps a virtual/missing `argv[1]` from throwing ENOENT on import.
+if (import.meta.main ?? (Boolean(entry) && existsSync(entry) && realpathSync(entry) === selfPath)) {
 	for (const mod of STRIP_TYPES_MODULES) {
 		await import(pathToFileURL(resolve(root, mod)).href);
 	}
