@@ -929,18 +929,26 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 			memberDeliver.includes('exposure: "model-only"'),
 		"the deliverable budget (8000 cap / 1000 inline) must be enforced at runtime by deliverable.ts and deliver.ts",
 	);
-	// Doc side of the same rule: neither README / docs/*.md / src/**/AGENTS.md may keep the retired 300-character budget,
-	// and README / docs/DESIGN.md / src/tools/member/AGENTS.md must all document the 8,000-char deliver cap and 1,000-char inline threshold.
+	// Doc side of the same rule: neither README edition / docs/*.md / src/**/AGENTS.md may keep the retired 300-character
+	// budget, and README / docs/DESIGN.md / src/tools/member/AGENTS.md must all document the 8,000-char deliver cap and
+	// 1,000-char inline threshold. The retired-budget scans below cover both README editions: README.zh-CN.md is where the
+	// old 300/1200 wording actually lived, so scanning only README.md let it drift unseen.
+	const BUDGET_DOC_READMES = ["README.md", "README.zh-CN.md"];
+	// A temporary copy seam lets the regression test inject stale wording into a bilingual README copy without mutating
+	// the checkout (mirrors PI_CHECK_DOCS_EXTRA_AGENTS_FILE / PI_CHECK_DOCS_EXTRA_PROMPT_FILE).
+	const extraDocFile = process.env.PI_CHECK_DOCS_EXTRA_DOC_FILE;
+	const readDoc = (file) => (isAbsolute(file) ? readFileSync(file, "utf8") : read(file));
 	const docScope = trackedFiles().filter(
 		(file) =>
 			file.endsWith(".md") &&
 			existsSync(join(root, file)) &&
-			(file === "README.md" || file.startsWith("docs/") || (file.startsWith("src/") && file.endsWith("AGENTS.md"))),
+			(BUDGET_DOC_READMES.includes(file) || file.startsWith("docs/") || (file.startsWith("src/") && file.endsWith("AGENTS.md"))),
 	);
-	const docScopeText = docScope.map(read).join("\n");
+	if (extraDocFile) docScope.push(extraDocFile);
+	const docScopeText = docScope.map(readDoc).join("\n");
 	assert(
 		!/300 字内|300 字|within 300 characters/.test(docScopeText),
-		"README / docs/*.md / src/**/AGENTS.md must not write the retired 300-character done budget",
+		"README.md / README.zh-CN.md / docs/*.md / src/**/AGENTS.md must not write the retired 300-character done budget",
 	);
 	const deliverableBudgetDocs = ["README.md", "docs/DESIGN.md", "src/tools/member/AGENTS.md"].map(read);
 	assert(
@@ -951,14 +959,18 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 		).length === deliverableBudgetDocs.length,
 		"README.md, docs/DESIGN.md, and src/tools/member/AGENTS.md must all state the 8,000-char deliver cap and 1,000-char inline threshold",
 	);
-	// Rework cap: the code is REWORK_MAX_CHARS=2400 (rack-protocol.ts); docs must not keep the retired 1200.
+	// Rework cap: `rework_task` is retired (rework runs through create_wf) and there is no REWORK_MAX_CHARS constant;
+	// the live member task body cap is MEMBER_TASK_MAX_CHARS=1200 (src/workflow/inject.ts). Docs must not keep the retired
+	// 1200-character rework_task body cap wording.
 	const reworkDocs = [
-		"README.md",
+		...BUDGET_DOC_READMES,
 		...readdirSync(join(root, "docs")).map((name) => `docs/${name}`),
-	].map(read).join("\n");
+	];
+	if (extraDocFile) reworkDocs.push(extraDocFile);
+	const reworkDocsText = reworkDocs.map(readDoc).join("\n");
 	assert(
-		!/限 1200 字内|within 1200 characters/.test(reworkDocs),
-		"docs must state the 2400-character rework_task body cap (the retired 1200 must be gone)",
+		!/限 1200 字内|within 1200 characters/.test(reworkDocsText),
+		"README.md / README.zh-CN.md / docs/*.md must not keep the retired 1200-character rework_task body cap wording",
 	);
 	const hireTool = read("src/tools/hire-schema.ts");
 	assert(!/分组名，按任务内容起/.test(hireTool) && !/batch group name/i.test(hireTool), "the hire tool description must no longer call a department a grouping name");
@@ -2466,8 +2478,16 @@ check("README & docs: user-facing tool signatures and key display labels stay al
 check("Self-check: every counted check:docs registration executed exactly once", () => {
 	const registered = countCheckRegistrations(read("scripts/check-docs.mjs"));
 	// This very check is the last registration, and its own PASS/FAIL has not been counted yet.
+	const ran = passed + failed + 1;
+	// Under PI_CHECK_DOCS_ONLY only the matching subset executes, so the full-run equality is unavailable; keep the
+	// one-sided bound (a filter can never make more checks run than exist) and let the filter's own zero-match guard
+	// fail closed. Without a filter every registration must still have executed exactly once.
+	if (onlyFilter) {
+		assert(ran <= registered, `${ran} checks ran but only ${registered} check(...) registrations exist`);
+		return;
+	}
 	assert(
-		passed + failed + 1 === registered,
+		ran === registered,
 		`${registered} check(...) registrations were counted but only ${passed + failed} ran (plus this self-check); every registration must execute`,
 	);
 });

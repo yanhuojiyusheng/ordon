@@ -865,6 +865,99 @@ describe("check:docs guards are fail-closed", () => {
 		}
 	});
 
+	it("PI_CHECK_DOCS_ONLY=Self-check does not fail on the full-run registration accounting", () => {
+		const cleanEnv: NodeJS.ProcessEnv = { ...process.env, PI_CHECK_DOCS_ONLY: "Self-check" };
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_DOC_FILE;
+		const run = (env: NodeJS.ProcessEnv) => {
+			try {
+				const stdout = execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs")], {
+					cwd: root,
+					encoding: "utf8",
+					stdio: "pipe",
+					env,
+				});
+				return { ok: true, output: stdout };
+			} catch (error) {
+				const failed = error as Error & { stdout?: string; stderr?: string };
+				return { ok: false, output: `${failed.stdout ?? ""}${failed.stderr ?? ""}` };
+			}
+		};
+		// Failure-first: a filtered run only executes the matching subset, so the full-run equality miscounted it as a
+		// missing registration and `PI_CHECK_DOCS_ONLY=Self-check` exited 1 (0 passed, 1 failed).
+		const filtered = run(cleanEnv);
+		expect(filtered.ok, `a filtered Self-check run must pass: ${filtered.output}`).toBe(true);
+		expect(filtered.output, "the filtered run must report the one matched check").toContain("1 of 1 checks passed");
+		// Fail-closed stays intact: a filter that matches nothing still exits non-zero.
+		const unmatched = run({ ...cleanEnv, PI_CHECK_DOCS_ONLY: "no-such-check:docs-registration" });
+		expect(unmatched.ok, "a filter matching 0 checks must still fail closed").toBe(false);
+		expect(unmatched.output).toContain("matched 0 checks");
+		// And the unfiltered run still enforces the exact accounting.
+		const fullEnv: NodeJS.ProcessEnv = { ...cleanEnv };
+		delete fullEnv.PI_CHECK_DOCS_ONLY;
+		const full = run(fullEnv);
+		expect(full.ok, `the unfiltered run must stay green: ${full.output}`).toBe(true);
+	});
+
+	it("the retired-budget doc scans cover both README editions and reject stale wording in a Chinese README copy", () => {
+		const script = read("scripts/check-docs.mjs");
+		const readmesBlock = /const BUDGET_DOC_READMES = \[([^\]]*)\];/.exec(script)?.[1];
+		expect(readmesBlock, "scripts/check-docs.mjs must keep the BUDGET_DOC_READMES scope list").toBeTruthy();
+		expect(
+			[...readmesBlock!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!),
+			"both README editions must be in the retired-budget scan scope",
+		).toEqual(["README.md", "README.zh-CN.md"]);
+		const cleanEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			PI_CHECK_DOCS_ONLY: "Consistency: standing departments",
+		};
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_DOC_FILE;
+		const run = (env: NodeJS.ProcessEnv) => {
+			try {
+				execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs")], {
+					cwd: root,
+					encoding: "utf8",
+					stdio: "pipe",
+					env,
+				});
+				return { ok: true, output: "" };
+			} catch (error) {
+				const failed = error as Error & { stdout?: string; stderr?: string };
+				return { ok: false, output: `${failed.stdout ?? ""}${failed.stderr ?? ""}` };
+			}
+		};
+		expect(run(cleanEnv).ok, "check:docs must be green before the budget probes").toBe(true);
+		const zhReadme = read("README.zh-CN.md");
+		// Build the stale phrases at runtime so this test source stays free of CJK literals (the i18n gate keeps test
+		// Chinese on an allowlist).
+		const zh = (...codes: number[]) => String.fromCharCode(...codes);
+		const staleRework = `- ${zh(0x4ea4, 0x5377, 0x9650)} 1200 ${zh(0x5b57, 0x5185)}`;
+		const staleDone = `- ${zh(0x4ea4, 0x5377)} 300 ${zh(0x5b57, 0x5185)}`;
+		const sandbox = mkdtempSync(join(tmpdir(), "pi-docs-zh-budget-"));
+		try {
+			const probe = join(sandbox, "README.zh-CN.md");
+			// A clean copy of the Chinese README passes; stale wording in the same file is caught by the bilingual scan.
+			writeFileSync(probe, `${zhReadme}\n`, "utf8");
+			expect(
+				run({ ...cleanEnv, PI_CHECK_DOCS_EXTRA_DOC_FILE: probe }).ok,
+				"a clean README.zh-CN.md copy must pass the retired-budget scan",
+			).toBe(true);
+			writeFileSync(probe, `${zhReadme}\n${staleRework}\n`, "utf8");
+			const retiredRework = run({ ...cleanEnv, PI_CHECK_DOCS_EXTRA_DOC_FILE: probe });
+			expect(retiredRework.ok, "the scan must reject the retired 1200-character rework wording in README.zh-CN.md").toBe(false);
+			expect(retiredRework.output).toContain("retired 1200-character rework_task body cap");
+			writeFileSync(probe, `${zhReadme}\n${staleDone}\n`, "utf8");
+			const retiredDone = run({ ...cleanEnv, PI_CHECK_DOCS_EXTRA_DOC_FILE: probe });
+			expect(retiredDone.ok, "the scan must reject the retired 300-character done budget in README.zh-CN.md").toBe(false);
+			expect(retiredDone.output).toContain("retired 300-character done budget");
+		} finally {
+			rmSync(sandbox, { recursive: true, force: true });
+		}
+	});
+
 	it("the check:docs exposure:model-only matrix covers every tool that declares exposure:model-only (including member deliver.ts)", () => {
 		const script = read("scripts/check-docs.mjs");
 		const block = /const modelOnlyFiles = \[([\s\S]*?)\];/.exec(script)?.[1];
