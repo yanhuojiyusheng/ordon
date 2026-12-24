@@ -1,11 +1,17 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { freshProject } from "../helpers/fixture.ts";
-import type { StewardPaths } from "../../src/project/paths.ts";
+import { pauseStateFile, type StewardPaths } from "../../src/project/paths.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
+import {
+	classifyBossFault,
+	formatBossFaultPauseReason,
+	sanitizeBossFault,
+} from "../../src/workflow/boss-fault.ts";
 import { readHandover } from "../../src/workflow/handover.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTasks } from "../../src/workflow/task-journal.ts";
+import installSteward from "../../src/extension/steward.ts";
 
 /**
  * The production class declares the pause snapshot and retry list as `private`; this reads them through a runtime view
@@ -786,5 +792,232 @@ it("after closing a task while paused, the delivery gate must block by current p
 		} finally {
 			dispose(f);
 		}
+	}
+});
+
+it("boss fault classifier categorizes 429/network/5xx/auth/overflow and redacts secrets & ANSI escapes", () => {
+	const rate = classifyBossFault("HTTP 429 Too Many Requests: Bearer sk-secret-token-1234567890abcdef");
+	expect(rate.kind).toBe("rate_limit");
+	expect(rate.en).toBe("429 rate limit");
+	expect(rate.zh).toBe("429 限流");
+	expect(rate.detail).not.toContain("sk-secret-token-1234567890abcdef");
+	expect(formatBossFaultPauseReason(rate)).toBe("Boss interrupted (429 rate limit)");
+
+	const net = classifyBossFault("fetch failed: ECONNRESET\n\u001b[31mstack\u001b[0m");
+	expect(net.kind).toBe("network");
+	expect(net.en).toBe("network error");
+	expect(net.zh).toBe("网络故障");
+	expect(net.detail).not.toContain("\u001b");
+	expect(net.detail).not.toContain("\n");
+
+	expect(classifyBossFault("503 Service Unavailable").kind).toBe("overloaded");
+	expect(classifyBossFault("529 overloaded_error").zh).toBe("服务过载");
+	expect(classifyBossFault("401 Unauthorized: invalid_api_key").kind).toBe("auth_quota");
+	expect(classifyBossFault("maximum context length exceeded").kind).toBe("context_overflow");
+
+	const reloaded = sanitizeBossFault({
+		kind: "error",
+		detail: "Authorization: Bearer tok-abcdef1234567890",
+		en: "raw \u001b[2J err",
+		zh: "原始错误",
+		at: 123,
+	});
+	expect(reloaded?.detail).not.toContain("tok-abcdef1234567890");
+	expect(reloaded?.en).not.toContain("\u001b");
+});
+
+it("runtime pauseWork/resumeWork persists bossPaused & redacted bossFault across reload and clears them on resume", async () => {
+	const f = makeRuntime("boss-fault-persist", [
+		{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+	]);
+	try {
+		f.runtime.tracker.begin("w1");
+		const fault = classifyBossFault("429 rate limit exceeded (key=sk-1234567890abcdef12345678)");
+		const paused = await f.runtime.pauseWork(formatBossFaultPauseReason(fault), {
+			pauseBoss: true,
+			bossFault: fault,
+		});
+		expect(paused.ok).toBe(true);
+		expect(paused.bossPaused).toBe(true);
+		expect(f.runtime.isPaused).toBe(true);
+		expect(f.runtime.isBossPaused).toBe(true);
+		expect(f.runtime.currentBossFault?.kind).toBe("rate_limit");
+
+		const diskRaw = readFileSync(pauseStateFile(f.paths), "utf8");
+		expect(diskRaw).not.toContain("sk-1234567890abcdef12345678");
+		const parsed = JSON.parse(diskRaw) as { bossPaused?: boolean; bossFault?: { kind?: string } };
+		expect(parsed.bossPaused).toBe(true);
+		expect(parsed.bossFault?.kind).toBe("rate_limit");
+
+		// A fresh runtime reloads the persisted bossPaused + bossFault state.
+		const peer = new StewardRuntime({ cwd: f.dir, deliverToBoss: () => {} });
+		try {
+			peer.tracker.hydrate();
+			peer.reload();
+			expect(peer.isPaused).toBe(true);
+			expect(peer.isBossPaused).toBe(true);
+			expect(peer.currentBossFault?.kind).toBe("rate_limit");
+		} finally {
+			peer.stop();
+		}
+
+		const resumed = await f.runtime.resumeWork();
+		expect(resumed.ok).toBe(true);
+		expect(resumed.bossResumed).toBe(true);
+		expect(f.runtime.isPaused).toBe(false);
+		expect(f.runtime.isBossPaused).toBe(false);
+		expect(f.runtime.currentBossFault).toBeUndefined();
+	} finally {
+		dispose(f);
+	}
+});
+
+it("extension: boss 429/network error auto-pauses active members (not Esc or retried errors), and /steward resume wakes both members and boss", async () => {
+	type Handler = (...args: unknown[]) => unknown;
+	const { dir, paths, team } = freshProject("boss-auto-pause");
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
+	saveTeam(paths, team);
+
+	const captured: StewardRuntime[] = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+
+	const handlers = new Map<string, Handler>();
+	const commands = new Map<string, { handler: Handler }>();
+	const sentMessages: Array<{ msg: Record<string, unknown>; opts?: Record<string, unknown> }> = [];
+	const notifications: Array<{ text: string; level: string }> = [];
+	let abortedBossCalls = 0;
+	let bossIdle = true;
+
+	const pi = {
+		on: (name: string, fn: Handler) => {
+			handlers.set(name, fn);
+		},
+		registerCommand: (name: string, spec: { handler: Handler }) => {
+			commands.set(name, spec);
+		},
+		registerTool: () => {},
+		getCommands: () => [],
+		getAllTools: () => [],
+		getActiveTools: () => [],
+		setActiveTools: () => {},
+		appendEntry: () => {},
+		sendUserMessage: () => {},
+		sendMessage: (msg: Record<string, unknown>, opts?: Record<string, unknown>) => {
+			sentMessages.push({ msg, opts });
+		},
+	};
+	const ctx = {
+		cwd: dir,
+		hasUI: true,
+		mode: "tui",
+		isIdle: () => bossIdle,
+		hasPendingMessages: () => false,
+		abort: () => {
+			abortedBossCalls += 1;
+		},
+		ui: {
+			notify: (text: string, level = "info") => {
+				notifications.push({ text, level });
+			},
+			confirm: async () => true,
+			setWidget: () => {},
+			getEditorComponent: () => undefined,
+			setEditorComponent: () => {},
+			theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t },
+		},
+		sessionManager: {
+			getSessionId: () => "sess-boss-fault",
+			getEntries: () => [],
+		},
+	};
+
+	try {
+		installSteward(pi as unknown as Parameters<typeof installSteward>[0]);
+		const stewardCmd = commands.get("steward")?.handler;
+		expect(stewardCmd).toBeDefined();
+		await stewardCmd?.("status", ctx);
+		const rt = captured[0];
+		expect(rt).toBeDefined();
+		if (!rt) throw new Error("runtime not started");
+		rt.pool.abort = async () => {};
+		rt.pool.setContext = async () => {};
+		rt.pool.insert = async () => "";
+
+		const onTurnStart = handlers.get("turn_start")!;
+		const onMessageEnd = handlers.get("message_end")!;
+		const onSettled = handlers.get("agent_settled")!;
+
+		// 1) User Esc abort must NOT auto-pause working members.
+		rt.tracker.begin("w1");
+		onTurnStart({}, ctx);
+		onMessageEnd({ message: { role: "assistant", stopReason: "aborted" } }, ctx);
+		await onSettled({ aborted: true }, ctx);
+		expect(rt.isPaused).toBe(false);
+		expect(rt.currentBossFault).toBeUndefined();
+
+		// 2) Transient 429 succeeded on Pi's auto-retry (final message_end has stopReason: "stop") must NOT pause.
+		onTurnStart({}, ctx);
+		onMessageEnd({ message: { role: "assistant", stopReason: "error", errorMessage: "429 Too Many Requests" } }, ctx);
+		onMessageEnd({ message: { role: "assistant", stopReason: "stop" } }, ctx);
+		await onSettled({ aborted: false }, ctx);
+		expect(rt.isPaused).toBe(false);
+		expect(rt.currentBossFault).toBeUndefined();
+
+		// 3) Exhausted 429 error while w1 is running -> auto-pauses both w1 and boss, and suppresses immediate followUp re-wake.
+		onTurnStart({}, ctx);
+		onMessageEnd({ message: { role: "assistant", stopReason: "error", errorMessage: "429 Too Many Requests" } }, ctx);
+		await onSettled({ aborted: false }, ctx);
+		expect(rt.isPaused).toBe(true);
+		expect(rt.isBossPaused).toBe(true);
+		expect(rt.currentBossFault?.kind).toBe("rate_limit");
+		expect(notifications.some((n) => n.level === "warning" && n.text.includes("429") && n.text.includes("/steward resume"))).toBe(true);
+
+		// 4) /steward resume wakes both w1 and boss, clearing bossFault.
+		sentMessages.length = 0;
+		await stewardCmd?.("resume", ctx);
+		expect(rt.isPaused).toBe(false);
+		expect(rt.isBossPaused).toBe(false);
+		expect(rt.currentBossFault).toBeUndefined();
+		expect(
+			sentMessages.some(
+				(entry) =>
+					entry.msg.customType === "steward-resume" &&
+					String(entry.msg.content).includes("429 rate limit") &&
+					entry.opts?.triggerTurn === true,
+			),
+			`expected /steward resume to wake boss, got: ${JSON.stringify(sentMessages)}`,
+		).toBe(true);
+
+		// 5) Boss error when the team is completely idle records bossFault without locking into paused state, and clears on next turn_start.
+		rt.tracker.finish("w1");
+		onTurnStart({}, ctx);
+		onMessageEnd({ message: { role: "assistant", stopReason: "error", errorMessage: "fetch failed: ECONNRESET" } }, ctx);
+		await onSettled({ aborted: false }, ctx);
+		expect(rt.isPaused).toBe(false);
+		expect(rt.currentBossFault?.kind).toBe("network");
+		onTurnStart({}, ctx);
+		expect(rt.currentBossFault).toBeUndefined();
+
+		// 6) Manual /steward pause while boss is running aborts boss and pauses boss too, and /steward resume wakes boss back up.
+		bossIdle = false;
+		abortedBossCalls = 0;
+		await stewardCmd?.("pause hold on", ctx);
+		expect(abortedBossCalls).toBe(1);
+		expect(rt.isPaused).toBe(true);
+		expect(rt.isBossPaused).toBe(true);
+
+		bossIdle = true;
+		sentMessages.length = 0;
+		await stewardCmd?.("resume", ctx);
+		expect(rt.isPaused).toBe(false);
+		expect(rt.isBossPaused).toBe(false);
+		expect(sentMessages.some((entry) => entry.msg.customType === "steward-resume" && entry.opts?.triggerTurn === true)).toBe(true);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		for (const rt of captured) rt.stop();
 	}
 });

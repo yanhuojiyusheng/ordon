@@ -128,10 +128,21 @@ export type SendTalkResult =
 	| { ok: true; target: string; codename: string; message: string }
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
+import type { BossFault } from "./boss-fault.js";
+
+export interface PauseWorkOptions {
+	/** Pause boss alongside the team (e.g. manual `/steward pause` while boss is active, or boss interruption auto-pause). */
+	pauseBoss?: boolean;
+	/** Structured foreground boss fault recorded when auto-pausing due to an abnormal boss interruption. */
+	bossFault?: BossFault;
+}
+
 export interface PauseResult {
 	ok: boolean;
 	pausedTasks: number;
 	pausedMembers: string[];
+	/** Whether boss itself was included in this pause. */
+	bossPaused?: boolean;
 	message: string;
 	/** The Chinese counterpart of `message` for the human-facing `/steward pause` echo; the model side only ever reads `message`. */
 	messageZh?: string;
@@ -141,6 +152,8 @@ export interface ResumeResult {
 	ok: boolean;
 	resumedTasks: number;
 	resumedMembers: string[];
+	/** Whether boss had been paused (or held an active fault) before this resume. */
+	bossResumed?: boolean;
 	message: string;
 	/** The Chinese counterpart of `message` for the human-facing `/steward resume` echo; the model side only ever reads `message`. */
 	messageZh?: string;

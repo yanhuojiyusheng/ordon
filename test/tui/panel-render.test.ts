@@ -957,3 +957,71 @@ it("panel: a focused member's plan and log stay within the 9-row panel cap, with
 	expect(text.includes("另有"), `truncated plan steps must show a hint: ${text}`).toBeTruthy();
 	expect(text.includes("输出 20"), `the live log tail must remain visible: ${text}`).toBeTruthy();
 });
+
+it("panel: renders boss fault + auto-pause banner and manual pause banner above the status row (zh/en + narrow width)", () => {
+	const rows = [runRow("w1", "Alex", { state: "interrupted" })];
+	const fault = {
+		kind: "rate_limit" as const,
+		detail: "429 Too Many Requests",
+		en: "429 rate limit",
+		zh: "429 限流",
+		at: 1,
+	};
+
+	// 1) Boss fault + auto-paused (zh)
+	{
+		const colors: Array<[string, string]> = [];
+		const panel = new PanelForTest(
+			{ lines: () => rows, isPaused: true, currentBossFault: fault } as unknown as PanelDeps,
+			{ fg(color: string, text: string) { colors.push([color, text]); return text; } } as unknown as PanelTheme,
+			() => false,
+			() => "zh",
+		);
+		const lines = panel.render(100);
+		expect(lines.length, `fault banner + status bar = 2 lines: ${JSON.stringify(lines)}`).toBe(2);
+		expect(first(lines)).toContain("boss 异常中断（429 限流）");
+		expect(first(lines)).toContain("已自动暂停");
+		expect(first(lines)).toContain("/steward resume");
+		expect(last(lines).startsWith("├─ steward"), `banner boxes the status row: ${last(lines)}`).toBe(true);
+		expect(last(lines)).toContain("⏸ 已暂停");
+		expect(colors.some(([color, text]) => color === "error" && text.includes("429 限流"))).toBe(true);
+		for (const width of [80, 60, 44, 30]) {
+			const rendered = panel.render(width);
+			expect(rendered.every((line) => visibleWidth(line) <= width), `fault banner fits at ${width} cols`).toBe(true);
+		}
+	}
+
+	// 2) Boss fault + auto-paused (en)
+	{
+		const panel = panelWith({ lines: () => rows, isPaused: true, currentBossFault: fault }, "en");
+		const lines = panel.render(110);
+		expect(lines.length).toBe(2);
+		expect(first(lines)).toContain("boss interrupted (429 rate limit)");
+		expect(first(lines)).toContain("team paused");
+		expect(first(lines)).toContain("/steward resume");
+		expect(last(lines)).toContain("⏸ paused");
+	}
+
+	// 3) Boss fault on an idle team (not paused)
+	{
+		const panel = panelWith({ lines: () => [], isPaused: false, currentBossFault: fault }, "zh");
+		const lines = panel.render(100);
+		expect(lines.length).toBe(2);
+		expect(first(lines)).toContain("429 限流");
+		expect(first(lines)).not.toContain("已自动暂停");
+		expect(last(lines)).not.toContain("⏸ 已暂停");
+	}
+
+	// 4) Manual pause (no boss fault) with secret redaction on reason
+	{
+		const panel = panelWith(
+			{ lines: () => rows, isPaused: true, pauseReason: "hold sk-1234567890abcdef12345678" },
+			"zh",
+		);
+		const lines = panel.render(110);
+		expect(lines.length).toBe(2);
+		expect(first(lines)).toContain("⏸ 团队已暂停");
+		expect(first(lines)).toContain("/steward resume");
+		expect(first(lines)).not.toContain("sk-1234567890abcdef12345678");
+	}
+});

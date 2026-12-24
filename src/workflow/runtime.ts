@@ -86,6 +86,7 @@ import {
 	computeWorktreeContentFingerprint,
 	observeMemberVerificationForHost,
 } from "./acceptance-runner.js";
+import { type BossFault, sanitizeBossFault } from "./boss-fault.js";
 import {
 	BgTaskManager,
 	extractBgCheckSummary,
@@ -140,6 +141,7 @@ import {
 	type MemberIdentity,
 	type NoteEvent,
 	type PauseResult,
+	type PauseWorkOptions,
 	type QueuedTask,
 	type ReloadTask,
 	type ResumeResult,
@@ -179,6 +181,7 @@ export type {
 	HireInput,
 	HireResult,
 	PauseResult,
+	PauseWorkOptions,
 	ReloadTask,
 	ResumeResult,
 	SendTalkResult,
@@ -407,6 +410,10 @@ export class StewardRuntime {
 	/** /** Whether the team has paused work (pause saves the current state; resume only wakes the members that were working and re-anchors their status blocks, idle members stay idle). */
 	private paused = false;
 	private pausedReason: string | undefined;
+	/** Whether boss itself was paused along with the team (so `/steward resume` wakes boss too). */
+	private bossPaused = false;
+	/** Latest foreground boss abnormal interruption (persisted in `pause.json` when auto-paused, cleared on resume or next boss turn). */
+	private bossFault: BossFault | undefined;
 	private pausedTasks: ReloadTask[] = [];
 	private pausedTalkMembers: string[] = [];
 	// * Owner tag of each talk-only pause entry as loaded from or written to `pause.json`; a name absent here is the legacy untagged form.
@@ -1195,6 +1202,8 @@ export class StewardRuntime {
 		this.closing = true;
 		this.paused = false;
 		this.pausedReason = undefined;
+		this.bossPaused = false;
+		this.bossFault = undefined;
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
 		this.pausedTalkOwners.clear();
@@ -1253,6 +1262,53 @@ export class StewardRuntime {
 		return this.paused;
 	}
 
+	get pauseReason(): string | undefined {
+		return this.pausedReason;
+	}
+
+	get isBossPaused(): boolean {
+		return this.bossPaused;
+	}
+
+	get currentBossFault(): BossFault | undefined {
+		return this.bossFault;
+	}
+
+	get bossState(): string {
+		return this.bossLiveState;
+	}
+
+	/** Record or replace the current foreground boss abnormal interruption for UI display. */
+	setBossFault(fault: BossFault | undefined): void {
+		this.bossFault = fault ? sanitizeBossFault(fault) : undefined;
+		this.options.onChange?.();
+	}
+
+	/** Clear the foreground boss interruption notice (e.g. when a new boss turn starts or resume finishes). */
+	clearBossFault(): void {
+		if (this.bossFault === undefined) return;
+		this.bossFault = undefined;
+		this.options.onChange?.();
+	}
+
+	/** Whether any member work, retry queue, foreign foreground task, or background command is currently active and needs pausing. */
+	hasActiveWorkToPause(): boolean {
+		if (this.closing || this.stopped) return false;
+		this.reload();
+		this.pruneRetryMembers();
+		if (this.pending.size > 0 || this.retryMembers.size > 0 || this.bgTasks.runningCountAll() > 0) return true;
+		if (this.carriedRetryTasks().length > 0) return true;
+		const working = new Set<string>();
+		for (const name of Object.keys(this.team.members)) {
+			const state = this.tracker.get(name)?.state;
+			if (state === "running" || state === "waiting" || state === "stuck") {
+				working.add(name);
+				if (!this.tracker.isForeignRun(name)) return true;
+			}
+		}
+		return this.foreignRunningMembers(working).length > 0;
+	}
+
 	/**
 	 *  * Let one pause/resume own the lifecycle queue: first take over the previous one's lock, wait for it to settle, run itself, and only then let later callers through.
 	 *
@@ -1274,12 +1330,12 @@ export class StewardRuntime {
 		}
 	}
 
-	/** /** Pause every working member while keeping their tasks, ledger and worktree state; idle members stay idle. */
-	async pauseWork(reason?: string): Promise<PauseResult> {
-		return this.withLifecycle(() => this.pauseWorkInner(reason));
+	/** /** Pause every working member (and optionally boss) while keeping tasks, ledger and worktree state; idle members stay idle. */
+	async pauseWork(reason?: string, options?: PauseWorkOptions): Promise<PauseResult> {
+		return this.withLifecycle(() => this.pauseWorkInner(reason, options));
 	}
 
-	private async pauseWorkInner(reason?: string): Promise<PauseResult> {
+	private async pauseWorkInner(reason?: string, options?: PauseWorkOptions): Promise<PauseResult> {
 		if (this.closing || this.stopped) {
 			return {
 				ok: false,
@@ -1289,24 +1345,44 @@ export class StewardRuntime {
 				messageZh: "steward 已关闭或正在清理，无法暂停。",
 			};
 		}
+		const pauseBoss = options?.pauseBoss === true;
+		const incomingFault = options?.bossFault ? sanitizeBossFault(options.bossFault) : undefined;
 		// * The "already paused" answer must be checked against the file, not against memory: another foreground may have resumed meanwhile
 		// * (its resume removes `pause.json`), and answering "already paused" without writing anything would silently lose this pause request.
 		this.reloadPauseState();
 		// * A pause recorded elsewhere does not excuse skipping our own in-flight work: the full flow below re-pauses it and merges both snapshots.
+		const bgRunning = this.bgTasks.runningCountAll();
 		const localWork =
 			this.pending.size > 0 ||
 			this.retryMembers.size > 0 ||
+			bgRunning > 0 ||
 			Object.keys(this.team.members).some((name) => {
 				const status = this.tracker.get(name);
 				const state = status?.state;
 				return (state === "running" || state === "waiting" || state === "stuck") && !this.tracker.isForeignRun(name);
 			});
 		if (this.paused && !localWork) {
+			let updatedMeta = false;
+			if (pauseBoss && !this.bossPaused) {
+				this.bossPaused = true;
+				updatedMeta = true;
+			}
+			if (incomingFault) {
+				this.bossFault = incomingFault;
+				const trimmed = reason?.trim();
+				if (trimmed) this.pausedReason = redactCommandSecrets(trimmed);
+				updatedMeta = true;
+			}
+			if (updatedMeta && !this.stopped && !this.closing) {
+				this.persistPauseState();
+				this.options.onChange?.();
+			}
 			const members = this.pausedMemberNames();
 			return {
 				ok: true,
 				pausedTasks: this.pausedTasks.length,
 				pausedMembers: members,
+				...(this.bossPaused ? { bossPaused: true } : {}),
 				message: `The team is already paused (${members.length} working member(s) saved, ${this.pausedTasks.length} in-flight task(s); idle members stay idle). Call resume (or /steward resume) to continue.`,
 				messageZh: `团队已处于暂停状态（已保存 ${members.length} 名工作成员、${this.pausedTasks.length} 条在途任务；空闲成员保持 idle）。需要恢复时请调用 resume 或 /steward resume。`,
 			};
@@ -1351,6 +1427,8 @@ export class StewardRuntime {
 		// // create a contradictory "isPaused=false yet something still waits to resume" state. Filter candidates by generation/roster first; old-generation leftovers do not count as "work to recover".
 		this.pruneRetryMembers();
 		if (
+			!pauseBoss &&
+			bgRunning === 0 &&
 			taskSnapshot.length === 0 &&
 			workingMembers.size === 0 &&
 			carried.length === 0 &&
@@ -1372,6 +1450,8 @@ export class StewardRuntime {
 		const cleanReason = trimmedReason ? redactCommandSecrets(trimmedReason) : undefined;
 		this.paused = true;
 		this.pausedReason = cleanReason;
+		if (pauseBoss) this.bossPaused = true;
+		if (incomingFault) this.bossFault = incomingFault;
 		this.acceptanceRunner.cancelAll();
 		this.bgTasks.cancelAll("team paused");
 		// // The union only affects "which tasks to start on resume"; it does not feed `workingMembers`/`taskTargets` — leftover-snapshot members are not necessarily running,
@@ -1485,11 +1565,15 @@ export class StewardRuntime {
 		const waiting = this.retryMembers.size;
 		const summary = pausedList.length > 0
 					? `Paused ${pausedList.length} working member(s)${whoText}; kept ${savedCount} in-flight task(s) and the current state${reasonSuffix}${waiting > 0 ? `, plus ${waiting} member(s) awaiting retry` : ""}; idle members stay idle. Call resume (or /steward resume) to continue.`
-					: `Paused (nothing is running in this session${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /steward resume) to continue.`;
+					: pauseBoss && savedCount === 0 && waiting === 0
+						? `Paused boss${bgRunning > 0 ? ` and cancelled ${bgRunning} background task(s)` : ""}${reasonSuffix}. Call resume (or /steward resume) to continue.`
+						: `Paused (nothing is running in this session${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /steward resume) to continue.`;
 		// The Chinese counterpart is built alongside the English `message` (which stays the only model-facing text): the zh CLI echo shows it verbatim.
 		const summaryZh = pausedList.length > 0
 					? `已暂停 ${pausedList.length} 名工作成员${whoTextZh}，保留 ${savedCount} 条在途任务与当前状态${reasonSuffixZh}${waiting > 0 ? `，另有 ${waiting} 名成员待重试` : ""}；空闲成员保持 idle。恢复时请调用 resume 或 /steward resume。`
-					: `已暂停（本会话当前没有正在运行的工作${waiting > 0 ? `，另有 ${waiting} 名成员将在下次「继续」时重试` : ""}），保留 ${savedCount} 条在途任务${reasonSuffixZh}。恢复时请调用 resume 或 /steward resume。`;
+					: pauseBoss && savedCount === 0 && waiting === 0
+						? `已暂停 boss${bgRunning > 0 ? `并取消 ${bgRunning} 个后台任务` : ""}${reasonSuffixZh}。恢复时请调用 resume 或 /steward resume。`
+						: `已暂停（本会话当前没有正在运行的工作${waiting > 0 ? `，另有 ${waiting} 名成员将在下次「继续」时重试` : ""}），保留 ${savedCount} 条在途任务${reasonSuffixZh}。恢复时请调用 resume 或 /steward resume。`;
 		// * A pause that never reached the disk is still in effect for this session, but it dies with it: say so instead of reporting a clean pause.
 		const persistNote = persistFailure
 			? ` Warning: the pause state could not be written to disk (${persistFailure}); it only applies to this session and can be lost on restart.`
@@ -1511,6 +1595,7 @@ export class StewardRuntime {
 			ok: true,
 			pausedTasks: savedCount,
 			pausedMembers: pausedList,
+			...(this.bossPaused ? { bossPaused: true } : {}),
 			message: finalSummary,
 			messageZh: finalSummaryZh,
 		};
@@ -1562,6 +1647,8 @@ export class StewardRuntime {
 		}
 
 		this.reload();
+		const wasBossPaused = this.bossPaused;
+		const hadBossFault = this.bossFault !== undefined;
 		const savedTasks = [...this.pausedTasks];
 		const savedTalkMembers = [...this.pausedTalkMembers];
 		const retryNames = [...this.retryMembers.keys()];
@@ -1569,6 +1656,8 @@ export class StewardRuntime {
 
 		if (
 			!this.paused &&
+			!wasBossPaused &&
+			!hadBossFault &&
 			savedTasks.length === 0 &&
 			savedTalkMembers.length === 0 &&
 			retryNames.length === 0 &&
@@ -1607,6 +1696,8 @@ export class StewardRuntime {
 		}
 		this.paused = false;
 		this.pausedReason = undefined;
+		this.bossPaused = false;
+		this.bossFault = undefined;
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
 		this.pausedTalkOwners.clear();
@@ -1761,13 +1852,17 @@ export class StewardRuntime {
 					? `Work resumed: re-injected the latest state block to wake ${resumedMembers.length} previously working member(s) (${who})${resumedTasks > 0 ? `, resumed ${resumedTasks} in-flight task(s)` : ""}${retrySuffix}; idle members stay idle.`
 			: pendingRetry.length > 0 || retryTaskCount > 0
 				? `Left the paused state, but ${pendingRetry.length} member(s) still failed to wake and ${retryTaskCount} in-flight task(s) are still awaiting retry; run resume again once fixed.`
-				: "Left the paused state (the paused members or tasks have ended/been removed); nothing left to wake; idle members stay idle.";
+				: wasBossPaused || hadBossFault
+					? "Work resumed (boss resumed); idle members stay idle."
+					: "Left the paused state (the paused members or tasks have ended/been removed); nothing left to wake; idle members stay idle.";
 		// The Chinese counterpart is built alongside the English `message` (which stays the only model-facing text): the zh CLI echo shows it verbatim.
 		const messageZh = resumedMembers.length > 0
 			? `已恢复工作：重新注入最新状态块唤醒 ${resumedMembers.length} 名原工作成员（${whoZh}）${resumedTasks > 0 ? `，续跑 ${resumedTasks} 条在途任务` : ""}${retrySuffixZh}；空闲成员保持 idle。`
 			: pendingRetry.length > 0 || retryTaskCount > 0
 				? `已退出暂停，但仍有 ${pendingRetry.length} 名成员唤醒失败、${retryTaskCount} 条在途任务待重试；修好后请再次执行 resume。`
-				: "已退出暂停状态（暂停前的成员或任务已结束/移除），当前无待唤醒成员；空闲成员保持 idle。";
+				: wasBossPaused || hadBossFault
+					? "已恢复工作（boss 已恢复）；空闲成员保持 idle。"
+					: "已退出暂停状态（暂停前的成员或任务已结束/移除），当前无待唤醒成员；空闲成员保持 idle。";
 
 		this.emitViz({
 			kind: "message",
@@ -1781,6 +1876,7 @@ export class StewardRuntime {
 			ok: true,
 			resumedTasks,
 			resumedMembers,
+			...(wasBossPaused || hadBossFault ? { bossResumed: true } : {}),
 			message,
 			messageZh,
 		};
@@ -2680,6 +2776,8 @@ export class StewardRuntime {
 					version: 1,
 					paused: this.paused,
 					...(this.pausedReason ? { reason: redactCommandSecrets(this.pausedReason) } : {}),
+					...(this.bossPaused ? { bossPaused: true } : {}),
+					...(this.bossFault ? { bossFault: sanitizeBossFault(this.bossFault) } : {}),
 					tasks: merged.tasks,
 					// * Preserve the owner tag each entry already carries: a legacy untagged talk member must stay untagged, and an entry written by another foreground keeps its own `by` instead of being re-labelled as ours.
 					talkMembers: merged.talkMembers,
@@ -2789,6 +2887,8 @@ export class StewardRuntime {
 		if (!existsSync(file)) {
 			this.paused = false;
 			this.pausedReason = undefined;
+			this.bossPaused = false;
+			this.bossFault = undefined;
 			this.pausedTasks = [];
 			this.pausedTalkMembers = [];
 			this.pausedTalkOwners.clear();
@@ -2799,6 +2899,8 @@ export class StewardRuntime {
 			// A FIFO placeholder (or vanished file) reads as "nothing paused" without blocking.
 			this.paused = false;
 			this.pausedReason = undefined;
+			this.bossPaused = false;
+			this.bossFault = undefined;
 			this.pausedTasks = [];
 			this.pausedTalkMembers = [];
 			this.pausedTalkOwners.clear();
@@ -2809,6 +2911,8 @@ export class StewardRuntime {
 				version?: number;
 				paused?: unknown;
 				reason?: unknown;
+				bossPaused?: unknown;
+				bossFault?: unknown;
 				tasks?: unknown;
 				talkMembers?: unknown;
 				usageSnapshot?: unknown;
@@ -2850,6 +2954,8 @@ export class StewardRuntime {
 			// * Redact on read as well: a pause.json written by an older build (or another foreground) may still carry a raw secret, and its reason is injected into context verbatim.
 			const rawReason = typeof raw.reason === "string" ? raw.reason.trim() : "";
 			this.pausedReason = rawReason ? redactCommandSecrets(rawReason) : undefined;
+			this.bossPaused = raw.bossPaused === true;
+			this.bossFault = sanitizeBossFault(raw.bossFault);
 			this.pausedTasks = tasks;
 			this.pausedTalkMembers = talkMembers;
 			this.pausedTalkOwners.clear();

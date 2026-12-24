@@ -40,7 +40,13 @@ import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMet
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
 import { shellJoin } from "../workflow/readonly.js";
 import { clipText, redactCommandSecrets } from "../workflow/report.js";
-import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
+import {
+	classifyBossFault,
+	formatBossFaultLabel,
+	formatBossFaultPauseReason,
+	type BossFault,
+} from "../workflow/boss-fault.js";
+import { messageFrom, StewardRuntime, type PauseResult, type PauseWorkOptions, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
 import { IDLE_COALESCE_MAX_MS, IDLE_COALESCE_MS, type QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { appendTextToToolResultContent, PlanReminderTracker, selectUnfinishedPlanTask } from "../workflow/task-plan.js";
@@ -431,8 +437,11 @@ export interface StewardCommandDeps {
 		): Promise<{ ok: boolean; message: string }>;
 		fire(names: string[]): Promise<{ ok: boolean; message: string }>;
 		stopWork(target: string): Promise<{ ok: boolean; message: string; messageZh?: string }>;
-		pauseWork?(reason?: string): Promise<PauseResult>;
+		pauseWork?(reason?: string, options?: PauseWorkOptions): Promise<PauseResult>;
 		resumeWork?(): Promise<ResumeResult>;
+		readonly isPaused?: boolean;
+		readonly isBossPaused?: boolean;
+		readonly currentBossFault?: BossFault;
 		compactWork?(target: string, instructions?: string): Promise<{ ok: boolean; message: string; messageZh?: string }>;
 		pendingApproval(): HireRequest | undefined;
 		// Departments: boss creates departments/sub-departments, transfers members, replaces the manager (the manager must already be seated).
@@ -515,8 +524,15 @@ export interface StewardCommandDeps {
 	};
 	resetAll(): void;
 	reviewPendingHire(): Promise<void>;
-	/** Cancel the boss-side wait timers before pausing work. */
-	onPause?(): void;
+	/** Cancel boss wait timers and optionally abort an active boss turn before pausing; returns true when boss should be included in the pause. */
+	onPause?(): boolean | void;
+	/** Called after `/steward resume` succeeds so the host can refresh UI, flush buffered receipts, or wake boss. */
+	onResume?(info: {
+		bossPaused: boolean;
+		bossFault?: BossFault;
+		resumedTasks: number;
+		resumedMembers: string[];
+	}): void;
 	/** Open the terminal full-screen team visualisation view (optionally choosing the initial task-window tab; returns true when it opened). */
 	openView?(initialTab?: TasksTab): boolean | void;
 	/** Open the terminal full-screen cost analysis window; returns false in a non-interactive environment so it can fall back to the plain-text report. */
@@ -987,8 +1003,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				notify(ctx, t("Current runtime does not support pause", "当前运行时不支持 pause"), "error");
 				return;
 			}
-			deps.onPause?.();
-			const result = await runtime.pauseWork(restText || undefined);
+			const pauseBoss = deps.onPause?.() === true;
+			const result = await runtime.pauseWork(restText || undefined, pauseBoss ? { pauseBoss: true } : undefined);
 			if (result.ok) deps.onExternalStateChange?.();
 			// The backend receipt carries `messageZh` (the Chinese counterpart of the English `message` the model reads); the zh UI echoes it verbatim.
 			notify(ctx, pickLang(lang, { en: result.message, zh: result.messageZh ?? result.message }), result.ok ? "info" : "error");
@@ -999,8 +1015,18 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				notify(ctx, t("Current runtime does not support resume", "当前运行时不支持 resume"), "error");
 				return;
 			}
+			const wasBossPaused = runtime.isBossPaused === true;
+			const hadBossFault = runtime.currentBossFault;
 			const result = await runtime.resumeWork();
-			if (result.ok) deps.onExternalStateChange?.();
+			if (result.ok) {
+				deps.onExternalStateChange?.();
+				deps.onResume?.({
+					bossPaused: wasBossPaused || result.bossResumed === true,
+					bossFault: hadBossFault,
+					resumedTasks: result.resumedTasks,
+					resumedMembers: result.resumedMembers,
+				});
+			}
 			// Same bilingual receipt contract as pause/stop: en echoes the model-facing `message`, zh echoes `messageZh`.
 			notify(ctx, pickLang(lang, { en: result.message, zh: result.messageZh ?? result.message }), result.ok ? "info" : "error");
 			return;
@@ -1161,6 +1187,7 @@ export default function (pi: ExtensionAPI) {
 		| undefined;
 	/** Whether the boss opened a talk this round that has not been retracted (allowing wait right after in the same turn, avoiding the race where the member has not reported agent_start yet). */
 	let bossAwaitingReply = false;
+	let lastBossAssistantOutcome: { stopReason?: string; errorMessage?: string } | undefined;
 	/** The user just dispatched a task via `/steward <task>` or `/steward start <task>`; inject the formation guidance once at the next `before_agent_start`. */
 	let pendingTaskStaffing = false;
 	let activatedBossCodemode = false;
@@ -1478,6 +1505,7 @@ export default function (pi: ExtensionAPI) {
 		return previous;
 	};
 	const resetAll = (): void => {
+		lastBossAssistantOutcome = undefined;
 		detachRuntime()?.stop();
 		viewFeed.clearHistory();
 	};
@@ -1731,6 +1759,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", async (event, ctx) => {
+		lastBossAssistantOutcome = undefined;
 		const sessionId = savedSessionId(ctx);
 		const traceSessKey = ctx.sessionManager?.getSessionId?.() ?? ctx.cwd;
 		if (event?.reason !== "reload" && bossTraceSessionKey !== traceSessKey) {
@@ -1995,8 +2024,48 @@ export default function (pi: ExtensionAPI) {
 					resetAll,
 					reviewPendingHire: () => reviewPendingHire(runtime, ctx),
 					onPause: () => {
+						const bossActive =
+							Boolean(bossWait) ||
+							runtime.bossState === "running" ||
+							runtime.bossState === "waiting" ||
+							(typeof ctx.isIdle === "function" && ctx.isIdle() === false);
 						cancelBossWait();
-						runtime?.persistBossTiming(viewFeed.onBossSettled(Date.now(), { forceIdle: true }));
+						runtime.releaseWaitBarrier("boss", "interrupted", true);
+						if (typeof ctx.isIdle === "function" && ctx.isIdle() === false) {
+							try {
+								ctx.abort?.();
+							} catch {
+								// Best-effort abort of an active foreground turn.
+							}
+						}
+						runtime.setBossState("idle", { skipTailWake: true });
+						runtime.persistBossTiming(viewFeed.onBossSettled(Date.now(), { forceIdle: true }));
+						return bossActive || runtime.hasActiveWorkToPause();
+					},
+					onResume: (info) => {
+						commandUi.refresh();
+						if (runtime.flushFollowUps("boss")) return;
+						const shouldWakeBoss =
+							info.bossPaused ||
+							Boolean(info.bossFault) ||
+							info.resumedTasks > 0 ||
+							info.resumedMembers.length > 0;
+						if (!shouldWakeBoss) return;
+						if (typeof ctx.isIdle === "function" && !ctx.isIdle()) return;
+						if (typeof ctx.hasPendingMessages === "function" && ctx.hasPendingMessages()) return;
+						const faultNote = info.bossFault ? ` after boss interruption (${info.bossFault.en})` : "";
+						const memberNote =
+							info.resumedMembers.length > 0 || info.resumedTasks > 0
+								? ` Resumed ${info.resumedMembers.length} member(s) and ${info.resumedTasks} in-flight task(s).`
+								: "";
+						const capacityFooter = runtime.formatCapacityFooter("boss", { forceFull: true });
+						// Model-facing wake-up body: Class A, English only.
+						const wakeMsg = `[steward] Team resumed${faultNote}.${memberNote} Continue from where you left off.${capacityFooter}`;
+						markBossWaking();
+						pi.sendMessage(
+							{ customType: "steward-resume", content: wakeMsg, display: true },
+							{ triggerTurn: true, deliverAs: "followUp" },
+						);
 					},
 					openView: (initialTab) => {
 						costController?.close();
@@ -2249,13 +2318,16 @@ export default function (pi: ExtensionAPI) {
 		ui?.refresh();
 	});
 	pi.on("turn_start", () => {
+		lastBossAssistantOutcome = undefined;
 		bossTrace.onTurnStart(false);
 		bossPlanReminder.onTurnStart();
 		cancelBossWait();
 		clearBossWakingGuard();
+		runtime?.clearBossFault();
 		runtime?.releaseWaitBarrier("boss", "interrupted", true);
 		runtime?.setBossState("running");
 		viewFeed.onBossTurnStart();
+		ui?.refresh();
 	});
 	pi.on("turn_end", async (event, ctx) => {
 		if (event?.outcome === "aborted") return;
@@ -2335,8 +2407,10 @@ export default function (pi: ExtensionAPI) {
 		}
 		return undefined;
 	});
-	pi.on("agent_settled", (event, ctx) => {
+	pi.on("agent_settled", async (event, ctx) => {
 		lastCtx = ctx;
+		const settledOutcome = lastBossAssistantOutcome;
+		lastBossAssistantOutcome = undefined;
 		runtime?.flushPendingBossMetrics();
 		bossAwaitingReply = false;
 		ui?.refresh();
@@ -2360,6 +2434,55 @@ export default function (pi: ExtensionAPI) {
 			// Pi already has a pending message and is starting the next turn immediately: keep bossState="running" so arriving
 			// steers merge in steerBatcher instead of bypassing into separate one-at-a-time steers.
 			markBossWaking();
+			return;
+		}
+		// Abnormal boss stop (e.g. 429 rate limit, network failure, provider 5xx after Pi's own auto-retries exhausted):
+		// halt boss wait/follow-up re-wakes immediately, record the redacted fault for the status bar, and auto-pause active team work.
+		if (settledOutcome?.stopReason === "error" && runtime && !runtime.isClosing) {
+			const fault = classifyBossFault(settledOutcome.errorMessage);
+			const lang = currentLang(runtime.config);
+			const faultLabel = formatBossFaultLabel(fault, lang);
+			cancelBossWait();
+			runtime.releaseWaitBarrier("boss", "interrupted", true);
+			runtime.setBossState("idle", { skipTailWake: true });
+			runtime.setBossFault(fault);
+			ui?.refresh();
+			if (runtime.hasActiveWorkToPause()) {
+				const pauseRes = await runtime.pauseWork(formatBossFaultPauseReason(fault), {
+					pauseBoss: true,
+					bossFault: fault,
+				});
+				if (pauseRes.ok) live.requestReanchor(sessionKey(ctx));
+				ui?.refresh();
+				const notice = pickLang(lang, {
+					en: `Boss interrupted (${faultLabel}); team auto-paused. Run /steward resume to continue.`,
+					zh: `boss 异常中断（${faultLabel}），团队已自动暂停。恢复请运行 /steward resume。`,
+				});
+				viewFeed.pushMessage({
+					from: "system",
+					to: "boss",
+					kind: "system",
+					summary: notice,
+				});
+				notify(ctx, notice, "warning");
+			} else {
+				const notice = pickLang(lang, {
+					en: `Boss interrupted (${faultLabel}). Send a message or run /steward resume to continue.`,
+					zh: `boss 异常中断（${faultLabel}）。恢复后发消息或运行 /steward resume 继续。`,
+				});
+				viewFeed.pushMessage({
+					from: "system",
+					to: "boss",
+					kind: "system",
+					summary: notice,
+				});
+				notify(ctx, notice, "warning");
+			}
+			return;
+		}
+		if (runtime?.isPaused) {
+			cancelBossWait();
+			runtime.setBossState("idle", { skipTailWake: true });
 			return;
 		}
 		// Multiple follow-ups staged while the boss is running are merged and delivered in one go when this turn settles (the display format is unchanged).
@@ -2445,6 +2568,7 @@ export default function (pi: ExtensionAPI) {
 		if (trace) emitBossTrace(ctx, trace);
 	});
 	pi.on("session_tree", (event, ctx) => {
+		lastBossAssistantOutcome = undefined;
 		cancelBossWait();
 		clearBossWakingGuard();
 		live.clear(sessionKey(ctx));
@@ -2471,6 +2595,11 @@ export default function (pi: ExtensionAPI) {
 	pi.on("message_end", (event, ctx) => {
 		if (event.message.role === "assistant") {
 			lastCtx = ctx;
+			const msg = event.message as { stopReason?: unknown; errorMessage?: unknown };
+			lastBossAssistantOutcome = {
+				stopReason: typeof msg.stopReason === "string" ? msg.stopReason : undefined,
+				errorMessage: typeof msg.errorMessage === "string" ? msg.errorMessage : undefined,
+			};
 			const raw = extractSessionUsage(ctx.sessionManager?.getEntries?.(), ctx.modelRegistry);
 			const sid = liveSessionId(ctx);
 			runtime?.syncBossUsage(sid, raw);

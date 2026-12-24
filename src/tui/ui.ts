@@ -2,6 +2,7 @@ import { CustomEditor, type ExtensionAPI, type ExtensionContext, type Keybinding
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { matchesKey } from "@earendil-works/pi-tui";
 import { messageFrom, type StewardRuntime } from "../workflow/runtime.js";
+import { formatBossFaultLabel } from "../workflow/boss-fault.js";
 import { planCounts, type TaskPlanSnapshot } from "../workflow/task-plan.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
 import { GUTTER, type Seg, segLine, segWidth } from "./frame.js";
@@ -601,7 +602,103 @@ export class StewardPanel implements Component {
 			: bossPlan?.plan.steps.length
 				? this.planBlock(bossPlan.plan, width)
 				: [];
-		return [...body, this.statusBar(rows, focused, bossPlan?.plan, width, body.length > 0)];
+		const banner = this.pauseOrFaultRow(width, body.length > 0);
+		const above = banner ? [...body, banner] : body;
+		return [...above, this.statusBar(rows, focused, bossPlan?.plan, width, above.length > 0)];
+	}
+
+	/**
+	 * High-visibility single-line banner drawn directly above the bottom status row whenever boss stopped
+	 * abnormally (e.g. 429 rate limit / network failure) or the team is paused.
+	 */
+	private pauseOrFaultRow(width: number, hasAbove: boolean): string | undefined {
+		const fault = this.runtime.currentBossFault;
+		const paused = this.runtime.isPaused === true;
+		if (!fault && !paused) return undefined;
+		const lang = this.lang();
+		const gutter: Seg = ["borderMuted", hasAbove ? GUTTER.side : GUTTER.top];
+
+		const pickFit = (candidates: Seg[][]): string => {
+			for (const segs of candidates) {
+				if (segWidth(segs) <= width) return this.line(segs, width);
+			}
+			const fallback = candidates[candidates.length - 1] ?? [gutter];
+			return this.line(fallback, width);
+		};
+
+		if (fault) {
+			const label = sanitizeCellText(formatBossFaultLabel(fault, lang));
+			if (paused) {
+				return pickFit([
+					[
+						gutter,
+						["error", pickLang(lang, { en: `⚠ boss interrupted (${label})`, zh: `⚠ boss 异常中断（${label}）` }), true],
+						["dim", " · "],
+						["warning", pickLang(lang, { en: "team paused", zh: "已自动暂停" })],
+						["dim", " · "],
+						["text", pickLang(lang, { en: "run /steward resume to continue", zh: "运行 /steward resume 继续" })],
+					],
+					[
+						gutter,
+						["error", pickLang(lang, { en: `⚠ boss interrupted (${label})`, zh: `⚠ boss 中断（${label}）` }), true],
+						["dim", " · "],
+						["text", "/steward resume"],
+					],
+					[
+						gutter,
+						["error", `⚠ boss: ${label}`, true],
+						["dim", " · "],
+						["text", "/steward resume"],
+					],
+					[gutter, ["error", `⚠ boss: ${label}`, true]],
+				]);
+			}
+			return pickFit([
+				[
+					gutter,
+					["error", pickLang(lang, { en: `⚠ boss interrupted (${label})`, zh: `⚠ boss 异常中断（${label}）` }), true],
+					["dim", " · "],
+					["text", pickLang(lang, { en: "send a message or run /steward resume", zh: "发消息或运行 /steward resume 继续" })],
+				],
+				[
+					gutter,
+					["error", pickLang(lang, { en: `⚠ boss interrupted (${label})`, zh: `⚠ boss 中断（${label}）` }), true],
+					["dim", " · "],
+					["text", "/steward resume"],
+				],
+				[gutter, ["error", `⚠ boss: ${label}`, true]],
+			]);
+		}
+
+		const cleanReason = this.runtime.pauseReason
+			? sanitizeCellText(redactCommandSecrets(this.runtime.pauseReason))
+			: "";
+		const reasonClipped = cleanReason ? clipDisplay(cleanReason, 36) : "";
+		return pickFit([
+			...(reasonClipped
+				? [
+						[
+							gutter,
+							["warning", pickLang(lang, { en: `⏸ team paused (${reasonClipped})`, zh: `⏸ 团队已暂停（${reasonClipped}）` }), true],
+							["dim", " · "],
+							["text", pickLang(lang, { en: "run /steward resume to continue", zh: "运行 /steward resume 继续" })],
+						] as Seg[],
+					]
+				: []),
+			[
+				gutter,
+				["warning", pickLang(lang, { en: "⏸ team paused", zh: "⏸ 团队已暂停" }), true],
+				["dim", " · "],
+				["text", pickLang(lang, { en: "run /steward resume to continue", zh: "运行 /steward resume 继续" })],
+			],
+			[
+				gutter,
+				["warning", pickLang(lang, { en: "⏸ paused", zh: "⏸ 已暂停" }), true],
+				["dim", " · "],
+				["text", "/steward resume"],
+			],
+			[gutter, ["warning", pickLang(lang, { en: "⏸ paused", zh: "⏸ 已暂停" }), true]],
+		]);
 	}
 
 	/**
@@ -692,6 +789,7 @@ export class StewardPanel implements Component {
 		boxed: boolean,
 	): string {
 		const running = rows.filter((row) => row.state === "running").length;
+		const paused = this.runtime.isPaused === true;
 		const bgRunning = this.runtime.bgTasks?.runningCountAll?.() ?? 0;
 		const lang = this.lang();
 		const alerts = rows.filter((row) => row.state === "stuck" || row.state === "dead").length;
@@ -724,6 +822,12 @@ export class StewardPanel implements Component {
 			["dim", " · "],
 			[running > 0 ? "accent" : "muted", pickLang(lang, { en: `${running} running`, zh: `${running} 运行` })],
 		];
+		const pausedSegs: Seg[] = paused
+			? [
+					["dim", " · "],
+					["warning", pickLang(lang, { en: "⏸ paused", zh: "⏸ 已暂停" }), true],
+				]
+			: [];
 		const bgSegs: Seg[] =
 			bgRunning > 0
 				? [
@@ -731,7 +835,7 @@ export class StewardPanel implements Component {
 						["accent", pickLang(lang, { en: `${bgRunning} bg`, zh: `${bgRunning} 后台` })],
 					]
 				: [];
-		const headWithBg: Seg[] = [...head, ...bgSegs];
+		const headWithBg: Seg[] = [...head, ...pausedSegs, ...bgSegs];
 		const taskSegs: Seg[] = task ? [["dim", " · "], ["muted", task]] : [];
 		// The right-hand hint follows behavior: while boss is working esc means "interrupt this round", not "exit".
 		const escape: Seg[] = [["muted", pickLang(lang, this.bossBusy() ? TEXT.escInterrupt : TEXT.escExit)]];
