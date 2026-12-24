@@ -407,3 +407,26 @@ it("/steward team delete <current> --force stops running runtime and releases he
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("pruneOrphanStewardBranches fails closed and keeps other teams' branches when a teams directory is unreadable", () => {
+	const dir = freshRepo("wt-prune-unreadable-teams");
+	try {
+		createTeamDir(dir, "beta");
+		// Place a regular file at legacy `.steward/teams` so `listTeamNames()` throws ENOTDIR reliably across environments.
+		mkdirSync(join(dir, ".steward"), { recursive: true });
+		writeFileSync(join(dir, ".steward", "teams"), "not-a-directory\n");
+
+		git(dir, ["branch", "steward/t-default-merged", "HEAD"], false);
+		git(dir, ["branch", "steward-team/beta/t-beta-merged", "HEAD"], false);
+		git(dir, ["branch", "steward-team/ghost/t-ghost-merged", "HEAD"], false);
+
+		const res = pruneOrphanStewardBranches(dir, new Set(), "default", { includeDeletedTeams: true });
+		// Current team's own merged orphan branch is still pruned, while other teams' branches are conservatively kept!
+		expect(res.prunedMerged).toEqual(["steward/t-default-merged"]);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-default-merged"]).ok).toBe(false);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/beta/t-beta-merged"]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/ghost/t-ghost-merged"]).ok).toBe(true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

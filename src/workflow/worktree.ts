@@ -3897,6 +3897,7 @@ export function pruneOrphanStewardBranches(
 	const protectedBranches = new Set<string>([...activeBranches, ...checkedOut.branches]);
 	const currentPrefix = worktreeBranchPrefix(teamName);
 	const includeDeletedTeams = options.includeDeletedTeams ?? true;
+	let canPruneDeletedTeams = includeDeletedTeams;
 	// Map branches to teams through the same encoding used by worktreeBranchPrefix: hashed illegal team names cannot be
 	// decoded back to a raw team name, so resolve against the encoded segments of teams that still exist.
 	const existingTeamSegments = new Set<string>();
@@ -3908,7 +3909,8 @@ export function pruneOrphanStewardBranches(
 					existingTeamSegments.add(teamBranchSegment(name));
 				}
 			} catch {
-				// Unreadable team directory: be conservative and keep other teams' branches.
+				// Unreadable team directory: fail closed and keep other teams' branches instead of treating them as deleted.
+				canPruneDeletedTeams = false;
 			}
 		}
 	}
@@ -3944,7 +3946,7 @@ export function pruneOrphanStewardBranches(
 			inScope = branch.startsWith("steward/") || branch.startsWith("steward-team/");
 		} else if (branch.startsWith(currentPrefix)) {
 			inScope = true;
-		} else if (includeDeletedTeams && branch.startsWith("steward-team/")) {
+		} else if (canPruneDeletedTeams && branch.startsWith("steward-team/")) {
 			const otherTeam = branch.slice("steward-team/".length).split("/")[0]?.trim() ?? "";
 			if (otherTeam && !existingTeamSegments.has(otherTeam)) {
 				inScope = true;
