@@ -34,6 +34,7 @@ it("readDiskTaskLedger trims reviewOf and reviewVerdict fields without fabricati
 						summary: " ok ",
 						reportPath: " reports/r1.md ",
 						forVersion: 1,
+						at: 1_700_000_000_000,
 					},
 				},
 				{ taskId: "t2", target: "w1", assigner: "m1", state: "active", text: "blank review link", reviewOf: "   " },
@@ -43,7 +44,7 @@ it("readDiskTaskLedger trims reviewOf and reviewVerdict fields without fabricati
 					assigner: "m1",
 					state: "active",
 					text: "absent review link",
-					reviewVerdict: { status: "accepted", reviewer: "chen", reviewerLabel: "   ", reviewTaskId: "r-3" },
+					reviewVerdict: { status: "accepted", reviewer: "chen", reviewerLabel: "   ", reviewTaskId: "r-3", at: 1_700_000_000_000 },
 				},
 			],
 		}),
@@ -63,8 +64,8 @@ it("readDiskTaskLedger trims reviewOf and reviewVerdict fields without fabricati
 	expect(byId.get("t2")?.reviewOf, "blank reviewOf stays an explicit empty string").toBe("");
 	expect(Object.hasOwn(byId.get("t2") ?? {}, "reviewOf"), "explicit empty reviewOf stays present").toBe(true);
 	expect(Object.hasOwn(byId.get("t3") ?? {}, "reviewOf"), "missing reviewOf stays absent").toBe(false);
-	expect(byId.get("t3")?.reviewVerdict?.reviewerLabel).toBe("");
-	expect(Object.hasOwn(byId.get("t3")?.reviewVerdict ?? {}, "reviewerLabel"), "blank reviewerLabel stays empty").toBe(true);
+	expect(byId.get("t3")?.reviewVerdict?.reviewerLabel, "blank reviewerLabel falls back to reviewer like Host sanitizeReviewVerdict").toBe("chen");
+	expect(Object.hasOwn(byId.get("t3")?.reviewVerdict ?? {}, "reviewerLabel"), "reviewerLabel stays present").toBe(true);
 });
 
 it("get_task detail reports reviewing for padded reviewOf like canonical rows and never false-reports", () => {
@@ -100,8 +101,10 @@ it("get_task detail reports reviewing for padded reviewOf like canonical rows an
 						status: "changes_required",
 						reviewer: " chen ",
 						reviewerLabel: " Chen ",
+						reviewTaskId: " r-verdict ",
 						summary: " fix ",
 						forVersion: 1,
+						at: 1_700_000_000_000,
 					},
 				},
 				{

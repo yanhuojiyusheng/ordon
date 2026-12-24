@@ -125,6 +125,7 @@ export interface DiskTaskRecord {
 	assigner?: string;
 	assignerLabel?: string;
 	assignerDepartment?: string;
+	assignerGeneration?: number;
 	state?: string;
 	title?: string;
 	parentTaskId?: string;
@@ -185,6 +186,8 @@ export interface DiskTaskRecord {
 	reviewFinishedAt?: number;
 	/** Generation that owned this row (absent on legacy rows): a rehired name must not see its predecessor's rows. */
 	generation?: number;
+	/** Legacy v1 snapshot run snapshot lifted by `liftLegacySnapshotRecord` (parity with Host `liftLegacyJournal`). */
+	run?: unknown;
 	plan?: unknown;
 }
 
@@ -311,11 +314,94 @@ function sanitizeDiskOptionalFields(record: DiskTaskRecord): DiskTaskRecord {
 	} else {
 		delete out.lastBlockerAt;
 	}
-	if (out.reviewVerdict !== undefined && (typeof out.reviewVerdict !== "object" || out.reviewVerdict === null || Array.isArray(out.reviewVerdict))) {
-		delete out.reviewVerdict;
-	}
+	const cleanVerdict = sanitizeDiskReviewVerdict(out.reviewVerdict);
+	if (cleanVerdict) out.reviewVerdict = cleanVerdict;
+	else delete out.reviewVerdict;
 	if (out.notes !== undefined && !Array.isArray(out.notes)) delete out.notes;
 	return out;
+}
+
+/** Mirror Host `sanitizeReviewVerdict`: a malformed verdict (missing identity/time or invalid status) is dropped, never rendered. */
+function sanitizeDiskReviewVerdict(raw: unknown): DiskTaskRecord["reviewVerdict"] | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const rec = raw as Record<string, unknown>;
+	const status = rec.status;
+	if (status !== "accepted" && status !== "changes_required" && status !== "gaps_found" && status !== "reviewed") {
+		return undefined;
+	}
+	if (typeof rec.reviewer !== "string" || !rec.reviewer.trim()) return undefined;
+	if (typeof rec.reviewTaskId !== "string" || !rec.reviewTaskId.trim()) return undefined;
+	if (typeof rec.at !== "number" || !Number.isFinite(rec.at) || rec.at <= 0) return undefined;
+	const reviewer = rec.reviewer.trim();
+	return {
+		status,
+		reviewer,
+		reviewerLabel:
+			typeof rec.reviewerLabel === "string" && rec.reviewerLabel.trim() ? rec.reviewerLabel.trim() : reviewer,
+		reviewTaskId: rec.reviewTaskId.trim(),
+		...(typeof rec.forVersion === "number" && Number.isFinite(rec.forVersion) && rec.forVersion >= 1
+			? { forVersion: Math.floor(rec.forVersion) }
+			: {}),
+		...(typeof rec.summary === "string" && rec.summary.trim() ? { summary: rec.summary.trim() } : {}),
+		...(typeof rec.reportPath === "string" && rec.reportPath.trim() ? { reportPath: rec.reportPath.trim() } : {}),
+		at: Math.floor(rec.at),
+	};
+}
+
+/**
+ * Mirror Host `liftLegacyJournal` for a v1 `tasks.json` snapshot row: old runtime rows carry `sender`/`acceptedAt`
+ * instead of `assignerLabel`/`createdAt` and keep `run` fields nested; Rack must present the same canonical view
+ * (and keep `readOnly` visible to the Rack execution guard).
+ */
+function liftLegacySnapshotRecord(rec: DiskTaskRecord, taskId: string, target: string, state: string): DiskTaskRecord {
+	const raw = rec as DiskTaskRecord & {
+		sender?: unknown;
+		acceptedAt?: unknown;
+		sessionId?: unknown;
+		started?: unknown;
+		isolate?: unknown;
+		contextMode?: unknown;
+		files?: unknown;
+		writeScope?: unknown;
+		reworkPrompt?: unknown;
+		reworkWorktree?: unknown;
+		priorReportKey?: unknown;
+	};
+	const malformedAssigner = raw.assigner !== undefined && typeof raw.assigner !== "string";
+	const assigner = typeof raw.assigner === "string" ? raw.assigner.trim() : malformedAssigner ? undefined : "boss";
+	const malformedAssignerLabel = raw.assignerLabel !== undefined && typeof raw.assignerLabel !== "string";
+	const sender = typeof raw.sender === "string" ? raw.sender : undefined;
+	const acceptedAt = typeof raw.acceptedAt === "number" && Number.isFinite(raw.acceptedAt) ? raw.acceptedAt : undefined;
+	const legacyReadOnly = Boolean(raw.readOnly);
+	const run = {
+		...(typeof raw.sessionId === "string" && raw.sessionId ? { sessionId: raw.sessionId } : {}),
+		...(sender !== undefined ? { sender } : {}),
+		...(typeof raw.generation === "number" ? { generation: raw.generation } : {}),
+		...(acceptedAt !== undefined ? { acceptedAt } : {}),
+		...(raw.started !== undefined ? { started: raw.started } : {}),
+		...(raw.isolate !== undefined ? { isolate: raw.isolate } : {}),
+		...(legacyReadOnly ? { readOnly: true } : {}),
+		...(raw.contextMode !== undefined ? { contextMode: raw.contextMode } : {}),
+		...(Array.isArray(raw.files) && raw.files.length > 0 ? { files: raw.files } : {}),
+		...(Array.isArray(raw.writeScope) && raw.writeScope.length > 0 ? { writeScope: raw.writeScope } : {}),
+		...(typeof raw.reworkPrompt === "string" ? { reworkPrompt: raw.reworkPrompt } : {}),
+		...(raw.reworkWorktree !== undefined ? { reworkWorktree: raw.reworkWorktree } : {}),
+		...(typeof raw.priorReportKey === "string" ? { priorReportKey: raw.priorReportKey } : {}),
+	};
+	return {
+		taskId,
+		target,
+		...(assigner !== undefined ? { assigner } : {}),
+		...(malformedAssignerLabel ? {} : { assignerLabel: sender || assigner || "boss" }),
+		...(typeof raw.assignerDepartment === "string" ? { assignerDepartment: raw.assignerDepartment.trim() } : {}),
+		...(typeof raw.assignerGeneration === "number" ? { assignerGeneration: raw.assignerGeneration } : {}),
+		...(raw.text !== undefined ? { text: typeof raw.text === "string" ? raw.text : String(raw.text) } : {}),
+		state,
+		...(acceptedAt !== undefined ? { createdAt: acceptedAt } : {}),
+		...(typeof raw.generation === "number" ? { generation: raw.generation } : {}),
+		...(legacyReadOnly ? { readOnly: true } : {}),
+		run,
+	};
 }
 
 /**
@@ -421,8 +507,9 @@ function readStrictTaskLedger(path: string):
 			};
 		}
 		seenTaskIds.add(taskId);
-		const normalized: DiskTaskRecord = sanitizeDiskOptionalFields({ ...rec, taskId, target, state });
-		if (typeof rec.assigner === "string") normalized.assigner = rec.assigner.trim();
+		const source = version === 1 ? liftLegacySnapshotRecord(rec, taskId, target, state) : { ...rec, taskId, target, state };
+		const normalized: DiskTaskRecord = sanitizeDiskOptionalFields(source);
+		if (typeof source.assigner === "string") normalized.assigner = source.assigner.trim();
 		tasks.push(normalized);
 	}
 	const diagnostics = snapshotInvalid.length > 0 ? [snapshotUnmergedMessage(path, snapshotInvalid)] : [];
@@ -631,10 +718,8 @@ export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 			if (version === 2) continue;
 			merged.set(rec.taskId as string, {
 				...rec,
-				...(existing.assigner !== undefined && rec.assigner === undefined ? { assigner: existing.assigner } : {}),
-				...(existing.assignerLabel !== undefined && rec.assignerLabel === undefined
-					? { assignerLabel: existing.assignerLabel }
-					: {}),
+				...(existing.generation !== undefined ? { generation: existing.generation } : {}),
+				...(existing.run !== undefined ? { run: existing.run } : {}),
 			});
 		}
 		tasks = [...merged.values()];

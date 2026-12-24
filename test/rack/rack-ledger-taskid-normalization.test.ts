@@ -166,3 +166,140 @@ it("legacy assigned-tasks trims padded identity fields and reports duplicate tri
 	expect(managerDetail).toContain("[TASK t-legacy]");
 	expect(managerDetail).toContain("Owner: w1");
 });
+
+it("v1 snapshot lifts sender/acceptedAt and keeps generation/readOnly visible to Rack like Host liftLegacyJournal", () => {
+	const { paths } = freshProject("rack-ledger-v1-lift-parity");
+	mkdirSync(paths.root, { recursive: true });
+	writeFileSync(
+		paths.tasks,
+		JSON.stringify({
+			version: 1,
+			tasks: [
+				{
+					taskId: "t-v1-lift",
+					target: " w1 ",
+					state: "active",
+					text: "legacy snapshot job",
+					assigner: " m_fix ",
+					sender: "Lao Zhou",
+					acceptedAt: 1234,
+					generation: 2,
+					readOnly: true,
+				},
+			],
+		}),
+		"utf8",
+	);
+	const read = readDiskTaskLedger(paths.root);
+	expect(read.ok).toBe(true);
+	if (!read.ok) return;
+	const row = read.tasks[0];
+	expect(row?.target).toBe("w1");
+	expect(row?.assigner).toBe("m_fix");
+	expect(row?.assignerLabel).toBe("Lao Zhou");
+	expect(row?.createdAt).toBe(1234);
+	expect(row?.generation).toBe(2);
+	expect(row?.readOnly, "Rack's read-only guard reads top-level readOnly").toBe(true);
+	expect((row?.run as { readOnly?: boolean } | undefined)?.readOnly).toBe(true);
+	const list = readMemberTasksFromDisk(paths.root, "w1", "worker");
+	expect(list).toContain("- t-v1-lift [active] from=Lao Zhou");
+});
+
+it("v1 snapshot + legacy package merge keeps generation/run and does not backfill assigner fields like Host mergeLegacyAssigned", () => {
+	const { paths } = freshProject("rack-ledger-v1-legacy-merge-parity");
+	mkdirSync(paths.root, { recursive: true });
+	writeFileSync(
+		paths.tasks,
+		JSON.stringify({
+			version: 1,
+			tasks: [
+				{
+					taskId: "t-merge",
+					target: "w1",
+					state: "active",
+					text: "main snapshot copy",
+					assigner: "m_fix",
+					sender: "Lao Zhou",
+					acceptedAt: 1000,
+					generation: 2,
+					readOnly: true,
+				},
+			],
+		}),
+		"utf8",
+	);
+	writeFileSync(
+		paths.assignedTasks,
+		JSON.stringify({
+			version: 1,
+			tasks: [{ taskId: "t-merge", target: "w1", assigner: "boss", generation: 1, state: "active", text: "legacy copy" }],
+		}),
+		"utf8",
+	);
+	const read = readDiskTaskLedger(paths.root);
+	expect(read.ok).toBe(true);
+	if (!read.ok) return;
+	const row = read.tasks[0];
+	expect(row?.text).toBe("legacy copy");
+	expect(row?.generation, "existing v1 generation must win over the legacy package").toBe(2);
+	expect((row?.run as { readOnly?: boolean } | undefined)?.readOnly).toBe(true);
+	expect(row?.assigner).toBe("boss");
+	expect(Object.hasOwn(row ?? {}, "assignerLabel"), "legacy row without assignerLabel must not inherit the main snapshot's").toBe(false);
+});
+
+it("rack drops malformed reviewVerdict fields like Host sanitizeReviewVerdict and keeps sanitized valid verdicts", () => {
+	const { paths } = freshProject("rack-ledger-review-verdict-parity");
+	mkdirSync(paths.root, { recursive: true });
+	writeFileSync(
+		paths.tasks,
+		JSON.stringify({
+			version: 2,
+			tasks: [
+				{
+					taskId: "t-bad-verdict",
+					target: "w1",
+					state: "pending_review",
+					deliverableVersion: 1,
+					text: "malformed verdict",
+					reviewVerdict: { status: "accepted", reviewer: "r1", summary: 456, reportPath: 789 },
+				},
+				{
+					taskId: "t-good-verdict",
+					target: "w1",
+					state: "pending_review",
+					deliverableVersion: 1,
+					text: "valid verdict",
+					reviewVerdict: {
+						status: "reviewed",
+						reviewer: " r1 ",
+						reviewTaskId: " t-r1 ",
+						forVersion: 1.9,
+						summary: " ok ",
+						reportPath: " reports/t-r1.md ",
+						at: 1_700_000_000_000,
+					},
+				},
+			],
+		}),
+		"utf8",
+	);
+	const read = readDiskTaskLedger(paths.root);
+	expect(read.ok).toBe(true);
+	if (!read.ok) return;
+	const byId = new Map(read.tasks.map((record) => [record.taskId, record]));
+	expect(byId.get("t-bad-verdict")?.reviewVerdict, "incomplete/non-string verdict must be dropped").toBeUndefined();
+	expect(byId.get("t-good-verdict")?.reviewVerdict).toEqual({
+		status: "reviewed",
+		reviewer: "r1",
+		reviewerLabel: "r1",
+		reviewTaskId: "t-r1",
+		forVersion: 1,
+		summary: "ok",
+		reportPath: "reports/t-r1.md",
+		at: 1_700_000_000_000,
+	});
+	const badDetail = readMemberTasksFromDisk(paths.root, "w1", "worker", "t-bad-verdict");
+	expect(badDetail).not.toContain("Review verdict");
+	const goodDetail = readMemberTasksFromDisk(paths.root, "w1", "worker", "t-good-verdict");
+	expect(goodDetail).toContain("Review verdict: reviewed by r1(r1) on v1 — ok (reports/t-r1.md)");
+});
