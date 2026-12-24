@@ -720,11 +720,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "dept":
 			await handleDeptCommand(rest, deps);
-			deps.onExternalStateChange?.();
 			return;
 		case "recall":
 			await handleRecallCommand(rest, restText, deps);
-			deps.onExternalStateChange?.();
 			return;
 		case "hire": {
 			if (!rest[0]) {

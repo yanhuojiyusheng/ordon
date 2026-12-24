@@ -486,6 +486,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		const result = await runtime.moveMembers(target, members);
+		if (result.ok) deps.onExternalStateChange?.();
 		notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
@@ -550,6 +551,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		const result = await runtime.suspendDepartment(name, note);
+		if (result.ok) deps.onExternalStateChange?.();
 		notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
@@ -616,6 +618,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		const result = action === "new"
 			? await runtime.createDepartment(name, who, parent ? { parent } : undefined)
 			: await runtime.appointManager(name, who);
+		if (result.ok) deps.onExternalStateChange?.();
 		notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
@@ -664,6 +667,7 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 			return;
 		}
 		const result = await runtime.recall(name, { department: true });
+		if (result.ok) deps.onExternalStateChange?.();
 		notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
@@ -702,6 +706,7 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 		return;
 	}
 	const result = await runtime.recall(target);
+	if (result.ok) deps.onExternalStateChange?.();
 	notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
 }
 

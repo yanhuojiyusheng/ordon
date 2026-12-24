@@ -488,6 +488,68 @@ it("/steward team clear treats a team literally named force as the target name, 
 });
 
 
+it("/steward dept and recall only signal external state changes when a mutation succeeds", async () => {
+	const { runStewardCommand } = __load6;
+	const notices: Array<{ text: string; level?: string }> = [];
+	let reanchors = 0;
+	let failOps = false;
+	let confirmOk = true;
+	const reply = () => ({ ok: !failOps, message: failOps ? "refused" : "ok" });
+	const deps = {
+		runtime: {
+			config: { bossDelivery: "auto", language: "en" },
+			departmentLines: () => [{ name: "eng", depth: 1, manager: "l1", members: ["w1"], vacancy: false }],
+			directMembers: () => ["d0"],
+			codenameOf: (n: string) => n,
+			moveMembers: async () => reply(),
+			suspendDepartment: async () => reply(),
+			createDepartment: async () => reply(),
+			appointManager: async () => reply(),
+			recall: async () => reply(),
+			recalls: () => [],
+		},
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: {
+			cwd: process.cwd(),
+			ui: {
+				notify: (text: string, level?: string) => notices.push({ text, level }),
+				confirm: async () => confirmOk,
+			},
+		},
+		resetAll: () => {},
+		reviewPendingHire: async () => {},
+		onExternalStateChange: () => { reanchors += 1; },
+	};
+	const run = async (input: string): Promise<number> => {
+		reanchors = 0;
+		await runStewardCommand(input, deps as unknown as CommandDeps);
+		return reanchors;
+	};
+
+	// Read-only listings, usage errors, unknown subcommands and a cancelled confirm rewrite no state: they must not re-anchor.
+	expect(await run("dept") === 0, "the dept listing is read-only and must not re-anchor").toBeTruthy();
+	expect(await run("dept bogus") === 0, "an unknown dept subcommand must not re-anchor").toBeTruthy();
+	expect(await run("dept move") === 0, "a dept usage error must not re-anchor").toBeTruthy();
+	expect(await run("recall") === 0, "the recall listing is read-only and must not re-anchor").toBeTruthy();
+	expect(await run("recall --dept") === 0, "a recall usage error must not re-anchor").toBeTruthy();
+	confirmOk = false;
+	expect(await run("dept suspend eng") === 0, "a cancelled suspend must not re-anchor").toBeTruthy();
+	confirmOk = true;
+
+	// Failed mutations must not re-anchor either.
+	failOps = true;
+	for (const input of ["dept move eng w1", "dept new eng l2", "dept lead eng l2", "dept suspend eng", "recall w1", "recall --dept eng"]) {
+		expect(await run(input) === 0, `failed mutation "${input}" must not re-anchor`).toBeTruthy();
+	}
+	failOps = false;
+
+	// Successful mutations signal exactly once.
+	for (const input of ["dept move eng w1", "dept new eng l2", "dept lead eng l2", "dept suspend eng", "recall w1", "recall --dept eng"]) {
+		expect(await run(input) === 1, `successful mutation "${input}" must re-anchor exactly once`).toBeTruthy();
+	}
+});
+
+
 it("/steward dept / recall echo wiring: zh echoes the backend messageZh verbatim, en echo has zero CJK", async () => {
 	const { handleDeptCommand, handleRecallCommand } = __load8;
 	// The backend receipt carries both an en `message` and a zh `messageZh` (same convention as the workflow layer); the command layer picks by UI language.
