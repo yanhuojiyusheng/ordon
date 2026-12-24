@@ -60,6 +60,7 @@ export {
 	DeliverableContentCache,
 	DetailTranscriptCache,
 	formatToolCallArgs,
+	GateLogCache,
 	readSessionTranscriptFile,
 	readTaskDeliverableFile,
 	resolveTaskArtifactPath,
@@ -72,6 +73,8 @@ export type {
 	CardTransition,
 	DepartmentView,
 	DetailMode,
+	GateCheckLogEntry,
+	GateOutputView,
 	MemberView,
 	RecallView,
 	Rect,
@@ -91,10 +94,12 @@ export type {
 	ViewTaskHistoryItem,
 	ViewTaskItem,
 	ViewWfEdge,
+	ViewWfGateResult,
 	ViewWfNode,
 	ViewWfNodeState,
 	ViewWorkflow,
 	VizEvent,
+	WfDetailMode,
 } from "./types.js";
 export { drawWorkflowGraph, routeCells, wfClock, wfEdgeStyle, wfNodeVisual, wfStateWord, type WfDrawOptions, type WfNodeVisual } from "./wf-draw.js";
 export {
@@ -118,6 +123,7 @@ export {
 	resolveWfDensity,
 	wfStatusIcon,
 	wfStatusStyle,
+	workflowSelectedNode,
 	workflowSelectedTaskId,
 	type WfFocus,
 	type WfPaneGeometry,

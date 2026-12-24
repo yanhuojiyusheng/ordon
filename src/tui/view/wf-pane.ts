@@ -429,10 +429,19 @@ function drawTextTopology(
 	}
 }
 
-/** Step task bound to the selected (or default) node of the selected workflow. */
-export function workflowSelectedTaskId(workflows: readonly ViewWorkflow[], state: WfPaneState | undefined): string | undefined {
+/** Currently selected (or default) workflow + node pair for the Workflows tab. */
+export function workflowSelectedNode(
+	workflows: readonly ViewWorkflow[],
+	state: WfPaneState | undefined,
+): { wf: ViewWorkflow; node: ViewWfNode } | undefined {
 	if (!state || workflows.length === 0) return undefined;
 	const wf = workflows[Math.max(0, Math.min(state.cursor, workflows.length - 1))]!;
 	const nodeId = state.nodeId && wf.nodes.some((n) => n.id === state.nodeId) ? state.nodeId : defaultWfNode(wf);
-	return wf.nodes.find((n) => n.id === nodeId)?.taskId;
+	const node = wf.nodes.find((n) => n.id === nodeId);
+	return node ? { wf, node } : undefined;
+}
+
+/** Step task bound to the selected (or default) node of the selected workflow. */
+export function workflowSelectedTaskId(workflows: readonly ViewWorkflow[], state: WfPaneState | undefined): string | undefined {
+	return workflowSelectedNode(workflows, state)?.node.taskId;
 }

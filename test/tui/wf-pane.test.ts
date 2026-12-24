@@ -1,5 +1,8 @@
 /** End-to-end interaction & rendering tests for the `k` pane `[5] Workflows` tab (`wf-pane.ts` + `view.ts`). */
 
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { stripTerminalSequences, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import {
@@ -306,5 +309,213 @@ describe("k pane [5] Workflows tab", () => {
 			arrows: [],
 		}).map((l) => stripTerminalSequences(l));
 		expect(lines.join("\n")).toContain("└─pass→ review");
+	});
+
+	it("opens member output on Enter, toggles bound task with `t`, and opens live/completed Gate output with containment and M13 redaction", () => {
+		const rootDir = mkdtempSync(join(tmpdir(), "steward-wf-view-detail-"));
+		const teamRoot = join(rootDir, ".pi", "steward", "teams", "default");
+		const acceptanceDir = join(teamRoot, "logs", "acceptance");
+		const memberDir = join(teamRoot, "members", "m2");
+		mkdirSync(acceptanceDir, { recursive: true });
+		mkdirSync(memberDir, { recursive: true });
+
+		try {
+			// Member session transcript for `m2` (includes a secret to verify M13 redaction)
+			const m2SessionPath = join(memberDir, "session.jsonl");
+			writeFileSync(
+				m2SessionPath,
+				[
+					JSON.stringify({
+						type: "message",
+						timestamp: NOW - 30_000,
+						message: {
+							role: "assistant",
+							content: [
+								{ type: "text", text: "Implemented segmented LRU bucket eviction cleanly." },
+								{ type: "toolCall", id: "tc1", name: "bash", arguments: { command: "echo token=ghp_1234567890abcdef1234567890abcdef1234" } },
+							],
+						},
+					}),
+					JSON.stringify({
+						type: "message",
+						timestamp: NOW - 25_000,
+						message: {
+							role: "toolResult",
+							toolCallId: "tc1",
+							toolName: "bash",
+							content: [{ type: "text", text: "ok: 14 tests passed" }],
+						},
+					}),
+				].join("\n") + "\n",
+				"utf8",
+			);
+
+			// Completed gate log file + live streaming gate log file + out-of-bounds secret file
+			const completedGateLog = join(acceptanceDir, "wf-wf-alpha-test-v2-gate-check1.log");
+			writeFileSync(
+				completedGateLog,
+				"# acceptance check\n# cmd: pnpm check\nFAIL test/cache.test.ts: expected 42 got 0 (TOKEN=sk-ant-api03-1234567890abcdef1234567890)\n",
+				"utf8",
+			);
+			const liveGateLog = join(acceptanceDir, "wf-wf-livegate-gate-v1-gate-check1.log");
+			writeFileSync(
+				liveGateLog,
+				"# acceptance check\n# cmd: pnpm unit\nSTREAMING_GATE_LINE_42\n",
+				"utf8",
+			);
+			const outsideSecret = join(rootDir, "outside-secret.log");
+			writeFileSync(outsideSecret, "OUTSIDE_GATE_SECRET_LEAK\n", "utf8");
+
+			const raw = makeRawWorkflows();
+			// Attach completed gateResults to wf-alpha/test (with both valid logPath and an escaping logPath)
+			raw.live[0]!.nodes.test!.state = "failed";
+			raw.live[0]!.nodes.test!.gateResults = [
+				{
+					command: "pnpm check",
+					ok: false,
+					exitCode: 1,
+					durationMs: 2400,
+					errorSnippet: "FAIL test/cache.test.ts",
+					logPath: ".pi/steward/teams/default/logs/acceptance/wf-wf-alpha-test-v2-gate-check1.log",
+				},
+				{
+					command: "cat outside",
+					ok: false,
+					exitCode: 1,
+					durationMs: 100,
+					logPath: "outside-secret.log",
+				},
+			];
+			// Add a second live workflow with a currently-running `{ run }` gate (no gateResults yet, live log file on disk)
+			raw.live.push({
+				version: 3,
+				id: "wf-livegate",
+				name: "live-gate",
+				owner: "boss",
+				ownerDepartment: "",
+				round: 1,
+				reworkCount: 0,
+				contributors: [],
+				entryNodes: ["gate"],
+				outputNodes: ["gate"],
+				status: "running",
+				nodes: {
+					gate: {
+						id: "gate",
+						kind: "run",
+						state: "running",
+						pipe: "none",
+						run: ["pnpm unit"],
+						activations: 1,
+						updatedAt: NOW - 5_000,
+					},
+				},
+				nodeOrder: ["gate"],
+				edges: [],
+				edgeStates: {},
+				edgeSeq: 0,
+				activitySeq: 1,
+				createdAt: NOW - 25_000,
+				roundStartedAt: NOW - 25_000,
+				updatedAt: NOW - 20_000,
+			});
+
+			const team = makeTeamFixture(2, 2);
+			const feed = new ViewFeed();
+			const source: SnapshotSource = {
+				...makeSnapshotSource(team, {
+					pendingTasks: new Map([
+						["t-impl", { target: "m2", text: "Rewrite LRU cache with segmented buckets", assigner: "boss" }],
+					]),
+				}),
+				cwd: rootDir,
+				teamRoot,
+				memberSessionPath: (name) => (name === "m2" ? m2SessionPath : undefined),
+				workflows: () => raw,
+			};
+			const tui = dev<TUI>({ terminal: { rows: 36, columns: 130 }, requestRender: () => {} });
+			const bridge: ViewHostBridge = {
+				getCtx: () => undefined,
+				getSource: () => source,
+				isInMode: () => true,
+				getBossUsage: () => ({ cost: 0.12, tokens: 3200 }),
+				getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
+			};
+			const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+			const internals = peek<WfInternals & { wfDetailMode: string }>(comp);
+			const plain = (w = 130) => comp.render(w).map((l) => stripTerminalSequences(l)).join("\n");
+
+			// Open workflows tab -> enter graph -> default node is `impl` (agent m2)
+			comp.handleInput("w");
+			plain();
+			comp.handleInput("\r");
+			expect(internals.wfState.focus).toBe("graph");
+			expect(internals.wfState.nodeId).toBe("impl");
+
+			// 1) Enter on `impl` opens member OUTPUT (consistent with main view) with M13 redaction!
+			comp.handleInput("\r");
+			expect(internals.tasksDetailOpen).toBe(true);
+			expect(internals.wfDetailMode).toBe("output");
+			const outScreen = plain();
+			expect(outScreen).toContain("wf-alpha / impl · Output");
+			expect(outScreen).toContain("Implemented segmented LRU bucket eviction cleanly.");
+			expect(outScreen).toContain("ok: 14 tests passed");
+			expect(outScreen).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
+			expect(outScreen).toContain("t task");
+
+			// 2) `t` toggles to bound step TASK detail; `t` toggles back to OUTPUT!
+			comp.handleInput("t");
+			expect(internals.wfDetailMode).toBe("task");
+			const taskScreen = plain();
+			expect(taskScreen).toContain("wf-alpha / impl · Task");
+			expect(taskScreen).toContain("Rewrite LRU cache with segmented buckets");
+			expect(taskScreen).toContain("t output");
+
+			comp.handleInput("t");
+			expect(internals.wfDetailMode).toBe("output");
+			expect(plain()).toContain("Implemented segmented LRU bucket eviction cleanly.");
+
+			// Esc closes output back to graph; pressing `t` directly on graph node opens task, Esc returns straight to graph!
+			comp.handleInput("\x1b");
+			expect(internals.tasksDetailOpen).toBe(false);
+			expect(internals.wfState.focus).toBe("graph");
+			comp.handleInput("t");
+			expect(internals.tasksDetailOpen).toBe(true);
+			expect(internals.wfDetailMode).toBe("task");
+			comp.handleInput("\x1b");
+			expect(internals.tasksDetailOpen).toBe(false);
+			expect(internals.wfState.focus).toBe("graph");
+
+			// 3) Move right to `{ run }` Gate node `test` -> Enter opens Gate output (contained & redacted)!
+			comp.handleInput("\x1b[C");
+			expect(internals.wfState.nodeId).toBe("test");
+			comp.handleInput("\r");
+			expect(internals.tasksDetailOpen).toBe(true);
+			const gateScreen = plain();
+			expect(gateScreen).toContain("wf-alpha / test · Gate Output");
+			expect(gateScreen).toContain("$ pnpm check (exit 1");
+			expect(gateScreen).toContain("FAIL test/cache.test.ts: expected 42 got 0");
+			expect(gateScreen).not.toContain("sk-ant-api03-1234567890abcdef1234567890");
+			// Containment: escaping `outside-secret.log` must NOT be read!
+			expect(gateScreen).not.toContain("OUTSIDE_GATE_SECRET_LEAK");
+			// `t` on a gate node is a clean no-op
+			comp.handleInput("t");
+			expect(internals.wfDetailMode).toBe("output");
+
+			// 4) Switch to `wf-livegate` (running gate without gateResults yet) -> reads LIVE streaming log file!
+			comp.handleInput("\x1b"); // back to graph
+			comp.handleInput("\x1b"); // back to list
+			comp.handleInput("\x1b[B"); // down to wf-livegate (index 1, both are live!)
+			expect(internals.wfState.cursor).toBe(1);
+			comp.handleInput("\r"); // enter graph -> node `gate`
+			comp.handleInput("\r"); // enter gate output
+			const liveGateScreen = plain();
+			expect(liveGateScreen).toContain("wf-livegate / gate · Gate Output");
+			expect(liveGateScreen).toContain("STREAMING_GATE_LINE_42");
+
+			comp.dispose();
+		} finally {
+			rmSync(rootDir, { recursive: true, force: true });
+		}
 	});
 });

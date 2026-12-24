@@ -85,6 +85,7 @@ export type TimelineMode = "compact" | "expanded" | "hidden";
 export type SizeMode = "wide" | "standard" | "compact" | "list";
 export type TasksTab = "inflight" | "waiting" | "plans" | "history" | "workflows";
 export type DetailMode = "log" | "tasks" | "task_detail";
+export type WfDetailMode = "output" | "task";
 export type ViewTaskItem = InFlightTaskRecord;
 export type ViewTaskHistoryItem = TaskHistoryRecord;
 
@@ -300,6 +301,37 @@ export type ViewWfNodeState =
 	| "cancelled"
 	| "external";
 
+export interface ViewWfGateResult {
+	command: string;
+	ok: boolean;
+	exitCode?: number | null;
+	durationMs: number;
+	summary?: Array<{ name: string; status: string }>;
+	errorSnippet?: string;
+	logPath?: string;
+	cached?: boolean;
+	cachedFrom?: "worker" | "reviewer" | "host" | "bg";
+	cachedAt?: number;
+}
+
+export interface GateCheckLogEntry {
+	command: string;
+	status: "passed" | "failed" | "running" | "waiting" | "cached";
+	exitCode?: number | null;
+	durationMs?: number;
+	cachedFrom?: string;
+	summary?: Array<{ name: string; status: string }>;
+	errorSnippet?: string;
+	displayPath?: string;
+	lines: string[];
+}
+
+export interface GateOutputView {
+	wfId: string;
+	nodeId: string;
+	entries: GateCheckLogEntry[];
+}
+
 /** One normalized, M13-redacted workflow node for the `k` pane Workflows graph. */
 export interface ViewWfNode {
 	id: string;
@@ -308,12 +340,15 @@ export interface ViewWfNode {
 	/** Short middle-row label: executor codename (agent), `$ first command` (run), or upstream wf id (external). */
 	label: string;
 	target?: string;
+	/** Concrete executing member id (`assignedMember`, or non-pool `target`), used to open member output logs. */
+	executor?: string;
 	targetLabel?: string;
 	role?: string;
 	title?: string;
 	goal?: string;
 	readOnly?: boolean;
 	run?: string[];
+	gateResults?: ViewWfGateResult[];
 	writeScope?: string[];
 	verdict?: "pass" | "fail";
 	activations: number;

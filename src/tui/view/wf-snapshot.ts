@@ -18,7 +18,7 @@ import {
 	type GraphWorkflowRecord,
 } from "../../workflow/graph-model.js";
 import { redactCommandSecrets } from "../../workflow/report.js";
-import type { ViewTaskItem, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
+import type { ViewTaskItem, ViewWfEdge, ViewWfGateResult, ViewWfNode, ViewWorkflow } from "./types.js";
 
 /** Raw workflow inputs handed over by the runtime adapter. */
 export interface RawWorkflows {
@@ -94,20 +94,40 @@ function liveWorkflow(wf: GraphWorkflowRecord, L: Labeler, startedAt: ReadonlyMa
 		const n = wf.nodes[id];
 		if (!n) continue;
 		const executor = n.assignedMember ?? n.target;
+		const concreteExecutor =
+			n.kind === "agent"
+				? n.assignedMember ?? (n.target && !n.target.startsWith("pool:") ? n.target : undefined)
+				: undefined;
 		const started = n.taskId ? startedAt.get(n.taskId) : undefined;
 		const via = n.enteredVia ? edgeById.get(n.enteredVia)?.from : undefined;
 		const scope = n.writeScope?.map(scopeText).filter(Boolean);
+		const gateResults: ViewWfGateResult[] | undefined = n.gateResults?.length
+			? n.gateResults.map((r) => ({
+					command: redactCommandSecrets(r.command),
+					ok: r.ok,
+					...(r.exitCode !== undefined ? { exitCode: r.exitCode } : {}),
+					durationMs: r.durationMs,
+					...(r.summary?.length ? { summary: r.summary.map((s) => ({ name: s.name, status: s.status })) } : {}),
+					...(r.errorSnippet ? { errorSnippet: redactCommandSecrets(r.errorSnippet) } : {}),
+					...(r.logPath ? { logPath: r.logPath } : {}),
+					...(r.cached ? { cached: true } : {}),
+					...(r.cachedFrom ? { cachedFrom: r.cachedFrom } : {}),
+					...(r.cachedAt !== undefined ? { cachedAt: r.cachedAt } : {}),
+				}))
+			: undefined;
 		nodes.push({
 			id,
 			kind: n.kind,
 			state: n.state,
 			label: n.kind === "run" ? runLabel(n.run) : (L.codename(executor) ?? "?"),
 			...(n.target ? { target: n.target, targetLabel: L.codename(executor) } : {}),
+			...(concreteExecutor ? { executor: concreteExecutor } : {}),
 			...(L.role(executor) ? { role: L.role(executor) } : {}),
 			...(flat(n.title) ? { title: flat(n.title) } : {}),
 			...(flat(n.goal) ? { goal: flat(n.goal) } : {}),
 			...(n.readOnly ? { readOnly: true } : {}),
 			...(n.run?.length ? { run: n.run.map((c) => redactCommandSecrets(c)) } : {}),
+			...(gateResults ? { gateResults } : {}),
 			...(scope?.length ? { writeScope: scope } : {}),
 			...(n.verdict ? { verdict: n.verdict } : {}),
 			activations: n.activations,
@@ -161,12 +181,17 @@ function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWork
 	const nodes: ViewWfNode[] = rec.nodeSummary.map((n: GraphRoundNodeSummary) => {
 		const desc = topo?.nodes[n.id];
 		const executor = n.assignedMember ?? desc?.target;
+		const concreteExecutor =
+			n.kind === "agent"
+				? n.assignedMember ?? (desc?.target && !desc.target.startsWith("pool:") ? desc.target : undefined)
+				: undefined;
 		return {
 			id: n.id,
 			kind: n.kind,
 			state: n.state,
 			label: n.kind === "run" ? runLabel(desc?.run) : (L.codename(executor) ?? "?"),
 			...(desc?.target ? { target: desc.target, targetLabel: L.codename(executor) } : {}),
+			...(concreteExecutor ? { executor: concreteExecutor } : {}),
 			...(L.role(executor) ? { role: L.role(executor) } : {}),
 			...(flat(desc?.title) ? { title: flat(desc?.title) } : {}),
 			...(desc?.readOnly ? { readOnly: true } : {}),

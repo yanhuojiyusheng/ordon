@@ -21,11 +21,12 @@ import { routeMessage } from "./route.js";
 import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
 import { buildHistoryTaskTreeRows, buildInflightTaskTreeRows, buildWaitingTreeRows, roleTasksOf } from "./task-tree.js";
 import { layoutWorkflowGraph, wfNavigate } from "./wf-layout.js";
-import { defaultWfNode, type WfPaneGeometry, type WfPaneState, workflowSelectedTaskId } from "./wf-pane.js";
+import { defaultWfNode, type WfPaneGeometry, type WfPaneState, workflowSelectedNode, workflowSelectedTaskId } from "./wf-pane.js";
 import { fill, pickLang, type StewardLanguage, TXT } from "./text.js";
-import { DeliverableContentCache, DetailTranscriptCache } from "./transcript.js";
+import { DeliverableContentCache, DetailTranscriptCache, GateLogCache } from "./transcript.js";
 import type {
 	DetailMode,
+	GateOutputView,
 	TaskDeliverableView,
 	TasksTab,
 	TimelineMode,
@@ -33,6 +34,7 @@ import type {
 	ViewConfig,
 	ViewMessage,
 	ViewSnapshot,
+	WfDetailMode,
 } from "./types.js";
 
 const ANIM_FRAME_MS = 50; // const ANIM_FRAME_MS = 50; // ~20fps (while animating or streaming)
@@ -204,12 +206,17 @@ export class StewardViewComponent implements Component {
 	private detailExpanded = false;
 	private readonly transcriptCache = new DetailTranscriptCache();
 	private readonly deliverableCache = new DeliverableContentCache();
+	private readonly gateLogCache = new GateLogCache();
 	private showHelp = false;
 	private tasksOpen = false;
 	private tasksTab: TasksTab = "inflight";
 	private tasksCursor = 0;
 	private tasksDetailOpen = false;
 	private tasksDetailScroll = 0;
+	/** Sub-mode inside a Workflows graph node detail (`"output"` shows member transcript or gate log; `"task"` shows bound step task). */
+	private wfDetailMode: WfDetailMode = "output";
+	private wfDetailExpanded = false;
+	private wfDetailEnteredViaTask = false;
 	/** `[5] Workflows` tab state: list cursor, list/graph focus, selected node and the `z` density override. */
 	private readonly wfState: WfPaneState = { cursor: 0, focus: "list" };
 	/** Geometry the Workflows tab drew last frame (navigation density/layout and click hit-testing). */
@@ -277,6 +284,7 @@ export class StewardViewComponent implements Component {
 		this.unsubUpdate();
 		this.transcriptCache.clear();
 		this.deliverableCache.clear();
+		this.gateLogCache.clear();
 	}
 
 	private resetDetail(): void {
@@ -398,7 +406,28 @@ export class StewardViewComponent implements Component {
 		const palette = createPalette(this.theme, ascii, lang);
 		let detailTranscript: TranscriptEntry[] | undefined;
 		let taskDeliverable: TaskDeliverableView | undefined;
-		if (this.tasksOpen && this.tasksDetailOpen && this.tasksTab !== "waiting") {
+		let gateOutput: GateOutputView | undefined;
+		if (this.tasksOpen && this.tasksDetailOpen && this.tasksTab === "workflows") {
+			const sel = workflowSelectedNode(snapshot.workflows ?? [], this.wfState);
+			if (sel) {
+				if (this.wfDetailMode === "output") {
+					if (sel.node.kind === "agent" && sel.node.executor) {
+						if (sel.node.executor === "boss") {
+							const sm = this.bridge.getCtx?.()?.sessionManager;
+							const rawEntries = sm?.getBranch?.() ?? sm?.getEntries?.();
+							detailTranscript = this.transcriptCache.readBoss(rawEntries);
+						} else {
+							detailTranscript = this.transcriptCache.readMember(source.memberSessionPath?.(sel.node.executor));
+						}
+					} else if (sel.node.kind === "run") {
+						gateOutput = this.gateLogCache.read(sel.wf, sel.node, source.cwd, source.teamRoot);
+					}
+				} else {
+					const selectedTask = this.resolveSelectedTasksPaneItem(snapshot, lang);
+					taskDeliverable = this.deliverableCache.read(selectedTask, source.cwd, source.teamRoot);
+				}
+			}
+		} else if (this.tasksOpen && this.tasksDetailOpen && this.tasksTab !== "waiting") {
 			const selectedTask = this.resolveSelectedTasksPaneItem(snapshot, lang);
 			taskDeliverable = this.deliverableCache.read(selectedTask, source.cwd, source.teamRoot);
 		} else if (this.detailId) {
@@ -440,6 +469,9 @@ export class StewardViewComponent implements Component {
 			tasksCursor: this.tasksCursor,
 			tasksDetailOpen: this.tasksDetailOpen,
 			tasksDetailScroll: this.tasksDetailScroll,
+			wfDetailMode: this.wfDetailMode,
+			wfDetailExpanded: this.wfDetailExpanded,
+			...(gateOutput ? { gateOutput } : {}),
 			wf: this.wfState,
 			wfOut: this.wfOut,
 			motion: cfg?.motion !== "off",
@@ -552,8 +584,17 @@ export class StewardViewComponent implements Component {
 		if (matchesKey(data, "escape") || data === "q" || data === "Q") {
 			if (this.tasksOpen) {
 				if (this.tasksDetailOpen) {
+					if (this.tasksTab === "workflows" && this.wfDetailMode === "task" && !this.wfDetailEnteredViaTask) {
+						this.wfDetailMode = "output";
+						this.tasksDetailScroll = 0;
+						this.tui.requestRender();
+						return;
+					}
 					this.tasksDetailOpen = false;
 					this.tasksDetailScroll = 0;
+					this.wfDetailMode = "output";
+					this.wfDetailExpanded = false;
+					this.wfDetailEnteredViaTask = false;
 					this.tui.requestRender();
 					return;
 				}
@@ -735,7 +776,8 @@ export class StewardViewComponent implements Component {
 			if (delta !== 0) {
 				if (this.tasksOpen) {
 					if (this.tasksDetailOpen) {
-						this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll + delta);
+						const bottomAnchored = this.tasksTab === "workflows" && this.wfDetailMode === "output";
+						this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll + (bottomAnchored ? -delta : delta));
 					} else if (this.tasksTab === "workflows") {
 						const maxIdx = Math.max(0, this.currentTasksCount() - 1);
 						const next = Math.max(0, Math.min(maxIdx, this.wfState.cursor + (delta > 0 ? 1 : -1)));
@@ -984,6 +1026,48 @@ export class StewardViewComponent implements Component {
 			this.tui.requestRender();
 		}
 		if (this.tasksDetailOpen) {
+			if (this.tasksTab === "workflows") {
+				const sel = workflowSelectedNode(this.lastSnapshot?.workflows ?? [], this.wfState);
+				const canToggleTask = sel?.node.kind === "agent";
+				const pageStep = Math.max(8, Math.floor((this.lastLayout?.deptArea.h ?? 20) / 2));
+				if (this.wfDetailMode === "output") {
+					if ((data === "t" || data === "T") && canToggleTask) {
+						this.wfDetailMode = "task";
+						this.tasksDetailScroll = 0;
+						this.tui.requestRender();
+					} else if ((data === "e" || data === "E") && sel?.node.kind === "agent") {
+						this.wfDetailExpanded = !this.wfDetailExpanded;
+						this.tui.requestRender();
+					} else if (matchesKey(data, "up")) {
+						this.tasksDetailScroll += 1;
+						this.tui.requestRender();
+					} else if (matchesKey(data, "down")) {
+						this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll - 1);
+						this.tui.requestRender();
+					} else if (matchesKey(data, "pageUp")) {
+						this.tasksDetailScroll += pageStep;
+						this.tui.requestRender();
+					} else if (matchesKey(data, "pageDown")) {
+						this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll - pageStep);
+						this.tui.requestRender();
+					} else if (matchesKey(data, "home") || data === "g") {
+						this.tasksDetailScroll = this.scrollLimits.tasksDetail;
+						this.tui.requestRender();
+					} else if (matchesKey(data, "end") || data === "G") {
+						this.tasksDetailScroll = 0;
+						this.tui.requestRender();
+					}
+					return;
+				}
+				// Workflows node task mode (`wfDetailMode === "task"`): top-anchored scroll + `t` toggles back to output.
+				if (data === "t" || data === "T") {
+					this.wfDetailMode = "output";
+					this.wfDetailEnteredViaTask = false;
+					this.tasksDetailScroll = 0;
+					this.tui.requestRender();
+					return;
+				}
+			}
 			if (matchesKey(data, "up")) {
 				this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll - 1);
 				this.tui.requestRender();
@@ -1005,6 +1089,9 @@ export class StewardViewComponent implements Component {
 			} else if (matchesKey(data, "enter") || matchesKey(data, "return")) {
 				this.tasksDetailOpen = false;
 				this.tasksDetailScroll = 0;
+				this.wfDetailMode = "output";
+				this.wfDetailExpanded = false;
+				this.wfDetailEnteredViaTask = false;
 				this.tui.requestRender();
 			}
 			return;
@@ -1148,14 +1235,28 @@ export class StewardViewComponent implements Component {
 		}
 		if (matchesKey(data, "enter") || matchesKey(data, "return")) {
 			this.tasksDetailOpen = true;
+			this.wfDetailMode = "output";
+			this.wfDetailExpanded = false;
+			this.wfDetailEnteredViaTask = false;
 			this.tasksDetailScroll = 0;
 			this.tui.requestRender();
 			return true;
 		}
+		if (data === "t" || data === "T") {
+			const sel = workflowSelectedNode(workflows, st);
+			if (sel?.node.kind === "agent") {
+				this.tasksDetailOpen = true;
+				this.wfDetailMode = "task";
+				this.wfDetailEnteredViaTask = true;
+				this.tasksDetailScroll = 0;
+				this.tui.requestRender();
+				return true;
+			}
+		}
 		return false;
 	}
 
-	/** Mouse inside the Workflows tab: click a list row to select it, a node to focus it; double-click opens its task. */
+	/** Mouse inside the Workflows tab: click a list row to select it, a node to focus it; double-click opens its output. */
 	private handleWorkflowsClick(event: TuiMouseEvent): void {
 		const geo = this.wfOut.geometry;
 		if (!geo || this.tasksDetailOpen) return;
@@ -1177,6 +1278,9 @@ export class StewardViewComponent implements Component {
 				this.wfState.nodeId = box.id;
 				if ((event.clickCount ?? 1) >= 2) {
 					this.tasksDetailOpen = true;
+					this.wfDetailMode = "output";
+					this.wfDetailExpanded = false;
+					this.wfDetailEnteredViaTask = false;
 					this.tasksDetailScroll = 0;
 				}
 				return;

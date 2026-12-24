@@ -16,7 +16,14 @@ import { memberPathInside, stewardRoot } from "../../project/paths.js";
 import { scrubInjectedText } from "../../workflow/clone-seed.js";
 import { listDeliverableVersions } from "../../workflow/deliverable.js";
 import { redactCommandSecrets } from "../../workflow/report.js";
-import type { TaskDeliverableView, TranscriptEntry } from "./types.js";
+import type {
+	GateCheckLogEntry,
+	GateOutputView,
+	TaskDeliverableView,
+	TranscriptEntry,
+	ViewWfNode,
+	ViewWorkflow,
+} from "./types.js";
 
 /** Tail bytes read from an on-disk `session.jsonl` for detail inspection (keeps huge histories snappy). */
 export const TRANSCRIPT_TAIL_MAX_BYTES = 512 * 1024;
@@ -691,5 +698,145 @@ export class DeliverableContentCache {
 
 	clear(): void {
 		this.cache.clear();
+	}
+}
+
+const GATE_LOG_READ_MAX_BYTES = 256 * 1024;
+const GATE_LOG_MAX_LINES = 2_000;
+
+function safeGateFileSegment(raw: string): string {
+	return raw.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 64) || "task";
+}
+
+function containedGateLogPath(
+	candidate: string | undefined,
+	projectRoot: string | undefined,
+	teamRoot: string | undefined,
+): string | undefined {
+	if (!candidate || !teamRoot) return undefined;
+	const resolved = isAbsolute(candidate)
+		? candidate
+		: projectRoot
+			? resolve(projectRoot, candidate)
+			: resolve(teamRoot, candidate);
+	const acceptanceDir = join(teamRoot, "logs", "acceptance");
+	if (!memberPathInside({ root: teamRoot, members: acceptanceDir }, resolved)) return undefined;
+	return isRegularFile(resolved) ? resolved : undefined;
+}
+
+function readGateLogTailLines(absPath: string): string[] {
+	try {
+		const st = statSync(absPath);
+		if (!st.isFile() || st.size <= 0) return [];
+		const raw = readTailUtf8(absPath, GATE_LOG_READ_MAX_BYTES);
+		const lines = sanitizeMultiline(raw, GATE_LOG_READ_MAX_BYTES);
+		if (lines.length > GATE_LOG_MAX_LINES) {
+			return [
+				`… (+${lines.length - GATE_LOG_MAX_LINES} earlier lines omitted)`,
+				...lines.slice(-GATE_LOG_MAX_LINES),
+			];
+		}
+		return lines;
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Signature-keyed cache for `{ run }` gate log files under `<teamRoot>/logs/acceptance/`.
+ * Supports both completed gates (`node.gateResults[].logPath`) and LIVE running gates (streaming
+ * logs written by `AcceptanceRunner` at `wf-<wfId>-<nodeId>-v<round>-gate-check<N>.log`).
+ */
+export class GateLogCache {
+	private fileCache = new Map<string, { sig: FileSig; lines: string[] }>();
+
+	private readCachedLines(absPath: string | undefined): string[] {
+		if (!absPath) return [];
+		let st: ReturnType<typeof statSync>;
+		try {
+			st = statSync(absPath);
+		} catch {
+			this.fileCache.delete(absPath);
+			return [];
+		}
+		if (!st.isFile()) {
+			this.fileCache.delete(absPath);
+			return [];
+		}
+		const sig: FileSig = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs };
+		const hit = this.fileCache.get(absPath);
+		if (hit && hit.sig.ino === sig.ino && hit.sig.size === sig.size && hit.sig.mtimeMs === sig.mtimeMs) {
+			return hit.lines;
+		}
+		const lines = readGateLogTailLines(absPath);
+		if (this.fileCache.size >= 48) this.fileCache.clear();
+		this.fileCache.set(absPath, { sig, lines });
+		return lines;
+	}
+
+	read(
+		wf: Pick<ViewWorkflow, "id" | "round">,
+		node: ViewWfNode,
+		projectRoot?: string,
+		teamRootOverride?: string,
+	): GateOutputView {
+		const teamRoot = teamRootOverride ?? (projectRoot ? stewardRoot(projectRoot) : undefined);
+		const toDisplayPath = (abs: string | undefined): string | undefined => {
+			if (!abs) return undefined;
+			return projectRoot ? relative(projectRoot, abs).replace(/\\/g, "/") || abs : abs;
+		};
+		const entries: GateCheckLogEntry[] = [];
+
+		if (node.gateResults && node.gateResults.length > 0) {
+			for (const res of node.gateResults) {
+				const abs = containedGateLogPath(res.logPath, projectRoot, teamRoot);
+				const lines = this.readCachedLines(abs);
+				entries.push({
+					command: redactCommandSecrets(res.command),
+					status: res.cached ? "cached" : res.ok ? "passed" : "failed",
+					...(res.exitCode !== undefined ? { exitCode: res.exitCode } : {}),
+					durationMs: res.durationMs,
+					...(res.cachedFrom ? { cachedFrom: res.cachedFrom } : {}),
+					...(res.summary?.length ? { summary: res.summary } : {}),
+					...(res.errorSnippet ? { errorSnippet: redactCommandSecrets(res.errorSnippet) } : {}),
+					...(abs ? { displayPath: toDisplayPath(abs) } : res.logPath ? { displayPath: res.logPath } : {}),
+					lines,
+				});
+			}
+		} else if (node.run && node.run.length > 0) {
+			const prefix = safeGateFileSegment(`wf:${wf.id}:${node.id}`);
+			for (let i = 0; i < node.run.length; i += 1) {
+				const cmd = redactCommandSecrets(node.run[i]!);
+				const candidate = teamRoot
+					? join(teamRoot, "logs", "acceptance", `${prefix}-v${wf.round}-gate-check${i + 1}.log`)
+					: undefined;
+				const abs = containedGateLogPath(candidate, projectRoot, teamRoot);
+				const lines = this.readCachedLines(abs);
+				const status: GateCheckLogEntry["status"] =
+					node.state === "running"
+						? "running"
+						: node.state === "passed"
+							? "passed"
+							: node.state === "failed" || node.state === "blocked"
+								? "failed"
+								: "waiting";
+				entries.push({
+					command: cmd,
+					status,
+					...(abs ? { displayPath: toDisplayPath(abs) } : {}),
+					lines,
+				});
+			}
+		}
+
+		return {
+			wfId: wf.id,
+			nodeId: node.id,
+			entries,
+		};
+	}
+
+	clear(): void {
+		this.fileCache.clear();
 	}
 }
