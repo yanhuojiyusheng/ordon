@@ -907,3 +907,55 @@ it("task-model/task-lineage-history-all: with >200 history entries an explicit o
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+it("task-model/parent-title-history-all: a parent task older than the 200-row history display window still renders its title in the member block", async () => {
+	const { appendTaskHistory, readTaskHistory } = __load3;
+	const dir = mkdtempSync(join(tmpdir(), "steward-parent-title-all-"));
+	try {
+		const { paths } = buildSampleTeam(dir);
+		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+		rt.pool.runTask = async () => new Promise(() => {});
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		const at = Date.now();
+		const hist = (taskId: string, index: number): Parameters<typeof appendTaskHistory>[1] => ({
+			version: 1,
+			taskId,
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "w1",
+			targetLabel: "Ash",
+			department: "fix",
+			title: taskId === "t-old-parent" ? "old parent task" : undefined,
+			text: taskId === "t-old-parent" ? "old parent task" : "history filler",
+			outcome: "done",
+			createdAt: at - 10_000 + index,
+			finishedAt: at - 9_000 + index,
+			durationMs: 1_000,
+			closedBy: "boss",
+			closedByLabel: "boss",
+		});
+		appendTaskHistory(paths, hist("t-old-parent", 0));
+		for (let i = 0; i < 205; i += 1) appendTaskHistory(paths, hist(`t-parent-filler-${i}`, i + 1));
+		expect(
+			readTaskHistory(paths).every((h) => h.taskId !== "t-old-parent"),
+			"precondition: the old parent must fall outside readTaskHistory's default 200-entry window",
+		).toBeTruthy();
+		try {
+			const child = await rt.createTask("w1", "work attached to an old parent", "boss", undefined, {
+				parentTaskId: "t-old-parent",
+			});
+			const block = rt.memberContextOf("w1", false)?.state ?? "";
+			expect(child.parentTaskId).toBe("t-old-parent");
+			expect(
+				block.includes("Parent task: t-old-parent · old parent task"),
+				`the old parent title must still resolve beyond the display window:\n${block}`,
+			).toBeTruthy();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

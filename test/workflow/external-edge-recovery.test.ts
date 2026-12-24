@@ -7,9 +7,9 @@
  */
 import { expect, it } from "vitest";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { appendWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { readTaskHistory } from "../../src/workflow/task-history.ts";
+import { appendTaskHistory, readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshGitProject, runtimeInternals, seedLedger, stubPool } from "./_ledger-fixture.ts";
 
@@ -152,5 +152,126 @@ it("external edge recovery: a lost task-settlement wake is re-evaluated on start
 		releaseRun();
 		await rt2.settlePending(5_000).catch(() => {});
 		rt2.stop();
+	}
+});
+
+it("external edge + cross-workflow refs: task/workflow sources older than the 200-row task-history display window still resolve", async () => {
+	const fixture = freshGitProject("ext-edge-old-history");
+	hireMembers(fixture.team, fixture.paths, [
+		{ name: "w1", codename: "Wendy", role: "worker", department: "" },
+		{ name: "w2", codename: "Walt", role: "worker", department: "" },
+	]);
+	saveTeam(fixture.paths, fixture.team);
+
+	// Seed >200 task-history rows with the upstream source as the OLDEST row: `readTaskHistory`'s bounded display
+	// window (newest 200) no longer contains it, so external-edge / refs resolution must read the full history.
+	const at = Date.now();
+	appendTaskHistory(fixture.paths, {
+		version: 1,
+		taskId: "t-old-src",
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "Wendy",
+		department: "",
+		title: "Old upstream task",
+		text: "Old upstream task",
+		outcome: "done",
+		createdAt: at - 10_000,
+		finishedAt: at - 9_000,
+		durationMs: 1_000,
+		closedBy: "boss",
+		closedByLabel: "boss",
+		summary: "old upstream summary",
+	});
+	for (let i = 0; i < 205; i += 1) {
+		appendTaskHistory(fixture.paths, {
+			version: 1,
+			taskId: `t-fill-${i}`,
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "w1",
+			targetLabel: "Wendy",
+			department: "",
+			text: "filler",
+			outcome: "done",
+			createdAt: at - 8_000 + i,
+			finishedAt: at - 7_000 + i,
+			durationMs: 1_000,
+			closedBy: "boss",
+			closedByLabel: "boss",
+		});
+	}
+	appendWorkflowHistory(fixture.paths, {
+		version: 3,
+		id: "wf-old-arch",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["w1"],
+		status: "completed",
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: at - 5_000,
+		finishedAt: at - 4_000,
+		nodeSummary: [{ id: "draft", kind: "agent", state: "done", assignedMember: "w1", activations: 1, outputSummary: "old archived summary" }],
+		topology: {
+			entryNodes: ["draft"],
+			outputNodes: ["draft"],
+			nodes: { draft: { target: "w1", goal: "draft" } },
+			edges: [],
+		},
+	});
+
+	const prompts: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: fixture.dir,
+		deliverToBoss: () => {},
+		onWarning: () => {},
+	});
+	stubPool(rt);
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.abort = async () => {};
+	rt.pool.runTask = async (_member, prompt) => {
+		prompts.push(prompt);
+		return await new Promise<{ status: "done"; text: string }>(() => {});
+	};
+	runtimeInternals(rt).tasks.reloadAssignedTasks();
+	try {
+		const created = await rt.createWf("boss", {
+			nodes: {
+				join: { target: "w2", goal: "continue after old source", refs: ["wf-old-arch/draft"] },
+			},
+			edges: [{ from: "t-old-src", to: "join", when: "pass" }],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wf = readWorkflowLedger(fixture.paths).workflows[created.wfId!]!;
+		const edgeId = wf.edges[0]!.id;
+		expect(
+			wf.edgeStates[edgeId]?.token,
+			"the old terminal task source must resolve and fire the external edge at creation",
+		).toBe("fired");
+		await waitFor(() => prompts.length > 0, 8_000, "join dispatch prompt");
+		const joinTaskId = readWorkflowLedger(fixture.paths).workflows[created.wfId!]!.nodes.join?.taskId;
+		expect(joinTaskId, "the downstream node must be dispatched").toBeTruthy();
+		const joinRow = readTaskLedger(fixture.paths).get(joinTaskId!);
+		const dispatchedContext = [
+			joinRow?.text,
+			joinRow?.contract?.context,
+			joinRow?.brief?.context,
+			rt.memberContextOf("w2", false)?.state,
+		].filter(Boolean).join("\n");
+		expect(
+			dispatchedContext,
+			`the old upstream task summary must be piped into the downstream step:\n${dispatchedContext}`,
+		).toContain("old upstream summary");
+		expect(
+			dispatchedContext,
+			`the old archived workflow ref must still resolve:\n${dispatchedContext}`,
+		).toContain("old archived summary");
+	} finally {
+		rt.stop();
 	}
 });

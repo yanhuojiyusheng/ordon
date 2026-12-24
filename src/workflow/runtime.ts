@@ -155,7 +155,7 @@ import {
 	type UsageEvent,
 } from "./runtime-types.js";
 import { NOTE_STOPPED, StatusTracker } from "./status.js";
-import { readTaskHistory, type InFlightTaskRecord, type TaskHistoryRecord } from "./task-history.js";
+import { readTaskHistory, readTaskHistoryAll, type InFlightTaskRecord, type TaskHistoryRecord } from "./task-history.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
@@ -4399,7 +4399,8 @@ export class StewardRuntime {
 			}
 			if (!historyById) {
 				try {
-					historyById = new Map(readTaskHistory(this.paths).map((h) => [h.taskId, h]));
+					// Full history: an old parent task must still resolve its title after the 200-row display window.
+					historyById = new Map(readTaskHistoryAll(this.paths).map((h) => [h.taskId, h]));
 				} catch {
 					historyById = new Map();
 				}
@@ -5166,7 +5167,8 @@ export class StewardRuntime {
 			}
 		}
 		try {
-			const hist = readTaskHistory(this.paths).find((item) => item.taskId === taskId);
+			// Full history: an archived task merged long after closeout must keep its title in the default commit subject.
+			const hist = readTaskHistoryAll(this.paths).find((item) => item.taskId === taskId);
 			if (hist) {
 				const title = deriveTaskTitle(hist.title, hist.text);
 				if (title) {

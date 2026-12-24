@@ -708,7 +708,15 @@ function buildWfHistoryMap(host: RuntimeHost): Map<string, GraphWorkflowHistoryR
 
 function buildTaskHistoryMap(host: RuntimeHost): Map<string, TaskHistoryRecord> {
 	const map = new Map<string, TaskHistoryRecord>();
-	for (const rec of readTaskHistory(host.paths)) map.set(rec.taskId, rec);
+	try {
+		// Full history: external upstream edges, refs and late step-settlement lookups must resolve task ids older than the
+		// bounded display window (`readTaskHistory` keeps only the newest 200 rows).
+		for (const rec of readTaskHistoryAll(host.paths)) map.set(rec.taskId, rec);
+	} catch {
+		// Unreadable history degrades like before instead of aborting workflow creation/wake-up; a genuinely missing
+		// source stays unresolved rather than being resolved from a truncated window.
+		for (const rec of readTaskHistory(host.paths)) map.set(rec.taskId, rec);
+	}
 	return map;
 }
 

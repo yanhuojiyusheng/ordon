@@ -801,3 +801,55 @@ it("layered merge strategy: the runtime entry judges by canonical target - a roo
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("default merge commit subject: an archived task older than the 200-row history display window still supplies its title", async () => {
+	const dir = freshRepo("wt-old-merge-title");
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		const oldWt = wt.createWorktree({ root: dir, taskId: "t-old-merge" });
+		const at = Date.now();
+		const append = (taskId: string, index: number) => {
+			__load5.appendTaskHistory(paths, {
+				version: 1,
+				taskId,
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "Yan",
+				department: "",
+				...(taskId === "t-old-merge" ? { title: "fix: old merge" } : {}),
+				text: taskId === "t-old-merge" ? "fix: old merge" : "history filler",
+				outcome: "done",
+				createdAt: at - 10_000 + index,
+				finishedAt: at - 9_000 + index,
+				durationMs: 1_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			});
+		};
+		append("t-old-merge", 0);
+		for (let i = 0; i < 205; i += 1) append(`t-merge-filler-${i}`, i + 1);
+		expect(
+			__load5.readTaskHistory(paths).every((h: { taskId: string }) => h.taskId !== "t-old-merge"),
+			"precondition: the old task must fall outside readTaskHistory's default 200-entry window",
+		).toBeTruthy();
+		writeFileSync(join(oldWt.path, "old-merge-change.ts"), "export const oldMerge = 1;\n", "utf8");
+		const merged = rt.mergeWorktree("t-old-merge");
+		expect(merged.ok, `the archived old task worktree should merge normally: ${merged.message}`).toBeTruthy();
+		const subject = wt.git(dir, ["log", "-1", "--pretty=%s"]).stdout.trim();
+		expect(
+			subject,
+			`the archived task title must still be used for the default commit subject: ${subject}`,
+		).toBe("fix: old merge (t-old-merge)");
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
