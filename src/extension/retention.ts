@@ -624,3 +624,72 @@ export class LiveContext {
 		else this.sessions.delete(sessionKey);
 	}
 }
+
+const MALFORMED_TOOL_ARG_PREFIX_RE = /^(?:Invalid arguments for tool|Validation failed for tool) "([^"]+)":/;
+const RECEIVED_ARGS_MARKER = "\n\nReceived arguments:\n";
+const MALFORMED_TOOL_ARG_MAX_CHARS = 800;
+const MALFORMED_TOOL_ARG_HEADER_MAX_CHARS = 260;
+const MALFORMED_TOOL_ARG_EDGE_CHARS = 140;
+
+/**
+ * Deterministically compacts Pi's oversized malformed-JSON tool argument error results
+ * (`Invalid arguments for tool "<name>": ...\n\nReceived arguments:\n<raw broken JSON>`).
+ *
+ * When a model outputs broken or truncated JSON for a large tool call (such as `deliver`), Pi resets
+ * `toolCall.arguments` to `{}` and echoes the entire raw JSON string into the `toolResult` error text,
+ * bypassing `execute()` and `tool_result` hooks. Compacting it deterministically inside `context_with_system`
+ * keeps the syntax error and a compact head/tail preview (< 720 chars, strictly idempotent across turns so
+ * the prompt cache prefix is never invalidated).
+ */
+export function compactMalformedToolArgErrorText(text: string): string {
+	if (text.length <= MALFORMED_TOOL_ARG_MAX_CHARS) return text;
+	const prefixMatch = MALFORMED_TOOL_ARG_PREFIX_RE.exec(text);
+	if (!prefixMatch) return text;
+	const markerIdx = text.indexOf(RECEIVED_ARGS_MARKER);
+	if (markerIdx === -1) return text;
+	const rawHeader = text.slice(0, markerIdx).trim();
+	const rawArgs = text.slice(markerIdx + RECEIVED_ARGS_MARKER.length);
+	const header =
+		rawHeader.length > MALFORMED_TOOL_ARG_HEADER_MAX_CHARS
+			? `${rawHeader.slice(0, MALFORMED_TOOL_ARG_HEADER_MAX_CHARS - 1)}…`
+			: rawHeader;
+	const edge = MALFORMED_TOOL_ARG_EDGE_CHARS;
+	const preview =
+		rawArgs.length > edge * 2 + 40
+			? `${rawArgs.slice(0, edge)}\n… [${rawArgs.length - edge * 2} chars omitted] …\n${rawArgs.slice(-edge)}`
+			: rawArgs;
+	return `${header}${RECEIVED_ARGS_MARKER}${preview}\n\nRe-issue "${prefixMatch[1]}" with valid, concise JSON (avoid unescaped quotes/backslashes or raw code/log dumps inside string fields).`;
+}
+
+/**
+ * Non-mutating, zero-allocation fast-path pass over `context_with_system` messages that compacts oversized
+ * malformed-JSON tool-call error echoes before they enter the LLM context or get pinned into history.
+ */
+export function compactMalformedToolArgErrors<T extends Record<string, unknown>>(messages: T[]): T[] {
+	let changed = false;
+	const next = messages.map((msg) => {
+		if (!msg || msg.role !== "toolResult" || msg.isError !== true) return msg;
+		const content = msg.content;
+		if (typeof content === "string") {
+			const compacted = compactMalformedToolArgErrorText(content);
+			if (compacted === content) return msg;
+			changed = true;
+			return { ...msg, content: compacted };
+		}
+		if (!Array.isArray(content)) return msg;
+		let contentChanged = false;
+		const nextContent = content.map((part) => {
+			if (!part || typeof part !== "object") return part;
+			const block = part as { type?: unknown; text?: unknown };
+			if (block.type !== "text" || typeof block.text !== "string") return part;
+			const compacted = compactMalformedToolArgErrorText(block.text);
+			if (compacted === block.text) return part;
+			contentChanged = true;
+			return { ...block, text: compacted };
+		});
+		if (!contentChanged) return msg;
+		changed = true;
+		return { ...msg, content: nextContent };
+	});
+	return changed ? next : messages;
+}

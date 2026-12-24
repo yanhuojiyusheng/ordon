@@ -32,7 +32,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { normalizeWriteScopeList, type WriteScopeEntry } from "../workflow/brief.ts";
-import { LiveContext, type FreshBlock } from "../extension/retention.ts";
+import { compactMalformedToolArgErrors, LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
 import { createBoundedClose } from "./bounded-close.ts";
 
@@ -544,7 +544,7 @@ function createMemberContextExtension(
 		pi.on("context_with_system", (event, ctx) => {
 			const rawFresh = memberContexts.get(name) ?? null;
 			const isDistilling = sessions.get(name)?.distilling === true;
-			let baseMessages = event.messages as Array<Record<string, unknown>>;
+			let baseMessages = compactMalformedToolArgErrors(event.messages as Array<Record<string, unknown>>);
 			if (rawFresh) {
 				baseMessages = stripSystemCwdSections(baseMessages);
 			}

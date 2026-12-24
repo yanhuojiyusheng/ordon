@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { LiveContext } from "../../src/extension/retention.js";
+import { compactMalformedToolArgErrors, compactMalformedToolArgErrorText, LiveContext } from "../../src/extension/retention.js";
 import { runStewardCommand } from "../../src/index.js";
 import { stewardPaths } from "../../src/project/paths.js";
 import { getStatus, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
@@ -1024,4 +1024,35 @@ it("panel: renders boss fault + auto-pause banner and manual pause banner above 
 		expect(first(lines)).toContain("/steward resume");
 		expect(first(lines)).not.toContain("sk-1234567890abcdef12345678");
 	}
+});
+
+it("retention: deterministically compacts oversized malformed-JSON tool argument error echoes without breaking idempotency", () => {
+	const rawBrokenJson = `{"summary":"Fixed issue","changes":"${"x".repeat(4500)} unescaped "quote" tail"}`;
+	const hugeError = `Invalid arguments for tool "deliver": Expected ',' or '}' after property value in JSON at position 4550\n\nReceived arguments:\n${rawBrokenJson}`;
+	const compacted = compactMalformedToolArgErrorText(hugeError);
+	expect(compacted.length).toBeLessThan(800);
+	expect(compacted).toContain('Invalid arguments for tool "deliver"');
+	expect(compacted).toContain("chars omitted");
+	expect(compacted).toContain('Re-issue "deliver" with valid, concise JSON');
+	// Strictly idempotent so subsequent turns keep the exact same prefix for prompt caching.
+	expect(compactMalformedToolArgErrorText(compacted)).toBe(compacted);
+
+	// Short validation errors and normal non-error tool results are untouched (fast path returns original array reference).
+	const normalMessages = [
+		{ role: "user", content: "go" },
+		{ role: "toolResult", isError: false, content: [{ type: "text", text: hugeError }] },
+		{ role: "toolResult", isError: true, content: [{ type: "text", text: 'Validation failed for tool "deliver":\n  - summary: required\n\nReceived arguments:\n{}' }] },
+	];
+	expect(compactMalformedToolArgErrors(normalMessages)).toBe(normalMessages);
+
+	const mixed = [
+		...normalMessages,
+		{ role: "toolResult", isError: true, toolName: "deliver", content: [{ type: "text", text: hugeError }] },
+	];
+	const once = compactMalformedToolArgErrors(mixed);
+	expect(once).not.toBe(mixed);
+	const compactedBlock = (once[3]?.content as Array<{ text: string }>)[0]?.text ?? "";
+	expect(compactedBlock).toBe(compacted);
+	// Second pass over already-compacted messages returns the exact same reference.
+	expect(compactMalformedToolArgErrors(once)).toBe(once);
 });

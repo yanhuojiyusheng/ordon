@@ -78,7 +78,7 @@ import {
 } from "./command-help.js";
 import { pickLang, type BilingualText } from "../i18n/index.js";
 import { readPlanEntry, writePlanEntry, type PlanEntry } from "./plan-entry.js";
-import { LiveContext } from "./retention.js";
+import { compactMalformedToolArgErrors, LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 
@@ -2204,7 +2204,7 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		const baseMessages = overrideSystemPreambleSections(
-			event.messages as Array<Record<string, unknown>>,
+			compactMalformedToolArgErrors(event.messages as Array<Record<string, unknown>>),
 			ROLE_PREAMBLES.boss,
 		) as typeof event.messages;
 		const fresh = runtime.stewardState() ?? null;
