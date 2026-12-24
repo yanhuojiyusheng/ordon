@@ -314,8 +314,10 @@ check("L1: README version matches package.json / src/extension/steward.ts", () =
 		"src/extension/steward.ts must read VERSION dynamically from package.json instead of hardcoding a literal",
 	);
 	assert(
-		typeof pkg.scripts?.version === "string" && pkg.scripts.version.includes("scripts/sync-version.mjs"),
-		"package.json scripts.version must invoke scripts/sync-version.mjs",
+		typeof pkg.scripts?.version === "string" &&
+			pkg.scripts.version.includes("scripts/sync-version.mjs") &&
+			pkg.scripts.version.includes("scripts/sync-docs.mjs"),
+		"package.json scripts.version must invoke scripts/sync-version.mjs and scripts/sync-docs.mjs",
 	);
 	const { version, drifted } = syncVersion({ root, check: true });
 	assert(

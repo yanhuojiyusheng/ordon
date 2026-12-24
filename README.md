@@ -423,7 +423,7 @@ One project directory holds one `.pi/steward/`; two bosses never share state. Mu
 ## Configuration Defaults
 
 <!-- AUTO-GENERATED:CONFIG:START -->
-> Auto-synced from `DEFAULT_CONFIG` in `src/team/types.ts` and `package.json` (version `v0.8.6` · Node `>=22.19.0`; refresh with `pnpm docs:sync`).
+> Auto-synced from `DEFAULT_CONFIG` in `src/team/types.ts` and `package.json` (version `v0.8.7` · Node `>=22.19.0`; refresh with `pnpm docs:sync`).
 
 | Config Key | Default |
 | --- | --- |

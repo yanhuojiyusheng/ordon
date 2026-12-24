@@ -423,7 +423,7 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 ## 默认配置
 
 <!-- AUTO-GENERATED:CONFIG:START -->
-> 由 `src/team/types.ts` 的 `DEFAULT_CONFIG` 与 `package.json` 自动同步（版本 `v0.8.6` · Node `>=22.19.0`，运行 `pnpm docs:sync` 刷新）。
+> 由 `src/team/types.ts` 的 `DEFAULT_CONFIG` 与 `package.json` 自动同步（版本 `v0.8.7` · Node `>=22.19.0`，运行 `pnpm docs:sync` 刷新）。
 
 | 配置项 | 默认值 |
 | --- | --- |

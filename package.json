@@ -42,9 +42,9 @@
 		"probe:terminal": "node scripts/terminal-probe.mjs",
 		"test": "vitest run --configLoader native",
 		"test:watch": "vitest",
-		"version": "node scripts/sync-version.mjs && git add README.md README.zh-CN.md",
+		"version": "node scripts/sync-version.mjs && node scripts/sync-docs.mjs && git add README.md README.zh-CN.md",
 		"version:show": "node scripts/sync-version.mjs --show",
-		"version:sync": "node scripts/sync-version.mjs",
+		"version:sync": "node scripts/sync-version.mjs && node scripts/sync-docs.mjs",
 		"check:strip-types": "node --experimental-strip-types scripts/check-strip-types.mjs"
 	},
 	"peerDependencies": {
