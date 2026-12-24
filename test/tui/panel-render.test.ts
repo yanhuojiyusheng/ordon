@@ -239,8 +239,20 @@ it("plan box: shown above the status bar when boss has a plan, title + tri-state
 	expect(first(lines), `plan box title: ${first(lines)}`).toBe("╭─ boss 计划 · 2/10 · Global integration");
 	expect(at(lines, 1) === "│ ✓ Step 1" && lines[3] === "│ ● Step 3" && lines[4] === "│ ○ Step 4", `tri-state steps: ${JSON.stringify(lines.slice(1, 5))}`).toBeTruthy();
 	expect(last(lines).startsWith("├─ steward") && last(lines).includes("对话对象 boss [2/10]"), `status bar is at the bottom: ${last(lines)}`).toBeTruthy();
-	for (const width of [30, 56]) {
-		expect(panel.render(width).every((line) => visibleWidth(line) <= width), `plan box fits at ${width} columns`).toBeTruthy();
+	for (const width of [30, 56, 59]) {
+		const narrow = panel.render(width);
+		expect(narrow.length, `below 60 columns only the status row remains, actual ${narrow.length} at ${width}`).toBe(1);
+		expect(!narrow.join("\n").includes("boss 计划"), `narrow panel must not render the plan box at ${width} columns: ${JSON.stringify(narrow)}`).toBeTruthy();
+		expect(visibleWidth(first(narrow)), `narrow status row fits at ${width} columns`).toBeLessThanOrEqual(width);
+	}
+	expect(
+		first(panel.render(59)).includes("boss [2/10]"),
+		`narrow status row keeps the plan counters at 59 columns: ${first(panel.render(59))}`,
+	).toBeTruthy();
+	for (const width of [60, 80]) {
+		const wide = panel.render(width);
+		expect(wide.length, `at ${width} columns the plan box is still drawn: ${JSON.stringify(wide)}`).toBe(10);
+		expect(wide.every((line) => visibleWidth(line) <= width), `plan box fits at ${width} columns`).toBeTruthy();
 	}
 });
 

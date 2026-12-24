@@ -595,13 +595,15 @@ export class StewardPanel implements Component {
 		const focus = this.runtime.focus;
 		const focused = focus ? rows.find((row) => row.name === focus) : undefined;
 		const bossPlan = !focused ? this.runtime.bossActivePlan?.() : undefined;
-		const body = focused
-			? width >= NARROW_COLUMNS
-				? this.focusBlock(focused, width)
-				: []
-			: bossPlan?.plan.steps.length
-				? this.planBlock(bossPlan.plan, width)
-				: [];
+		// Narrow terminals (< NARROW_COLUMNS) keep only the status row: both the focus block and the boss plan box collapse.
+		const body =
+			width < NARROW_COLUMNS
+				? []
+				: focused
+					? this.focusBlock(focused, width)
+					: bossPlan?.plan.steps.length
+						? this.planBlock(bossPlan.plan, width)
+						: [];
 		const banner = this.pauseOrFaultRow(width, body.length > 0);
 		const above = banner ? [...body, banner] : body;
 		return [...above, this.statusBar(rows, focused, bossPlan?.plan, width, above.length > 0)];
