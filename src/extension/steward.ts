@@ -2231,6 +2231,11 @@ export default function (pi: ExtensionAPI) {
 					const pausedNow = active.isPaused || active.hasPausedTasks();
 					if (pausedNow) {
 						const res = await active.resumeWork();
+						if (!res.ok) {
+							// A failed resume (e.g. the shared pause file could not be removed) must surface the backend reason and swallow the line instead of forwarding "continue" to boss as if work had resumed.
+							notify(ctx, pickLang(lang(), { en: res.message, zh: res.messageZh ?? res.message }), "error");
+							return { action: "handled" };
+						}
 						resumedCount = res.resumedTasks || res.resumedMembers.length;
 					} else {
 						resumedCount = active.resumeTasks();

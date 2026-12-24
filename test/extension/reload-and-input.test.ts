@@ -572,6 +572,84 @@ it("P1 regression: the English \"continue\" trigger resumes paused work exactly 
 	}
 });
 
+// Mo audit: a bare "continue" ignored a resumeWork ok:false, silently keeping the team paused and forwarding "continue" to boss.
+it("P1 regression: a failed resume on bare \"continue\" surfaces the backend reason and swallows the line instead of forwarding it to boss", async () => {
+	const { default: install } = __load4;
+	const { pauseStateFile } = __load0;
+	const { StewardRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-continue-resume-fail-")));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+		writeFileSync(
+			pauseStateFile(paths),
+			JSON.stringify({ version: 1, paused: true, reason: "paused", tasks: [], talkMembers: [], updatedAt: Date.now() }),
+		);
+		const notices: Array<{ text: string; level: string }> = [];
+		const handlers = new Map<string, Handler>();
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: () => {},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: () => {},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: (text: string, level: string) => notices.push({ text, level }),
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-continue-resume-fail",
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		};
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		const rt = must(captured.at(-1), "the session should have created a runtime");
+		expect(rt.isPaused, "setup: the seeded pause state must load the runtime as paused").toBe(true);
+		const failMessage = "Could not resume: the shared pause file could not be removed (EACCES); the team stays paused and nothing was resumed.";
+		rt.resumeWork = async () => ({
+			ok: false,
+			resumedTasks: 0,
+			resumedMembers: [],
+			message: failMessage,
+			messageZh: "无法恢复：共享暂停文件删除失败（EACCES）；团队保持暂停，未恢复任何工作。",
+		});
+		const result = (await hookOf(handlers, "input")({ source: "interactive", text: "continue" }, ctx)) as { action?: string } | undefined;
+		expect(result?.action, `a failed resume must swallow the line rather than forward it to boss: ${JSON.stringify(result)}`).toBe("handled");
+		const errorNotice = notices.find((n) => n.level === "error");
+		expect(errorNotice, "a failed resume must notify the user").toBeTruthy();
+		expect(errorNotice?.text, "the notice must echo the backend failure reason").toContain(failMessage);
+		expect(rt.isPaused, "a failed resume must leave the team paused").toBe(true);
+		expect(existsSync(pauseStateFile(paths)), "the pause state file must survive a failed resume").toBe(true);
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // README: with a member selected every sentence goes straight to that person, while natural-language resume belongs to the boss focus.
 it("P1 regression: while a focusable member owns the input box, a bare \"continue\" is delivered to that member and never triggers the boss resume branch", async () => {
 	const { default: install } = __load4;
