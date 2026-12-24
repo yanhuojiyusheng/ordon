@@ -185,6 +185,9 @@ function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWork
 			n.kind === "agent"
 				? n.assignedMember ?? (desc?.target && !desc.target.startsWith("pool:") ? desc.target : undefined)
 				: undefined;
+		// The archived topology persists the static node descriptor (`goal`, `writeScope` shorthand strings, ...), so the archived
+		// node must carry the same fields the live node does: dropping them blanked the goal and write scope in the k-pane/detail view.
+		const scope = desc?.writeScope?.map((s) => s.trim()).filter(Boolean);
 		return {
 			id: n.id,
 			kind: n.kind,
@@ -194,8 +197,10 @@ function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWork
 			...(concreteExecutor ? { executor: concreteExecutor } : {}),
 			...(L.role(executor) ? { role: L.role(executor) } : {}),
 			...(flat(desc?.title) ? { title: flat(desc?.title) } : {}),
+			...(flat(desc?.goal) ? { goal: flat(desc?.goal) } : {}),
 			...(desc?.readOnly ? { readOnly: true } : {}),
 			...(desc?.run?.length ? { run: desc.run.map((c) => redactCommandSecrets(c)) } : {}),
+			...(scope?.length ? { writeScope: scope } : {}),
 			...(n.verdict ? { verdict: n.verdict } : {}),
 			activations: n.activations,
 			...(n.taskId ? { taskId: n.taskId } : {}),

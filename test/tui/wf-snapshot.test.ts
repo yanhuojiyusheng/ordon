@@ -165,6 +165,43 @@ describe("buildViewWorkflows", () => {
 		expect(legacy.reason).toBe("superseded");
 	});
 
+	it("archived topology keeps node goal and writeScope like the live node", () => {
+		const live = makeLive("wf-arch-fields");
+		const archived: GraphWorkflowHistoryRecord = {
+			version: 3,
+			id: "wf-arch-fields-old",
+			name: "archived fields",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: ["w1"],
+			status: "completed",
+			nodeCount: 3,
+			edgeCount: 4,
+			createdAt: 10,
+			finishedAt: 500,
+			nodeSummary: [
+				{ id: "impl", kind: "agent", state: "done", assignedMember: "w1", taskId: "t-old", activations: 1 },
+				{ id: "test", kind: "run", state: "passed", activations: 1 },
+				{ id: "review", kind: "agent", state: "passed", assignedMember: "r1", verdict: "pass", activations: 1 },
+			],
+			topology: archivedTopologyOf(live),
+		};
+		const list = buildViewWorkflows({ live: [live], history: [archived] }, TEAM, []);
+		const liveImpl = list[0]!.nodes.find((n) => n.id === "impl")!;
+		const archivedImpl = list[1]!.nodes.find((n) => n.id === "impl")!;
+		// The static descriptor is persisted in the archived topology; the view must surface the same goal (redacted) and scope.
+		expect(archivedImpl.goal).toBe(liveImpl.goal);
+		expect(archivedImpl.goal).toContain("Use token=");
+		expect(archivedImpl.goal).not.toContain("ghp_1234567890abcdef");
+		expect(liveImpl.writeScope).toEqual(["src/cache"]);
+		expect(archivedImpl.writeScope).toEqual(["src/cache/"]);
+		const archivedRun = list[1]!.nodes.find((n) => n.id === "test")!;
+		expect(archivedRun.goal).toBeUndefined();
+		expect(archivedRun.writeScope).toBeUndefined();
+	});
+
 	it("caps archived workflows at WF_HISTORY_LIMIT keeping the newest", () => {
 		const history: GraphWorkflowHistoryRecord[] = [];
 		for (let i = 0; i < WF_HISTORY_LIMIT + 10; i += 1) {
