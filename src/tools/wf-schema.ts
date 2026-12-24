@@ -11,6 +11,7 @@ import { parseWriteScopeShorthand } from "../workflow/brief.ts";
 import {
 	MAX_LOOP_BOUND,
 	MAX_RUN_COMMANDS,
+	MAX_WORKFLOW_REFS,
 	type GraphEdgeInput,
 	type GraphNodeInput,
 	type GraphPipeMode,
@@ -58,6 +59,12 @@ function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 			Type.Boolean(d("Read-only step (no file writes; auto-true for reviewer/explorer/independent)")),
 		),
 		context: Type.Optional(Type.String(d("Extra facts not in [BOARD] or upstream pipe"))),
+		refs: Type.Optional(
+			Type.Array(
+				Type.String({ minLength: 1 }),
+				d('Cross-workflow deliverable refs: "<wfId>[/<nodeId>][@<round>][:<brief|risks|full>]" (default: brief; forbidden on independent nodes)'),
+			),
+		),
 		isolate: Type.Optional(Type.Boolean(d("Git worktree isolation (write default: true)"))),
 		contextMode: Type.Optional(describe ? contextModeSchema : bareContextModeSchema),
 		independent: Type.Optional(
@@ -114,7 +121,7 @@ export const wfEdgeInputSchema = Type.Union([
 	Type.String({
 		minLength: 1,
 		description:
-			'Arrow DSL: "a -> b -> c" or "from[#ref] -> to [(always|pass|fail, max=1..5, pipe=summary|full|none)]" (from = nodeId or upstream <wfId>)',
+			'Arrow DSL: "a -> b -> c" or "from[/node|#ref] -> to [(always|pass|fail, max=1..5, pipe=summary|full|none)]" (from = nodeId or upstream <wfId>[/<nodeId>])',
 	}),
 	wfEdgeObjectSchema,
 ]);
@@ -128,7 +135,13 @@ const commonCreateWfProps = {
 	wfId: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Returned/blocked wfId to run or reshape rework round N+1 on its existing wt/<wfId>",
+			description: "Returned/blocked wfId to run or reshape rework round N+1 on its existing wt/<wfId> (omit edges to partial-patch existing nodes and inherit edges)",
+		}),
+	),
+	fromWfId: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: "Existing live or archived wfId to clone as template into a new independent workflow (mutually exclusive with wfId; inherits edges/output and unmentioned nodes)",
 		}),
 	),
 	name: Type.Optional(Type.String({ minLength: 1, description: "Workflow label (<=48 chars)" })),
@@ -190,6 +203,13 @@ const commonUpdateWfProps = {
 	files: Type.Optional(Type.Array(Type.String(), { description: "New read-only paths ([] clears)" })),
 	writeScope: Type.Optional(writeScopeShorthandSchema),
 	context: Type.Optional(Type.String({ description: "New extra facts (empty clears)" })),
+	refs: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			maxItems: MAX_WORKFLOW_REFS,
+			description:
+				'Cross-workflow deliverable refs to attach: "<wfId>[/<nodeId>][@<round>][:<brief|risks|full>]" ([] clears; forbidden on independent nodes)',
+		}),
+	),
 	extendCycles: Type.Optional(
 		Type.Union(
 			[
@@ -464,6 +484,7 @@ const TOP_SINGLE_ONLY_KEYS = [
 	"writeScope",
 	"readOnly",
 	"context",
+	"refs",
 	"isolate",
 	"contextMode",
 	"independent",
@@ -522,6 +543,8 @@ export type NormalizedCreateWfRequest =
 			preview?: boolean;
 			/** True when normalized from the 1-node shortcut (controls crisp receipt formatting). */
 			isSingleShortcut?: boolean;
+			/** True when `edges` was explicitly passed (even as `[]`), distinguishing full reshape from partial-patch edge inheritance. */
+			hasExplicitEdges?: boolean;
 	  }
 	| {
 			mode: "rework_clone";
@@ -532,6 +555,25 @@ export type NormalizedCreateWfRequest =
 			files?: string[];
 			writeScope?: string[];
 			context?: string;
+			refs?: string[];
+			overrideManager?: boolean;
+			preview?: boolean;
+	  }
+	| {
+			mode: "template_clone";
+			fromWfId: string;
+			name?: string;
+			parentWfId?: string;
+			nodes?: Record<string, GraphNodeInput>;
+			edges?: GraphEdgeInput[];
+			hasExplicitEdges?: boolean;
+			output?: string[];
+			title?: string;
+			goal?: string;
+			files?: string[];
+			writeScope?: string[];
+			context?: string;
+			refs?: string[];
 			overrideManager?: boolean;
 			preview?: boolean;
 	  };
@@ -546,10 +588,122 @@ export function normalizeCreateWfRequest(
 ): NormalizedCreateWfRequest {
 	assertNoForbiddenCreateWfParams(raw);
 	const wfId = raw.wfId?.trim() || undefined;
+	const fromWfId = raw.fromWfId?.trim() || undefined;
 	const name = raw.name?.trim() || undefined;
 	const parentWfId = raw.parentWfId?.trim() || undefined;
 	const hasNodes = raw.nodes !== undefined;
 	const hasTargetField = raw.target !== undefined;
+
+	if (wfId && fromWfId) {
+		throw new Error(
+			"create_wf cannot combine wfId and fromWfId; use wfId to run round N+1 on the same worktree, or fromWfId to clone a template into a new independent workflow.",
+		);
+	}
+
+	if (fromWfId) {
+		if (hasTargetField) {
+			throw new Error(
+				"create_wf cannot combine fromWfId with top-level target; pass nodes: { nodeId: { ... } } to patch template nodes, or omit nodes to clone the template verbatim.",
+			);
+		}
+		const topOverride = (raw as BossCreateWfParams).overrideManager === true;
+		if (hasNodes) {
+			const straySingle = TOP_SINGLE_ONLY_KEYS.filter((k) => raw[k] !== undefined);
+			if (straySingle.length > 0) {
+				throw new Error(
+					`create_wf cannot combine fromWfId + nodes with top-level single-node field(s) (${straySingle.join(", ")}); place them inside nodes[nodeId].`,
+				);
+			}
+			const rawNodes = raw.nodes ?? {};
+			if (Object.keys(rawNodes).length === 0) {
+				throw new Error("create_wf nodes must contain at least one node when provided (omit nodes to clone template verbatim).");
+			}
+			const output =
+				raw.output === undefined
+					? undefined
+					: Array.isArray(raw.output)
+						? raw.output.map((s) => s.trim()).filter(Boolean)
+						: [raw.output.trim()].filter(Boolean);
+			if (raw.output !== undefined && (!output || output.length === 0)) {
+				throw new Error("create_wf output must name at least one node id.");
+			}
+			const nodes: Record<string, GraphNodeInput> = {};
+			for (const [id, def] of Object.entries(rawNodes)) {
+				const nodeTarget = def.target?.trim();
+				if (nodeTarget && BOSS_SELF_TARGETS.has(nodeTarget.toLowerCase())) {
+					throw new Error(
+						`Node "${id}": Target "boss" is only valid as a top-level root objective: create_wf({ target: "boss", goal }); never include "boss" inside nodes.`,
+					);
+				}
+				const coercedRun = typeof def.run === "string" ? [def.run] : def.run;
+				nodes[id] = {
+					...(def.target !== undefined ? { target: def.target } : {}),
+					...(def.goal !== undefined ? { goal: def.goal } : {}),
+					...(coercedRun !== undefined ? { run: coercedRun } : {}),
+					...(def.title !== undefined ? { title: def.title } : {}),
+					...(def.context !== undefined ? { context: def.context } : {}),
+					...(def.refs !== undefined ? { refs: def.refs } : {}),
+					...(def.files !== undefined ? { files: def.files } : {}),
+					...(def.writeScope !== undefined ? { writeScope: def.writeScope } : {}),
+					...(def.readOnly !== undefined ? { readOnly: def.readOnly } : {}),
+					...(def.isolate !== undefined ? { isolate: def.isolate } : {}),
+					...(def.contextMode !== undefined ? { contextMode: def.contextMode } : {}),
+					...(def.independent !== undefined ? { independent: def.independent } : {}),
+					...(def.pipe !== undefined ? { pipe: def.pipe as GraphPipeMode } : {}),
+					...(def.integration !== undefined ? { integration: def.integration } : {}),
+				};
+			}
+			const coercedEdges: GraphEdgeInput[] =
+				typeof raw.edges === "string"
+					? raw.edges.trim()
+						? [raw.edges]
+						: []
+					: Array.isArray(raw.edges)
+						? (raw.edges as GraphEdgeInput[])
+						: [];
+			return {
+				mode: "template_clone",
+				fromWfId,
+				...(name ? { name } : {}),
+				...(parentWfId ? { parentWfId } : {}),
+				nodes,
+				...(coercedEdges.length ? { edges: coercedEdges } : {}),
+				...(raw.edges !== undefined ? { hasExplicitEdges: true } : {}),
+				...(output?.length ? { output } : {}),
+				...(topOverride ? { overrideManager: true } : {}),
+				...(raw.preview === true ? { preview: true } : {}),
+			};
+		}
+		if (raw.edges !== undefined || raw.output !== undefined) {
+			throw new Error(
+				"create_wf cannot pass edges or output without nodes when cloning fromWfId; omit edges/output to inherit the template topology, or pass nodes + edges to reshape it.",
+			);
+		}
+		if (
+			raw.readOnly !== undefined ||
+			raw.isolate !== undefined ||
+			raw.contextMode !== undefined ||
+			raw.independent !== undefined
+		) {
+			throw new Error(
+				"create_wf({ fromWfId, ... }) without nodes only accepts name, parentWfId, title, goal, files, writeScope, context, preview, and overrideManager; pass nodes to change execution mode.",
+			);
+		}
+		return {
+			mode: "template_clone",
+			fromWfId,
+			...(name ? { name } : {}),
+			...(parentWfId ? { parentWfId } : {}),
+			...(raw.title !== undefined ? { title: raw.title } : {}),
+			...(raw.goal !== undefined ? { goal: raw.goal } : {}),
+			...(raw.files !== undefined ? { files: raw.files } : {}),
+			...(raw.writeScope !== undefined ? { writeScope: raw.writeScope } : {}),
+			...(raw.context !== undefined ? { context: raw.context } : {}),
+			...(raw.refs !== undefined ? { refs: raw.refs } : {}),
+			...(topOverride ? { overrideManager: true } : {}),
+			...(raw.preview === true ? { preview: true } : {}),
+		};
+	}
 
 	if (hasNodes) {
 		const straySingle = TOP_SINGLE_ONLY_KEYS.filter((k) => raw[k] !== undefined);
@@ -587,6 +741,7 @@ export function normalizeCreateWfRequest(
 				...(coercedRun !== undefined ? { run: coercedRun } : {}),
 				...(def.title !== undefined ? { title: def.title } : {}),
 				...(def.context !== undefined ? { context: def.context } : {}),
+				...(def.refs !== undefined ? { refs: def.refs } : {}),
 				...(def.files !== undefined ? { files: def.files } : {}),
 				...(def.writeScope !== undefined ? { writeScope: def.writeScope } : {}),
 				...(def.readOnly !== undefined ? { readOnly: def.readOnly } : {}),
@@ -612,6 +767,7 @@ export function normalizeCreateWfRequest(
 			...(parentWfId ? { parentWfId } : {}),
 			nodes,
 			...(coercedEdges.length ? { edges: coercedEdges } : {}),
+			...(raw.edges !== undefined ? { hasExplicitEdges: true } : {}),
 			...(output?.length ? { output } : {}),
 			...(topOverride ? { overrideManager: true } : {}),
 			...(raw.preview === true ? { preview: true } : {}),
@@ -646,6 +802,7 @@ export function normalizeCreateWfRequest(
 				...(raw.files !== undefined ? { files: raw.files } : {}),
 				...(raw.writeScope !== undefined ? { writeScope: raw.writeScope } : {}),
 				...(raw.context !== undefined ? { context: raw.context } : {}),
+				...(raw.refs !== undefined ? { refs: raw.refs } : {}),
 				...(topOverride ? { overrideManager: true } : {}),
 				...(raw.preview === true ? { preview: true } : {}),
 			};
@@ -682,10 +839,11 @@ export function normalizeCreateWfRequest(
 			raw.readOnly !== undefined ||
 			raw.isolate !== undefined ||
 			raw.contextMode !== undefined ||
-			raw.independent !== undefined
+			raw.independent !== undefined ||
+			raw.refs !== undefined
 		) {
 			throw new Error(
-				'create_wf({ target: "boss" }) only accepts goal, title (or name), files, and context (forbids wfId, parentWfId, writeScope, readOnly, isolate, contextMode, independent).',
+				'create_wf({ target: "boss" }) only accepts goal, title (or name), files, and context (forbids wfId, parentWfId, writeScope, readOnly, isolate, contextMode, independent, refs).',
 			);
 		}
 		if (!goal) throw new Error('create_wf({ target: "boss" }) requires a non-empty goal.');
@@ -710,6 +868,7 @@ export function normalizeCreateWfRequest(
 		...(goal ? { goal } : {}),
 		...(title ? { title } : {}),
 		...(context ? { context } : {}),
+		...(raw.refs?.length ? { refs: raw.refs } : {}),
 		...(files?.length ? { files } : {}),
 		...(raw.writeScope?.length ? { writeScope: raw.writeScope } : {}),
 		...(raw.readOnly === true ? { readOnly: true } : {}),

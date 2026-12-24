@@ -78,6 +78,7 @@ function redactNode(node: GraphNodeRecord): GraphNodeRecord {
 		...(node.goal ? { goal: redactCommandSecrets(node.goal) } : {}),
 		...(node.title ? { title: redactCommandSecrets(node.title) } : {}),
 		...(node.context ? { context: redactCommandSecrets(node.context) } : {}),
+		...(node.refs?.length ? { refs: node.refs.map((r) => redactCommandSecrets(r)) } : {}),
 		...(node.run ? { run: node.run.map((c) => redactCommandSecrets(c)) } : {}),
 		...(node.outputSummary ? { outputSummary: redactCommandSecrets(node.outputSummary) } : {}),
 		...(node.selfVerifySummary ? { selfVerifySummary: redactCommandSecrets(node.selfVerifySummary) } : {}),
@@ -115,7 +116,11 @@ function redactTopology(topology: GraphArchivedTopology): GraphArchivedTopology 
 		if (isPrototypeUnsafeKey(id)) continue;
 		nodes[id] = {
 			...node,
+			...(node.goal !== undefined ? { goal: redactCommandSecrets(node.goal) } : {}),
 			...(node.title ? { title: redactCommandSecrets(node.title) } : {}),
+			...(node.files ? { files: [...node.files] } : {}),
+			...(node.writeScope ? { writeScope: [...node.writeScope] } : {}),
+			...(node.refs?.length ? { refs: node.refs.map((r) => redactCommandSecrets(r)) } : {}),
 			...(node.run ? { run: node.run.map((c) => redactCommandSecrets(c)) } : {}),
 		};
 	}
@@ -512,8 +517,17 @@ function isValidArchivedTopology(raw: unknown): boolean {
 		if (!Object.hasOwn(raw.nodes, nodeId) || isPrototypeUnsafeKey(nodeId)) return false;
 		if (!isPlainObject(node)) return false;
 		if (node.target !== undefined && typeof node.target !== "string") return false;
+		if (node.goal !== undefined && typeof node.goal !== "string") return false;
 		if (node.title !== undefined && typeof node.title !== "string") return false;
+		if (node.files !== undefined && (!Array.isArray(node.files) || !node.files.every((f) => typeof f === "string"))) return false;
+		if (node.writeScope !== undefined && (!Array.isArray(node.writeScope) || !node.writeScope.every((w) => typeof w === "string"))) return false;
 		if (node.readOnly !== undefined && typeof node.readOnly !== "boolean") return false;
+		if (node.isolate !== undefined && typeof node.isolate !== "boolean") return false;
+		if (node.contextMode !== undefined && typeof node.contextMode !== "string") return false;
+		if (node.independent !== undefined && typeof node.independent !== "boolean") return false;
+		if (node.pipe !== undefined && typeof node.pipe !== "string") return false;
+		if (node.refs !== undefined && (!Array.isArray(node.refs) || !node.refs.every((r) => typeof r === "string"))) return false;
+		if (node.integration !== undefined && typeof node.integration !== "string") return false;
 		if (node.run !== undefined && (!Array.isArray(node.run) || !node.run.every((c) => typeof c === "string"))) return false;
 	}
 	if (!Array.isArray(raw.edges)) return false;
@@ -523,6 +537,8 @@ function isValidArchivedTopology(raw: unknown): boolean {
 		if (typeof edge.when !== "string" || !VALID_OUTCOMES.has(edge.when)) return false;
 		if (typeof edge.back !== "boolean") return false;
 		if (edge.max !== undefined && !isFiniteNumber(edge.max)) return false;
+		if (edge.extraMax !== undefined && !isFiniteNumber(edge.extraMax)) return false;
+		if (edge.pipe !== undefined && typeof edge.pipe !== "string") return false;
 		if (edge.ref !== undefined && typeof edge.ref !== "string") return false;
 		if (edge.token !== undefined && (typeof edge.token !== "string" || !VALID_EDGE_TOKENS.has(edge.token))) return false;
 		if (edge.runs !== undefined && !isFiniteNumber(edge.runs)) return false;

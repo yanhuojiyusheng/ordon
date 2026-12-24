@@ -64,6 +64,8 @@ export const MAX_RUN_COMMANDS = 8;
 export const MAX_LOOP_BOUND = 5;
 /** Hard cumulative per-edge loop run ceiling within a single round (static `edge.max` + all `update_wf({ extendCycles })` additions). */
 export const MAX_TOTAL_LOOP_RUNS = 20;
+/** Maximum number of cross-workflow deliverable references (`refs`) allowed on a single node. */
+export const MAX_WORKFLOW_REFS = 8;
 
 /** Model/tool-side node input (kind inferred from `run` vs `target`). */
 export interface GraphNodeInput {
@@ -80,6 +82,7 @@ export interface GraphNodeInput {
 	contextMode?: ContextMode;
 	independent?: boolean;
 	pipe?: GraphPipeMode;
+	refs?: string[];
 }
 
 export interface GraphEdgeObjectInput {
@@ -145,6 +148,7 @@ export interface GraphNodeRecord {
 	isolate?: boolean;
 	contextMode?: ContextMode;
 	independent?: boolean;
+	refs?: string[];
 	run?: string[];
 	integration?: AcceptanceIntegrationMode;
 	/** Live step task bound to the current activation (agent nodes). */
@@ -286,27 +290,38 @@ export interface GraphWorkflowHistoryRecord {
 	topology?: GraphArchivedTopology;
 }
 
-/** Static per-node descriptor kept in archived topology (display-only; M13 redacted on write). */
+/** Static per-node descriptor kept in archived topology (M13 redacted on write; enables both graph rendering and `fromWfId` template cloning). */
 export interface GraphArchivedNode {
 	target?: string;
+	goal?: string;
 	title?: string;
+	files?: string[];
+	writeScope?: string[];
 	readOnly?: boolean;
+	isolate?: boolean;
+	contextMode?: ContextMode;
+	independent?: boolean;
+	pipe?: GraphPipeMode;
+	refs?: string[];
 	run?: string[];
+	integration?: AcceptanceIntegrationMode;
 }
 
-/** Archived edge with its final token/run counters (display-only). */
+/** Archived edge with its static bound (`max`) plus optional runtime extension (`extraMax`) and final token/run counters. */
 export interface GraphArchivedEdge {
 	from: string;
 	to: string;
 	when: GraphEdgeOutcome;
 	back: boolean;
 	max?: number;
+	extraMax?: number;
+	pipe?: GraphPipeMode;
 	ref?: string;
 	token?: GraphEdgeToken;
 	runs?: number;
 }
 
-/** Static topology snapshot appended to workflow history so archived workflows can still be drawn as graphs. */
+/** Static topology snapshot appended to workflow history so archived workflows can be drawn as graphs or cloned via `fromWfId`. */
 export interface GraphArchivedTopology {
 	entryNodes: string[];
 	outputNodes: string[];
@@ -314,7 +329,27 @@ export interface GraphArchivedTopology {
 	edges: GraphArchivedEdge[];
 }
 
-/** Build the display-only archived topology of a workflow's current round (pure; callers redact on write). */
+function archivedWriteScopeShorthand(entries: readonly WriteScopeEntry[] | undefined): string[] | undefined {
+	if (!entries?.length) return undefined;
+	const out: string[] = [];
+	for (const entry of entries) {
+		if (typeof entry === "string") {
+			if (entry.trim()) out.push(entry.trim());
+			continue;
+		}
+		const syms = entry.symbols?.length ? `#${entry.symbols.join(",")}` : "";
+		if (entry.dir) {
+			out.push(`${entry.dir.replace(/\/+$/, "")}/`);
+		} else if (entry.file) {
+			out.push(`file:${entry.file}${syms}`);
+		} else if (entry.path) {
+			out.push(`${entry.path}${syms}`);
+		}
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+/** Build the archived topology of a workflow's current round (pure; callers redact on write). */
 export function archivedTopologyOf(
 	wf: Pick<GraphWorkflowRecord, "entryNodes" | "outputNodes" | "nodes" | "nodeOrder" | "edges" | "edgeStates">,
 ): GraphArchivedTopology {
@@ -322,11 +357,26 @@ export function archivedTopologyOf(
 	for (const id of wf.nodeOrder) {
 		const n = wf.nodes[id];
 		if (!n) continue;
+		if (n.kind === "run") {
+			nodes[id] = {
+				...(n.run?.length ? { run: [...n.run] } : {}),
+				...(n.integration !== undefined ? { integration: n.integration } : {}),
+			};
+			continue;
+		}
+		const ws = archivedWriteScopeShorthand(n.writeScope);
 		nodes[id] = {
 			...(n.target ? { target: n.target } : {}),
+			...(n.goal !== undefined ? { goal: n.goal } : {}),
 			...(n.title ? { title: n.title } : {}),
+			...(n.files?.length ? { files: [...n.files] } : {}),
+			...(ws?.length ? { writeScope: ws } : {}),
 			...(n.readOnly ? { readOnly: true } : {}),
-			...(n.run?.length ? { run: [...n.run] } : {}),
+			...(n.isolate !== undefined ? { isolate: n.isolate } : {}),
+			...(n.contextMode ? { contextMode: n.contextMode } : {}),
+			...(n.independent ? { independent: true } : {}),
+			...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
+			...(n.refs?.length ? { refs: [...n.refs] } : {}),
 		};
 	}
 	return {
@@ -335,13 +385,18 @@ export function archivedTopologyOf(
 		nodes,
 		edges: wf.edges.map((e) => {
 			const st = wf.edgeStates[e.id];
-			const effMax = effectiveEdgeMax(e, st);
+			const extraMax =
+				typeof st?.extraMax === "number" && Number.isFinite(st.extraMax) && st.extraMax > 0
+					? Math.floor(st.extraMax)
+					: 0;
 			return {
 				from: e.from,
 				to: e.to,
 				when: e.when,
 				back: e.back,
-				...(effMax !== undefined ? { max: effMax } : {}),
+				...(e.max !== undefined ? { max: e.max } : {}),
+				...(extraMax > 0 ? { extraMax } : {}),
+				...(e.pipe && e.pipe !== "summary" ? { pipe: e.pipe } : {}),
 				...(e.ref ? { ref: e.ref } : {}),
 				...(st && st.token !== "none" ? { token: st.token } : {}),
 				...(st?.runs ? { runs: st.runs } : {}),
@@ -370,11 +425,14 @@ function parseEndpoint(raw: string, source: string): { id: string; ref?: string 
 	const text = raw.trim();
 	if (!text) throw new Error(`Edge "${source}" has an empty endpoint.`);
 	const hash = text.indexOf("#");
-	if (hash < 0) return { id: text };
-	const id = text.slice(0, hash).trim();
-	const ref = text.slice(hash + 1).trim();
-	if (!id) throw new Error(`Edge "${source}" is missing a node id before "#".`);
-	if (!ref) throw new Error(`Edge "${source}" has an empty reference after "#".`);
+	const slash = text.indexOf("/");
+	const sep = hash >= 0 && slash >= 0 ? Math.min(hash, slash) : hash >= 0 ? hash : slash;
+	if (sep < 0) return { id: text };
+	const sym = text[sep]!;
+	const id = text.slice(0, sep).trim();
+	const ref = text.slice(sep + 1).trim();
+	if (!id) throw new Error(`Edge "${source}" is missing a node id before "${sym}".`);
+	if (!ref) throw new Error(`Edge "${source}" has an empty reference after "${sym}".`);
 	return { id, ref };
 }
 
@@ -608,6 +666,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 			"contextMode",
 			"context",
 			"pipe",
+			"refs",
 			"goal",
 			"title",
 		] as const).filter((k) => input[k] !== undefined);
@@ -639,6 +698,10 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 	const title = input.title?.trim() || undefined;
 	const context = input.context?.trim() || undefined;
 	const files = input.files?.map((f) => f.trim()).filter(Boolean);
+	const refs = input.refs?.map((r) => r.trim()).filter(Boolean);
+	if (independent && refs?.length) {
+		throw new Error(`Agent node "${id}": independent: true clean-room nodes cannot declare refs.`);
+	}
 	return {
 		...base,
 		kind: "agent",
@@ -648,6 +711,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		...(title ? { title } : {}),
 		...(context ? { context } : {}),
 		...(files?.length ? { files } : {}),
+		...(refs?.length ? { refs } : {}),
 		...(writeScope?.length ? { writeScope } : {}),
 		...(readOnly ? { readOnly: true } : {}),
 		...(input.isolate !== undefined ? { isolate: input.isolate } : {}),
@@ -1442,6 +1506,8 @@ function sanitizeStoredNode(
 	};
 	const files = stringList(n.files);
 	if (files) node.files = files;
+	const refs = stringList(n.refs);
+	if (refs) node.refs = refs;
 	const historyTaskIds = stringList(n.historyTaskIds);
 	if (historyTaskIds) node.historyTaskIds = historyTaskIds;
 	const blockedLoopEdges = stringList(n.blockedLoopEdges);

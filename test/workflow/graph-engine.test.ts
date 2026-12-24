@@ -14,6 +14,7 @@ import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { parseWorkflowRef } from "../../src/workflow/wf-refs.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readPendingWorktreeMergeMarker, readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.ts";
@@ -1545,5 +1546,241 @@ describe("update_wf extendCycles and create_wf topology-clone rework", () => {
 		expect(overCap.message).toContain("20");
 
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+});
+
+describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfId clone, and cross-wf refs", () => {
+	it("supports partial-patch nodes on same wfId (inheriting unmentioned nodes & edges) and injects [PRIOR ROUND] into non-independent entry nodes", async () => {
+		const h = makeHarness("steward-reuse-partial-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Lin", role: "reviewer" },
+		]);
+
+		const created = await h.rt.createWf("boss", {
+			name: "fix-and-check",
+			nodes: {
+				repair: { target: "w1", goal: "Fix a.ts", writeScope: ["a.ts"] },
+				inspect: { target: "r1", goal: "Audit fix", readOnly: true },
+			},
+			edges: ["repair -> inspect", "inspect -> repair (fail, max=1)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId];
+
+		// Round 1 finishes with inspect reporting a risk in its structured deliverable.
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId)!;
+		expect(
+			h.deliverAs("w1", wf()!.nodes.repair!.taskId!, "Updated a.ts", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "a.ts"), "export const a = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		const inspectTaskId = wf()!.nodes.inspect!.taskId!;
+		const delInspect = await h.rt.handleMemberRpc("r1", {
+			kind: "deliver",
+			requestId: "r-inspect-risk",
+			generation: 1,
+			taskId: inspectTaskId,
+			fields: {
+				summary: "Looks mostly good, one edge case left.",
+				verdict: "pass",
+				risks: "- a.ts:1 missing boundary check",
+			},
+			body: "Looks mostly good, one edge case left.",
+		});
+		expect(delInspect.ok, delInspect.text).toBe(true);
+		await waitFor(() => wf()?.status === "awaiting_settlement", 10_000, "round 1 awaiting_settlement");
+
+		// Round 2: partial-patch ONLY `repair` (omitting target, goal, inspect, and edges!) -> inherits everything else!
+		const r2 = await h.rt.createWf("boss", {
+			wfId,
+			nodes: {
+				repair: { context: "Handle the boundary case", writeScope: ["a.ts", "b.ts"] },
+			},
+		});
+		expect(r2.ok, r2.message).toBe(true);
+		expect(r2.round).toBe(2);
+		await h.waitForMemberRunning("w1");
+
+		const snap2 = wf()!;
+		expect(snap2.nodeOrder).toEqual(["repair", "inspect"]);
+		expect(snap2.edges.length).toBe(2);
+		expect(snap2.nodes.repair!.target).toBe("w1");
+		expect(snap2.nodes.repair!.goal).toBe("Fix a.ts");
+		expect(snap2.nodes.inspect!.target).toBe("r1");
+		expect(snap2.nodes.inspect!.goal).toBe("Audit fix");
+
+		// Newly dispatched entry task automatically carries `[PRIOR ROUND #1]` with inspect's summary, risk, and deliverable path!
+		const repairTask = h.rt.assignedTasks.get(snap2.nodes.repair!.taskId!);
+		expect(repairTask?.text).toContain("[PRIOR ROUND #1");
+		expect(repairTask?.text).toContain("a.ts:1 missing boundary check");
+		expect(repairTask?.text).toContain("Handle the boundary case");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("clones both live and archived workflows via fromWfId with named-node partial patch and enforces scope/mutual-exclusion guards", async () => {
+		const h = makeHarness("steward-from-wfid-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Lin", role: "reviewer" },
+			{ name: "m1", codename: "Mgr", role: "manager", department: "dev" },
+			{ name: "dw1", codename: "DevW", role: "worker", department: "dev" },
+		]);
+
+		// Create & finish a read-only multi-node workflow so it lands in workflow-history.jsonl with full template topology.
+		const tpl = await h.rt.createWf("boss", {
+			name: "Audit Template",
+			nodes: {
+				scan: { target: "r1", goal: "Scan module A", readOnly: true },
+				verify: { run: ["node -e 'process.exit(0)'"] },
+			},
+			edges: ["scan -> verify"],
+		});
+		expect(tpl.ok, tpl.message).toBe(true);
+		const tplId = tpl.wfId!;
+		await h.waitForMemberRunning("r1");
+		expect(
+			h.deliverAs("r1", readWorkflowLedger(h.paths).workflows[tplId]!.nodes.scan!.taskId!, "Module A clean", { verdict: "pass" }).ok,
+		).toBe(true);
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[tplId], 10_000, "tplId archived");
+
+		// Clone archived template into a brand-new workflow, patching only `scan.goal` while inheriting `verify` and `scan -> verify`!
+		const cloned = await h.rt.createWf("boss", {
+			fromWfId: tplId,
+			name: "Module B Audit",
+			nodes: {
+				scan: { goal: "Scan module B" },
+			},
+		});
+		expect(cloned.ok, cloned.message).toBe(true);
+		expect(cloned.wfId).not.toBe(tplId);
+		const clonedWf = readWorkflowLedger(h.paths).workflows[cloned.wfId!]!;
+		expect(clonedWf.nodeOrder).toEqual(["scan", "verify"]);
+		expect(clonedWf.edges.length).toBe(1);
+		expect(clonedWf.nodes.scan!.target).toBe("r1");
+		expect(clonedWf.nodes.scan!.goal).toBe("Scan module B");
+		expect(clonedWf.nodes.verify!.run).toEqual(["node -e 'process.exit(0)'"]);
+
+		// Guards: wfId + fromWfId mutually exclusive; unknown node without explicit edges refused; manager cannot clone boss's out-of-scope workflow.
+		expect((await h.rt.createWf("boss", { wfId: cloned.wfId, fromWfId: tplId })).ok).toBe(false);
+		expect((await h.rt.createWf("boss", { fromWfId: tplId, nodes: { ghost: { goal: "x" } } })).ok).toBe(false);
+		const crossScope = await h.rt.createWf("m1", { fromWfId: tplId, nodes: { scan: { target: "dw1", goal: "Steal" } } });
+		expect(crossScope.ok).toBe(false);
+		expect(crossScope.message).toMatch(/visible department scope/i);
+
+		expect((await h.rt.finishWf("boss", { wfId: cloned.wfId!, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("parses & injects cross-workflow refs (brief/risks/full), supports <wfId>/<nodeId> external edges, and forbids refs on independent nodes", async () => {
+		// Pure parser checks
+		expect(parseWorkflowRef("wf-abc/inspect@2:risks")).toEqual({
+			ok: true,
+			parsed: { raw: "wf-abc/inspect@2:risks", wfId: "wf-abc", nodeId: "inspect", round: 2, view: "risks" },
+		});
+		expect(parseWorkflowRef("wf-abc#inspect")).toEqual({
+			ok: true,
+			parsed: { raw: "wf-abc#inspect", wfId: "wf-abc", nodeId: "inspect", view: "brief" },
+		});
+		expect(parseWorkflowRef("wf-abc:bogus").ok).toBe(false);
+		expect(parseWorkflowRef("wf-abc@0").ok).toBe(false);
+
+		const h = makeHarness("steward-wf-refs-", [
+			{ name: "r1", codename: "Lin", role: "reviewer" },
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "m1", codename: "Mgr", role: "manager", department: "dev" },
+			{ name: "dw1", codename: "DevW", role: "worker", department: "dev" },
+		]);
+
+		// Source multi-node workflow: `draft` (pass) -> `inspect` (fail, with structured risks & deliverable file)
+		const src = await h.rt.createWf("boss", {
+			name: "Source Audit",
+			nodes: {
+				draft: { target: "w1", goal: "Draft a.ts", writeScope: ["a.ts"] },
+				inspect: { target: "r1", goal: "Review draft", readOnly: true },
+			},
+			edges: ["draft -> inspect"],
+		});
+		expect(src.ok, src.message).toBe(true);
+		const srcId = src.wfId!;
+		await h.waitForMemberRunning("w1");
+		const srcWt = h.rt.worktreeOf(srcId)!;
+		expect(
+			h.deliverAs("w1", readWorkflowLedger(h.paths).workflows[srcId]!.nodes.draft!.taskId!, "Draft ready", {
+				onBeforeDeliver: () => writeFileSync(join(srcWt.path, "a.ts"), "export const a = 7;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		const srcInspectTask = readWorkflowLedger(h.paths).workflows[srcId]!.nodes.inspect!.taskId!;
+		const delSrc = await h.rt.handleMemberRpc("r1", {
+			kind: "deliver",
+			requestId: "r-src-inspect",
+			generation: 1,
+			taskId: srcInspectTask,
+			fields: {
+				summary: "Found race condition in cache loader.",
+				verdict: "fail",
+				rootCause: "Missing lock around cache refresh.",
+				risks: "- src/cache.ts:42 concurrent refresh race",
+			},
+			body: "Found race condition in cache loader.",
+		});
+		expect(delSrc.ok, delSrc.text).toBe(true);
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[srcId]?.status === "blocked", 10_000, "src blocked on inspect fail");
+
+		// 1) Independent clean-room node must hard-refuse refs!
+		const indRefused = await h.rt.createWf("boss", {
+			target: "r1",
+			goal: "Clean-room audit",
+			independent: true,
+			refs: [`${srcId}/inspect`],
+		});
+		expect(indRefused.ok).toBe(false);
+		expect(indRefused.message).toMatch(/independent/i);
+
+		// 2) Out-of-scope manager cannot ref Boss's workflow!
+		const outOfScope = await h.rt.createWf("m1", {
+			target: "dw1",
+			goal: "Fix",
+			refs: [`${srcId}/inspect`],
+		});
+		expect(outOfScope.ok).toBe(false);
+		expect(outOfScope.message).toMatch(/visible department scope/i);
+
+		// 3) Downstream single-node workflow pulls structured brief + risks + full via `refs` with zero hand-copied paths!
+		const dst = await h.rt.createWf("boss", {
+			target: "w1",
+			goal: "Fix cache race",
+			writeScope: ["b.ts"],
+			refs: [`${srcId}/inspect`, `${srcId}/inspect:risks`, `${srcId}/inspect:full`],
+		});
+		expect(dst.ok, dst.message).toBe(true);
+		const dstId = dst.wfId!;
+		await h.waitForMemberRunning("w1");
+		const dstTask = h.rt.assignedTasks.get(readWorkflowLedger(h.paths).workflows[dstId]!.nodes.step!.taskId!);
+		expect(dstTask?.text).toContain("[REFERENCED DELIVERABLES]");
+		expect(dstTask?.text).toContain("Found race condition in cache loader.");
+		expect(dstTask?.text).toContain("Missing lock around cache refresh.");
+		expect(dstTask?.text).toContain("src/cache.ts:42 concurrent refresh race");
+		expect(dstTask?.text).toContain("# Deliverable:");
+
+		// 4) External edge `<wfId>/<nodeId>` targets the exact node's verdict (`fail`) and pipes its output!
+		const edgeDst = await h.rt.createWf("boss", {
+			nodes: {
+				followup: { target: "r1", goal: "Triage inspect fail", readOnly: true },
+			},
+			edges: [`${srcId}/inspect -> followup (fail)`],
+		});
+		expect(edgeDst.ok, edgeDst.message).toBe(true);
+		const edgeDstId = edgeDst.wfId!;
+		await h.waitForMemberRunning("r1");
+		const edgeTask = h.rt.assignedTasks.get(readWorkflowLedger(h.paths).workflows[edgeDstId]!.nodes.followup!.taskId!);
+		expect(edgeTask?.text).toContain(`${srcId}/inspect`);
+		expect(edgeTask?.text).toContain("Found race condition in cache loader.");
+
+		expect((await h.rt.finishWf("boss", { wfId: edgeDstId, outcome: "cancelled" })).ok).toBe(true);
+		expect((await h.rt.finishWf("boss", { wfId: dstId, outcome: "cancelled" })).ok).toBe(true);
+		expect((await h.rt.finishWf("boss", { wfId: srcId, outcome: "cancelled" })).ok).toBe(true);
 	});
 });

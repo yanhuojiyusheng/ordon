@@ -186,7 +186,7 @@ it("honestly marks archived workflow definitions incomplete with missingFields, 
 	};
 
 	try {
-		// 1) Auto-completed read-only workflow lands in workflow-history.jsonl with topology skeleton
+		// 1) Newly auto-completed read-only workflow lands in workflow-history.jsonl with full template topology (`complete: true`)
 		const autoWf = await rt.createWf("boss", { target: "lin", goal: "Quick read-only audit", title: "Audit", readOnly: true });
 		expect(autoWf.ok, autoWf.message).toBe(true);
 		const autoId = autoWf.wfId!;
@@ -197,11 +197,40 @@ it("honestly marks archived workflow definitions incomplete with missingFields, 
 		expect(archRes.isError).toBeFalsy();
 		const archSnap = JSON.parse(archRes.content[0]?.type === "text" ? archRes.content[0].text : "") as GetWfDefinitionSnapshot;
 		expect(archSnap.source).toBe("archived");
-		expect(archSnap.complete).toBe(false);
-		expect(archSnap.missingFields).toEqual(expect.arrayContaining(["goal", "writeScope", "files", "context"]));
-		expect(archSnap.definition.nodes.step).toMatchObject({ target: "lin", title: "Audit", readOnly: true });
-		expect(archSnap.definition.nodes.step?.goal).toBeUndefined();
+		expect(archSnap.complete).toBe(true);
+		expect(archSnap.missingFields).toBeUndefined();
+		expect(archSnap.definition.nodes.step).toMatchObject({ target: "lin", goal: "Quick read-only audit", title: "Audit", readOnly: true });
 		expect(archSnap.definition.output).toBe("step");
+
+		// 1b) Legacy skeleton-only archived record (topology without `goal`) honestly reports complete: false + missingFields
+		appendWorkflowHistory(paths, {
+			version: 3,
+			id: "wf-legacy-skel",
+			name: "Skeleton workflow",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			status: "completed",
+			nodeCount: 1,
+			edgeCount: 0,
+			createdAt: Date.now() - 10_000,
+			finishedAt: Date.now() - 5_000,
+			nodeSummary: [{ id: "step", kind: "agent", state: "done", activations: 1 }],
+			topology: {
+				entryNodes: ["step"],
+				outputNodes: ["step"],
+				nodes: { step: { target: "lin", title: "OldAudit", readOnly: true } },
+				edges: [],
+			},
+		});
+		const skelRes = await bossTool.execute("tc-def-skel", { wfId: "wf-legacy-skel", format: "definition" }, undefined, undefined, {} as never);
+		expect(skelRes.isError).toBeFalsy();
+		const skelSnap = JSON.parse(skelRes.content[0]?.type === "text" ? skelRes.content[0].text : "") as GetWfDefinitionSnapshot;
+		expect(skelSnap.source).toBe("archived");
+		expect(skelSnap.complete).toBe(false);
+		expect(skelSnap.missingFields).toEqual(expect.arrayContaining(["goal", "writeScope", "files", "context"]));
 
 		// 2) Legacy archived record without topology explicitly reports complete: false + missing ["nodes", "edges", "output"]
 		appendWorkflowHistory(paths, {
@@ -253,7 +282,7 @@ it("honestly marks archived workflow definitions incomplete with missingFields, 
 		const mgrBossText = mgrBoss.content[0]?.type === "text" ? mgrBoss.content[0].text : "";
 		expect(mgrBossText.startsWith(WF_DEFINITION_REFUSED_PREFIX)).toBe(true);
 
-		// Manager reading its own archived workflow definition via Rack disk path returns complete: false with missingFields
+		// Manager reading its own newly archived workflow definition via Rack disk path returns complete: true with full template fields
 		await waitFor(() => holdGates.length > 0, 5_000, "rw1 turn started");
 		for (const fn of holdGates) fn();
 		holdGates.length = 0;
@@ -263,8 +292,9 @@ it("honestly marks archived workflow definitions incomplete with missingFields, 
 		const mgrArchSnap = JSON.parse(mgrArchRes.content[0]?.type === "text" ? mgrArchRes.content[0].text : "") as GetWfDefinitionSnapshot;
 		expect(mgrArchSnap.source).toBe("archived");
 		expect(mgrArchSnap.wfId).toBe(mgrWfId);
-		expect(mgrArchSnap.complete).toBe(false);
-		expect(mgrArchSnap.missingFields?.length).toBeGreaterThan(0);
+		expect(mgrArchSnap.complete).toBe(true);
+		expect(mgrArchSnap.missingFields).toBeUndefined();
+		expect(mgrArchSnap.definition.nodes.step?.goal).toBeTruthy();
 
 		// Participating leaf worker rw1 CANNOT read the archived workflow definition either (owner-only!)
 		const leafTool = createMemberGetWfTool((wfId, section, filter, format) =>

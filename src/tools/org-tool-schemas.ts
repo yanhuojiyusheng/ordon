@@ -219,7 +219,7 @@ export function boardToolDocs(scope: ToolScope, department?: string): { descript
 			: "your department board";
 	const readChildTarget = scope === "boss" ? "a direct department board" : "a direct sub-department board";
 	return {
-		description: `[model-only] Read/write ${boardLabel} (persistent) or a workflow-scoped board via wfId (auto-cleared on finish_wf; cap ${BOARD_WRITE_MAX_CHARS} chars; first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]). Omit write args to read.`,
+		description: `[model-only] Read/write ${boardLabel} (persistent) or a workflow-scoped board via wfId (ideal for multi-round shared checklists & sub-workflow status; hidden from clean-room explorers and auto-cleared on finish_wf; cap ${BOARD_WRITE_MAX_CHARS} chars; first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]). Omit write args to read.`,
 		promptSnippet: `Read/write ${snippetTarget} or a workflow-scoped board via wfId (<= ${BOARD_WRITE_MAX_CHARS} chars), or read ${readChildTarget}.`,
 	};
 }

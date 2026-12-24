@@ -1158,6 +1158,7 @@ export interface GetWfDefinitionNode {
 	contextMode?: string;
 	independent?: boolean;
 	pipe?: string;
+	refs?: string[];
 	run?: string[];
 	integration?: string;
 }
@@ -1251,6 +1252,7 @@ export function serializeLiveWorkflowDefinition(wf: GraphWorkflowRecord): GetWfD
 			...(n.contextMode ? { contextMode: n.contextMode } : {}),
 			...(n.independent === true ? { independent: true } : {}),
 			...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
+			...(n.refs?.length ? { refs: [...n.refs] } : {}),
 		};
 	}
 
@@ -1298,17 +1300,28 @@ export function serializeArchivedWorkflowDefinition(hist: GraphWorkflowHistoryRe
 	}
 
 	const nodes: Record<string, GetWfDefinitionNode> = {};
+	let hasLegacySkeletonNode = false;
 	for (const [id, n] of Object.entries(hist.topology.nodes)) {
 		if (!Object.hasOwn(hist.topology.nodes, id) || !n) continue;
 		if (n.run?.length) {
 			nodes[id] = {
 				run: n.run.map((cmd) => redactCommandSecrets(cmd)),
+				...(n.integration ? { integration: n.integration } : {}),
 			};
 		} else {
+			if (n.goal === undefined) hasLegacySkeletonNode = true;
 			nodes[id] = {
 				...(n.target ? { target: n.target } : {}),
+				...(n.goal !== undefined ? { goal: redactCommandSecrets(n.goal) } : {}),
 				...(n.title ? { title: redactCommandSecrets(n.title) } : {}),
+				...(n.files?.length ? { files: [...n.files] } : {}),
+				...(n.writeScope?.length ? { writeScope: [...n.writeScope] } : {}),
 				...(n.readOnly === true ? { readOnly: true } : {}),
+				...(n.isolate !== undefined ? { isolate: n.isolate } : {}),
+				...(n.contextMode ? { contextMode: n.contextMode } : {}),
+				...(n.independent === true ? { independent: true } : {}),
+				...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
+				...(n.refs?.length ? { refs: [...n.refs] } : {}),
 			};
 		}
 	}
@@ -1322,6 +1335,16 @@ export function serializeArchivedWorkflowDefinition(hist: GraphWorkflowHistoryRe
 		...(output !== undefined ? { output } : {}),
 	};
 	const containsRedactedValues = payloadHasRedactedMarker(definition);
+	if (!hasLegacySkeletonNode) {
+		return {
+			schemaVersion: 1,
+			wfId: hist.id,
+			source: "archived",
+			complete: true,
+			...(containsRedactedValues ? { containsRedactedValues: true } : {}),
+			definition,
+		};
+	}
 	return {
 		schemaVersion: 1,
 		wfId: hist.id,

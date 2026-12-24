@@ -145,16 +145,19 @@ function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWork
 	const topo: GraphArchivedTopology | undefined = rec.topology;
 	const entry = new Set(topo?.entryNodes ?? []);
 	const output = new Set(topo?.outputNodes ?? []);
-	const edges: ViewWfEdge[] = (topo?.edges ?? []).map((e) => ({
-		from: e.from,
-		to: e.to,
-		when: e.when,
-		back: e.back,
-		...(e.max !== undefined ? { max: e.max } : {}),
-		...(e.ref ? { ref: flat(e.ref) } : {}),
-		token: e.token ?? "none",
-		runs: e.runs ?? 0,
-	}));
+	const edges: ViewWfEdge[] = (topo?.edges ?? []).map((e) => {
+		const effMax = effectiveEdgeMax(e, e.extraMax ? { extraMax: e.extraMax } : undefined);
+		return {
+			from: e.from,
+			to: e.to,
+			when: e.when,
+			back: e.back,
+			...(effMax !== undefined ? { max: effMax } : {}),
+			...(e.ref ? { ref: flat(e.ref) } : {}),
+			token: e.token ?? "none",
+			runs: e.runs ?? 0,
+		};
+	});
 	const nodes: ViewWfNode[] = rec.nodeSummary.map((n: GraphRoundNodeSummary) => {
 		const desc = topo?.nodes[n.id];
 		const executor = n.assignedMember ?? desc?.target;
