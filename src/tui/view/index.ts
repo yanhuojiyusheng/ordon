@@ -39,6 +39,7 @@ export {
 	buildHistoryTaskTreeRows,
 	buildInflightTaskTreeRows,
 	buildWaitingTreeRows,
+	poolTasksOf,
 	roleTasksOf,
 	type TaskAncestorRef,
 	type TaskChildRef,

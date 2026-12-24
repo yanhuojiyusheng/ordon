@@ -760,6 +760,7 @@ function drawPoolHubCard(
 ): void {
 	const lang = state.lang ?? "en";
 	const { x, y, w, h } = card.rect;
+	const selected = state.selectedId === card.id;
 	const glow = glowingIds.has(card.id);
 	const flash = flashingIds.has(card.id);
 	const bubble = snapshot.bubbles[card.id];
@@ -784,11 +785,13 @@ function drawPoolHubCard(
 	if (layout.mode === "compact") {
 		const barStyle: CellStyle = flash
 			? { ...deptBorder, bold: true, inverse: true }
-			: bubbleVis
-				? { fg: bubbleVis.style.fg, bold: true }
-				: glow
-					? { ...deptBorder, bold: true }
-					: deptBorder;
+			: selected
+				? palette.style("accent", { bold: true })
+				: bubbleVis
+					? { fg: bubbleVis.style.fg, bold: true }
+					: glow
+						? { ...deptBorder, bold: true }
+						: deptBorder;
 		const bar = palette.ascii ? "|" : "▌";
 		canvas.setCell(x, y, bar, barStyle);
 		canvas.setCell(x, y + 1, bar, barStyle);
@@ -812,7 +815,9 @@ function drawPoolHubCard(
 		const head = queuedCount > 0 ? `${hubTitle} · ${fill(lang, TXT.dept.poolQueued, { n: queuedCount })}` : hubTitle;
 		const headStyle: CellStyle = flash
 			? { ...deptBorder, bold: true, inverse: true }
-			: { ...deptBorder, bold: glow || queuedCount > 0 };
+			: selected
+				? palette.style("accent", { bold: true, inverse: true })
+				: { ...deptBorder, bold: glow || queuedCount > 0 };
 		canvas.drawText(x + 2, y, head, headStyle, Math.max(1, w - 2), true, palette.ascii);
 		canvas.drawText(x + 2, y + 1, statusText, statusStyle, Math.max(1, w - 2), true, palette.ascii);
 		return;
@@ -822,20 +827,25 @@ function drawPoolHubCard(
 		totalMembers === 0 && queuedCount === 0
 			? palette.deptStyle(card.deptName, allDeptNames, { dim: true })
 			: deptBorder;
+	let borderKind: BorderStyle = "single";
 	if (bubbleVis) {
 		borderStyle = { fg: bubbleVis.style.fg, bold: true, dim: false };
 	}
 	if (glow) {
 		borderStyle = { ...borderStyle, bold: true, dim: false };
 	}
+	if (selected) {
+		borderStyle = palette.style("accent", { bold: true });
+		borderKind = "heavy";
+	}
 	if (flash) {
 		borderStyle = { ...borderStyle, bold: true, inverse: true, dim: false };
 	}
 
 	canvas.drawBox(x, y, w, h, borderStyle, {
-		kind: "single",
+		kind: borderKind,
 		title: ` ${hubTitle} `,
-		titleStyle: { ...deptBorder, bold: true },
+		titleStyle: selected ? palette.style("accent", { bold: true }) : { ...deptBorder, bold: true },
 		fill: true,
 		ascii: palette.ascii,
 	});
@@ -1194,10 +1204,20 @@ function drawDetailPane(
 	const lang = state.lang ?? "en";
 
 	const isBoss = state.detailId === "boss";
-	const member = isBoss
-		? undefined
-		: snapshot.departments.flatMap((d) => d.members).find((m) => m.name === state.detailId);
-	const memberColorKey = member?.pool ? `pool:${member.pool}` : (member?.department ?? "");
+	const isPool = Boolean(state.detailId?.startsWith("pool:"));
+	const poolDept = isPool
+		? snapshot.departments.find((d) => d.kind === "pool" && d.name === state.detailId)
+		: undefined;
+	const poolName = isPool ? (poolDept?.label ?? state.detailId!.slice(5)) : "";
+	const member =
+		isBoss || isPool
+			? undefined
+			: snapshot.departments.flatMap((d) => d.members).find((m) => m.name === state.detailId);
+	const memberColorKey = isPool
+		? (state.detailId ?? "")
+		: member?.pool
+			? `pool:${member.pool}`
+			: (member?.department ?? "");
 	const memberDeptView = member
 		? snapshot.departments.find((d) => d.name === memberColorKey)
 		: undefined;
@@ -1206,28 +1226,43 @@ function drawDetailPane(
 		: memberDeptView?.pathLabel || member?.department || pickLang(lang, TXT.dept.directBoss);
 	const whoLabel = isBoss
 		? `${palette.icons.boss} BOSS`
-		: member
-			? `${member.codename} (${member.name})`
-			: (state.detailId ?? "");
-	const detailMode: DetailMode = state.detailMode ?? "log";
+		: isPool
+			? `${palette.icons.pool} ${poolName}`
+			: member
+				? `${member.codename} (${member.name})`
+				: (state.detailId ?? "");
+	const detailMode: DetailMode = isPool
+		? state.detailMode === "task_detail"
+			? "task_detail"
+			: "tasks"
+		: (state.detailMode ?? "log");
 	const roleTasks = state.detailId ? roleTasksOf(snapshot, state.detailId) : [];
 	const roleTaskIdx = roleTasks.length > 0 ? Math.max(0, Math.min(state.detailTaskCursor ?? 0, roleTasks.length - 1)) : 0;
 
 	const title =
 		detailMode === "task_detail" && roleTasks.length > 0
 			? fill(lang, TXT.detail.roleTaskDetailTitle, { who: whoLabel })
-			: detailMode === "tasks"
-				? fill(lang, TXT.detail.roleTasksTitle, { who: whoLabel, n: roleTasks.length })
-				: isBoss
-					? fill(lang, TXT.detail.bossTitle, { icon: palette.icons.boss })
-					: member
-						? ` ${member.codename} (${member.name}) · ${roleLabel(member.role, lang)}${member.temporary ? pickLang(lang, { en: " [temp]", zh: " [临时]" }) : ""} · ${memberDeptLabel} `
-						: fill(lang, TXT.detail.fallbackTitle, { id: state.detailId ?? "" });
+			: isPool
+				? fill(lang, TXT.detail.poolTasksTitle, {
+						icon: palette.icons.pool,
+						pool: `${poolName}${poolDept?.temporary ? pickLang(lang, { en: " [temp]", zh: " [临时]" }) : ""}`,
+						role: poolDept?.poolRole ? roleLabel(poolDept.poolRole, lang) : pickLang(lang, TXT.dept.poolHub),
+						busy: poolDept?.runningCount ?? 0,
+						total: poolDept?.members.length ?? 0,
+						queued: poolDept?.queuedCount ?? roleTasks.filter((t) => t.queuePosition !== undefined).length,
+					})
+				: detailMode === "tasks"
+					? fill(lang, TXT.detail.roleTasksTitle, { who: whoLabel, n: roleTasks.length })
+					: isBoss
+						? fill(lang, TXT.detail.bossTitle, { icon: palette.icons.boss })
+						: member
+							? ` ${member.codename} (${member.name}) · ${roleLabel(member.role, lang)}${member.temporary ? pickLang(lang, { en: " [temp]", zh: " [临时]" }) : ""} · ${memberDeptLabel} `
+							: fill(lang, TXT.detail.fallbackTitle, { id: state.detailId ?? "" });
 	const rightTitle =
 		detailMode === "task_detail" && roleTasks.length > 0
 			? pickLang(lang, TXT.detail.backToRoleTasks)
 			: detailMode === "tasks"
-				? pickLang(lang, TXT.detail.backToLog)
+				? pickLang(lang, isPool ? TXT.detail.back : TXT.detail.backToLog)
 				: pickLang(lang, TXT.detail.back);
 	const borderStyle = isBoss
 		? palette.style("warning", { bold: true })
@@ -1280,6 +1315,7 @@ function drawDetailPane(
 			now: state.now,
 			tasks: roleTasks,
 			cursor: roleTaskIdx,
+			...(isPool ? { isPool: true, poolDept } : {}),
 		});
 		return;
 	}
@@ -1777,14 +1813,50 @@ function drawRoleTaskListPane(input: {
 	now: number;
 	tasks: readonly RoleTaskEntry[];
 	cursor: number;
+	isPool?: boolean;
+	poolDept?: DepartmentView;
 }): void {
-	const { canvas, innerX, startY, maxY, innerW, palette, lang, now, tasks, cursor } = input;
+	const { canvas, innerX, startY, maxY, innerW, palette, lang, now, tasks, cursor, isPool, poolDept } = input;
 	const ascii = palette.ascii;
+	const arrow = ascii ? "->" : "→";
 	const hLineChar = ascii ? "-" : "─";
 	let curY = startY;
 
+	if (isPool && curY <= maxY) {
+		const queuedCount = tasks.filter((t) => t.queuePosition !== undefined).length;
+		const membersSummary =
+			poolDept && poolDept.members.length > 0
+				? poolDept.members
+						.map((m) => {
+							const stVis = palette.stateVisual(m.state);
+							return `${m.codename} ${stVis.icon}`;
+						})
+						.join(" · ")
+				: pickLang(lang, TXT.dept.emptyPool);
+		const summaryLine =
+			queuedCount > 0
+				? fill(lang, TXT.detail.poolQueueSummary, { n: queuedCount, members: membersSummary })
+				: fill(lang, TXT.detail.poolNoQueueSummary, { members: membersSummary });
+		canvas.drawText(
+			innerX,
+			curY++,
+			summaryLine,
+			queuedCount > 0 ? palette.style("warning", { bold: true }) : palette.style("muted"),
+			innerW,
+			true,
+			ascii,
+		);
+	}
 	if (curY <= maxY) {
-		canvas.drawText(innerX, curY++, pickLang(lang, TXT.detail.roleTaskHint), palette.style("dim"), innerW, true, ascii);
+		canvas.drawText(
+			innerX,
+			curY++,
+			pickLang(lang, isPool ? TXT.detail.poolTaskHint : TXT.detail.roleTaskHint),
+			palette.style("dim"),
+			innerW,
+			true,
+			ascii,
+		);
 	}
 	if (curY <= maxY) {
 		canvas.drawHLine(innerX, curY++, innerW, hLineChar, palette.style("borderMuted"));
@@ -1792,7 +1864,15 @@ function drawRoleTaskListPane(input: {
 	if (curY > maxY) return;
 
 	if (tasks.length === 0) {
-		canvas.drawText(innerX, curY, pickLang(lang, TXT.detail.roleTasksEmpty), palette.style("dim"), innerW, true, ascii);
+		canvas.drawText(
+			innerX,
+			curY,
+			pickLang(lang, isPool ? TXT.detail.poolTasksEmpty : TXT.detail.roleTasksEmpty),
+			palette.style("dim"),
+			innerW,
+			true,
+			ascii,
+		);
 		return;
 	}
 
@@ -1811,12 +1891,29 @@ function drawRoleTaskListPane(input: {
 		const item = live ?? hist;
 		if (!item) continue;
 
-		const vis = live ? inFlightStateVisual(live, palette, lang) : historyOutcomeVisual(hist!, palette, lang);
+		const isQueuedInPool = entry.queuePosition !== undefined;
+		const vis = isQueuedInPool
+			? {
+					icon: ascii ? "#" : "◌",
+					label: fill(lang, TXT.detail.poolQueuePos, { pos: entry.queuePosition! }),
+					style: palette.style("warning", { bold: true }),
+				}
+			: live
+				? inFlightStateVisual(live, palette, lang)
+				: historyOutcomeVisual(hist!, palette, lang);
 		const title = taskDisplayTitle(item.title, item.text);
 		const pointer = selected ? (ascii ? "> " : "▸ ") : "  ";
-		const primary = `${pointer}${vis.icon} [${vis.label}] ${title} (${item.taskId})`;
+		const primary = isQueuedInPool
+			? `${pointer}#${entry.queuePosition} ${vis.icon} [${vis.label}] ${title} (${item.taskId})`
+			: `${pointer}${vis.icon} [${vis.label}] ${title} (${item.taskId})`;
 
 		const metaParts: string[] = [];
+		if (isPool && !isQueuedInPool && item.targetLabel && !item.target.startsWith("pool:")) {
+			metaParts.push(`${arrow} ${item.targetLabel}`);
+		}
+		if (live?.workflowId) {
+			metaParts.push(live.workflowId);
+		}
 		const delVer = item.deliverableVersion;
 		if (delVer !== undefined) {
 			metaParts.push(`v${delVer}`);
@@ -1827,7 +1924,9 @@ function drawRoleTaskListPane(input: {
 			const counts = planCounts(item.plan);
 			metaParts.push(`${counts.done}/${counts.total}`);
 		}
-		if (live) {
+		if (isQueuedInPool && live) {
+			metaParts.push(fill(lang, TXT.detail.poolWaitElapsed, { dur: formatDuration(Math.max(0, now - live.createdAt)) }));
+		} else if (live) {
 			metaParts.push(formatDuration(Math.max(0, now - (live.startedAt ?? live.createdAt))));
 		} else if (hist) {
 			metaParts.push(`${formatDuration(hist.durationMs)} · ${formatClock(hist.finishedAt)}`);
@@ -3130,7 +3229,12 @@ function drawBottomBar(
 			hints = [["Esc/k", K("backToMain"), 0], ["Tab/←→", K("switchTab"), 4], ["↑↓", K("select"), 4], ["Enter", K("details"), 4], ["q", K("close"), 2]];
 		}
 	} else if (state.detailId) {
-		const mode: DetailMode = state.detailMode ?? "log";
+		const isPool = state.detailId.startsWith("pool:");
+		const mode: DetailMode = isPool
+			? state.detailMode === "task_detail"
+				? "task_detail"
+				: "tasks"
+			: (state.detailMode ?? "log");
 		if (mode === "task_detail") {
 			hints = [
 				["Esc/q", K("backToTasks"), 0],
@@ -3138,7 +3242,7 @@ function drawBottomBar(
 			];
 		} else if (mode === "tasks") {
 			hints = [
-				["Esc/q", K("backToLog"), 0],
+				["Esc/q", isPool ? K("back") : K("backToLog"), 0],
 				["↑↓", K("select"), 4],
 				["Enter", K("details"), 4],
 			];

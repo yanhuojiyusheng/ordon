@@ -176,6 +176,7 @@ export function computeLayout(
 
 	const focusOrder: string[] = ["boss"];
 	for (const dept of snapshot.departments) {
+		if (mode !== "list" && dept.kind === "pool" && dept.name) focusOrder.push(dept.name);
 		for (const member of dept.members) focusOrder.push(member.name);
 	}
 

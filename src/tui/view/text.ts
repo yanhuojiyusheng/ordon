@@ -162,6 +162,13 @@ export const TXT = {
 		backToRoleTasks: { en: " Esc back to tasks ", zh: " Esc 返回任务列表 " },
 		roleTasksEmpty: { en: "(no in-flight or historical tasks for this role)", zh: "（该角色暂无在途或历史任务）" },
 		roleTaskHint: { en: "↑↓ select · Enter details · t/Esc back to log", zh: "↑↓ 选择 · Enter 查看详情 · t/Esc 返回日志" },
+		poolTasksTitle: { en: " {icon} {pool} · {role} · {busy}/{total} busy · {queued} queued ", zh: " {icon} {pool} · {role} · 忙 {busy}/{total} · 排队 {queued} " },
+		poolTasksEmpty: { en: "(no queued, active, or historical tasks in this pool yet)", zh: "（该池暂无排队、在途或历史任务）" },
+		poolTaskHint: { en: "↑↓ select · Enter details · Esc back", zh: "↑↓ 选择 · Enter 查看详情 · Esc 返回" },
+		poolQueueSummary: { en: "Queue: {n} waiting (FIFO) · Members: {members}", zh: "队列：排队 {n}（FIFO 顺序）· 成员：{members}" },
+		poolNoQueueSummary: { en: "Queue: idle · Members: {members}", zh: "队列：空闲 · 成员：{members}" },
+		poolQueuePos: { en: "queue #{pos}", zh: "排队 #{pos}" },
+		poolWaitElapsed: { en: "wait {dur}", zh: "排队 {dur}" },
 		fromAssigner: { en: "from {who}", zh: "来自 {who}" },
 	},
 	inflight: {

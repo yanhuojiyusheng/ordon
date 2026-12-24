@@ -616,7 +616,7 @@ export class StewardViewComponent implements Component {
 				if (this.detailMode === "task_detail") {
 					this.detailMode = "tasks";
 					this.detailTaskScroll = 0;
-				} else if (this.detailMode === "tasks") {
+				} else if (this.detailMode === "tasks" && !this.detailId.startsWith("pool:")) {
 					this.detailMode = "log";
 					this.detailTaskCursor = 0;
 					this.detailTaskScroll = 0;
@@ -727,9 +727,10 @@ export class StewardViewComponent implements Component {
 		}
 
 		if (matchesKey(data, "enter") || matchesKey(data, "return")) {
-			this.detailId = prefs.selectedId ?? "boss";
+			const targetId = prefs.selectedId ?? "boss";
+			this.detailId = targetId;
 			this.detailScroll = 0;
-			this.detailMode = "log";
+			this.detailMode = targetId.startsWith("pool:") ? "tasks" : "log";
 			this.detailTaskCursor = 0;
 			this.detailTaskScroll = 0;
 			this.detailExpanded = false;
@@ -833,7 +834,7 @@ export class StewardViewComponent implements Component {
 					if (this.detailMode === "task_detail") {
 						this.detailMode = "tasks";
 						this.detailTaskScroll = 0;
-					} else if (this.detailMode === "tasks") {
+					} else if (this.detailMode === "tasks" && !this.detailId.startsWith("pool:")) {
 						this.detailMode = "log";
 						this.detailTaskCursor = 0;
 						this.detailTaskScroll = 0;
@@ -850,7 +851,7 @@ export class StewardViewComponent implements Component {
 				if ((event.clickCount ?? 1) >= 2) {
 					this.detailId = hit;
 					this.detailScroll = 0;
-					this.detailMode = "log";
+					this.detailMode = hit.startsWith("pool:") ? "tasks" : "log";
 					this.detailTaskCursor = 0;
 					this.detailTaskScroll = 0;
 					this.detailExpanded = false;
@@ -921,7 +922,7 @@ export class StewardViewComponent implements Component {
 				this.detailMode = "tasks";
 				this.detailTaskScroll = 0;
 				this.tui.requestRender();
-			} else if (data === "t" || data === "T") {
+			} else if ((data === "t" || data === "T") && !this.detailId?.startsWith("pool:")) {
 				this.detailMode = "log";
 				this.detailTaskScroll = 0;
 				this.tui.requestRender();
@@ -930,7 +931,7 @@ export class StewardViewComponent implements Component {
 		}
 
 		if (this.detailMode === "tasks") {
-			if (data === "t" || data === "T") {
+			if ((data === "t" || data === "T") && !this.detailId?.startsWith("pool:")) {
 				this.detailMode = "log";
 				this.detailTaskScroll = 0;
 				this.tui.requestRender();
@@ -1308,7 +1309,7 @@ function hitTestCard(layout: ViewLayout, col: number, row: number): string | und
 	const cardsBottom = layout.deptArea.y + layout.deptArea.h;
 	if (row < cardsTop || row >= cardsBottom) return undefined;
 	for (const card of layout.cards) {
-		if (!card.isVacancy && !card.isPoolHub && inRect(card.rect)) return card.id;
+		if (!card.isVacancy && inRect(card.rect)) return card.id;
 	}
 	return undefined;
 }

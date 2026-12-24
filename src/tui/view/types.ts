@@ -89,10 +89,12 @@ export type WfDetailMode = "output" | "task";
 export type ViewTaskItem = InFlightTaskRecord;
 export type ViewTaskHistoryItem = TaskHistoryRecord;
 
-/** One task belonging to a specific role (either currently in-flight or archived in history). */
+/** One task belonging to a specific role or pool (either currently in-flight or archived in history). */
 export interface RoleTaskEntry {
 	kind: "inflight" | "history";
 	taskId: string;
+	/** 1-based FIFO queue position when this task is waiting to be claimed in a pool queue (`waitingPool: true`). */
+	queuePosition?: number;
 	inflight?: ViewTaskItem;
 	history?: ViewTaskHistoryItem;
 }

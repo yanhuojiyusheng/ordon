@@ -1,4 +1,4 @@
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { expect, it } from "vitest";
 import type { Member, MemberStatus, Team } from "../../src/team/types.js";
 import { MessageAnimator } from "../../src/tui/view/animator.js";
@@ -8,7 +8,9 @@ import { createPalette } from "../../src/tui/view/palette.js";
 import { renderViewLines, type RenderState } from "../../src/tui/view/render.js";
 import { routeMessage } from "../../src/tui/view/route.js";
 import { buildViewSnapshot, type SnapshotSource } from "../../src/tui/view/snapshot.js";
-import { fakeTheme } from "./_view-helpers.js";
+import { poolTasksOf } from "../../src/tui/view/task-tree.js";
+import { StewardViewComponent, type ViewHostBridge } from "../../src/tui/view/view.js";
+import { dev, fakeTheme, peek, type TUI } from "./_view-helpers.js";
 
 function makeMember(
 	name: string,
@@ -197,9 +199,24 @@ it("view/pool: groups pool members into dedicated pool columns with role/temp/qu
 	expect(engPool.depth).toBe(2);
 	expect(engPool.members.map((m) => m.name)).toEqual(["e-fix1", "e-fix2"]);
 
-	// Render wide canvas covering all 6 columns side by side
+	// Render wide canvas covering all 6 columns side by side (Pool Hubs sit in focusOrder right before their members)
 	const layout = computeLayout(snap, 200, 40, { page: 0, scrollY: 0, timelineMode: "compact", lang: "en" });
-	expect(layout.focusOrder).toEqual(["boss", "solo", "aud1", "aud2", "fix1", "fix2", "m1", "e-solo", "e-fix1", "e-fix2"]);
+	expect(layout.focusOrder).toEqual([
+		"boss",
+		"solo",
+		"pool:audit-pool",
+		"aud1",
+		"aud2",
+		"pool:fix-pool",
+		"fix1",
+		"fix2",
+		"pool:empty-pool",
+		"m1",
+		"e-solo",
+		"pool:eng-fixers",
+		"e-fix1",
+		"e-fix2",
+	]);
 
 	// Routing boss -> fix1 hits the card inside fix-pool column cleanly
 	const route = routeMessage(layout, "boss", "fix1");
@@ -492,4 +509,158 @@ it("view/pool: chains two-hop pool relay animation, holds member bubble until fo
 	const staticFrame = staticAnim.tick(300_100);
 	expect(staticFrame).toHaveLength(2);
 	expect(staticFrame.every((a) => a.phase === "static")).toBe(true);
+});
+
+it("view/pool: clicking or Enter-ing a Pool Hub opens its task & FIFO queue list (#1, #2...) and drills into task detail", () => {
+	const team = makePoolTeam();
+	const feed = new ViewFeed();
+	const baseSource = makeSource(team);
+	const source: SnapshotSource = {
+		...baseSource,
+		inFlightTasks: () => [
+			// Deliberately put newer queued task first to verify strict FIFO (`createdAt` ascending) ordering!
+			{
+				taskId: "t-q2",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "pool:fix-pool",
+				targetLabel: "fix-pool",
+				department: "",
+				state: "queued",
+				title: "Second queued fix",
+				text: "Fix retry backoff on disconnect",
+				createdAt: 92_000,
+				poolName: "fix-pool",
+				waitingPool: true,
+				workflowId: "wf-q2",
+			},
+			{
+				taskId: "t-q1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "pool:fix-pool",
+				targetLabel: "fix-pool",
+				department: "",
+				state: "queued",
+				title: "First queued fix",
+				text: "Fix null pointer in parser",
+				createdAt: 90_000,
+				poolName: "fix-pool",
+				waitingPool: true,
+				workflowId: "wf-q1",
+			},
+			{
+				taskId: "t-active-1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "fix1",
+				targetLabel: "Shen",
+				department: "",
+				state: "active",
+				title: "Active pool work",
+				text: "Refactor cache eviction",
+				createdAt: 85_000,
+				startedAt: 86_000,
+				poolName: "fix-pool",
+			},
+		],
+		taskHistory: () => [
+			{
+				version: 1,
+				taskId: "t-hist-1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "fix2",
+				targetLabel: "Zhou",
+				department: "",
+				title: "Completed pool fix",
+				text: "Fix memory leak in buffer",
+				outcome: "done",
+				createdAt: 50_000,
+				finishedAt: 70_000,
+				durationMs: 20_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			},
+		],
+	};
+
+	// 1) Pure FIFO ordering check: queued (#1 oldest -> #2 newer), then claimed active, then pool member history.
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 100_000, lang: "en" });
+	const poolEntries = poolTasksOf(snap, "pool:fix-pool");
+	expect(poolEntries.map((e) => [e.taskId, e.queuePosition])).toEqual([
+		["t-q1", 1],
+		["t-q2", 2],
+		["t-active-1", undefined],
+		["t-hist-1", undefined],
+	]);
+
+	// 2) Full interactive click / double-click / keyboard flow in StewardViewComponent
+	const tui = dev<TUI>({ terminal: { rows: 36, columns: 180 }, requestRender: () => {} });
+	const bridge: ViewHostBridge = {
+		getCtx: () => undefined,
+		getSource: () => source,
+		isInMode: () => true,
+		getBossUsage: () => ({ cost: 0, tokens: 0 }),
+		getViewConfig: () => ({ motion: "off", ascii: false, language: "zh" }),
+	};
+	const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+	const internals = peek<{
+		detailId?: string;
+		detailMode: string;
+		detailTaskCursor: number;
+		lastLayout?: ReturnType<typeof computeLayout>;
+	}>(comp);
+	const plain = (w = 180) => comp.render(w).map((l) => stripTerminalSequences(l)).join("\n");
+	plain();
+
+	// Single-click the `fix-pool` Pool Hub box selects it; double-click opens its task & FIFO queue list!
+	const fixHub = internals.lastLayout!.cards.find((c) => c.id === "pool:fix-pool")!;
+	expect(fixHub.isPoolHub).toBe(true);
+	comp.handleMouse(
+		dev<TuiMouseEvent>({ type: "click", button: "left", x: fixHub.rect.x + 2, y: fixHub.rect.y + 1, clickCount: 1 }),
+	);
+	expect(feed.prefs.selectedId).toBe("pool:fix-pool");
+	expect(internals.detailId).toBeUndefined();
+
+	// Press Enter while Pool Hub is selected -> opens pool task list directly (`detailMode = "tasks"`).
+	comp.handleInput("\r");
+	expect(internals.detailId).toBe("pool:fix-pool");
+	expect(internals.detailMode).toBe("tasks");
+	const listScreen = plain();
+	expect(listScreen).toContain("⊞ fix-pool");
+	expect(listScreen).toContain("排队 2");
+	expect(listScreen).toContain("#1");
+	expect(listScreen).toContain("First queued fix");
+	expect(listScreen).toContain("#2");
+	expect(listScreen).toContain("Second queued fix");
+	expect(listScreen).toContain("→ Shen");
+	expect(listScreen).toContain("→ Zhou");
+	// Strict FIFO order on screen: #1 appears before #2, and both appear before active/history!
+	expect(listScreen.indexOf("First queued fix")).toBeLessThan(listScreen.indexOf("Second queued fix"));
+	expect(listScreen.indexOf("Second queued fix")).toBeLessThan(listScreen.indexOf("Active pool work"));
+
+	// `t` inside a pool task list does NOT switch to an empty chat log!
+	comp.handleInput("t");
+	expect(internals.detailMode).toBe("tasks");
+
+	// Press Enter on `#1` -> opens full task detail for `t-q1`; Esc returns to pool list; Esc again closes back to main!
+	comp.handleInput("\r");
+	expect(internals.detailMode).toBe("task_detail");
+	expect(plain()).toContain("Fix null pointer in parser");
+	comp.handleInput("\x1b");
+	expect(internals.detailMode).toBe("tasks");
+	expect(internals.detailId).toBe("pool:fix-pool");
+	comp.handleInput("\x1b");
+	expect(internals.detailId).toBeUndefined();
+
+	// Double-click directly opens the pool task list as well.
+	plain();
+	comp.handleMouse(
+		dev<TuiMouseEvent>({ type: "click", button: "left", x: fixHub.rect.x + 2, y: fixHub.rect.y + 1, clickCount: 2 }),
+	);
+	expect(internals.detailId).toBe("pool:fix-pool");
+	expect(internals.detailMode).toBe("tasks");
+
+	comp.dispose();
 });

@@ -511,11 +511,63 @@ const INFLIGHT_STATE_ORDER: Record<string, number> = {
 };
 
 /**
- * Collect all tasks belonging to a specific role (`detailId`: `"boss"` or a member's internal `name`):
+ * Collect all tasks belonging to a specific homogeneous pool (`poolId`: `"pool:<name>"`):
+ * 1) FIFO waiting-queue tasks (`waitingPool: true`, ordered oldest-first by `createdAt` matching `drainPoolQueue`,
+ *    stamped with 1-based `queuePosition` `#1, #2, ...`),
+ * 2) Claimed in-flight tasks (`active` → `pending_review` → `queued`, newest first),
+ * 3) Recent closed/stopped history tasks executed by the pool or its current members (newest first).
+ */
+export function poolTasksOf(snapshot: ViewSnapshot, poolId: string): RoleTaskEntry[] {
+	const poolName = poolId.startsWith("pool:") ? poolId.slice(5) : poolId;
+	const poolDept = snapshot.departments.find((d) => d.kind === "pool" && d.name === `pool:${poolName}`);
+	const memberNames = new Set((poolDept?.members ?? []).map((m) => m.name));
+
+	const seen = new Set<string>();
+	const out: RoleTaskEntry[] = [];
+
+	// 1) FIFO queued tasks waiting for an idle pool member (`createdAt` ascending = exact claim order).
+	const waiting = snapshot.tasks
+		.filter((t) => t.waitingPool === true && t.poolName === poolName)
+		.sort((a, b) => a.createdAt - b.createdAt);
+	waiting.forEach((task, idx) => {
+		if (seen.has(task.taskId)) return;
+		seen.add(task.taskId);
+		out.push({ kind: "inflight", taskId: task.taskId, queuePosition: idx + 1, inflight: task });
+	});
+
+	// 2) Claimed in-flight tasks currently running / pending review / queued on a pool member.
+	const claimed = snapshot.tasks
+		.filter((t) => !t.waitingPool && (t.poolName === poolName || memberNames.has(t.target)))
+		.sort((a, b) => {
+			const orderDiff = (INFLIGHT_STATE_ORDER[a.state] ?? 9) - (INFLIGHT_STATE_ORDER[b.state] ?? 9);
+			if (orderDiff !== 0) return orderDiff;
+			return b.createdAt - a.createdAt;
+		});
+	for (const task of claimed) {
+		if (seen.has(task.taskId)) continue;
+		seen.add(task.taskId);
+		out.push({ kind: "inflight", taskId: task.taskId, inflight: task });
+	}
+
+	// 3) Closed / stopped history tasks of this pool's members (or cancelled directly while queued in the pool).
+	const hist = snapshot.taskHistory
+		.filter((h) => h.target === `pool:${poolName}` || memberNames.has(h.target))
+		.sort((a, b) => b.finishedAt - a.finishedAt);
+	for (const item of hist) {
+		if (seen.has(item.taskId)) continue;
+		seen.add(item.taskId);
+		out.push({ kind: "history", taskId: item.taskId, history: item });
+	}
+	return out;
+}
+
+/**
+ * Collect all tasks belonging to a specific role (`detailId`: `"boss"`, `"pool:<name>"`, or a member's internal `name`):
  * in-flight tasks first (`active` → `pending_review` → `queued`, newest first), followed by closed/stopped
  * history tasks (newest first), deduplicated by `taskId`.
  */
 export function roleTasksOf(snapshot: ViewSnapshot, roleId: string): RoleTaskEntry[] {
+	if (roleId.startsWith("pool:")) return poolTasksOf(snapshot, roleId);
 	const seen = new Set<string>();
 	const live = snapshot.tasks
 		.filter((t) => t.target === roleId)
