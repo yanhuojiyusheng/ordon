@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.9] - 2026-12-25
+
 ### Added
 
 - Added a Boss-rooted panoramic global running-workflows overview (`a` inside `/steward view` `[5] Workflows`, `Esc` back to normal view) that uses the full display area to render all currently running workflows fanning out from Boss, recursively expanding managers' running sub-workflows directly out of their parent nodes with `←→↑↓` 2D panning and `z` density switching.

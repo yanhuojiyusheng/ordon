@@ -6,7 +6,7 @@ A multi-agent collaboration plugin for [pi](https://pi.dev): the foreground sess
 
 > **Let the model handle judgment, planning, creation, and acceptance; let the program handle recording, synchronization, scheduling, and repetitive operations.**
 
-Status: **v0.8.8** — hierarchical teams (boss → manager → worker/reviewer/explorer), members with codenames, bulk hire/fire, a shared board, per-turn state injection, a **single-line status bar** interface (no full-screen frame, no proxying the footer), `/steward <any text>` to start a task, `/steward cost` to inspect spend, and **`Task` contracts decoupled from `Plan` self-drive**: everyone shares a popup-free three-state `plan` tool, and hiring joins directly within `maxTeamSize` (no approval popups). State lives in `.pi/steward/`.
+Status: **v0.8.9** — hierarchical teams (boss → manager → worker/reviewer/explorer), members with codenames, bulk hire/fire, a shared board, per-turn state injection, a **single-line status bar** interface (no full-screen frame, no proxying the footer), `/steward <any text>` to start a task, `/steward cost` to inspect spend, and **`Task` contracts decoupled from `Plan` self-drive**: everyone shares a popup-free three-state `plan` tool, and hiring joins directly within `maxTeamSize` (no approval popups). State lives in `.pi/steward/`.
 
 ## Install
 
@@ -426,7 +426,7 @@ One project directory holds one `.pi/steward/`; two bosses never share state. Mu
 ## Configuration Defaults
 
 <!-- AUTO-GENERATED:CONFIG:START -->
-> Auto-synced from `DEFAULT_CONFIG` in `src/team/types.ts` and `package.json` (version `v0.8.8` · Node `>=22.19.0`; refresh with `pnpm docs:sync`).
+> Auto-synced from `DEFAULT_CONFIG` in `src/team/types.ts` and `package.json` (version `v0.8.9` · Node `>=22.19.0`; refresh with `pnpm docs:sync`).
 
 | Config Key | Default |
 | --- | --- |
