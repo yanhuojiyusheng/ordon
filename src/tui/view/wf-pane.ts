@@ -110,10 +110,9 @@ interface PaneOpts {
 	state: WfPaneState;
 }
 
-/** Resolve the density actually used for a graph viewport of the given size. */
-export function resolveWfDensity(override: WfDensity | undefined, viewW: number, viewH: number): WfDensity {
-	if (override) return override;
-	return viewW < 64 || viewH < 6 ? "pill" : "card";
+/** Resolve the density used for a graph viewport: defaults to `card` consistently unless explicitly toggled via `z`. */
+export function resolveWfDensity(override: WfDensity | undefined, _viewW: number, _viewH: number): WfDensity {
+	return override ?? "card";
 }
 
 export function drawWorkflowsPane(canvas: Canvas, workflows: readonly ViewWorkflow[], area: Rect, opts: PaneOpts): WfPaneGeometry {
@@ -171,16 +170,8 @@ export function drawWorkflowsPane(canvas: Canvas, workflows: readonly ViewWorkfl
 			geometry.density = "pill";
 			geometry.layout = layout;
 		} else {
-			let density = resolveWfDensity(state.density, right.w, vpH);
-			let layout = layoutWorkflowGraph(wf, density);
-			// Auto-fit: if card mode overflows a medium viewport substantially and pill fits better, drop to pill automatically.
-			if (!state.density && density === "card" && layout.width > Math.floor(right.w * 1.25)) {
-				const pillLayout = layoutWorkflowGraph(wf, "pill");
-				if (pillLayout.width < layout.width) {
-					density = "pill";
-					layout = pillLayout;
-				}
-			}
+			const density = resolveWfDensity(state.density, right.w, vpH);
+			const layout = layoutWorkflowGraph(wf, density);
 			// Only inset the viewport for `◀` / `▶` indicators when the graph actually overflows horizontally.
 			const panX = layout.width > right.w;
 			const vp: Rect = {

@@ -20,7 +20,7 @@ import type { WfPaneGeometry, WfPaneState } from "../../src/tui/view/wf-pane.js"
 import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.js";
 import { archivedTopologyOf } from "../../src/workflow/graph-model.js";
 import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture, peek, type TUI } from "./_view-helpers.js";
-import { sampleWorkflow } from "./_wf-fixtures.js";
+import { sampleWorkflow, wfEdge, wfNode } from "./_wf-fixtures.js";
 
 const NOW = 1_700_000_900_000;
 
@@ -940,5 +940,75 @@ describe("k pane [5] Workflows tab", () => {
 		expect(helpText).toContain("a global overview / z density");
 
 		comp.dispose();
+	});
+
+	it("keeps wide workflows in card density by default instead of auto-downgrading only wide flows to pill", () => {
+		const wideWf = sampleWorkflow({
+			id: "wf-wide",
+			nodes: [
+				wfNode("n1", { state: "done", isEntry: true, label: "worker-1" }),
+				wfNode("n2", { state: "done", label: "worker-2" }),
+				wfNode("n3", { state: "done", label: "worker-3" }),
+				wfNode("n4", { state: "running", label: "worker-4" }),
+				wfNode("n5", { state: "waiting", label: "worker-5" }),
+				wfNode("n6", { state: "waiting", label: "worker-6", isOutput: true }),
+			],
+			edges: [
+				wfEdge("n1", "n2"),
+				wfEdge("n2", "n3"),
+				wfEdge("n3", "n4"),
+				wfEdge("n4", "n5"),
+				wfEdge("n5", "n6"),
+			],
+		});
+		const shortWf = sampleWorkflow({
+			id: "wf-short",
+			nodes: [wfNode("only", { state: "done", isEntry: true, isOutput: true, label: "worker-1" })],
+			edges: [],
+		});
+		const team = makeTeamFixture(1, 2);
+		const snap = buildViewSnapshot(makeSnapshotSource(team), new ViewFeed(), { inMode: true, bossCost: 0, bossTokens: 0, now: NOW });
+		snap.workflows = [wideWf, shortWf];
+		const layout = computeLayout(snap, 76, 24, { page: 0, scrollY: 0, timelineMode: "hidden" });
+		const wfOut: { geometry?: WfPaneGeometry } = {};
+		renderViewLines(snap, layout, createPalette(fakeTheme(), false, "en"), {
+			now: NOW,
+			selectedId: undefined,
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: false,
+			tasksOpen: true,
+			tasksTab: "workflows",
+			tasksCursor: 0,
+			tasksDetailOpen: false,
+			wf: { cursor: 0, focus: "graph", nodeId: "n4" },
+			wfOut,
+			filter: "all",
+			timelineMode: "hidden",
+			timelineCursor: 0,
+			arrows: [],
+		});
+		expect(wfOut.geometry?.density).toBe("card");
+		expect(wfOut.geometry?.layout?.width ?? 0).toBeGreaterThan(Math.floor((wfOut.geometry?.viewport?.w ?? 80) * 1.25));
+		// Explicit `density: "pill"` override still switches to compact pill mode on demand.
+		const pillOut: { geometry?: WfPaneGeometry } = {};
+		renderViewLines(snap, layout, createPalette(fakeTheme(), false, "en"), {
+			now: NOW,
+			selectedId: undefined,
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: false,
+			tasksOpen: true,
+			tasksTab: "workflows",
+			tasksCursor: 0,
+			tasksDetailOpen: false,
+			wf: { cursor: 0, focus: "graph", nodeId: "n4", density: "pill" },
+			wfOut: pillOut,
+			filter: "all",
+			timelineMode: "hidden",
+			timelineCursor: 0,
+			arrows: [],
+		});
+		expect(pillOut.geometry?.density).toBe("pill");
 	});
 });
