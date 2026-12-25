@@ -109,6 +109,13 @@ export type {
 	VizEvent,
 	WfDetailMode,
 } from "./types.js";
+export {
+	buildWorkflowCodeLines,
+	drawWorkflowCodePane,
+	resolveWorkflowCodeDefinition,
+	type WfCodeLine,
+	type WfCodeOpts,
+} from "./wf-code.js";
 export { drawWorkflowGraph, routeCells, wfClock, wfEdgeStyle, wfNodeVisual, wfStateWord, type WfDrawOptions, type WfNodeVisual } from "./wf-draw.js";
 export {
 	layoutWorkflowGraph,

@@ -54,6 +54,7 @@ import type {
 } from "./types.js";
 import { wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
 import { wfStateIcon } from "./wf-layout.js";
+import { drawWorkflowCodePane } from "./wf-code.js";
 import { countGlobalRunningWorkflows, drawWorkflowsOverview } from "./wf-overview.js";
 import { drawWorkflowsPane, type WfPaneGeometry, type WfPaneState, workflowSelectedNode, workflowSelectedTaskId } from "./wf-pane.js";
 
@@ -2883,6 +2884,7 @@ function drawTasksPane(
 	const liveWfCount = workflows.filter((w) => w.live).length;
 	const runningWfCount = countGlobalRunningWorkflows(workflows);
 	const wfOverview = tab === "workflows" && !detailOpen && Boolean(state.wf?.overview);
+	const wfOverviewCode = wfOverview && Boolean(state.wf?.codeMode);
 	const wfSel = tab === "workflows" ? workflowSelectedNode(workflows, state.wf) : undefined;
 	const wfDetailMode: WfDetailMode = state.wfDetailMode ?? "output";
 	const wfDetailEnteredViaTask = Boolean(state.wfDetailEnteredViaTask);
@@ -2896,16 +2898,18 @@ function drawTasksPane(
 						node: wfSel.node.id,
 					})
 			: pickLang(lang, tab === "waiting" ? TXT.tasks.waitingDetail : TXT.tasks.detail)
-		: wfOverview
-			? fill(lang, TXT.wf.overviewTitle, { n: runningWfCount })
-			: tab === "workflows"
-				? fill(lang, TXT.wf.paneTitle, { live: liveWfCount, archived: workflows.length - liveWfCount })
-				: fill(lang, TXT.tasks.paneTitle, {
-						n: snapshot.tasks.length,
-						m: waitingRows.length,
-						p: planItems.length,
-						h: snapshot.taskHistory.length,
-					});
+		: wfOverviewCode && wfSel
+			? fill(lang, TXT.wf.codeTitle, { wf: wfSel.wf.id })
+			: wfOverview
+				? fill(lang, TXT.wf.overviewTitle, { n: runningWfCount })
+				: tab === "workflows"
+					? fill(lang, TXT.wf.paneTitle, { live: liveWfCount, archived: workflows.length - liveWfCount })
+					: fill(lang, TXT.tasks.paneTitle, {
+							n: snapshot.tasks.length,
+							m: waitingRows.length,
+							p: planItems.length,
+							h: snapshot.taskHistory.length,
+						});
 	const rightTitle = pickLang(
 		lang,
 		detailOpen
@@ -2914,9 +2918,11 @@ function drawTasksPane(
 					? TXT.keys.back
 					: TXT.keys.wfBackOutput
 				: TXT.tasks.backToList
-			: wfOverview
-				? TXT.wf.overviewBack
-				: TXT.tasks.closePane,
+			: wfOverviewCode
+				? TXT.wf.codeBack
+				: wfOverview
+					? TXT.wf.overviewBack
+					: TXT.tasks.closePane,
 	);
 
 	canvas.drawBox(area.x, area.y, area.w, area.h, palette.style("accent", { bold: true }), {
@@ -2951,6 +2957,44 @@ function drawTasksPane(
 			canvas.drawText(innerX, fromY + i, line.text, labelLineStyle(palette, line.labelKey, fallback), innerW, true, palette.ascii);
 		}
 	};
+
+	if (wfOverviewCode && wfSel) {
+		const overviewRows = Math.max(0, maxY - curY + 1);
+		if (overviewRows > 0) {
+			const showFooter = overviewRows >= 4;
+			const codeH = Math.max(1, overviewRows - (showFooter ? 1 : 0));
+			const codeArea: Rect = { x: innerX, y: curY, w: innerW, h: codeH };
+			const res = drawWorkflowCodePane(canvas, wfSel.wf, codeArea, {
+				palette,
+				lang,
+				now: state.now,
+				selectedNodeId: wfSel.node.id,
+				scroll: state.wf?.codeScroll ?? 0,
+			});
+			if (showFooter) {
+				const fy = curY + overviewRows - 1;
+				const startLine = res.totalLines > 0 ? res.scroll + 1 : 0;
+				const endLine = Math.min(res.totalLines, res.scroll + codeH);
+				const posText = res.totalLines > 0 ? `${startLine}-${endLine}/${res.totalLines}` : "0/0";
+				const hintText = pickLang(lang, TXT.wf.hintCode);
+				canvas.drawText(innerX, fy, hintText, palette.style("dim"), Math.max(1, innerW - posText.length - 2), true, palette.ascii);
+				if (innerW > posText.length + 4) {
+					canvas.drawText(innerX + innerW - posText.length, fy, posText, palette.style("muted"), posText.length, false, palette.ascii);
+				}
+			}
+			if (state.wfOut) {
+				state.wfOut.geometry = {
+					wfIndex: Math.max(0, Math.min(state.wf?.cursor ?? 0, Math.max(0, workflows.length - 1))),
+					density: state.wf?.density ?? "card",
+					listRows: [],
+					viewport: codeArea,
+					offset: { x: 0, y: 0 },
+					codeMaxScroll: res.maxScroll,
+				};
+			}
+		}
+		return;
+	}
 
 	if (wfOverview) {
 		const overviewRows = Math.max(0, maxY - curY + 1);
@@ -3487,34 +3531,44 @@ function drawBottomBar(
 			}
 		} else if (state.tasksTab === "workflows") {
 			const sel = workflowSelectedNode(snapshot.workflows ?? [], state.wf);
-			hints = state.wf?.overview
+			hints = state.wf?.codeMode
 				? [
-						["Esc", K("wfNormalView"), 0],
-						["←→↑↓", K("wfMoveNode"), 3],
-						["Enter", K("wfNodeOutput"), 3],
-						...(sel?.node.kind === "agent" ? ([["t", K("wfNodeTask"), 5]] as Hint[]) : []),
-						["z", K("wfDensity"), 4],
+						["Esc/c", K("wfGraphView"), 0],
+						["↑↓", K("scroll"), 3],
+						...(!state.wf?.overview ? ([["a", K("wfOverview"), 4]] as Hint[]) : []),
 						["q", K("close"), 2],
 					]
-				: state.wf?.focus === "graph"
+				: state.wf?.overview
 					? [
-							["Esc", K("wfBackList"), 0],
-							["←→↑↓", K("wfMoveNode"), 4],
-							["Enter", K("wfNodeOutput"), 4],
+							["Esc", K("wfNormalView"), 0],
+							["←→↑↓", K("wfMoveNode"), 3],
+							["Enter", K("wfNodeOutput"), 3],
 							...(sel?.node.kind === "agent" ? ([["t", K("wfNodeTask"), 5]] as Hint[]) : []),
-							["a", K("wfOverview"), 3],
+							["c", K("wfCodeView"), 3],
 							["z", K("wfDensity"), 4],
 							["q", K("close"), 2],
 						]
-					: [
-							["Esc/k", K("backToMain"), 0],
-							["Tab/←→", K("switchTab"), 4],
-							["↑↓", K("select"), 4],
-							["Enter", K("wfEnterGraph"), 4],
-							["a", K("wfOverview"), 3],
-							["z", K("wfDensity"), 4],
-							["q", K("close"), 2],
-						];
+					: state.wf?.focus === "graph"
+						? [
+								["Esc", K("wfBackList"), 0],
+								["←→↑↓", K("wfMoveNode"), 4],
+								["Enter", K("wfNodeOutput"), 4],
+								...(sel?.node.kind === "agent" ? ([["t", K("wfNodeTask"), 5]] as Hint[]) : []),
+								["c", K("wfCodeView"), 3],
+								["a", K("wfOverview"), 3],
+								["z", K("wfDensity"), 4],
+								["q", K("close"), 2],
+							]
+						: [
+								["Esc/k", K("backToMain"), 0],
+								["Tab/←→", K("switchTab"), 4],
+								["↑↓", K("select"), 4],
+								["Enter", K("wfEnterGraph"), 4],
+								["c", K("wfCodeView"), 3],
+								["a", K("wfOverview"), 3],
+								["z", K("wfDensity"), 4],
+								["q", K("close"), 2],
+							];
 		} else {
 			hints = [["Esc/k", K("backToMain"), 0], ["Tab/←→", K("switchTab"), 4], ["↑↓", K("select"), 4], ["Enter", K("details"), 4], ["q", K("close"), 2]];
 		}

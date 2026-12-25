@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a syntax-highlighted `create_wf` code view toggle (`c`) inside `/steward view` `[5] Workflows` and its Global Running Workflows Overview (`a`), rendering the M13-redacted `create_wf({ name, nodes, edges, output })` definition with inline live/archived node and edge status annotations, selected-node markers, vertical scrolling (`↑`/`↓`/`PgUp`/`PgDn`/`g`/`G`/wheel), and clean `c`/`Esc` return to the graph or global overview.
+
 ### Changed
 
 - Updated `/steward view` `[5] Workflows` global running overview (`a` mode) so `←→↑↓` arrow keys select nodes spatially across the full Boss-rooted workflow tree (auto-following the selected node with the viewport instead of manual panning), displays a 1-line selected-node summary bar, and lets `Enter` / `t` / double-click open the selected node's detail view directly (`Esc` returns back to the global overview).

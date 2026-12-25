@@ -7,8 +7,10 @@ import { stripTerminalSequences, type TuiMouseEvent } from "@earendil-works/pi-t
 import { describe, expect, it } from "vitest";
 import {
 	buildViewSnapshot,
+	Canvas,
 	computeLayout,
 	createPalette,
+	drawWorkflowCodePane,
 	renderViewLines,
 	StewardViewComponent,
 	ViewFeed,
@@ -127,10 +129,18 @@ function makeRawWorkflows(): { live: GraphWorkflowRecord[]; history: GraphWorkfl
 	return { live: [live], history: [archivedLegacy, archivedWithTopo] };
 }
 
-function makeComponent(opts: { empty?: boolean; lang?: "en" | "zh"; ascii?: boolean; rows?: number } = {}) {
+function makeComponent(
+	opts: {
+		empty?: boolean;
+		lang?: "en" | "zh";
+		ascii?: boolean;
+		rows?: number;
+		raw?: { live: GraphWorkflowRecord[]; history: GraphWorkflowHistoryRecord[] };
+	} = {},
+) {
 	const team = makeTeamFixture(2, 2);
 	const feed = new ViewFeed();
-	const raw = opts.empty ? { live: [], history: [] } : makeRawWorkflows();
+	const raw = opts.raw ?? (opts.empty ? { live: [], history: [] } : makeRawWorkflows());
 	const source: SnapshotSource = {
 		...makeSnapshotSource(team, {
 			pendingTasks: new Map([["t-impl", { target: "m2", text: "Rewrite LRU cache with segmented buckets", assigner: "boss" }]]),
@@ -933,11 +943,11 @@ describe("k pane [5] Workflows tab", () => {
 		comp.openTasksTab("inflight");
 		expect(internals.wfState.overview).toBe(false);
 
-		// Help overlay (`h`) advertises the `a` / `z` workflows overview/density shortcuts.
+		// Help overlay (`h`) advertises the `a` / `c` / `z` workflows shortcuts.
 		comp.handleInput("\x1b");
 		comp.handleInput("h");
 		const helpText = plain();
-		expect(helpText).toContain("a global overview / z density");
+		expect(helpText).toContain("a overview / c code / z density");
 
 		comp.dispose();
 	});
@@ -1010,5 +1020,141 @@ describe("k pane [5] Workflows tab", () => {
 			arrows: [],
 		});
 		expect(pillOut.geometry?.density).toBe("pill");
+	});
+
+	it("toggles syntax-highlighted create_wf code view via c in Workflows and Global Overview with scrolling, M13 redaction, and ASCII safety", () => {
+		const raw = makeRawWorkflows();
+		// Inject a secret into the live workflow's run command and goal to verify M13 redaction in code view.
+		const secretToken = "sk-proj-secret1234567890abcdefghij";
+		raw.live[0]!.nodes.impl!.goal = `Rewrite LRU cache using token=${secretToken}`;
+		raw.live[0]!.nodes.test!.run = [`API_KEY=${secretToken} pnpm check`];
+		const { comp, internals, plain } = makeComponent({ raw, rows: 24 });
+
+		// Open [5] Workflows directly (`w`) and toggle `c` into code view.
+		comp.handleInput("w");
+		plain(130);
+		expect(internals.tasksTab).toBe("workflows");
+		expect(internals.wfState.codeMode).toBeFalsy();
+
+		comp.handleInput("c");
+		expect(internals.wfState.codeMode).toBe(true);
+		expect(internals.wfState.focus).toBe("graph");
+		const codeTop = plain(130);
+		expect(codeTop).toContain("create_wf({");
+		expect(codeTop).toContain('"name": "cache-refactor"');
+		expect(codeTop).toContain('"nodes": {');
+		expect(codeTop).toContain('▸  9│     "impl": {');
+		expect(codeTop).not.toContain(secretToken);
+
+		// Scrolling down (`↓` / `PgDn`) moves through `impl` properties and shows M13-redacted secrets + `writeScope`.
+		const maxScroll = internals.wfOut.geometry?.codeMaxScroll ?? 0;
+		expect(maxScroll).toBeGreaterThan(0);
+		comp.handleInput("\x1b[B");
+		expect(internals.wfState.codeScroll).toBe(1);
+		comp.handleInput("\x1b[6~"); // PageDown
+		const codeMid = plain(130);
+		expect(codeMid).toContain('"writeScope": ["src/cache/**"]');
+		expect(codeMid).toContain("[REDACTED]");
+		expect(codeMid).not.toContain(secretToken);
+
+		// Scroll down to bottom (`G`) to inspect `edges`, inline loop/fired comments, and `output`.
+		comp.handleInput("G");
+		expect(internals.wfState.codeScroll).toBe(maxScroll);
+		const codeBottom = plain(130);
+		expect(codeBottom).toContain('"edges": [');
+		expect(codeBottom).toContain('"review -> impl (fail, max=3)"');
+		expect(codeBottom).toContain("↺ 1/3");
+		expect(codeBottom).toContain("✓ fired");
+		expect(codeBottom).toContain('"output": "review"');
+		expect(codeBottom).toContain("});");
+
+		// Mouse wheel scrolls code view up and `g` jumps back to line 1.
+		comp.handleMouse(dev<TuiMouseEvent>({ type: "wheel", wheelDelta: -1, x: 50, y: 10 }));
+		expect(internals.wfState.codeScroll).toBeLessThan(maxScroll);
+		comp.handleInput("g");
+		expect(internals.wfState.codeScroll).toBe(0);
+
+		// Moving focus back to list (`←`) and pressing `↓` switches workflows and resets codeScroll.
+		comp.handleInput("G");
+		expect(internals.wfState.codeScroll).toBeGreaterThan(0);
+		comp.handleInput("\x1b[D");
+		expect(internals.wfState.focus).toBe("list");
+		comp.handleInput("\x1b[B");
+		expect(internals.wfState.cursor).toBe(1);
+		expect(internals.wfState.codeScroll).toBe(0);
+		expect(plain(130)).toContain("wf-done");
+
+		// `Esc` exits code view back to normal Workflows graph without closing the panel.
+		comp.handleInput("\x1b");
+		expect(internals.wfState.codeMode).toBe(false);
+		expect(internals.tasksOpen).toBe(true);
+
+		// `c` toggles on and off cleanly too.
+		comp.handleInput("c");
+		expect(internals.wfState.codeMode).toBe(true);
+		comp.handleInput("c");
+		expect(internals.wfState.codeMode).toBe(false);
+
+		comp.dispose();
+
+		// Global Overview (`a`) + immediate `c` opens the selected RUNNING workflow (not an earlier non-running one),
+		// and `Esc` returns straight back to Global Overview.
+		const nonRunning: GraphWorkflowRecord = {
+			...raw.live[0]!,
+			id: "wf-awaiting",
+			name: "awaiting-merge",
+			status: "awaiting_settlement",
+		};
+		const runningWf: GraphWorkflowRecord = {
+			...raw.live[0]!,
+			id: "wf-active-run",
+			name: "active-pipeline",
+			status: "running",
+		};
+		const { comp: ovComp, internals: ovInternals } = makeComponent({
+			raw: { live: [nonRunning, runningWf], history: [] },
+			ascii: true,
+			rows: 24,
+		});
+		ovComp.handleInput("w");
+		ovComp.handleInput("a");
+		ovComp.render(120);
+		expect(ovInternals.wfState.overview).toBe(true);
+		// Press `c` immediately before moving arrows: must sync to overviewSelected (`wf-active-run`).
+		ovComp.handleInput("c");
+		expect(ovInternals.wfState.overview).toBe(true);
+		expect(ovInternals.wfState.codeMode).toBe(true);
+		const asciiLines = ovComp.render(120).map((l) => stripTerminalSequences(l));
+		const asciiText = asciiLines.join("\n");
+		expect(asciiText).toContain("wf-active-run");
+		expect(asciiText).toContain("create_wf({");
+		expect(asciiText).not.toContain("wf-awaiting");
+		// Verify `drawWorkflowCodePane` itself emits strictly pure ASCII (`^[\x20-\x7e]*$`) when `ascii: true`.
+		const asciiSnap = buildViewSnapshot(
+			{ ...makeSnapshotSource(makeTeamFixture(2, 2)), workflows: () => ({ live: [runningWf], history: [] }) },
+			new ViewFeed(),
+			{ inMode: true, bossCost: 0, bossTokens: 0, now: NOW },
+		);
+		const asciiCanvas = new Canvas(100, 40);
+		drawWorkflowCodePane(asciiCanvas, asciiSnap.workflows![0]!, { x: 0, y: 0, w: 100, h: 40 }, {
+			palette: createPalette(fakeTheme(), true, "en"),
+			lang: "en",
+			now: NOW,
+			selectedNodeId: "impl",
+			scroll: 0,
+		});
+		const rawAsciiCode = asciiCanvas.toLines().map((l) => stripTerminalSequences(l));
+		expect(rawAsciiCode.join("\n")).toContain("@ 1/3");
+		expect(rawAsciiCode.join("\n")).toContain("v fired");
+		for (const line of rawAsciiCode) {
+			expect(line).toMatch(/^[\x20-\x7e]*$/);
+		}
+		// `Esc` returns directly back to Global Overview.
+		ovComp.handleInput("\x1b");
+		expect(ovInternals.wfState.codeMode).toBe(false);
+		expect(ovInternals.wfState.overview).toBe(true);
+		expect(ovInternals.tasksOpen).toBe(true);
+
+		ovComp.dispose();
 	});
 });

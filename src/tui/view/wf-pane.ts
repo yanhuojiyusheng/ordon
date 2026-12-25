@@ -11,6 +11,7 @@ import { formatClock, formatDuration } from "./messages.js";
 import type { ViewPalette } from "./palette.js";
 import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
 import type { Rect, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
+import { drawWorkflowCodePane } from "./wf-code.js";
 import { drawWorkflowGraph, wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
 import { layoutWorkflowGraph, type WfDensity, type WfGraphLayout, wfStateIcon } from "./wf-layout.js";
 import { wfProgress } from "./wf-snapshot.js";
@@ -35,6 +36,10 @@ export interface WfPaneState {
 	density?: WfDensity;
 	/** Global panoramic overview showing only currently running workflows across the full display area (`a` toggle). */
 	overview?: boolean;
+	/** Render the selected workflow as syntax-highlighted `create_wf` code instead of a graph (`c` toggle). */
+	codeMode?: boolean;
+	/** Vertical scroll offset (rows) when `codeMode` is active. */
+	codeScroll?: number;
 }
 
 export interface WfPaneGeometry {
@@ -49,6 +54,8 @@ export interface WfPaneGeometry {
 	overviewNodes?: OverviewSelectableNode[];
 	/** Active selected workflow node in global overview mode (viewport auto-follows it). */
 	overviewSelected?: OverviewSelectableNode;
+	/** Maximum vertical scroll offset when `codeMode` is active. */
+	codeMaxScroll?: number;
 }
 
 const WIDE_MIN = 104;
@@ -149,6 +156,35 @@ export function drawWorkflowsPane(canvas: Canvas, workflows: readonly ViewWorkfl
 		drawHeader(canvas, wf, { x: right.x, y, w: right.w, h: 1 }, opts, 2);
 		y += 1;
 	}
+	// ---- Code view (`c` toggle) ----
+	const selectedNode = state.nodeId && wf.nodes.some((n) => n.id === state.nodeId) ? state.nodeId : defaultWfNode(wf);
+	if (state.codeMode) {
+		const showCodeFooter = right.h >= 6;
+		const codeH = Math.max(1, maxY - y + 1 - (showCodeFooter ? 1 : 0));
+		const codeArea: Rect = { x: right.x, y, w: right.w, h: codeH };
+		const codeRes = drawWorkflowCodePane(canvas, wf, codeArea, {
+			palette,
+			lang,
+			now: opts.now,
+			selectedNodeId: selectedNode,
+			scroll: state.codeScroll ?? 0,
+		});
+		geometry.viewport = codeArea;
+		geometry.codeMaxScroll = codeRes.maxScroll;
+		if (showCodeFooter) {
+			const fy = maxY;
+			const startLine = codeRes.totalLines > 0 ? codeRes.scroll + 1 : 0;
+			const endLine = Math.min(codeRes.totalLines, codeRes.scroll + codeH);
+			const posText = codeRes.totalLines > 0 ? `${startLine}-${endLine}/${codeRes.totalLines}` : "0/0";
+			const hintText = pickLang(lang, TXT.wf.hintCode);
+			canvas.drawText(right.x, fy, hintText, palette.style("dim"), Math.max(1, right.w - posText.length - 2), true, ascii);
+			if (right.w > posText.length + 4) {
+				canvas.drawText(right.x + right.w - posText.length, fy, posText, palette.style("muted"), posText.length, false, ascii);
+			}
+		}
+		return geometry;
+	}
+
 	const showLegend = right.h >= 10 && area.w > TEXT_FALLBACK_MAX;
 	const showInspector = right.h >= 15 && area.w > TEXT_FALLBACK_MAX;
 	let bottom = maxY;
@@ -161,7 +197,6 @@ export function drawWorkflowsPane(canvas: Canvas, workflows: readonly ViewWorkfl
 	}
 
 	// ---- Graph viewport (or text topology fallback on < 60-col terminals) ----
-	const selectedNode = state.nodeId && wf.nodes.some((n) => n.id === state.nodeId) ? state.nodeId : defaultWfNode(wf);
 	const vpH = Math.max(0, bottom - y + 1);
 	if (vpH >= 1) {
 		if (area.w <= TEXT_FALLBACK_MAX && !state.density) {
@@ -326,7 +361,7 @@ function drawHeader(canvas: Canvas, wf: ViewWorkflow, rect: Rect, opts: PaneOpts
 		if (wf.worktreeId) segs.push(sep, [`${ascii ? "wt:" : "⎇ "}${wf.worktreeId}`, palette.style("mdLink")]);
 		const clock = wf.live ? formatDuration(now - wf.createdAt) : `${formatDuration(wf.updatedAt - wf.createdAt)} · ${formatClock(wf.updatedAt)}`;
 		segs.push(sep, [`${ascii ? "t " : "⏱ "}${clock}`, palette.style("muted")]);
-		const hint = pickLang(lang, state.focus === "graph" ? TXT.wf.hintGraph : TXT.wf.hintList);
+		const hint = pickLang(lang, state.codeMode ? TXT.wf.hintCode : state.focus === "graph" ? TXT.wf.hintGraph : TXT.wf.hintList);
 		const used = segs.reduce((s, [t]) => s + visibleWidth(t), 0);
 		drawSegments(canvas, rect.x, rect.y, rect.w, segs, ascii);
 		if (used + visibleWidth(hint) + 3 <= rect.w) {

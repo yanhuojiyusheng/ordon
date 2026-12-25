@@ -1,6 +1,7 @@
 import type { MemberState, MemberUsage, PoolRole, Role } from "../../team/types.js";
 import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-history.js";
 import type { TaskPlanSnapshot } from "../../workflow/task-plan.js";
+import type { GetWfDefinitionPayload } from "../../workflow/wf-snapshot.js";
 import type { StewardLanguage } from "./text.js";
 
 /** Visualization view config (the `view` field of config.json). */
@@ -413,6 +414,8 @@ export interface ViewWorkflow {
 	edges: ViewWfEdge[];
 	/** False for archived records written before topology archiving existed (nodes only, no edges). */
 	hasTopology: boolean;
+	/** M13-redacted `create_wf`-compatible static definition for the `[5] Workflows` Code view (`c`). */
+	definition?: GetWfDefinitionPayload;
 	createdAt: number;
 	/** Last update (live) or finish time (archived). */
 	updatedAt: number;

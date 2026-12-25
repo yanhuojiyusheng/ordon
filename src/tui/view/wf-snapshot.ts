@@ -19,6 +19,7 @@ import {
 	type GraphWorkflowRecord,
 } from "../../workflow/graph-model.js";
 import { redactCommandSecrets } from "../../workflow/report.js";
+import { serializeArchivedWorkflowDefinition, serializeLiveWorkflowDefinition } from "../../workflow/wf-snapshot.js";
 import type { ViewTaskItem, ViewWfEdge, ViewWfGateResult, ViewWfNode, ViewWorkflow } from "./types.js";
 
 /** Raw workflow inputs handed over by the runtime adapter. */
@@ -170,6 +171,7 @@ function liveWorkflow(
 		nodes: withExternalNodes(nodes, edges),
 		edges,
 		hasTopology: true,
+		definition: serializeLiveWorkflowDefinition(wf).definition,
 		createdAt: wf.createdAt,
 		updatedAt: wf.updatedAt,
 	};
@@ -239,6 +241,7 @@ function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWork
 		nodes: withExternalNodes(nodes, edges),
 		edges,
 		hasTopology: Boolean(topo),
+		definition: serializeArchivedWorkflowDefinition(rec).definition,
 		createdAt: rec.createdAt,
 		updatedAt: rec.finishedAt,
 		...(flat(rec.reason) ? { reason: flat(rec.reason) } : {}),

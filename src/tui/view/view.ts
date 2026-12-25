@@ -366,6 +366,8 @@ export class StewardViewComponent implements Component {
 		this.tasksDetailOpen = false;
 		this.tasksDetailScroll = 0;
 		this.wfState.overview = false;
+		this.wfState.codeMode = false;
+		this.wfState.codeScroll = 0;
 		this.resetDetail();
 		this.tui.requestRender();
 	}
@@ -633,10 +635,14 @@ export class StewardViewComponent implements Component {
 		this.detailScroll = Math.min(this.detailScroll, this.scrollLimits.detail);
 		this.tasksDetailScroll = Math.min(this.tasksDetailScroll, this.scrollLimits.tasksDetail);
 		this.detailTaskScroll = Math.min(this.detailTaskScroll, this.scrollLimits.detailTask);
-		const overviewSelected = (this.wfOut as { geometry?: WfPaneGeometry }).geometry?.overviewSelected;
-		if (this.wfState.overview && overviewSelected) {
+		const geo = (this.wfOut as { geometry?: WfPaneGeometry }).geometry;
+		const overviewSelected = geo?.overviewSelected;
+		if (this.wfState.overview && !this.wfState.codeMode && overviewSelected) {
 			this.wfState.cursor = overviewSelected.wfIndex;
 			this.wfState.nodeId = overviewSelected.nodeId;
+		}
+		if (this.wfState.codeMode && geo?.codeMaxScroll !== undefined) {
+			this.wfState.codeScroll = Math.max(0, Math.min(this.wfState.codeScroll ?? 0, geo.codeMaxScroll));
 		}
 
 		const mainCanvasVisible = !this.detailId && !this.tasksOpen && !this.showHelp;
@@ -708,6 +714,8 @@ export class StewardViewComponent implements Component {
 			this.tasksDetailOpen = false;
 			this.tasksDetailScroll = 0;
 			this.wfState.overview = false;
+			this.wfState.codeMode = false;
+			this.wfState.codeScroll = 0;
 			if (this.tasksOpen) {
 				this.resetDetail();
 			}
@@ -725,6 +733,8 @@ export class StewardViewComponent implements Component {
 				this.tasksDetailOpen = false;
 				this.tasksDetailScroll = 0;
 				this.wfState.overview = false;
+				this.wfState.codeMode = false;
+				this.wfState.codeScroll = 0;
 				this.resetDetail();
 			}
 			this.tui.requestRender();
@@ -732,7 +742,7 @@ export class StewardViewComponent implements Component {
 		}
 
 		if (data === "w" || data === "W") {
-			if (this.tasksOpen && this.tasksTab === "workflows" && !this.tasksDetailOpen && !this.wfState.overview) {
+			if (this.tasksOpen && this.tasksTab === "workflows" && !this.tasksDetailOpen && !this.wfState.overview && !this.wfState.codeMode) {
 				this.tasksOpen = false;
 			} else {
 				this.tasksOpen = true;
@@ -740,6 +750,8 @@ export class StewardViewComponent implements Component {
 				this.tasksDetailOpen = false;
 				this.tasksDetailScroll = 0;
 				this.wfState.overview = false;
+				this.wfState.codeMode = false;
+				this.wfState.codeScroll = 0;
 				this.resetDetail();
 			}
 			this.tui.requestRender();
@@ -760,6 +772,13 @@ export class StewardViewComponent implements Component {
 					this.wfDetailMode = "output";
 					this.wfDetailExpanded = false;
 					this.wfDetailEnteredViaTask = false;
+					this.tui.requestRender();
+					return;
+				}
+				// Code view inside Workflows (normal or global overview): Esc returns cleanly to the graph/overview first.
+				if (matchesKey(data, "escape") && this.tasksTab === "workflows" && this.wfState.codeMode) {
+					this.wfState.codeMode = false;
+					this.wfState.codeScroll = 0;
 					this.tui.requestRender();
 					return;
 				}
@@ -951,7 +970,10 @@ export class StewardViewComponent implements Component {
 						const bottomAnchored = this.tasksTab === "workflows" && this.wfDetailMode === "output";
 						this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll + (bottomAnchored ? -delta : delta));
 					} else if (this.tasksTab === "workflows") {
-						if (this.wfState.overview) {
+						if (this.wfState.codeMode) {
+							const maxScroll = this.wfOut.geometry?.codeMaxScroll ?? 0;
+							this.wfState.codeScroll = Math.max(0, Math.min(maxScroll, (this.wfState.codeScroll ?? 0) + delta * 3));
+						} else if (this.wfState.overview) {
 							const geo = this.wfOut.geometry;
 							const nodes = geo?.overviewNodes ?? [];
 							const next = overviewNavigate(nodes, geo?.overviewSelected, delta > 0 ? "down" : "up");
@@ -1001,6 +1023,8 @@ export class StewardViewComponent implements Component {
 					this.tasksDetailOpen = false;
 					this.tasksDetailScroll = 0;
 					this.wfState.overview = false;
+					this.wfState.codeMode = false;
+					this.wfState.codeScroll = 0;
 				} else if (this.tasksTab === "workflows") {
 					this.handleWorkflowsClick(event);
 				}
@@ -1376,8 +1400,76 @@ export class StewardViewComponent implements Component {
 		const maxIdx = Math.max(0, workflows.length - 1);
 		st.cursor = Math.min(st.cursor, maxIdx);
 		const wf = workflows[st.cursor];
+		if (data === "c" || data === "C") {
+			if (st.overview && !st.codeMode) {
+				const cur = this.wfOut.geometry?.overviewSelected ?? this.wfOut.geometry?.overviewNodes?.[0];
+				if (!cur) return true;
+				st.cursor = cur.wfIndex;
+				st.nodeId = cur.nodeId;
+			}
+			if (workflows.length > 0) {
+				st.codeMode = !st.codeMode;
+				st.codeScroll = 0;
+				if (st.codeMode && !st.overview) st.focus = "graph";
+				this.tui.requestRender();
+			}
+			return true;
+		}
 		if (data === "a" || data === "A") {
+			st.codeMode = false;
+			st.codeScroll = 0;
 			st.overview = !st.overview;
+			this.tui.requestRender();
+			return true;
+		}
+		if (st.codeMode) {
+			const maxScroll = this.wfOut.geometry?.codeMaxScroll ?? 0;
+			const vpH = this.wfOut.geometry?.viewport?.h ?? Math.max(8, (this.lastLayout?.deptArea.h ?? 24) - 6);
+			const pageStep = Math.max(4, Math.floor(vpH / 2));
+			if (!st.overview && st.focus === "list") {
+				if (matchesKey(data, "up")) {
+					const next = Math.max(0, st.cursor - 1);
+					if (next !== st.cursor) {
+						st.cursor = next;
+						st.nodeId = undefined;
+						st.codeScroll = 0;
+					}
+					this.tui.requestRender();
+					return true;
+				}
+				if (matchesKey(data, "down")) {
+					const next = Math.min(maxIdx, st.cursor + 1);
+					if (next !== st.cursor) {
+						st.cursor = next;
+						st.nodeId = undefined;
+						st.codeScroll = 0;
+					}
+					this.tui.requestRender();
+					return true;
+				}
+				if (matchesKey(data, "enter") || matchesKey(data, "return") || matchesKey(data, "right")) {
+					st.focus = "graph";
+					this.tui.requestRender();
+					return true;
+				}
+			}
+			if (matchesKey(data, "up")) {
+				st.codeScroll = Math.max(0, (st.codeScroll ?? 0) - 1);
+			} else if (matchesKey(data, "down")) {
+				st.codeScroll = Math.min(maxScroll, (st.codeScroll ?? 0) + 1);
+			} else if (matchesKey(data, "pageUp")) {
+				st.codeScroll = Math.max(0, (st.codeScroll ?? 0) - pageStep);
+			} else if (matchesKey(data, "pageDown")) {
+				st.codeScroll = Math.min(maxScroll, (st.codeScroll ?? 0) + pageStep);
+			} else if (matchesKey(data, "home") || data === "g") {
+				st.codeScroll = 0;
+			} else if (matchesKey(data, "end") || data === "G") {
+				st.codeScroll = maxScroll;
+			} else if (!st.overview && st.focus === "graph" && matchesKey(data, "left")) {
+				st.focus = "list";
+			} else {
+				return st.overview ? true : false;
+			}
 			this.tui.requestRender();
 			return true;
 		}
@@ -1556,7 +1648,10 @@ export class StewardViewComponent implements Component {
 		}
 		const row = geo.listRows.find((r) => r.y === event.y && event.x >= r.x && event.x < r.x + r.w);
 		if (row) {
-			if (row.index !== this.wfState.cursor) this.wfState.nodeId = undefined;
+			if (row.index !== this.wfState.cursor) {
+				this.wfState.nodeId = undefined;
+				this.wfState.codeScroll = 0;
+			}
 			this.wfState.cursor = row.index;
 			this.wfState.focus = "list";
 			return;
