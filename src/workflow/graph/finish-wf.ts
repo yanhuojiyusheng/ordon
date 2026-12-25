@@ -4,6 +4,7 @@
  */
 
 import { existsSync } from "node:fs";
+import { departmentOf } from "../../team/department.js";
 import { findMember } from "../../team/team.js";
 import type { BossFinishWfParams, MemberFinishWfParams } from "../../tools/wf-schema.js";
 import { deriveTaskTitle } from "../brief.js";
@@ -32,6 +33,7 @@ import {
 } from "../worktree.js";
 import {
 	buildStaleSettlementAuditNote,
+	nodeIsNonReadOnlyManager,
 	resolveActorScope,
 	staleWorkflowActor,
 } from "./context.js";
@@ -399,6 +401,31 @@ export async function finishWfForHost(
 				});
 				continue;
 			}
+			if (!hasLiveWt && !wf.worktreeId && entry.merge === true) {
+				const managerNode = wf.nodeOrder.map((id) => ownNode(wf, id)).find((n) => nodeIsNonReadOnlyManager(host, n));
+				if (managerNode) {
+					const mgrMember = findMember(host.team, managerNode.assignedMember ?? managerNode.target ?? "");
+					const deptName = mgrMember ? departmentOf(mgrMember) : undefined;
+					const deptWt = deptName ? host.departmentWorktreeOf(deptName) : undefined;
+					results.push({
+						wfId: entry.wfId,
+						ok: false,
+						outcome: entryOutcome,
+						message: deptWt
+							? `Refused: workflow "${entry.wfId}" ran on standing department branch "${deptWt.branch}" (dept "${deptName}"), not an isolated pipeline worktree, so finish_wf({ merge: true }) cannot merge it. Merge department "${deptName}" via worktree({ action: "merge", dept: "${deptName}" }) first, then settle with finish_wf({ wfId: "${entry.wfId}" }) (without merge: true).`
+							: `Refused: workflow "${entry.wfId}" has no isolated pipeline worktree to merge (manager workflow${deptName ? ` for dept "${deptName}"` : ""}). Settle with finish_wf({ wfId: "${entry.wfId}" }) without merge: true.`,
+					});
+					continue;
+				}
+				results.push({
+					wfId: entry.wfId,
+					ok: false,
+					outcome: entryOutcome,
+					message: `Refused: workflow "${entry.wfId}" has no isolated pipeline worktree to merge. Settle with finish_wf({ wfId: "${entry.wfId}" }) without merge: true.`,
+				});
+				continue;
+			}
+
 			let merged = false;
 			let mergeNote = "";
 			let staleAuditNote: string | undefined;

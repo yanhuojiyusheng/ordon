@@ -2584,7 +2584,15 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 			10_000,
 			"boss workflow settles after manager delivers",
 		);
-		expect((await h.rt.finishWf("boss", { wfId: bossWfId, outcome: "cancelled" })).ok).toBe(true);
+		// Manager workflow runs on standing dept-eng branch (no wf.worktreeId): finish_wf({ merge: true }) MUST refuse
+		// explicitly instead of silently archiving without merging the department branch!
+		const badMerge = await h.rt.finishWf("boss", { wfId: bossWfId, merge: true });
+		expect(badMerge.ok, "finish_wf(merge:true) on manager workflow without pipeline worktree must fail closed").toBe(false);
+		expect(badMerge.message).toContain("worktree");
+		expect(badMerge.message).toContain("eng");
+		expect(readWorkflowLedger(h.paths).workflows[bossWfId]?.status).toBe("awaiting_settlement");
+		// Settling without merge: true succeeds cleanly.
+		expect((await h.rt.finishWf("boss", { wfId: bossWfId })).ok).toBe(true);
 	});
 
 	it("cascade-cancels open child workflows (including awaiting_settlement and running { run } gates) when cancelling parent wf or Boss root", async () => {
