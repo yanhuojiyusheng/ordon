@@ -10,6 +10,7 @@ Owns every terminal-side foreground interaction between the user and Steward: th
 - [focus-log.ts](focus-log.ts): member log lines are wrapped by display columns and clipped to a fixed height (`FOCUS_WINDOW_ROWS`) so alt-screen does not re-layout and flicker every frame.
 - [dialog.ts](dialog.ts): the untimed hire approval dialog, which uses `registerDialogGuard` / `withDialogGuard` to suspend and restore full-screen views while the dialog is open (it stays pending when no interactive UI is available).
 - [fault.ts](fault.ts): compresses full-screen view read exceptions into a readable summary and renders a whole-screen error fallback that self-heals on the next frame once the data is restored.
+- [settings.ts](settings.ts) + `settings/` (`cli.ts`, `format.ts`, `numeric.ts`, `panel.ts`, `role-submenus.ts`, `types.ts`, `widgets.ts`): the `/steward settings` (alias `setting`) interactive configuration panel and CLI read/write helpers behind the thin `settings.ts` facade.
 - [view/](view/AGENTS.md): the read-only full-screen visual command room behind `/steward view`.
 - [cost/](cost/AGENTS.md): the read-only full-screen 6-tab cost and team-efficiency analysis window behind `/steward cost` (`--plain` and non-interactive terminals fall back to plain text).
 
