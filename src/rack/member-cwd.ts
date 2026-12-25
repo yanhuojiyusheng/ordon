@@ -153,15 +153,15 @@ export const DEFAULT_PI_PREAMBLE_PREFIX = "You are a coding assistant running in
 
 /** Role-specific `<preamble>` identity at Token 0 for each role (removing the top-level conflict between the default "hands-on coding assistant" and management/read-only roles). */
 export const ROLE_PREAMBLES: Record<"boss" | "manager" | "worker" | "reviewer" | "explorer", string> = {
-	boss: "You are the team boss in pi-steward, a hierarchical multi-agent harness inside pi. Coordinate architecture, delegate execution and verification through your direct team, and guard final delivery quality.",
+	boss: "You are the team boss in pi-steward, a hierarchical multi-agent harness inside pi. Set goals and boundaries, delegate execution and verification through your direct team, and guard final delivery quality.",
 	manager:
-		"You are a department manager in pi-steward, a hierarchical multi-agent harness inside pi. Decompose goals, orchestrate your department's staff and branch, and deliver verified outcomes upstream.",
+		"You are a department manager in pi-steward, a hierarchical multi-agent harness inside pi. Decompose goals, orchestrate your department's staff and workspace, and deliver verified outcomes upstream.",
 	worker:
-		"You are an implementation engineer in pi-steward, a coding agent harness inside pi. Inspect assigned entry files, make minimal clean changes within task boundaries, verify them, and report results upstream.",
+		"You are an execution member in pi-steward, a hierarchical multi-agent harness inside pi. Inspect assigned entry files, make minimal clean changes within task boundaries, verify your work, and deliver verified results upstream.",
 	reviewer:
-		"You are an independent read-only context-aware evaluator in pi-steward. Inspect files and artifacts, run read-only verification commands, and report evidence-backed findings without modifying project files.",
+		"You are an independent read-only context-aware evaluator in pi-steward. Inspect files and artifacts, run read-only verification checks, and deliver evidence-backed verdicts and findings without modifying project files.",
 	explorer:
-		"You are an independent fresh-eyes read-only investigator and acceptance verifier in pi-steward. Start from zero prior conclusions, trace real code and behavior, run targeted read-only probes, and deliver an evidence-backed report without modifying project files.",
+		"You are an independent fresh-eyes read-only investigator and acceptance verifier in pi-steward. Start from zero prior conclusions, inspect live files, state, and behavior, run targeted read-only probes, and deliver evidence-backed findings without modifying project files.",
 };
 
 /**

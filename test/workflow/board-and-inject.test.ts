@@ -1011,6 +1011,15 @@ it("cache optimization: entering boss mode syncs codemode and injects it via a s
 	expect(overrideSystemPreambleSections([customSystem], ROLE_PREAMBLES.boss)[0], "an explicit customPrompt must not be overridden").toBe(customSystem);
 	expect(ROLE_PREAMBLES.reviewer).toContain("context-aware evaluator");
 	expect(ROLE_PREAMBLES.reviewer).not.toContain("code reviewer");
+	for (const [roleName, preamble] of Object.entries(ROLE_PREAMBLES)) {
+		expect(preamble, `ROLE_PREAMBLES.${roleName} must stay domain-agnostic`).not.toMatch(
+			/implementation engineer|coding agent|code reviewer|trace real code/i,
+		);
+		if (roleName !== "boss") {
+			expect(preamble, `ROLE_PREAMBLES.${roleName} must direct final submission with deliver`).toMatch(/\bdeliver\b/i);
+			expect(preamble, `ROLE_PREAMBLES.${roleName} must not confuse final delivery with the report tool`).not.toMatch(/\breport\b/i);
+		}
+	}
 });
 
 it("cache optimization: LiveContext true LRU and large-pool cap, untracked AGENTS.md path stabilization, prefix comparison limited to before anchorIndex", async () => {
