@@ -893,8 +893,8 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 		src
 			.replaceAll("{{orgAxioms}}", () => orgAxioms.replaceAll("{{goalScope}}", () => goalScope))
 			.replaceAll("{{wfControls}}", () => wfControls.replaceAll("{{singleShortcutScope}}", () => singleShortcutScope));
-	const bossRules = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or trivial 1-hop calls');
-	const managerRules = expandOrg(read("src/prompts/manager.md"), "parent", "trivial 1-hop calls");
+	const bossRules = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or standalone 1-hop calls');
+	const managerRules = expandOrg(read("src/prompts/manager.md"), "parent", "standalone 1-hop calls");
 	assert(!/这批活的分组名/.test(bossRules) && !/batch group name/i.test(bossRules), "the boss prompt must no longer call a department “a grouping name for this batch of work”");
 	assert(
 		/standing (?:functional )?departments?/i.test(bossRules),
@@ -1133,8 +1133,8 @@ check("Tool contracts: unified create_wf/update_wf/finish_wf/get_wf, required re
 		src
 			.replaceAll("{{orgAxioms}}", () => orgAxioms.replaceAll("{{goalScope}}", () => goalScope))
 			.replaceAll("{{wfControls}}", () => wfControls.replaceAll("{{singleShortcutScope}}", () => singleShortcutScope));
-	const bossRules = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or trivial 1-hop calls');
-	const managerRules = expandOrg(read("src/prompts/manager.md"), "parent", "trivial 1-hop calls");
+	const bossRules = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or standalone 1-hop calls');
+	const managerRules = expandOrg(read("src/prompts/manager.md"), "parent", "standalone 1-hop calls");
 	assert(bossRules.includes("create_wf") && managerRules.includes("create_wf"), "the boss and manager rules must both use create_wf");
 	assert(read("src/tools/boss/create-wf.ts").includes('name: "create_wf"'), "the boss side is missing the create_wf tool");
 	assert(read("src/tools/member/create-wf.ts").includes('name: "create_wf"'), "the member side is missing the create_wf tool");
@@ -1197,8 +1197,8 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 		src
 			.replaceAll("{{orgAxioms}}", () => orgAxioms.replaceAll("{{goalScope}}", () => goalScope))
 			.replaceAll("{{wfControls}}", () => wfControls.replaceAll("{{singleShortcutScope}}", () => singleShortcutScope));
-	const expandedBoss = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or trivial 1-hop calls');
-	const expandedManager = expandOrg(read("src/prompts/manager.md"), "parent", "trivial 1-hop calls");
+	const expandedBoss = expandOrg(read("src/prompts/boss.md"), "root", '"boss" root or standalone 1-hop calls');
+	const expandedManager = expandOrg(read("src/prompts/manager.md"), "parent", "standalone 1-hop calls");
 	const budgets = [
 		["src/prompts/boss.md (expanded)", expandedBoss.length, 4500],
 		["src/prompts/manager.md (expanded)", expandedManager.length, 4500],

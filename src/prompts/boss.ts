@@ -8,7 +8,7 @@ export { applyDirectSpanThreshold };
 /** Built-in boss system prompt (focused on team control, org axioms, and delivery gating; always injected by code). */
 export const BOSS_PROMPT = composeOrgPrompt("./boss.md", {
 	goalScope: "root",
-	singleShortcutScope: '"boss" root or trivial 1-hop calls',
+	singleShortcutScope: '"boss" root or standalone 1-hop calls',
 });
 
 /** Addendum template written by `/steward init` to the active team's `.pi/steward/teams/<name>/agents/boss.md` (the project-level `.pi/steward/agents/boss.md` is the boss-only fallback). */

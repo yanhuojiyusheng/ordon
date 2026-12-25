@@ -19,7 +19,7 @@ export const ROLE_PROMPTS: Record<Exclude<Role, "boss">, string> = {
 	explorer: readPromptTemplate("./explorer.md"),
 	manager: composeOrgPrompt("./manager.md", {
 		goalScope: "parent",
-		singleShortcutScope: "trivial 1-hop calls",
+		singleShortcutScope: "standalone 1-hop calls",
 	}),
 };
 

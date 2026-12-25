@@ -21,7 +21,7 @@ export { parseWriteScopeShorthand };
 
 /** Compact string-shorthand writeScope schema shared by `create_wf` and `update_wf`. */
 export const writeScopeShorthandSchema = Type.Array(Type.String({ minLength: 1 }), {
-	description: 'Write scope: "src/dir/", "src/a.ts#fnA,fnB", "file:.gitignore", or globs',
+	description: 'Write scope (enforces edit boundary & overlap checks; set on parallel writers): "src/dir/", "src/a.ts#fnA,fnB", "file:.gitignore", or globs',
 });
 const bareWriteScopeSchema = Type.Array(Type.String({ minLength: 1 }));
 
@@ -476,8 +476,8 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 	const noun = scope === "boss" ? "one-shot workflow(s)" : "department workflow(s)";
 	const shortcutNote =
 		scope === "boss"
-			? 'for root (target="boss") or trivial 1-hop dispatch'
-			: "for trivial 1-hop dispatch (direct report/department/peer/pool)";
+			? 'for root (target="boss") or standalone 1-hop dispatch'
+			: "for standalone 1-hop dispatch (direct report/department/peer/pool)";
 	const snippetPrefix = scope === "boss" ? "Launch/rework workflows" : "Launch/rework department workflows";
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {
