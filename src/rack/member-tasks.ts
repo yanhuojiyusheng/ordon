@@ -73,6 +73,7 @@ import {
 	buildWfChangeSnapshot,
 	diffWfChangeSnapshots,
 	formatWfChangesText,
+	type WfChangeSnapshot,
 	WfChangesTracker,
 } from "../workflow/wf-changes.ts";
 import {
@@ -2630,6 +2631,22 @@ const diskWfChangesTracker = new WfChangesTracker();
 
 function diskWfChangesKey(stewardRoot: string, memberName: string): string {
 	return `${stewardRoot}\0${memberName}`;
+}
+
+/** Read the cached `get_wf({ section: "changes" })` baseline for a member in the current thread. */
+export function getDiskMemberWfChangesBaseline(stewardRoot: string, memberName: string): WfChangeSnapshot | undefined {
+	return diskWfChangesTracker.get(diskWfChangesKey(stewardRoot, memberName));
+}
+
+/** Synchronize a `get_wf({ section: "changes" })` baseline computed off-thread back into the main thread tracker. */
+export function setDiskMemberWfChangesBaseline(
+	stewardRoot: string,
+	memberName: string,
+	snapshot: WfChangeSnapshot | undefined,
+): void {
+	const key = diskWfChangesKey(stewardRoot, memberName);
+	if (snapshot) diskWfChangesTracker.set(key, snapshot);
+	else diskWfChangesTracker.reset(key);
 }
 
 /** Reset cached `get_wf({ section: "changes" })` baseline(s) in the Rack process (compaction, session switch, or tests). */

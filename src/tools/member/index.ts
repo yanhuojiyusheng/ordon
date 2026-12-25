@@ -35,7 +35,7 @@ export function createMemberTools(
 		wfIds?: readonly string[],
 		detail?: GetWfDetailLevel,
 		maxChars?: number,
-	) => string = () => "No unfinished tasks.",
+	) => string | Promise<string> = () => "No unfinished tasks.",
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 	parentDepartment?: string,
 	callHost?: CallHostRpc,

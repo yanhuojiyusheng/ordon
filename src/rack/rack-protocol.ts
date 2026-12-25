@@ -1074,8 +1074,11 @@ export interface MemberRpcReply {
 	details?: Record<string, unknown> & { status?: MemberRpcFailureStatus };
 }
 
+/** Default member→host RPC timeout (120s): exceeds clone-hire distillation (105s) and batch `finish_wf({ merge: true })` so valid slow RPCs do not spuriously time out and trigger retries. */
+export const MEMBER_RPC_TIMEOUT_MS = 120_000;
+
 /** Unified receipt for a member RPC wait timeout: only the local wait entry is dropped while the host may still be running or may already have persisted, so the semantics must be "result unknown".
- * The body carries the original request id (so the model-visible `content` can be correlated with the request too), consistent with `details`; the timeout stays 30s.
+ * The body carries the original request id (so the model-visible `content` can be correlated with the request too), consistent with `details`.
  */
 export function memberRpcTimeoutReply(timeoutMs: number, requestId?: string): MemberRpcReply {
 	const seconds = Math.round(timeoutMs / 1000);

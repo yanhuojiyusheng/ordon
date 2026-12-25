@@ -182,9 +182,9 @@ import {
 	readDiskRunningBgTaskIds,
 	readDiskTaskLedger,
 	readDiskWorkflows,
-	readMemberTasksFromDisk,
 	resetDiskMemberWfChangesBaseline,
 } from "./member-tasks.ts";
+import { disposeMemberTasksWorker, readMemberTasksAsync } from "./member-tasks-async.ts";
 import {
 	BILI_TOOL_NAMES,
 	boundToolStartArgs,
@@ -197,6 +197,7 @@ import {
 	computeExplorerSeedMaxChars,
 	CONTEXT_RESET_TYPE,
 	MAX_PROTOCOL_FRAME_CHARS,
+	MEMBER_RPC_TIMEOUT_MS,
 	memberLanguageOf,
 	memberWaitTimeoutMsOf,
 	memberRpcTimeoutReply,
@@ -424,7 +425,6 @@ interface PendingHostRpc {
 	timer: ReturnType<typeof setTimeout>;
 }
 
-const MEMBER_RPC_TIMEOUT_MS = 30_000;
 const pendingHostRpcs = new Map<string, PendingHostRpc>();
 let hostRpcSeq = 0;
 
@@ -2041,26 +2041,32 @@ async function openMemberSession(
 					// Fall back to unknown registry when session tool inspection is unavailable.
 				}
 			}
-			return readMemberTasksFromDisk(
+			const modelContextWindows: Record<string, number> = {};
+			for (const model of modelRuntime.getModels()) {
+				if (typeof model.contextWindow === "number" && Number.isFinite(model.contextWindow)) {
+					modelContextWindows[`${model.provider}/${model.id}`] = model.contextWindow;
+					if (!(model.id in modelContextWindows)) {
+						modelContextWindows[model.id] = model.contextWindow;
+					}
+				}
+			}
+			return readMemberTasksAsync({
 				stewardRoot,
-				name,
+				memberName: name,
 				role,
-				taskId,
+				...(taskId !== undefined ? { taskId } : {}),
 				generation,
-				section,
-				filter,
-				(provider, modelId) => {
-					const model = modelRuntime.getModel(provider, modelId) ?? modelRuntime.getModels().find((m) => m.provider === provider && m.id === modelId);
-					return model?.contextWindow;
-				},
-				format,
-				include,
-				wfIds,
-				liveRegistry,
-				entry?.codemode ?? enableCodemode,
-				detail,
-				maxChars,
-			);
+				...(section !== undefined ? { section } : {}),
+				...(filter !== undefined ? { filter } : {}),
+				modelContextWindows,
+				...(format !== undefined ? { format } : {}),
+				...(include !== undefined ? { include } : {}),
+				...(wfIds !== undefined ? { wfIds } : {}),
+				...(liveRegistry !== undefined ? { liveRegistry } : {}),
+				codemodeEnabled: entry?.codemode ?? enableCodemode,
+				...(detail !== undefined ? { detail } : {}),
+				...(maxChars !== undefined ? { maxChars } : {}),
+			});
 		},
 		listOwnOpenTasks,
 		parentDepartment,
@@ -2457,6 +2463,7 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 function closeSessions(): Promise<void> {
 	closingSessions ??= Promise.resolve().then(async () => {
 		cancelPendingHostRpcs(undefined, "The rack is shutting down.");
+		await disposeMemberTasksWorker();
 		await Promise.allSettled([...sessions.values()].map((entry) => entry.stopping ? entry.session.abort() : abortMember(entry)));
 		await Promise.allSettled(sessionChanges.values());
 		for (const entry of sessions.values()) {

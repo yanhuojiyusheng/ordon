@@ -4,7 +4,18 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { RackPool, RackProcess } from "../../src/rack/host.ts";
-import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
+import {
+	getDiskMemberWfChangesBaseline,
+	readMemberTasksFromDisk,
+	resetDiskMemberWfChangesBaseline,
+} from "../../src/rack/member-tasks.ts";
+import {
+	disposeMemberTasksWorker,
+	isMemberTasksWorkerActive,
+	readMemberTasksAsync,
+	shouldOffloadMemberTaskQuery,
+} from "../../src/rack/member-tasks-async.ts";
+import { MEMBER_RPC_TIMEOUT_MS } from "../../src/rack/rack-protocol.ts";
 import { ensureDirs } from "../../src/team/team.ts";
 import { type CapacityTaskView, formatDecisionsQueue } from "../../src/workflow/capacity.ts";
 import { freshProject, trackTempDir } from "../helpers/fixture.ts";
@@ -365,6 +376,62 @@ describe("task-readonly-sync", () => {
 			expect(frame.readOnlyTask, "a released member must spawn with readOnlyTask: false").toBe(false);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("member-tasks-async-worker-and-rpc-timeout", () => {
+	it("routes Git-probing get_wf queries to the worker thread, syncs changes baseline back, and raises MEMBER_RPC_TIMEOUT_MS to 120s", async () => {
+		expect(MEMBER_RPC_TIMEOUT_MS).toBe(120_000);
+		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", section: "changes" })).toBe(false);
+		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", section: "profiles" })).toBe(false);
+		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", section: "capabilities" })).toBe(false);
+		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", format: "definition", taskId: "wf-1" })).toBe(false);
+		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", section: "ready" })).toBe(true);
+		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", include: ["integration"] })).toBe(true);
+		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", taskId: "wf-1" })).toBe(true);
+
+		const { paths } = freshProject("member-tasks-async-worker");
+		resetDiskMemberWfChangesBaseline(paths.root, "m1");
+		try {
+			const team = {
+				version: 1,
+				createdAt: "2026-01-01T00:00:00Z",
+				root: paths.root,
+				departments: [{ name: "eng", manager: "m1", createdAt: "2026-01-01T00:00:00Z" }],
+				members: {
+					m1: { name: "m1", codename: "Lead", role: "manager", department: "eng", hiredAt: "2026-01-01T00:00:00Z", sessionFile: "members/m1/session.jsonl", generation: 1 },
+				},
+			};
+			writeFileSync(paths.team, JSON.stringify(team, null, 2), "utf8");
+			const text = await readMemberTasksAsync({
+				stewardRoot: paths.root,
+				memberName: "m1",
+				role: "manager",
+				section: "all",
+				format: "json",
+			});
+			const parsed = JSON.parse(text) as { schemaVersion?: number; workflows?: unknown[] };
+			expect(parsed.schemaVersion).toBe(1);
+			expect(Array.isArray(parsed.workflows)).toBe(true);
+			expect(isMemberTasksWorkerActive(), "Git-probing get_wf query must run inside the real worker thread").toBe(true);
+			expect(
+				getDiskMemberWfChangesBaseline(paths.root, "m1"),
+				"off-thread overview query must sync the changes baseline back into the main thread tracker",
+			).toBeTruthy();
+
+			const delta = await readMemberTasksAsync({
+				stewardRoot: paths.root,
+				memberName: "m1",
+				role: "manager",
+				section: "changes",
+				format: "text",
+			});
+			expect(delta).toContain("No changes");
+		} finally {
+			resetDiskMemberWfChangesBaseline(paths.root, "m1");
+			await disposeMemberTasksWorker();
+			expect(isMemberTasksWorkerActive()).toBe(false);
 		}
 	});
 });

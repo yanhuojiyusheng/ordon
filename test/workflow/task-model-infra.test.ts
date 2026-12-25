@@ -7,7 +7,12 @@ import * as __load0 from "../../src/project/lock.ts";
 import { notesFile, } from "../../src/project/paths.ts";
 import { loadTeam, } from "../../src/team/team.ts";
 import * as handoverModule from "../../src/workflow/handover.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import {
+	isShapeReplayableMemberRpc,
+	MEMBER_RPC_SHAPE_REPLAY_TTL_MS,
+	memberRpcShapeKey,
+	StewardRuntime,
+} from "../../src/workflow/runtime.ts";
 
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, } from "node:fs";
 import { tmpdir } from "node:os";
@@ -454,5 +459,77 @@ it("task-model/fire-keeps-reported-usage: after report(done) is recorded, firing
 		assertDoneMetric(rt, taskId, "fire");
 	} finally {
 		await dispose();
+	}
+});
+
+it("task-model/rpc-shape-idempotency: strips PlanEvent.updatedAt and replays completed mutating RPCs within short TTL without swallowing reads, failures, or plan.advance", async () => {
+	// 1) PlanEvent shape key strips volatile updatedAt timestamps so retries match both in-flight and completed caches
+	const planA = {
+		kind: "plan",
+		requestId: "plan-1",
+		generation: 1,
+		taskId: "t-1",
+		steps: [{ text: "Step 1", status: "in_progress" }],
+		updatedAt: 1_700_000_000_000,
+	} as unknown as MemberRpcPayload;
+	const planB = {
+		...planA,
+		requestId: "plan-2",
+		updatedAt: 1_700_000_005_123,
+	} as unknown as MemberRpcPayload;
+	expect(memberRpcShapeKey("w1", 1, planA)).toBe(memberRpcShapeKey("w1", 1, planB));
+	expect(isShapeReplayableMemberRpc(planA)).toBe(true);
+	expect(
+		isShapeReplayableMemberRpc({
+			kind: "plan",
+			requestId: "plan-adv-1",
+			generation: 1,
+			taskId: "t-1",
+			advance: 1,
+			updatedAt: Date.now(),
+		} as unknown as MemberRpcPayload),
+	).toBe(false);
+	expect(isShapeReplayableMemberRpc({ kind: "talk", requestId: "t-1", generation: 1, target: "w1", text: "ping" })).toBe(false);
+	expect(isShapeReplayableMemberRpc({ kind: "board", requestId: "b-r", generation: 1 })).toBe(false);
+	expect(isShapeReplayableMemberRpc({ kind: "board", requestId: "b-w", generation: 1, content: "hello" })).toBe(true);
+	expect(isShapeReplayableMemberRpc({ kind: "create_wf", requestId: "wf-p", generation: 1, target: "w1", goal: "g", preview: true } as unknown as MemberRpcPayload)).toBe(false);
+	expect(isShapeReplayableMemberRpc({ kind: "create_wf", requestId: "wf-1", generation: 1, target: "w1", goal: "g" } as unknown as MemberRpcPayload)).toBe(true);
+
+	// 2) Live runtime short-TTL replay prevents duplicate mutations across fresh requestIds, never replays errors, and expires after TTL
+	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-shape-ttl-"));
+	let runtime: TestRuntime | undefined;
+	try {
+		buildSampleTeam(dir);
+		runtime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "rpc-shape-ttl", deliverToBoss: () => {} }));
+		const boardPrepend = { kind: "board", generation: 1, prepend: "line-once" } as const;
+		const first = await runtime.handleMemberRpc("m_fix", { ...boardPrepend, requestId: "b-1" });
+		expect(first.ok, first.text).toBe(true);
+		// Retry with a fresh requestId within TTL replays the committed reply without prepending a second time
+		const replay = await runtime.handleMemberRpc("m_fix", { ...boardPrepend, requestId: "b-2" });
+		expect(replay.ok).toBe(true);
+		expect(replay.text).toBe(first.text);
+		const boardRead = await runtime.handleMemberRpc("m_fix", { kind: "board", requestId: "b-read-1", generation: 1 });
+		expect(boardRead.ok, boardRead.text).toBe(true);
+		expect(boardRead.text.split("line-once").length - 1, `retry must not duplicate prepend: ${boardRead.text}`).toBe(1);
+
+		// Expire the shape cache entry and verify a genuinely later call executes normally
+		const shapeCache = (runtime as unknown as { memberRpcShapeReplies: Map<string, { reply: unknown; completedAt: number }> }).memberRpcShapeReplies;
+		for (const entry of shapeCache.values()) {
+			entry.completedAt -= MEMBER_RPC_SHAPE_REPLAY_TTL_MS + 1_000;
+		}
+		const afterTtl = await runtime.handleMemberRpc("m_fix", { ...boardPrepend, requestId: "b-3" });
+		expect(afterTtl.ok, afterTtl.text).toBe(true);
+		const boardRead2 = await runtime.handleMemberRpc("m_fix", { kind: "board", requestId: "b-read-2", generation: 1 });
+		expect(boardRead2.text.split("line-once").length - 1, `after TTL a new call runs normally: ${boardRead2.text}`).toBe(2);
+
+		// Failed RPCs (ok: false) must never be cached for shape replay
+		const badBoard = { kind: "board", generation: 1, oldText: "not-present-yet", newText: "replaced" } as const;
+		const fail1 = await runtime.handleMemberRpc("m_fix", { ...badBoard, requestId: "b-fail-1" });
+		expect(fail1.ok).toBe(false);
+		expect(shapeCache.has(memberRpcShapeKey("m_fix", 1, { ...badBoard, requestId: "b-fail-1" }))).toBe(false);
+	} finally {
+		await runtime?.stopAndWait?.();
+		runtime?.stop();
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

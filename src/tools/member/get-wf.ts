@@ -26,7 +26,7 @@ export function createMemberGetWfTool(
 		wfIds?: readonly string[],
 		detail?: GetWfDetailLevel,
 		maxChars?: number,
-	) => string,
+	) => string | Promise<string>,
 ): ToolDefinition<typeof memberGetWfParametersSchema> {
 	const docs = getWfToolDocs("member");
 	return {
@@ -47,7 +47,7 @@ export function createMemberGetWfTool(
 						}
 					: undefined;
 			const effectiveFormat = params.format ?? "text";
-			const text = readWorkflows(
+			const text = await readWorkflows(
 				wfId,
 				params.section,
 				filter,

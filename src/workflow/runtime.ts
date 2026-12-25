@@ -225,16 +225,64 @@ const MEMBER_RPC_REPLY_CACHE_LIMIT = 200;
 /** /** Busy timeout for the input-availability judgment: it runs inside the synchronous input hook, so waiting the full 500ms cross-process lock timeout would visibly stall the user's line. */
 const INPUT_LOCK_TIMEOUT_MS = 100;
 
+/** Short idempotency replay window (ms) for completed mutating member RPCs retried with a fresh `requestId` after a timeout or disconnect. */
+export const MEMBER_RPC_SHAPE_REPLAY_TTL_MS = 15_000;
+
 /**
- *  * "Same-shape request" key for member RPC: member + the full payload minus `requestId` (key order normalized).
+ * Whether a completed `ok: true` member RPC may be safely replayed by shape within `MEMBER_RPC_SHAPE_REPLAY_TTL_MS`
+ * when retried under a new `requestId`.
  *
- *
- *  * `requestId` is regenerated on every tool call (tools/member/request.ts's `nextRequestId`), and when a model resends identical
- *  * arguments after a timeout the number is not reused, so deduplicating by requestId alone cannot stop retries; the shape key lets the
- *  * first request, still executing, absorb the second. It only merges in-flight calls and never caches a completed same-shape request: a
- *  * same-shape call arriving after completion still runs as a genuinely new request.
+ * Read-only queries (`board` read, `worktree` list/show/snapshot, `pool` list, `create_wf` preview), repeatable
+ * conversations (`talk`, `note`), relative increments (`plan({ advance })`), `bg_task`, and `deliver` (which has its
+ * own disk-verified pointer replay in `findCommittedDeliverReply`) are excluded so fresh reads and legitimate repeats
+ * are never swallowed.
  */
-function memberRpcShapeKey(member: string, generation: number, request: MemberRpcPayload): string {
+export function isShapeReplayableMemberRpc(request: MemberRpcPayload): boolean {
+	switch (request.kind) {
+		case "delegate":
+		case "update_wf":
+		case "finish_wf":
+		case "dept":
+			return true;
+		case "create_wf":
+			return request.preview !== true;
+		case "pool":
+			return request.action !== "list";
+		case "worktree":
+			return (
+				request.action === "init" ||
+				request.action === "create" ||
+				request.action === "merge" ||
+				request.action === "sync" ||
+				request.action === "drop" ||
+				request.action === "prune"
+			);
+		case "board":
+			return (
+				request.content !== undefined ||
+				request.prepend !== undefined ||
+				request.oldText !== undefined ||
+				request.newText !== undefined
+			);
+		case "plan":
+			return Array.isArray(request.steps);
+		case "talk":
+		case "note":
+		case "deliver":
+		case "bg_task":
+			return false;
+	}
+}
+
+/**
+ * Canonical shape key for member RPC deduplication.
+ *
+ * `requestId` is regenerated on every tool call (tools/member/request.ts's `nextRequestId`), and `PlanEvent.updatedAt`
+ * is stamped with `Date.now()` on every invocation. Stripping both lets an identical retry merge into an in-flight call
+ * and lets idempotent mutating RPCs replay their completed reply inside the short `MEMBER_RPC_SHAPE_REPLAY_TTL_MS` window.
+ */
+export function memberRpcShapeKey(member: string, generation: number, request: MemberRpcPayload): string {
+	const stripUpdatedAt = request.kind === "plan";
 	const canonical = (value: unknown, depth: number): unknown => {
 		if (depth > 3 || value === null || typeof value !== "object") return value;
 		if (Array.isArray(value)) return value.map((item) => canonical(item, depth + 1));
@@ -242,11 +290,12 @@ function memberRpcShapeKey(member: string, generation: number, request: MemberRp
 		const rec = value as Record<string, unknown>;
 		for (const key of Object.keys(rec).sort()) {
 			if (key === "requestId") continue;
+			if (depth === 0 && stripUpdatedAt && key === "updatedAt") continue;
 			out[key] = canonical(rec[key], depth + 1);
 		}
 		return out;
 	};
-	// The key carries the sender's generation: after a same-name rehire the old session's in-flight shape must not absorb (nor reply for) the new member's call.
+	// The key carries the sender's generation: after a same-name rehire the old session's in-flight/cached shape must not absorb (nor reply for) the new member's call.
 	return `${member}#${generation}\u0000${JSON.stringify(canonical(request, 0))}`;
 }
 
@@ -378,6 +427,8 @@ export class StewardRuntime {
 	private readonly workflowEffectsInFlight = new Map<string, { owner: string; count: number }>();
 	/** /** Completed member RPC replies (`member\u0000requestId` → shape key and reply); a redelivery with the same id is replayed directly. */
 	private readonly memberRpcReplies = new Map<string, { shape: string; reply: MemberRpcReply }>();
+	/** Short-TTL completed `ok: true` replies keyed by canonical shape for idempotent mutating RPCs retried under a fresh `requestId`. */
+	private readonly memberRpcShapeReplies = new Map<string, { reply: MemberRpcReply; completedAt: number }>();
 	/** /** In-flight member RPCs (shape key → first-round promise); a retry with a new id joins this round instead of persisting and delivering again. */
 	private readonly memberRpcInFlight = new Map<string, Promise<MemberRpcReply>>();
 	private readonly wakingWaiters = new Set<string>();
@@ -3692,12 +3743,21 @@ export class StewardRuntime {
 				this.rememberMemberRpcReply(replyKey, shape, completed);
 				return completed;
 			}
+		} else if (isShapeReplayableMemberRpc(request)) {
+			const replayed = this.lookupRecentShapeReply(shape);
+			if (replayed) {
+				this.rememberMemberRpcReply(replyKey, shape, replayed);
+				return replayed;
+			}
 		}
 		const pending = this.executeMemberRpc(actor, request);
 		this.memberRpcInFlight.set(shape, pending);
 		try {
 			const reply = await pending;
 			this.rememberMemberRpcReply(replyKey, shape, reply);
+			if (reply.ok && isShapeReplayableMemberRpc(request)) {
+				this.rememberMemberRpcShapeReply(shape, reply);
+			}
 			return this.noteCrossDelivery(actor, request, reply);
 		} finally {
 			if (this.memberRpcInFlight.get(shape) === pending) this.memberRpcInFlight.delete(shape);
@@ -3777,6 +3837,26 @@ export class StewardRuntime {
 			const oldest = this.memberRpcReplies.keys().next().value;
 			if (oldest === undefined) break;
 			this.memberRpcReplies.delete(oldest);
+		}
+	}
+
+	private lookupRecentShapeReply(shape: string, now = Date.now()): MemberRpcReply | undefined {
+		const entry = this.memberRpcShapeReplies.get(shape);
+		if (!entry) return undefined;
+		if (now - entry.completedAt > MEMBER_RPC_SHAPE_REPLAY_TTL_MS) {
+			this.memberRpcShapeReplies.delete(shape);
+			return undefined;
+		}
+		return entry.reply;
+	}
+
+	private rememberMemberRpcShapeReply(shape: string, reply: MemberRpcReply, now = Date.now()): void {
+		this.memberRpcShapeReplies.delete(shape);
+		this.memberRpcShapeReplies.set(shape, { reply, completedAt: now });
+		while (this.memberRpcShapeReplies.size > MEMBER_RPC_REPLY_CACHE_LIMIT) {
+			const oldest = this.memberRpcShapeReplies.keys().next().value;
+			if (oldest === undefined) break;
+			this.memberRpcShapeReplies.delete(oldest);
 		}
 	}
 
