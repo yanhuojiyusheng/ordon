@@ -1225,9 +1225,8 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 	assert(
 		orgAxioms.includes("context-aware") &&
 			orgAxioms.includes("zero-bias") &&
-			orgAxioms.includes("<=1 standing `explorer`") &&
 			orgAxioms.includes("temporary: true"),
-		"src/prompts/org-axioms.md must define context-aware reviewer, zero-bias explorer, standing explorer cap, and temporary: true bursts",
+		"src/prompts/org-axioms.md must define context-aware reviewer, zero-bias explorer, and temporary: true bursts",
 	);
 	for (const [file, specModule] of [
 		["src/tools/boss/hire.ts", "hire-schema"],

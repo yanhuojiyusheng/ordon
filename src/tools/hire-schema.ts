@@ -12,8 +12,7 @@ import type { HireInput } from "../workflow/runtime-types.ts";
 
 export type HireToolScope = "boss" | "member";
 
-export const HIRE_ROLE_DESCRIPTION =
-	'Default "worker" (<=1 standing explorer per department/tier; see Roles in system prompt)';
+export const HIRE_ROLE_DESCRIPTION = 'Default "worker" (see Roles in system prompt)';
 
 export const HIRE_POOLS_DESCRIPTION = "Create or expand homogeneous leaf pools in one call";
 

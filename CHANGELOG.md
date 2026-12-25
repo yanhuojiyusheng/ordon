@@ -22,6 +22,7 @@
 
 ### Changed
 
+- Removed the per-department/per-tier `<= 1` standing `explorer` hard cap so boss and managers can freely hire, pool, move, and recall multiple standing `explorer`s for parallel recon and blind acceptance, and updated `org-axioms.md` to default to standing staff/pools/depts for recurring work rather than overusing `temporary: true`.
 - Consolidated organization axioms (pre-hire direct-report span guard and topology-independent capacity reuse) into the resident `org-axioms.md` prompt shared by boss and managers, retired the `/steward <task>`-only `steward-staffing` side-channel templates, and ensured empty-team `[NOW]` bootstrap guidance is always surfaced in `[STEWARD ACTIVE]` (including after `/steward start`).
 - Extended `wait()` to track running `{ run }` workflow gates, in-flight workflow effects, department workflows, and `mode: "any"` targets accurately so it never exits prematurely while a gate is still running.
 - Hooked `scripts/sync-docs.mjs` into `package.json`'s `version` lifecycle so version bumps automatically keep README reference blocks and `CHANGELOG.md` synchronized.

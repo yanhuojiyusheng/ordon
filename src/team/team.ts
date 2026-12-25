@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.ts";
 import { type NotPromise, withPathLock, withStateLock } from "../project/lock.ts";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.ts";
-import { STANDING_EXPLORER_CAP_HINT, alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture, migrateDirect } from "./department.ts";
+import { alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture, migrateDirect } from "./department.ts";
 import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.ts";
 import { redactCommandSecrets } from "../workflow/report.ts";
 import { readRegularFileDetailedSync, readRegularFileSync } from "../workflow/safe-read-file.ts";
@@ -1176,18 +1176,10 @@ export function validateHireMembers(
 		model?: string;
 		thinkingLevel?: string;
 		temporary?: boolean;
-		pool?: string;
 	}>,
 ): void {
 	const names = new Set<string>();
 	const codes = new Map<string, string>();
-	const explorersByDept = new Map<string, string>();
-	for (const existing of Object.values(team.members)) {
-		// Pooled and temporary explorers are exempt from the standalone per-tier standing explorer cap.
-		if (existing.role === "explorer" && existing.temporary !== true && !existing.pool) {
-			explorersByDept.set((existing.department ?? "").trim(), existing.name);
-		}
-	}
 	const recalls = liveRecalls(team);
 	const remainingRecallMinutes = (entry: RecallEntry) => Math.max(1, Math.ceil((entry.deadline - Date.now()) / 60000));
 	for (const input of inputs) {
@@ -1235,18 +1227,6 @@ export function validateHireMembers(
 				`member id "${name}" is the codename of suspended member ${recalledCodenameHolder.name} (recallable for ${remainingRecallMinutes(recalledCodenameHolder)} more minutes); pick another id or wait for the window to end`,
 				paths.team,
 			);
-		}
-		if (input.role === "explorer" && input.temporary !== true && !input.pool?.trim()) {
-			const deptKey = (input.department ?? "").trim();
-			const existingExplorer = explorersByDept.get(deptKey);
-			if (existingExplorer) {
-				const scopeLabel = deptKey ? `department "${deptKey}"` : "boss direct tier";
-				throw new TeamError(
-					`${scopeLabel} already has explorer "${existingExplorer}"; ${STANDING_EXPLORER_CAP_HINT}`,
-					paths.team,
-				);
-			}
-			explorersByDept.set(deptKey, name);
 		}
 		const code = assertCodename(input.codename, name);
 		const clash = findCodename(team, code) ?? codes.get(code);
@@ -1300,7 +1280,6 @@ export function hireMembers(
 		thinkingLevel?: ThinkingLevel;
 		temporary?: boolean;
 		departmentTemporary?: boolean;
-		pool?: string;
 	}>,
 ): Member[] {
 	validateHireMembers(team, paths, inputs);
@@ -1447,16 +1426,12 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 			"",
 		);
 	}
-	// Explorer uniqueness must hold on the recall path too: hiring (validateHireMembers) and both move paths (moveInto / moveMemberToDirect)
-	// keep at most 1 explorer per department or boss-direct tier, but a fire → hire a new explorer → recall the old one round slips a
-	// second explorer into the same scope because the recall snapshot predates the new hire. Resolve the final scope first: a department
-	// that no longer exists falls back to boss-direct, exactly as the restore below does.
-	const recalledDepartment = departmentOf(entry.member);
-	const finalDepartment =
-		recalledDepartment && team.departments.some((d) => d.name === recalledDepartment) ? recalledDepartment : "";
 	// Temporary-department membership rules must hold on the recall path too: hiring (checkDepartments) and both move paths
 	// (moveInto / moveMemberToDirect) refuse a non-temporary member in a temporary department and a temporary manager in a
 	// standing one, but the recall snapshot predates the department being dissolved and recreated under the same name.
+	const recalledDepartment = departmentOf(entry.member);
+	const finalDepartment =
+		recalledDepartment && team.departments.some((d) => d.name === recalledDepartment) ? recalledDepartment : "";
 	const finalDept = finalDepartment ? departmentBy(team, finalDepartment) : undefined;
 	if (finalDept?.temporary && entry.member.temporary !== true) {
 		throw new TeamError(
@@ -1476,24 +1451,6 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 			`standing department "${finalDept.name}" cannot have temporary member "${entry.member.codename}" (${entry.name}) as manager, so ${entry.name} cannot be recalled: appoint a standing manager first or wait until the department is dissolved`,
 			"",
 		);
-	}
-	// Temporary and pooled explorers are exempt from the standalone uniqueness rule, matching `validateHireMembers`.
-	if (entry.member.role === "explorer" && entry.member.temporary !== true) {
-		const existingExplorer = Object.values(team.members).find(
-			(other) =>
-				other.name !== entry.name &&
-				other.role === "explorer" &&
-				other.temporary !== true &&
-				!other.pool &&
-				departmentOf(other) === finalDepartment,
-		);
-		if (existingExplorer) {
-			const scopeLabel = finalDepartment ? `department "${finalDepartment}"` : "boss direct tier";
-			throw new TeamError(
-				`${scopeLabel} already has explorer "${existingExplorer.name}"; ${STANDING_EXPLORER_CAP_HINT}, so ${entry.name} cannot be recalled: suspend the current explorer first or wait until it leaves`,
-				"",
-			);
-		}
 	}
 	const member: Member = { ...entry.member };
 	team.members[member.name] = member;

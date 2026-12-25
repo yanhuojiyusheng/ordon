@@ -16,7 +16,6 @@ import {
 	childDepartments,
 	createDepartment as createDepartmentEntry,
 	departmentAncestors,
-	STANDING_EXPLORER_CAP_HINT,
 	departmentBy,
 	departmentDepth,
 	departmentLabel,
@@ -506,7 +505,7 @@ export class RosterController {
 			creatingDept?: boolean;
 		}>,
 		actor = "boss",
-		plannedNewDepartments?: ReadonlyMap<string, { parent?: string; temporary?: boolean; explorers?: readonly string[] }>,
+		plannedNewDepartments?: ReadonlyMap<string, { parent?: string; temporary?: boolean }>,
 	): { ok: true } | { ok: false; message: string } {
 		const disk = this.host.reload();
 		const maxDepth = this.host.config.maxDepartmentDepth;
@@ -624,54 +623,6 @@ export class RosterController {
 			}
 		}
 
-		// Explorer uniqueness must hold in the final batch outcome: existing roster occupants,
-		// same-batch new explorer hires, and moved-in explorers (including several moves into one target).
-		// Temporary explorers are exempt on both sides, exactly as on the hiring path (validateHireMembers).
-		const explorerOwners = new Map<string, Set<string>>();
-		const addExplorer = (dept: string, name: string): void => {
-			const owners = explorerOwners.get(dept);
-			if (owners) owners.add(name);
-			else explorerOwners.set(dept, new Set([name]));
-		};
-		for (const member of Object.values(disk.members)) {
-			if (member.role === "explorer" && member.temporary !== true && !member.pool) {
-				addExplorer(departmentOf(member), member.name);
-			}
-		}
-		for (const [dept, plan] of plannedNewDepartments ?? []) {
-			for (const name of plan.explorers ?? []) {
-				const existingExplorer = [...(explorerOwners.get(dept) ?? [])].find((owner) => owner !== name);
-				if (existingExplorer) {
-					return {
-						ok: false,
-						message: `department "${dept}" already has explorer "${existingExplorer}"; ${STANDING_EXPLORER_CAP_HINT}`,
-					};
-				}
-				addExplorer(dept, name);
-			}
-		}
-		for (const spec of specs) {
-			const deptName = spec.department.trim();
-			const seenInSpec = new Set<string>();
-			for (const raw of spec.members) {
-				const token = raw.trim();
-				if (!token) continue;
-				const member = locate(disk, token);
-				if (!member || seenInSpec.has(member.name)) continue;
-				seenInSpec.add(member.name);
-				const currentDept = departmentOf(member);
-				if (currentDept === deptName || member.role !== "explorer" || member.temporary === true) continue;
-				const existingExplorer = [...(explorerOwners.get(deptName) ?? [])].find((owner) => owner !== member.name);
-				if (existingExplorer) {
-					return {
-						ok: false,
-						message: `department "${deptName}" already has explorer "${existingExplorer}"; ${STANDING_EXPLORER_CAP_HINT}`,
-					};
-				}
-				explorerOwners.get(currentDept)?.delete(member.name);
-				addExplorer(deptName, member.name);
-			}
-		}
 		return { ok: true };
 	}
 
@@ -890,13 +841,12 @@ export class RosterController {
 							message: `Refused: pool "${poolName}" references unhired member "${rawMemberName}".`,
 						};
 					}
-					// Inherit authoritative role, department, temporary flag, and target pool before hiring commits.
+					// Inherit authoritative role, department, and temporary flag from the target pool before hiring commits.
 					inputMatch.role = role;
 					if (scopeDept) inputMatch.department = scopeDept;
 					else delete inputMatch.department;
 					if (temporary) inputMatch.temporary = true;
 					else delete inputMatch.temporary;
-					inputMatch.pool = poolName;
 
 					assignedPoolMembers.add(rawMemberName);
 					pooledHiredNames.add(rawMemberName);
@@ -916,7 +866,7 @@ export class RosterController {
 		}
 
 		if (cleanedMoves.length > 0) {
-			const planned = new Map<string, { parent?: string; temporary?: boolean; explorers?: string[] }>();
+			const planned = new Map<string, { parent?: string; temporary?: boolean }>();
 			const explicitTemporary = new Map<string, boolean | undefined>();
 			const temporaryManagers = new Set<string>();
 			for (const inp of effectiveInputs) {
@@ -927,11 +877,8 @@ export class RosterController {
 					explicitTemporary.set(d, inp.departmentTemporary);
 				}
 				if (inp.role === "manager" && inp.temporary === true) temporaryManagers.add(d);
-				const explorers = prev?.explorers ? [...prev.explorers] : [];
-				if (inp.role === "explorer" && inp.temporary !== true && !inp.pool?.trim()) explorers.push(inp.name);
 				planned.set(d, {
 					parent: prev?.parent ?? inp.parentDepartment?.trim() ?? (applicant?.department || undefined),
-					explorers,
 				});
 			}
 			for (const [d, entry] of planned) {

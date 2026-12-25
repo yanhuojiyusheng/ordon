@@ -284,24 +284,23 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 			expect(after.departments.some((d) => d.name === "TempQA")).toBe(false);
 			expect(after.members.chen?.department).toBe("");
 
-			// Two explorers moved into one new department fail upfront before the manager hire commits.
-			const dupExplorer = await rawRt.hireWithExistingMoves(
+			// Two standing explorers moved into one new department now succeed cleanly.
+			const multiExplorer = await rawRt.hireWithExistingMoves(
 				[{ name: "jia", codename: "Jia", role: "manager", department: "Quality" }],
 				[{ department: "Quality", members: ["qing", "nova"] }],
 			);
-			expect(dupExplorer.ok).toBe(false);
-			expect(dupExplorer.message).toMatch(/explorer/i);
+			expect(multiExplorer.ok, multiExplorer.message).toBe(true);
 			after = loadTeam(paths);
-			expect(after.members.jia).toBeUndefined();
-			expect(after.departments.some((d) => d.name === "Quality")).toBe(false);
-			expect(after.members.qing?.department).toBe("");
-			expect(after.members.nova?.department).toBe("Other");
+			expect(after.members.jia?.department).toBe("Quality");
+			expect(after.departments.some((d) => d.name === "Quality")).toBe(true);
+			expect(after.members.qing?.department).toBe("Quality");
+			expect(after.members.nova?.department).toBe("Quality");
 		} finally {
 			await rt.stopAndWait();
 		}
 	});
 
-	it("hire(departments[].existingMembers) preflights unknown targets, implicit temporary departments, and explorer conflicts atomically", async () => {
+	it("hire(departments[].existingMembers) preflights unknown targets and implicit temporary departments atomically while allowing multiple explorers", async () => {
 		const dir = initGitRepo("steward-hire-existing-preflight-");
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
@@ -355,19 +354,18 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 			expect(after.departments.some((d) => d.name === "TempQA")).toBe(false);
 			expect(after.members.chen?.department).toBe("");
 
-			// Existing target explorer + moved-in explorer fails before the new hire commits.
-			const existingClash = await rawRt.hireWithExistingMoves(
+			// Existing target explorer + moved-in explorer succeeds cleanly.
+			const existingJoin = await rawRt.hireWithExistingMoves(
 				[{ name: "newbie", codename: "Newbie", role: "worker", department: "Quality" }],
 				[{ department: "Quality", members: ["qing"] }],
 			);
-			expect(existingClash.ok).toBe(false);
-			expect(existingClash.message).toMatch(/explorer/i);
+			expect(existingJoin.ok, existingJoin.message).toBe(true);
 			after = loadTeam(paths);
-			expect(after.members.newbie).toBeUndefined();
-			expect(after.members.qing?.department).toBe("");
+			expect(after.members.newbie?.department).toBe("Quality");
+			expect(after.members.qing?.department).toBe("Quality");
 
-			// Same-batch new explorer + moved-in explorer fails before hiring manager/member.
-			const batchClash = await hireTool.execute(
+			// Same-batch new explorer + moved-in explorer into a fresh department succeeds cleanly.
+			const batchJoin = await hireTool.execute(
 				"h-batch",
 				{
 					departments: [
@@ -375,7 +373,7 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 							name: "NewQA",
 							manager: { name: "jia", codename: "Jia" },
 							members: [{ name: "ex", codename: "Ex", role: "explorer" }],
-							existingMembers: ["qing"],
+							existingMembers: ["nova"],
 						},
 					],
 				},
@@ -383,24 +381,11 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 				undefined,
 				TOOL_CTX,
 			);
-			expect(batchClash.isError).toBe(true);
+			expect(batchJoin.isError).toBeFalsy();
 			after = loadTeam(paths);
-			expect(after.members.jia).toBeUndefined();
-			expect(after.members.ex).toBeUndefined();
-			expect(after.departments.some((d) => d.name === "NewQA")).toBe(false);
-
-			// Two moved-in explorers into the same target department fail before hiring.
-			const movesClash = await rawRt.hireWithExistingMoves(
-				[{ name: "jia", codename: "Jia", role: "manager", department: "NewQA2" }],
-				[{ department: "NewQA2", members: ["qing", "nova"] }],
-			);
-			expect(movesClash.ok).toBe(false);
-			expect(movesClash.message).toMatch(/explorer/i);
-			after = loadTeam(paths);
-			expect(after.members.jia).toBeUndefined();
-			expect(after.departments.some((d) => d.name === "NewQA2")).toBe(false);
-			expect(after.members.qing?.department).toBe("");
-			expect(after.members.nova?.department).toBe("Other");
+			expect(after.members.jia?.department).toBe("NewQA");
+			expect(after.members.ex?.department).toBe("NewQA");
+			expect(after.members.nova?.department).toBe("NewQA");
 		} finally {
 			await rt.stopAndWait();
 		}

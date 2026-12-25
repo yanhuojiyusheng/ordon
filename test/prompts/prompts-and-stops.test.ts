@@ -686,7 +686,7 @@ it("resident boss and manager org axioms check the projected span before hiring 
 	}
 });
 
-it("prompts & tools: context-aware evaluation goes to reviewers and standing explorers stay capped at one per tier/dept while temporary explorer pools scale", () => {
+it("prompts & tools: context-aware evaluation goes to reviewers, standing explorers scale freely, and standing staffing is the default", () => {
 	const bossHire = JSON.stringify(
 		createBossHireTool(() => {
 			throw new Error("unused");
@@ -700,14 +700,14 @@ it("prompts & tools: context-aware evaluation goes to reviewers and standing exp
 		expect(text, `${label} must expand shared org-axioms and wf-controls with zero leftover placeholders`).not.toMatch(/\{\{(?:orgAxioms|wfControls|goalScope|singleShortcutScope)\}\}/);
 		expect(text, `${label} must define reviewer as context-aware`).toContain("context-aware");
 		expect(text, `${label} must define explorer as zero-bias`).toContain("zero-bias");
-		expect(text, `${label} must cap standing explorers at <=1 per department/tier`).toContain("<=1 standing `explorer` per department/tier");
-		expect(text, `${label} must allow temporary explorer pools for parallel bursts`).toContain("temporary: true` explorer `pool`s");
+		expect(text, `${label} must allow multiple standing explorers or explorer pools`).toContain("multiple standing `explorer`s or an explorer `pool`");
+		expect(text, `${label} must default to standing staffing for recurring work`).toContain("default to standing");
 	}
 	for (const [label, text] of [
 		["boss hire tool", bossHire],
 		["member hire tool", memberHire],
 	] as const) {
-		expect(text, `${label} must keep the concise standing-explorer cap contract`).toContain("<=1 standing explorer per department/tier");
+		expect(text, `${label} must not keep the retired standing-explorer cap`).not.toContain("<=1 standing explorer");
 		expect(text, `${label} must not duplicate org-axioms role essays (vertical SSOT)`).not.toContain("context-aware");
 		expect(text, `${label} must not duplicate org-axioms role essays (vertical SSOT)`).not.toContain("zero-bias");
 		expect(!text.includes("isolated deep root-cause"), `${label} must not keep the old explorer wording that invites one explorer per shard`).toBeTruthy();

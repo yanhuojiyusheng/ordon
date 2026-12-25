@@ -60,7 +60,7 @@ it("recall: temporary explorers are exempt from per-scope uniqueness (department
 	expect(Object.keys(team.members).sort(), "both temporary explorers are back on the roster").toEqual(["d1", "d2", "e1", "e2", "lead"]);
 });
 
-it("recall: non-temporary explorer uniqueness still holds", () => {
+it("recall: standing explorers may also coexist per department and boss-direct tier", () => {
 	const { paths, team } = freshTeam("steward-recall-perm-explorer-");
 	hireMembers(team, paths, [{ name: "lead", codename: "Lin", role: "worker", department: "" }]);
 	createDepartment(team, paths, { name: "dev", manager: "lead" });
@@ -78,12 +78,11 @@ it("recall: non-temporary explorer uniqueness still holds", () => {
 		{ name: "d2", codename: "Iris", role: "explorer", department: "" },
 	]);
 
-	expect(() => restoreMember(team, e1Entry), "a department already holding another explorer must refuse the recall").toThrow(TeamError);
-	expect(() => restoreMember(team, e1Entry), "the refusal must name the scope and the blocker").toThrow(/department "dev" already has explorer "e2"/);
-	expect(() => restoreMember(team, d1Entry), "the boss direct tier already holding another explorer must refuse the recall").toThrow(
-		/boss direct tier already has explorer "d2"/,
-	);
-	expect(!team.members.e1 && !team.members.d1, "refused recalls must not write the old explorers back").toBe(true);
+	const restoredDept = restoreMember(team, e1Entry);
+	const restoredDirect = restoreMember(team, d1Entry);
+	expect(restoredDept.department).toBe("dev");
+	expect(restoredDirect.department).toBe("");
+	expect(Object.keys(team.members).sort()).toEqual(["d1", "d2", "e1", "e2", "lead"]);
 });
 
 it("recall: a non-temporary member cannot be restored into a temporary department recreated under the same name", () => {

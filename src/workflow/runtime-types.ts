@@ -178,8 +178,6 @@ export interface HireInput {
 	temporary?: boolean;
 	/** Optional: mark the target department as a temporary task-force department (dissolves automatically when its manager's task finishes). */
 	departmentTemporary?: boolean;
-	/** Optional: target homogeneous pool name when hiring via `hire({ pools })` (pooled explorers are exempt from the standalone `<= 1` cap). */
-	pool?: string;
 }
 
 export interface HireResult {

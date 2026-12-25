@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { departmentBy, moveInto, moveMemberToDirect } from "../../src/team/department.js";
-import { ensureDirs, hireMembers, loadTeam, saveTeam, TeamError } from "../../src/team/team.js";
+import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { flattenHireParams } from "../../src/tools/hire-schema.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { trackRuntime } from "../helpers/fixture.js";
@@ -85,14 +85,13 @@ describe("temporary explorer exemption on the move paths", () => {
 		moveInto(team, qa, team.members.p3!);
 		expect(team.members.p3!.department).toBe("qa");
 
-		// Permanent explorer into a department already holding a permanent explorer: still refused.
+		// Permanent explorer into a department already holding a permanent explorer: allowed.
 		hireMembers(team, paths, [{ name: "p4", codename: "Yuki", role: "explorer", department: "" }]);
-		expect(() => moveInto(team, eng, team.members.p4!), "permanent explorers stay mutually exclusive per department").toThrow(TeamError);
-		expect(() => moveInto(team, eng, team.members.p4!)).toThrow(/department "eng" already has explorer "s1"/);
-		expect(team.members.p4!.department).toBe("");
+		moveInto(team, eng, team.members.p4!);
+		expect(team.members.p4!.department).toBe("eng");
 	});
 
-	it("moveMemberToDirect: temporary explorers may join a direct tier with a permanent explorer; permanent ones still refuse", () => {
+	it("moveMemberToDirect: temporary and permanent explorers may join a direct tier with existing explorers", () => {
 		const { paths, team } = freshTeam("steward-temp-explorer-direct-");
 		hireMembers(team, paths, [
 			{ name: "le", codename: "Lin", role: "manager", department: "eng" },
@@ -108,10 +107,9 @@ describe("temporary explorer exemption on the move paths", () => {
 		// A temporary explorer already in the direct tier is never blocked either.
 		expect(() => moveMemberToDirect(team, team.members.t1!)).not.toThrow();
 
-		// Permanent explorer moving to a direct tier already holding a permanent explorer: refused.
-		expect(() => moveMemberToDirect(team, team.members.s1!), "permanent explorers stay mutually exclusive in the direct tier").toThrow(TeamError);
-		expect(() => moveMemberToDirect(team, team.members.s1!)).toThrow(/boss direct tier already has explorer "p1"/);
-		expect(team.members.s1!.department).toBe("eng");
+		// Permanent explorer moving to a direct tier already holding a permanent explorer: allowed.
+		moveMemberToDirect(team, team.members.s1!);
+		expect(team.members.s1!.department).toBe("");
 	});
 
 	it("moveMemberToDirect: a permanent explorer may join a direct tier holding only a temporary explorer", () => {
@@ -139,28 +137,26 @@ describe("temporary explorer exemption on the move paths", () => {
 		expect(intoTempOnly.ok, intoTempOnly.message).toBe(true);
 		expect(loadTeam(paths).members.p3!.department).toBe("qa");
 
-		// Permanent explorer into a department already holding a permanent explorer: still refused.
-		const permClash = await rt.moveMembers("eng", ["p3"]);
-		expect(permClash.ok).toBe(false);
-		expect(permClash.message).toMatch(/department "eng" already has explorer "s1"/);
-		expect(loadTeam(paths).members.p3!.department).toBe("qa");
+		// Permanent explorer into a department already holding a permanent explorer: allowed.
+		const permIntoEng = await rt.moveMembers("eng", ["p3"]);
+		expect(permIntoEng.ok, permIntoEng.message).toBe(true);
+		expect(loadTeam(paths).members.p3!.department).toBe("eng");
 
 		// t2 (temporary, "eng") -> boss-direct tier already holding permanent p1: allowed.
 		const tempToDirect = await rt.moveMembers("", ["t2"]);
 		expect(tempToDirect.ok, tempToDirect.message).toBe(true);
 		expect(loadTeam(paths).members.t2!.department).toBe("");
 
-		// Permanent explorer into a direct tier already holding a permanent explorer: still refused.
+		// Permanent explorer into a direct tier already holding a permanent explorer: allowed.
 		const permToDirect = await rt.moveMembers("", ["s1"]);
-		expect(permToDirect.ok).toBe(false);
-		expect(permToDirect.message).toMatch(/boss direct tier already has explorer "p1"/);
-		expect(loadTeam(paths).members.s1!.department).toBe("eng");
+		expect(permToDirect.ok, permToDirect.message).toBe(true);
+		expect(loadTeam(paths).members.s1!.department).toBe("");
 	});
 
-	it("hireWithExistingMoves: temporary explorer preflight ignores temporary occupants but permanent clashes still refuse atomically", async () => {
+	it("hireWithExistingMoves: both temporary and permanent explorers move cleanly into occupied departments", async () => {
 		const { paths, rt } = seedRuntime("steward-temp-explorer-hirewith-");
 
-		// t1 (temporary) carried into "qa" which contains only temporary t3: previously rejected.
+		// t1 (temporary) carried into "qa" which contains only temporary t3: allowed.
 		const tempOk = await rt.hireWithExistingMoves(
 			[{ name: "newbie", codename: "Ada", role: "worker", department: "qa" }],
 			[{ department: "qa", members: ["t1"] }],
@@ -180,16 +176,15 @@ describe("temporary explorer exemption on the move paths", () => {
 		expect(team.members.t2!.department).toBe("eng");
 		expect(team.members.s1!.department).toBe("eng");
 
-		// Permanent explorer carried into "eng" (permanent s1 already there): refused before hiring anyone.
-		const permClash = await rt.hireWithExistingMoves(
-			[{ name: "orphan", codename: "Nori", role: "worker", department: "eng" }],
+		// Permanent explorer carried into "eng" (permanent s1 already there): allowed.
+		const permJoin = await rt.hireWithExistingMoves(
+			[{ name: "helper2", codename: "Nori", role: "worker", department: "eng" }],
 			[{ department: "eng", members: ["p3"] }],
 		);
-		expect(permClash.ok).toBe(false);
-		expect(permClash.message).toMatch(/already has explorer "s1"/);
+		expect(permJoin.ok, permJoin.message).toBe(true);
 		team = loadTeam(paths);
-		expect(team.members.orphan).toBeUndefined();
-		expect(team.members.p3!.department).toBe("other");
+		expect(team.members.helper2?.department).toBe("eng");
+		expect(team.members.p3!.department).toBe("eng");
 	});
 
 	it("standing explorer pools are exempt from the standalone <=1 standing explorer cap on both boss direct tier and departments", async () => {
@@ -256,12 +251,11 @@ describe("temporary explorer exemption on the move paths", () => {
 		team = loadTeam(paths);
 		expect(team.pools?.find((p) => p.name === "audit")?.members).toEqual(["explorer1", "explorer2", "explorer3"]);
 
-		// 3) Boss may still hire 1 standalone standing explorer alongside the pool, while a 2nd standalone is refused.
+		// 3) Boss may also hire multiple standalone standing explorers alongside the pool.
 		const standalone1 = await rt.hire([{ name: "scout1", codename: "Scout", role: "explorer" }]);
 		expect(standalone1.ok, standalone1.message).toBe(true);
 		const standalone2 = await rt.hire([{ name: "scout2", codename: "Probe", role: "explorer" }]);
-		expect(standalone2.ok).toBe(false);
-		expect(standalone2.message).toMatch(/boss direct tier already has explorer "scout1"/);
+		expect(standalone2.ok, standalone2.message).toBe(true);
 
 		// 4) A sitting department manager can also hire a standing multi-member explorer pool inside their department.
 		const deptHire = await rt.hire([

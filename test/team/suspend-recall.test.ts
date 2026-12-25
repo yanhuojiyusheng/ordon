@@ -148,31 +148,14 @@ it("suspend: recall is refused while the same scope already holds another explor
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.abort = async () => {};
-	// The old explorer's snapshot predates the new hire, so recall must re-check explorer uniqueness per scope.
-	const deniedDept = await runtime.recall("e1");
-	expect(!deniedDept.ok, "a department already holding another explorer must refuse the recall").toBeTruthy();
-	expect(
-		/department "dev" already has explorer "e2"/.test(deniedDept.message) && /e1/.test(deniedDept.message),
-		`the receipt should name the scope, the blocking explorer and the recalled member: ${deniedDept.message}`,
-	).toBeTruthy();
-	const deniedDirect = await runtime.recall("d1");
-	expect(!deniedDirect.ok, "the boss direct tier already holding another explorer must refuse the recall").toBeTruthy();
-	expect(
-		/boss direct tier already has explorer "d2"/.test(deniedDirect.message),
-		`the direct-tier refusal should name the blocking explorer: ${deniedDirect.message}`,
-	).toBeTruthy();
-	const afterDenied = loadTeam(paths);
-	expect(!afterDenied.members.e1 && !afterDenied.members.d1, "refused recalls must not write the old explorers back").toBeTruthy();
-	expect(afterDenied.recalls!.some((r) => r.name === "e1") && afterDenied.recalls!.some((r) => r.name === "d1"), "after a refusal both recall records stay").toBeTruthy();
-	// Once the current explorer leaves its scope, the old explorer can be recalled again.
-	fireMembers(afterDenied, paths, ["e2", "d2"]);
-	saveTeam(paths, afterDenied);
+	// Multiple standing explorers per department/tier are allowed, so recalling fired explorers alongside replacements succeeds.
 	const okDept = await runtime.recall("e1");
 	expect(okDept.ok, okDept.message).toBeTruthy();
 	const okDirect = await runtime.recall("d1");
 	expect(okDirect.ok, okDirect.message).toBeTruthy();
 	const finalTeam = loadTeam(paths);
 	expect(finalTeam.members.e1?.role === "explorer" && finalTeam.members.e1?.department === "dev", "the recalled explorer returns to its department").toBeTruthy();
+	expect(finalTeam.members.e2?.department === "dev" && finalTeam.members.d1?.department === "" && finalTeam.members.d2?.department === "").toBeTruthy();
 	expect(finalTeam.members.d1?.role === "explorer" && finalTeam.members.d1?.department === "", "the recalled direct explorer returns to the boss direct tier").toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });

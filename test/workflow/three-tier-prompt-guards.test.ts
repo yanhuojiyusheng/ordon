@@ -42,41 +42,33 @@ function freshGitRepo(tag: string): string {
 	return dir;
 }
 
-it("Layer 1 hard guard: enforces <= 1 explorer per department or boss direct tier across hire and dept moves", () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-explorer-cap-")));
+it("Layer 1 roster rules: allows multiple standing explorers per department or boss direct tier across hire and dept moves", () => {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-explorer-scale-")));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
 
-	// 1) Same batch hiring 2 explorers directly under boss is rejected
-	expect(() =>
-		hireMembers(team, paths, [
-			{ name: "e1", codename: "Echo", role: "explorer", department: "" },
-			{ name: "e2", codename: "Nova", role: "explorer", department: "" },
-		]),
-	).toThrow(/at most 1 explorer/i);
-
-	// 2) 1 explorer under boss + 1 explorer in department "dev" is allowed (separate tiers)
+	// 1) Same batch hiring 2 standing explorers directly under boss succeeds
 	hireMembers(team, paths, [
 		{ name: "e1", codename: "Echo", role: "explorer", department: "" },
+		{ name: "e2", codename: "Nova", role: "explorer", department: "" },
+	]);
+	expect(team.members.e1?.role).toBe("explorer");
+	expect(team.members.e2?.role).toBe("explorer");
+
+	// 2) Multiple standing explorers inside a department also succeed
+	hireMembers(team, paths, [
 		{ name: "lead", codename: "Lin", role: "manager", department: "dev" },
-		{ name: "e2", codename: "Nova", role: "explorer", department: "dev" },
+		{ name: "e3", codename: "Iris", role: "explorer", department: "dev" },
+		{ name: "e4", codename: "Mina", role: "explorer", department: "dev" },
 	]);
 	saveTeam(paths, team);
 
-	// 3) Second explorer in "dev" is rejected
-	expect(() =>
-		hireMembers(team, paths, [{ name: "e3", codename: "Iris", role: "explorer", department: "dev" }]),
-	).toThrow(/department "dev" already has explorer "e2"/i);
-
-	// 4) Second explorer directly under boss is rejected
-	expect(() =>
-		hireMembers(team, paths, [{ name: "e4", codename: "Mina", role: "explorer", department: "" }]),
-	).toThrow(/boss direct tier already has explorer "e1"/i);
-
-	// 5) Moving an explorer across tiers into one that already holds an explorer is rejected
+	// 3) Moving a standing explorer into a department or direct tier that already holds explorers succeeds
 	const devDept = departmentBy(team, "dev")!;
-	expect(() => moveInto(team, devDept, team.members.e1!)).toThrow(/department "dev" already has explorer "e2"/i);
-	expect(() => moveMemberToDirect(team, team.members.e2!)).toThrow(/boss direct tier already has explorer "e1"/i);
+	moveInto(team, devDept, team.members.e1!);
+	expect(team.members.e1?.department).toBe("dev");
+	moveMemberToDirect(team, team.members.e3!);
+	expect(team.members.e3?.department).toBe("");
 });
 
 it("Layer 1 hard guard: refuses dispatching a reviewer to an active unfrozen worktree before deliver, and allows once delivered", async () => {

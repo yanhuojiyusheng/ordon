@@ -163,7 +163,7 @@ it("recallsForHost trims a legacy padded recall department and keeps the empty-d
 	expect(list.find((entry) => entry.name === "d1")?.department).toBe("");
 });
 
-it("restoreMember checks explorer uniqueness against the canonical department for legacy padded names", () => {
+it("restoreMember normalizes legacy padded recall department names when restoring an explorer alongside existing explorers", () => {
 	const team = legacyTeam({
 		departments: [{ name: "Research" }],
 		members: {
@@ -171,6 +171,7 @@ it("restoreMember checks explorer uniqueness against the canonical department fo
 		},
 		recalls: [recalled("ex3", "explorer", " Research ")],
 	});
-	expect(() => restoreMember(team, team.recalls![0]!)).toThrow(/department "Research" already has explorer "ex2"/);
-	expect(team.members.ex3).toBeUndefined();
+	const restored = restoreMember(team, team.recalls![0]!);
+	expect(restored.department).toBe("Research");
+	expect(team.members.ex3?.department).toBe("Research");
 });

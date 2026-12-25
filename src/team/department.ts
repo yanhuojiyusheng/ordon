@@ -423,26 +423,8 @@ export function markTemporaryDepartmentManagerDeparture(team: Team, dept: Depart
 	}
 }
 
-/** Single-source error suffix for the standalone standing-explorer per-tier uniqueness guard (pooled and temporary explorers are exempt). */
-export const STANDING_EXPLORER_CAP_HINT =
-	"keep at most 1 explorer (standing, outside pools) per department or tier and queue tasks serially (use reviewer for context-aware shards, or an explorer pool — standing or temporary: true — for parallel blind bursts)";
-
 /** Move a member out of its department and back under boss's direct command (if it was the manager, the department is left vacant and the member is demoted to worker). */
 export function moveMemberToDirect(team: Team, member: Member): void {
-	// Temporary and pooled explorers are exempt from the per-scope standalone uniqueness rule, matching `validateHireMembers`.
-	if (member.role === "explorer" && member.temporary !== true) {
-		const existing = Object.values(team.members).find(
-			(other) =>
-				other.name !== member.name &&
-				other.role === "explorer" &&
-				other.temporary !== true &&
-				!other.pool &&
-				departmentOf(other) === DIRECT,
-		);
-		if (existing) {
-			throw new TeamError(`boss direct tier already has explorer "${existing.name}"; ${STANDING_EXPLORER_CAP_HINT}`, "");
-		}
-	}
 	const from = departmentOf(member);
 	if (from) {
 		const old = departmentBy(team, from);
@@ -528,23 +510,6 @@ export function moveInto(team: Team, department: Department, member: Member, rol
 			`standing department "${department.name}" cannot have temporary member "${member.codename}" (${member.name}) as manager`,
 			"",
 		);
-	}
-	// Temporary and pooled explorers are exempt from the per-scope standalone uniqueness rule, matching `validateHireMembers`.
-	if (effectiveRole === "explorer" && member.temporary !== true) {
-		const existing = Object.values(team.members).find(
-			(other) =>
-				other.name !== member.name &&
-				other.role === "explorer" &&
-				other.temporary !== true &&
-				!other.pool &&
-				departmentOf(other) === department.name,
-		);
-		if (existing) {
-			throw new TeamError(
-				`department "${department.name}" already has explorer "${existing.name}"; ${STANDING_EXPLORER_CAP_HINT}`,
-				"",
-			);
-		}
 	}
 	// The department object must already be in team.departments: pushing to it before moving is a common pattern (used once in this file),
 	// but forgetting the push produces a ghost state where "the person hangs on a department that does not exist".
