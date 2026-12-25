@@ -345,8 +345,13 @@ it("rack-routing: when Node lacks TypeScript erase, starting a source rack gives
 	const dir = mkdtempSync(join(tmpdir(), "steward-rack-nots-"));
 	trackTempDir(dir);
 	// Only the capability verdict is swapped: `node_use_amaro` is a build-time constant and cannot be changed on this machine; everything else runs the real ensure/settle.
-	const original = { isSourceEntry: rackRuntime.isSourceEntry, typescriptSupported: rackRuntime.typescriptSupported };
+	const original = {
+		isSourceEntry: rackRuntime.isSourceEntry,
+		distEntry: rackRuntime.distEntry,
+		typescriptSupported: rackRuntime.typescriptSupported,
+	};
 	rackRuntime.isSourceEntry = () => true;
+	rackRuntime.distEntry = () => undefined;
 	rackRuntime.typescriptSupported = () => false;
 	const rack = new RackProcess("rack-no-ts", dir);
 	const crashes: string[] = [];
@@ -367,10 +372,52 @@ it("rack-routing: when Node lacks TypeScript erase, starting a source rack gives
 		expect(scope.entries("rack-exit").length, "an incompatible environment must not write a rack-exit crash log").toBe(0);
 	} finally {
 		rackRuntime.isSourceEntry = original.isSourceEntry;
+		rackRuntime.distEntry = original.distEntry;
 		rackRuntime.typescriptSupported = original.typescriptSupported;
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
 		scope.restore();
+	}
+});
+
+it("rack-routing: when Node lacks TypeScript erase but dist/rack/rack.js exists, RackProcess automatically falls back to the compiled JS entry without --experimental-strip-types", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-dist-fallback-"));
+	trackTempDir(dir);
+	const fakeDistRack = join(dir, "dist-rack.mjs");
+	writeFileSync(
+		fakeDistRack,
+		[
+			'import { createInterface } from "node:readline";',
+			'const rl = createInterface({ input: process.stdin });',
+			'rl.on("line", (line) => {',
+			'  const msg = JSON.parse(line);',
+			'  if (msg.type === "hello") {',
+			'    process.stdout.write(JSON.stringify({ id: msg.id, type: "reply", ok: true, data: { pid: process.pid, execArgv: process.execArgv } }) + "\\n");',
+			'  }',
+			'});',
+		].join("\n"),
+		"utf8",
+	);
+	const original = {
+		isSourceEntry: rackRuntime.isSourceEntry,
+		distEntry: rackRuntime.distEntry,
+		typescriptSupported: rackRuntime.typescriptSupported,
+	};
+	rackRuntime.isSourceEntry = () => true;
+	rackRuntime.distEntry = () => fakeDistRack;
+	rackRuntime.typescriptSupported = () => false;
+	const rack = new RackProcess("rack-dist-fallback", dir);
+	try {
+		const hello = (await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS)) as { pid?: number; execArgv?: string[] };
+		expect(typeof hello.pid).toBe("number");
+		expect(hello.execArgv ?? []).not.toContain("--experimental-strip-types");
+		expect((rack as unknown as { sourceEntry?: boolean }).sourceEntry).toBe(false);
+	} finally {
+		rackRuntime.isSourceEntry = original.isSourceEntry;
+		rackRuntime.distEntry = original.distEntry;
+		rackRuntime.typescriptSupported = original.typescriptSupported;
+		await rack.shutdown().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
 	}
 });
 

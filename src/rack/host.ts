@@ -176,6 +176,10 @@ export const rackRuntime = {
 	isSourceEntry(dir: string = import.meta.dirname): boolean {
 		return existsSync(join(dir, "rack.ts"));
 	},
+	distEntry(dir: string = import.meta.dirname): string | undefined {
+		const candidate = resolve(dir, "../../dist/rack/rack.js");
+		return existsSync(candidate) ? candidate : undefined;
+	},
 	typescriptSupported(config: { variables?: Record<string, unknown> } = process.config): boolean {
 		// Only an explicit build-time "off" counts as unsupported; a missing field is left to the child to report, never pre-rejecting a newer Node.
 		return config?.variables?.["node_use_amaro"] !== false;
@@ -880,20 +884,35 @@ export class RackProcess {
 		if (this.environmentFailure) throw new Error(hintCannotStart(this.name, this.environmentFailure, this.lang));
 		// A process really is about to start: void the previously queued backoff respawn (otherwise one more would be started afterwards).
 		this.clearRespawnTimer();
-		// A source run uses rack.ts; after being compiled by tsc (unit tests / manual checks) it is rack.js.
+		// A source run uses rack.ts; after being compiled by tsc (unit tests / manual checks / `pnpm build`) it is rack.js.
 		const dir = import.meta.dirname;
 		const source = rackRuntime.isSourceEntry(dir);
-		this.sourceEntry = source;
-		// When the environment lacks TypeScript stripping, do not even try to spawn the source entry: give the fix that can actually be followed first.
-		// Here `node_use_amaro=false` may be said: `typescriptSupported()` only negates when the build-time field really read false.
-		if (source && !rackRuntime.typescriptSupported()) {
-			this.environmentFailure = typeScriptEnvironmentHint(ENV_HINT_BUILD, this.lang);
-			throw new Error(hintCannotStart(this.name, this.environmentFailure, this.lang));
+		let entry: string;
+		if (this.entryOverride) {
+			this.sourceEntry = source;
+			entry = this.entryOverride;
+		} else if (source && !rackRuntime.typescriptSupported()) {
+			// When Pi loaded `src/index.ts` on a non-Amaro Node build (e.g. Debian/Ubuntu), prefer a prebuilt
+			// `dist/rack/rack.js` produced by `pnpm build` before failing with ERR_NO_TYPESCRIPT.
+			const distFallback = rackRuntime.distEntry(dir);
+			if (distFallback) {
+				this.sourceEntry = false;
+				entry = distFallback;
+			} else {
+				this.sourceEntry = true;
+				this.environmentFailure = typeScriptEnvironmentHint(ENV_HINT_BUILD, this.lang);
+				throw new Error(hintCannotStart(this.name, this.environmentFailure, this.lang));
+			}
+		} else {
+			this.sourceEntry = source;
+			entry = source ? join(dir, "rack.ts") : join(dir, "rack.js");
 		}
-		const entry = this.entryOverride ?? (source ? join(dir, "rack.ts") : join(dir, "rack.js"));
 		// A new generation starts with an empty inbound buffer: no partial frame left over from a dead process may be glued onto its first reply.
 		this.buffer = "";
-		const child = spawn(this.execPath, ["--experimental-strip-types", "--no-warnings", entry], {
+		const spawnArgs = entry.endsWith(".ts")
+			? ["--experimental-strip-types", "--no-warnings", entry]
+			: ["--no-warnings", entry];
+		const child = spawn(this.execPath, spawnArgs, {
 			cwd: this.cwd,
 			stdio: ["pipe", "pipe", "pipe"],
 			env: rackSpawnEnv(this.rackSize, process.env, process.argv[1], {
