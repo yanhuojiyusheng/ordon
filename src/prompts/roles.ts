@@ -82,15 +82,27 @@ export function rolePrompt(
 	// The whole sentence is assembled by code, leaving only placeholders in the template: quotes, articles and spacing are carried by each branch itself,
 	// and assembly must not be pushed into templates (otherwise it renders double-space sentences like `You are a member of the "docs"  department.`).
 	const where = dept ? `the "${dept}" department` : "the boss's direct staff";
-	const identity = dept ? `You are a member of the "${dept}" department.` : "You are a member directly reporting to boss.";
+	const memberIdentity = dept ? `You are a member of the "${dept}" department.` : "You are a member directly reporting to boss.";
 	const up = upOf(team, member);
 	const rawRoleSection = member.role !== "boss" && Object.hasOwn(ROLE_PROMPTS, member.role)
-		? `${ROLE_PROMPTS[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "none")}\n`
+		? ROLE_PROMPTS[member.role].replaceAll("{{where}}", () => where).replaceAll("{{department}}", () => dept || "none")
 		: "";
 	const roleSection =
 		member.role === "manager" && options?.directSpanRemindThreshold !== undefined
 			? applyDirectSpanThreshold(rawRoleSection, options.directSpanRemindThreshold)
 			: rawRoleSection;
+	const trimmedRole = roleSection.trim();
+	// Managers lead with their department-manager authority and orchestration sections upfront (mirroring boss.md)
+	// before shared member discipline, avoiding a duplicate "member of ..." opening and keeping the delegation posture first.
+	let identity = memberIdentity;
+	let leadRolePrompt = "";
+	let tailRolePrompt = trimmedRole ? `${trimmedRole}\n\n` : "";
+	if (member.role === "manager" && trimmedRole) {
+		const splitIdx = trimmedRole.indexOf("\n\n");
+		identity = splitIdx >= 0 ? trimmedRole.slice(0, splitIdx) : trimmedRole;
+		leadRolePrompt = splitIdx >= 0 ? `${trimmedRole.slice(splitIdx + 2)}\n\n` : "";
+		tailRolePrompt = "";
+	}
 	const values = {
 		name: member.name,
 		codename: member.codename,
@@ -99,10 +111,11 @@ export function rolePrompt(
 		where,
 		identity,
 		up,
-		rolePrompt: roleSection,
+		leadRolePrompt,
+		rolePrompt: tailRolePrompt,
 	};
 	const base = MEMBER_BASE.replace(
-		/\{\{(name|codename|role|department|where|identity|up|rolePrompt)\}\}/g,
+		/\{\{(name|codename|role|department|where|identity|up|leadRolePrompt|rolePrompt)\}\}/g,
 		(_match, key: keyof typeof values) => values[key],
 	);
 	const lines = [base];

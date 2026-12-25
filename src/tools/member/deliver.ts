@@ -73,7 +73,7 @@ const parameters = Type.Object({
 
 const DELIVER_DESCRIPTION =
 	`[model-only] Call alone once verified to submit a versioned deliverable (<= ${DELIVERABLE_MAX_CHARS} chars; <= ${DELIVERABLE_INLINE_MAX_CHARS} chars inline, longer saved as summary+path; concise bullet points, no raw logs/diffs/code blocks in JSON strings). ` +
-	`Only summary is always required (reworkResponse required on v2+). On your sole open task, terminates this turn and freezes your worktree read-only until a new round or settlement.`;
+	`Only summary is always required (reworkResponse required on v2+). On your sole open task, terminates this turn and freezes any isolated task worktree read-only until a new round or settlement.`;
 const DELIVER_SNIPPET = `Call alone to submit versioned deliverable (<= ${DELIVERABLE_MAX_CHARS} chars); ends turn on sole task.`;
 
 export function createDeliverTool(

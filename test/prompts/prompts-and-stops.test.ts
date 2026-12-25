@@ -85,6 +85,22 @@ it("prompts: members use the unified role prompt, appending a supplement only wh
 	expect(def.includes("## Speaking Style (Hard Requirement)"), "should contain the shared member discipline").toBeTruthy();
 	expect(def.includes(ROLE_PROMPTS.worker), "should contain the unified worker role prompt").toBeTruthy();
 	expect(!def.includes("## Role Addendum") && !def.includes("## Member Addendum"), "no empty supplement section should be assembled without custom files").toBeTruthy();
+	expect(def, "worker prompt must expand all template placeholders").not.toMatch(/\{\{(?:leadRolePrompt|rolePrompt|identity)\}\}/);
+
+	// Manager prompt leads directly with department-manager identity and authority sections before shared member discipline (never "You are a member of ...").
+	hireMembers(team, paths, [{ name: "m1", codename: "Ada", role: "manager", department: "core" }]);
+	const mgrPrompt = rolePrompt(team, team.members["m1"]!, paths);
+	expect(mgrPrompt.startsWith('You are the manager of the "core" department, answering to your superior:'), `manager prompt should lead with manager identity:\n${mgrPrompt.slice(0, 160)}`).toBe(true);
+	expect(mgrPrompt, "manager prompt must not duplicate a generic member opening").not.toContain('You are a member of the "core" department.');
+	expect(mgrPrompt, "manager prompt must expand all template placeholders").not.toMatch(/\{\{(?:leadRolePrompt|rolePrompt|identity)\}\}/);
+	const authIdx = mgrPrompt.indexOf("## 1. Authority and Organization");
+	const isoIdx = mgrPrompt.indexOf("## 2. Isolation and Execution");
+	const ctxIdx = mgrPrompt.indexOf("## Context Authority and Boundaries");
+	const collabIdx = mgrPrompt.indexOf("## Collaboration Tool Discipline");
+	expect(authIdx).toBeGreaterThan(0);
+	expect(isoIdx).toBeGreaterThan(authIdx);
+	expect(ctxIdx).toBeGreaterThan(isoIdx);
+	expect(collabIdx).toBeGreaterThan(ctxIdx);
 
 	mkdirSync(paths.agents, { recursive: true });
 	writeFileSync(join(paths.agents, "worker.md"), "Prefers small incremental commits and writing assertions first.", "utf8");
@@ -717,7 +733,7 @@ it("prompts & tools: context-aware evaluation goes to reviewers, standing explor
 it("prompts & docs: deliver freeze wording names new round/settlement (never talk), and DESIGN lists profile/settings subcommands", () => {
 	const memberTemplate = readFileSync(join(process.cwd(), "src/prompts/member.md"), "utf8");
 	expect(memberTemplate).not.toMatch(/until `rework_task` or `talk`/);
-	expect(memberTemplate).toMatch(/freezes your worktree read-only[^.]*new round or settlement/);
+	expect(memberTemplate).toMatch(/freezes any isolated task worktree read-only[^.]*new round or settlement/);
 	expect(memberTemplate).toContain("does not move workflow/task state");
 
 	const design = readFileSync(join(process.cwd(), "docs/DESIGN.md"), "utf8");
