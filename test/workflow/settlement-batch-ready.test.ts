@@ -20,6 +20,7 @@ import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { renderAwaitingSettlementWorkflowsBlock } from "../../src/workflow/settlement-summary.js";
 import { readTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.js";
 import { serializeLiveWorkflowForJson } from "../../src/workflow/wf-snapshot.js";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 async function waitFor(pred: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
@@ -47,16 +48,8 @@ afterEach(async () => {
 });
 
 function initGitRepo(): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-settlement-ready-"));
+	const dir = freshTemplateRepo("settlement-ready", { branch: "master", files: { "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n", "shared.ts": "export const shared = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	tempDirs.push(dir);
-	execFileSync("git", ["init", "-q"], { cwd: dir });
-	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-	execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
-	writeFileSync(join(dir, "b.ts"), "export const b = 1;\n");
-	writeFileSync(join(dir, "shared.ts"), "export const shared = 1;\n");
-	execFileSync("git", ["add", "."], { cwd: dir });
-	execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
 	return dir;
 }
 

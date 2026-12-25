@@ -15,6 +15,7 @@ import { configLockPath } from "../../src/project/config.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs } from "../../src/team/team.ts";
 import { spawnProbe } from "../helpers/child-probe.ts";
+import { trackTempDir } from "../helpers/fixture.ts";
 import { makeCmdDeps } from "./helpers/make-command-deps.ts";
 
 const readJson = (file: string): Record<string, unknown> => JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
@@ -22,7 +23,7 @@ const readJson = (file: string): Record<string, unknown> => JSON.parse(readFileS
 // The English copy is used here on purpose: this file asserts message text, and keeping it English-only also keeps the
 // docs gate (`check:docs` i18n allowlist) clean without touching the allowlist.
 const setup = () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-delivery-lock-"));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-delivery-lock-")));
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const fixtures = makeCmdDeps(dir);

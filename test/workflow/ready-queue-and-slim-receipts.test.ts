@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -21,22 +21,10 @@ import {
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { fastWorktreeConflictMarker } from "../../src/workflow/worktree.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
-
-function gitIn(dir: string, ...args: string[]): string {
-	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
+import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n", "utf8");
-	writeFileSync(join(dir, "app.ts"), "export const v = 1;\n", "utf8");
-	gitIn(dir, "add", ".gitignore", "app.ts");
-	gitIn(dir, "commit", "-m", "init");
-	return dir;
+	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 function resolveWorktreeGitDir(wtPath: string): string {

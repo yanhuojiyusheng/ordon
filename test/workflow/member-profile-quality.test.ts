@@ -1,5 +1,5 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+
+import { existsSync, mkdtempSync, } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -24,23 +24,10 @@ import { appendTaskMetric } from "../../src/workflow/metrics.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory } from "../../src/workflow/task-history.ts";
 import { recordTaskVerification } from "../../src/workflow/verification-store.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
-
-function gitIn(dir: string, ...args: string[]): string {
-	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
+import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n", "utf8");
-	mkdirSync(join(dir, "src", "workflow"), { recursive: true });
-	writeFileSync(join(dir, "src", "workflow", "engine.ts"), "export const v = 1;\n", "utf8");
-	gitIn(dir, "add", ".");
-	gitIn(dir, "commit", "-m", "init repo");
-	return dir;
+	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n", "src/workflow/engine.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
 }
 
 function setupRuntime(tag: string) {

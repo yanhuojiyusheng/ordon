@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,22 +10,10 @@ import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import { PROFILE_NOT_FOUND_PREFIX, profileKey } from "../../src/workflow/member-profile.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
-
-function gitIn(dir: string, ...args: string[]): string {
-	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
+import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n", "utf8");
-	writeFileSync(join(dir, "README.md"), "# fixture\n", "utf8");
-	gitIn(dir, "add", ".");
-	gitIn(dir, "commit", "-m", "init repo");
-	return dir;
+	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n", "README.md": "# fixture\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
 }
 
 function setupRuntime(tag: string) {

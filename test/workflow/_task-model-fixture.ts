@@ -6,7 +6,7 @@
  * `buildSampleTeam`/`hireApproved` (`helpers/team-factory.ts`) and `spawnProbe` (`helpers/child-probe.ts`).
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -31,7 +31,7 @@ import type {
 import type { WorktreeRecord, WorkingTreeSnapshot } from "../../src/workflow/worktree.ts";
 import { stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
 import type { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { trackTempDir } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackTempDir } from "../helpers/fixture.ts";
 import { buildSampleTeam as buildSampleTeamRows, type SampleMemberInput } from "../helpers/team-factory.ts";
 
 /** Repo root: the source-text scan (`:7385-7394`) and the direct run of `src/rack/rack.ts` both use it as the base. */
@@ -137,16 +137,14 @@ export async function assertRejects(
 	}
 }
 
-/** Create a temporary git repository (already has one init commit); `trackTempDir` reclaims the directory. */
+/** Create a temporary git repository (already has one init commit); `freshTemplateRepo` reclaims the directory. */
 export function initGitRepo(prefix: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
-	execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
-	execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-	writeFileSync(join(dir, "README.md"), "init\n", "utf8");
-	execFileSync("git", ["add", "-A"], { cwd: dir });
-	execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
-	return dir;
+	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", {
+		branch: "main",
+		files: { "README.md": "init\n" },
+		userName: "Test",
+		userEmail: "test@example.com",
+	});
 }
 
 /**

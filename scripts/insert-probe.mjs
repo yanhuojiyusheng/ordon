@@ -13,18 +13,14 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const buildDir = join(tmpdir(), "steward-insert");
-const { execFileSync } = await import("node:child_process");
-execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDir", buildDir, "--declaration", "false"], {
-	cwd: root,
-	stdio: "inherit",
-});
-
-const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
-const { stewardPaths } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
-
+const buildDir = mkdtempSync(join(tmpdir(), "steward-insert-build-"));
 const workdir = mkdtempSync(join(tmpdir(), "steward-insert-probe-"));
-const paths = stewardPaths(workdir);
+const cleanup = () => {
+	rmSync(workdir, { recursive: true, force: true });
+	rmSync(buildDir, { recursive: true, force: true });
+};
+
+let pool;
 let failed = 0;
 const check = (name, ok, detail) => {
 	console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `：${detail}` : ""}`);
@@ -33,12 +29,23 @@ const check = (name, ok, detail) => {
 
 const timeout = setTimeout(() => {
 	console.log("FAIL  the probe timed out (240s)");
+	pool?.shutdown();
+	cleanup();
 	process.exit(1);
 }, 240_000);
 timeout.unref();
 
-const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 try {
+	const { execFileSync } = await import("node:child_process");
+	execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDir", buildDir, "--declaration", "false"], {
+		cwd: root,
+		stdio: "inherit",
+	});
+
+	const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
+	const { stewardPaths } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
+	const paths = stewardPaths(workdir);
+	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 	// First job: slow work (count to 60); second: quick work. The second must be sent while the first is still running.
 	const first = pool.insertAndWait("w1", "Count from 1 to 60, one number per line, nothing omitted.", 240_000);
 	await new Promise((r) => setTimeout(r, 1500));
@@ -59,8 +66,8 @@ try {
 } catch (error) {
 	check("inserting while busy raises no error", false, error.message);
 } finally {
-	pool.shutdown();
-	rmSync(workdir, { recursive: true, force: true });
+	pool?.shutdown();
+	cleanup();
 }
 
 console.log();

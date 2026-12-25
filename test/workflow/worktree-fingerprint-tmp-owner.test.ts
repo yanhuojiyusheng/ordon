@@ -5,7 +5,6 @@
  * same-prefix directory without the marker is never deleted.
  */
 
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,20 +12,10 @@ import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { DEFAULT_STALE_TMP_MS, MANAGED_TMP_MARKER, markManagedTempDir, sweepStaleTempDirs } from "../../src/project/tmp-cleanup.js";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/worktree-fingerprint.ts";
-
-function git(cwd: string, args: string[]): string {
-	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 function initRepo(): string {
-	const dir = mkdtempSync(join(tmpdir(), "git-hash-repo-"));
-	git(dir, ["init", "-b", "master"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
-	return dir;
+	return freshTemplateRepo("git-hash-repo", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 it("sweepStaleTempDirs reclaims a marked steward-git-hash-* crash leftover but never an unmarked same-prefix dir", () => {

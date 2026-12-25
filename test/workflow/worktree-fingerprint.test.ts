@@ -1,26 +1,18 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.js";
 import { findReusableVerificationPass } from "../../src/workflow/verification.js";
-import { trackTempDir } from "../helpers/fixture.js";
+import { freshTemplateRepo, } from "../helpers/fixture.js";
 
 function gitIn(dir: string, ...args: string[]): string {
 	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, "tracked.txt"), "tracked\n", "utf8");
-	gitIn(dir, "add", "tracked.txt");
-	gitIn(dir, "commit", "-m", "init");
-	return dir;
+	return freshTemplateRepo(tag, { branch: "master", files: { "tracked.txt": "tracked\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 it("worktree fingerprint detects same-size content changes in untracked paths with trailing spaces and special characters", () => {

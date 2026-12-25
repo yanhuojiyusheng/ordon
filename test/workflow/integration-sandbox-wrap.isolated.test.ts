@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
@@ -13,7 +12,7 @@ import {
 } from "../../src/workflow/acceptance-runner.js";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 const { sandboxState, sandboxCalls } = vi.hoisted(() => ({
 	sandboxState: { available: true },
@@ -46,14 +45,7 @@ function gitIn(dir: string, ...args: string[]): string {
 }
 
 function freshGitRepo(prefix: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-	gitIn(dir, "add", ".");
-	gitIn(dir, "commit", "-m", "init");
-	return dir;
+	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 function addWorkerWorktree(dir: string, name: string): string {

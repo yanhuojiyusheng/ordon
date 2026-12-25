@@ -1,6 +1,5 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
@@ -15,26 +14,10 @@ import {
 	readWorkflowLedger,
 } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
-
-function git(cwd: string, args: string[]): string {
-	return execFileSync("git", args, {
-		cwd,
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-	}).trim();
-}
+import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function initGitRepo(prefix: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
-	git(dir, ["init", "-b", "master"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	writeFileSync(join(dir, ".gitignore"), "dist/\n", "utf8");
-	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
-	return dir;
+	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { ".gitignore": "dist/\n", "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 async function waitFor(

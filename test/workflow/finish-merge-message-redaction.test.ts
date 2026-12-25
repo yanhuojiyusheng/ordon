@@ -6,8 +6,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
@@ -15,7 +14,7 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { redactCommandSecrets } from "../../src/workflow/report.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 const RAW_MESSAGE = "feat: update config Authorization: Bearer tok_live_abcdef123456";
 
@@ -24,14 +23,7 @@ function git(cwd: string, args: string[]): string {
 }
 
 function initGitRepo(prefix: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
-	git(dir, ["init", "-b", "master"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
-	return dir;
+	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {

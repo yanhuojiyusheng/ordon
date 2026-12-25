@@ -6,8 +6,7 @@
  * file and blocks delivery.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
@@ -16,7 +15,7 @@ import { mutateWorkflowLedger, readWorkflowLedger } from "../../src/workflow/gra
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { createWorktree, headCommitOf, listChangedFiles, type WorktreeRecord } from "../../src/workflow/worktree.ts";
 import { checkpointSharedWorktreeForStep } from "../../src/workflow/worktree-coordinator.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 import { seedLedger } from "./_ledger-fixture.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -24,15 +23,7 @@ function git(cwd: string, args: string[]): string {
 }
 
 function initGitRepo(prefix: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
-	git(dir, ["init", "-b", "master"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-	writeFileSync(join(dir, "b.ts"), "export const b = 1;\n", "utf8");
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
-	return dir;
+	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {

@@ -1,7 +1,5 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+
+import { rmSync, } from "node:fs";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { bossActiveWorktreeEditGuard, draftToolGate } from "../../src/extension/steward.js";
@@ -17,6 +15,7 @@ import { createWfToolDocs, finishWfToolDocs, getWfToolDocs, updateWfToolDocs } f
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import type { GetWfJsonSnapshot, LiveToolRegistrySnapshot } from "../../src/workflow/wf-snapshot.js";
 import { createWorktree, departmentWorktreeId } from "../../src/workflow/worktree.js";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -34,19 +33,9 @@ afterEach(async () => {
 	}
 });
 
-function git(cwd: string, args: string[]): string {
-	return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-}
-
 function initGitProject(): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-capabilities-"));
+	const dir = freshTemplateRepo("capabilities", { branch: "master", files: { "README.md": "# test\n" }, userName: "Test", userEmail: "test@example.com" });
 	tempDirs.push(dir);
-	git(dir, ["init", "-b", "master"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	writeFileSync(join(dir, "README.md"), "# test\n");
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
 	return dir;
 }
 

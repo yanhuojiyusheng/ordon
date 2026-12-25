@@ -1,5 +1,5 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -34,6 +34,7 @@ import { readTaskHistoryAll, appendTaskHistory } from "../../src/workflow/task-h
 import { recordTaskWorktreeDroppedUnmergedForHost, type DependencyReconcileHooks } from "../../src/workflow/tasks/dependencies.js";
 import { readTaskLedger, type TaskStoreMutation } from "../../src/workflow/task-store.js";
 import { WaitBarrierManager } from "../../src/workflow/wait-barrier.js";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -57,21 +58,9 @@ afterEach(async () => {
 	}
 });
 
-function gitIn(dir: string, ...args: string[]): string {
-	return execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
-}
-
 function freshGitRepo(prefix: string): string {
-	const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
+	const dir = freshTemplateRepo(prefix, { branch: "master", files: { "src/store.ts": "export const version = 1;\n", "src/cli.ts": "export const cli = true;\n" }, userName: "Test User", userEmail: "test@example.com" });
 	tmpDirs.push(dir);
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.name", "Test User");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	mkdirSync(join(dir, "src"), { recursive: true });
-	writeFileSync(join(dir, "src/store.ts"), "export const version = 1;\n", "utf8");
-	writeFileSync(join(dir, "src/cli.ts"), "export const cli = true;\n", "utf8");
-	gitIn(dir, "add", ".");
-	gitIn(dir, "commit", "-m", "init");
 	return dir;
 }
 

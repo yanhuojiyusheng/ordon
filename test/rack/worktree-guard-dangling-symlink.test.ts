@@ -16,6 +16,7 @@ import {
 	checkWorktreeToolCall,
 	isWorktreeOutOfBoundsWritePath,
 } from "../../src/rack/worktree-guard.ts";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const cleanupDirs: string[] = [];
 
@@ -27,13 +28,7 @@ function createWorktreeFixture() {
 	const root = mkdtempSync(join(tmpdir(), "steward-wt-dangling-"));
 	cleanupDirs.push(root);
 	const repo = join(root, "repo");
-	mkdirSync(join(repo, "src"), { recursive: true });
-	execFileSync("git", ["init", "-b", "master"], { cwd: repo, stdio: "pipe" });
-	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, stdio: "pipe" });
-	execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, stdio: "pipe" });
-	writeFileSync(join(repo, "src", "a.ts"), "export const a = 1;\n", "utf8");
-	execFileSync("git", ["add", "."], { cwd: repo, stdio: "pipe" });
-	execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "pipe" });
+	copyTemplateRepoInto(repo, { branch: "master", files: { "src/a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 
 	const wt = join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees", "t-own");
 	mkdirSync(join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees"), {

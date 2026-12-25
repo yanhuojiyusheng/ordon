@@ -21,6 +21,7 @@ import {
 	loadWorktreesDetailed,
 	mergeWorktree,
 } from "../../src/workflow/worktree.ts";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -49,16 +50,8 @@ function gitIn(dir: string, ...args: string[]): string {
 }
 
 function freshGitRepo(prefix: string): string {
-	const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
+	const dir = freshTemplateRepo(prefix, { branch: "master", files: { "src/a.ts": "export const a = 1;\n", "src/b.ts": "export const b = 1;\n" }, userName: "Test User", userEmail: "test@example.com" });
 	tmpDirs.push(dir);
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.name", "Test User");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	mkdirSync(join(dir, "src"), { recursive: true });
-	writeFileSync(join(dir, "src", "a.ts"), "export const a = 1;\n", "utf8");
-	writeFileSync(join(dir, "src", "b.ts"), "export const b = 1;\n", "utf8");
-	gitIn(dir, "add", ".");
-	gitIn(dir, "commit", "-m", "init");
 	return dir;
 }
 

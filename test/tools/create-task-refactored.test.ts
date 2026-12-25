@@ -1,7 +1,6 @@
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+
+import { rmSync, } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import type { RackEvent } from "../../src/rack/rack-protocol.js";
@@ -13,6 +12,7 @@ import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.js";
 import { createMemberUpdateWfTool } from "../../src/tools/member/update-wf.js";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const cleanupDirs: string[] = [];
 const activeRuntimes: StewardRuntime[] = [];
@@ -35,21 +35,9 @@ afterEach(async () => {
 	}
 });
 
-function git(dir: string, args: string[]): void {
-	execFileSync("git", args, { cwd: dir, stdio: "pipe" });
-}
-
 function setupGitRuntime(prefix: string, staff: Array<{ name: string; codename: string; role: "worker" | "reviewer" | "explorer" | "manager"; department?: string }>) {
-	const dir = mkdtempSync(join(tmpdir(), `steward-${prefix}-`));
+	const dir = freshTemplateRepo(prefix, { branch: "master", files: { "src/app.ts": "export const v = 1;\n", ".gitignore": ".pi/\n" }, userName: "Test", userEmail: "test@example.com" });
 	cleanupDirs.push(dir);
-	git(dir, ["init", "-q"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	mkdirSync(join(dir, "src"), { recursive: true });
-	writeFileSync(join(dir, "src/app.ts"), "export const v = 1;\n", "utf8");
-	writeFileSync(join(dir, ".gitignore"), ".pi/\n", "utf8");
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
 
 	const bossAnnouncements: string[] = [];
 	const rt = new StewardRuntime({

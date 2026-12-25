@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -22,29 +22,10 @@ import {
 } from "../../src/workflow/member-profile.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory, readTaskHistoryAll } from "../../src/workflow/task-history.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
-
-function gitIn(dir: string, ...args: string[]): string {
-	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
+import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n", "utf8");
-	mkdirSync(join(dir, "src", "team"), { recursive: true });
-	mkdirSync(join(dir, "src", "project"), { recursive: true });
-	mkdirSync(join(dir, "src", "workflow"), { recursive: true });
-	mkdirSync(join(dir, "src", "tui"), { recursive: true });
-	writeFileSync(join(dir, "src", "team", "approval.ts"), "export const a = 1;\n", "utf8");
-	writeFileSync(join(dir, "src", "project", "paths.ts"), "export const p = 1;\n", "utf8");
-	writeFileSync(join(dir, "src", "workflow", "engine.ts"), "export const w = 1;\n", "utf8");
-	writeFileSync(join(dir, "src", "tui", "panel.ts"), "export const u = 1;\n", "utf8");
-	gitIn(dir, "add", ".");
-	gitIn(dir, "commit", "-m", "init repo");
-	return dir;
+	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n", "src/team/approval.ts": "export const a = 1;\n", "src/project/paths.ts": "export const p = 1;\n", "src/workflow/engine.ts": "export const w = 1;\n", "src/tui/panel.ts": "export const u = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
 }
 
 function setupRuntime(tag: string) {

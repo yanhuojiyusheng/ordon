@@ -93,7 +93,9 @@ let templateCleanupRegistered = false;
 
 export interface TemplateRepoOptions {
 	branch?: string;
+	/** Initial committed files (pass `{}` with `allowEmpty: true` for an empty initial commit). */
 	files?: Record<string, string>;
+	allowEmpty?: boolean;
 	userEmail?: string;
 	userName?: string;
 	commitMessage?: string;
@@ -101,11 +103,12 @@ export interface TemplateRepoOptions {
 
 function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 	const branch = options.branch ?? "main";
-	const files = options.files ?? { "README.md": "hello\n" };
+	const allowEmpty = Boolean(options.allowEmpty);
+	const files = options.files ?? (allowEmpty ? {} : { "README.md": "hello\n" });
 	const userEmail = options.userEmail ?? "t@example.com";
 	const userName = options.userName ?? "t";
 	const commitMessage = options.commitMessage ?? "init";
-	const key = JSON.stringify({ branch, files, userEmail, userName, commitMessage });
+	const key = JSON.stringify({ branch, files, allowEmpty, userEmail, userName, commitMessage });
 	const cached = templateRepos.get(key);
 	if (cached && existsSync(cached)) return cached;
 
@@ -134,8 +137,8 @@ function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 	const excludeFile = join(dir, ".git", "info", "exclude");
 	mkdirSync(dirname(excludeFile), { recursive: true });
 	writeFileSync(excludeFile, ".steward-tmp-owner.json\n", { encoding: "utf8", flag: "a" });
-	runGit(["add", "-A"]);
-	runGit(["commit", "-q", "-m", commitMessage]);
+	if (Object.keys(files).length > 0) runGit(["add", "-A"]);
+	runGit(["commit", "-q", ...(allowEmpty ? ["--allow-empty"] : []), "-m", commitMessage]);
 	templateRepos.set(key, dir);
 	if (!templateCleanupRegistered) {
 		templateCleanupRegistered = true;
@@ -154,13 +157,23 @@ function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 }
 
 /**
+ * Copy a per-worker cached 1-commit template git repository into `destDir` (`< 1ms` vs ~50ms for 6 synchronous `git`
+ * child processes). Caller owns `destDir` cleanup (or use `freshTemplateRepo` for automatic `trackTempDir` cleanup).
+ */
+export function copyTemplateRepoInto(destDir: string, options: TemplateRepoOptions = {}): string {
+	const tpl = ensureTemplateRepo(options);
+	mkdirSync(destDir, { recursive: true });
+	cpSync(tpl, destDir, { recursive: true });
+	return destDir;
+}
+
+/**
  * Create a clean 1-commit git repository by copying a per-worker cached template directory (`< 1ms` vs ~50ms for
  * 6 synchronous `git` child processes). Cleaned up automatically by `afterEach` via `trackTempDir`.
  */
 export function freshTemplateRepo(tag: string, options: TemplateRepoOptions = {}): string {
-	const tpl = ensureTemplateRepo(options);
 	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
-	cpSync(tpl, dir, { recursive: true });
+	copyTemplateRepoInto(dir, options);
 	return trackTempDir(dir);
 }
 

@@ -12,7 +12,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { freshProject, trackRuntime } from "../helpers/fixture.ts";
+import { copyTemplateRepoInto, freshProject, trackRuntime } from "../helpers/fixture.ts";
 import { fireMembers, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -99,16 +99,18 @@ export interface GitRepo extends TempProject {
 	head(): string;
 }
 
-/** Create a temp repo with `git init` done and a first commit made. */
+/** Create a temp repo with `git init` done and a first commit made (`< 1ms` via cached template copy). */
 export function useGitRepo(tag: string): GitRepo {
 	const project = useTempProject(tag);
+	copyTemplateRepoInto(project.dir, {
+		branch: "main",
+		allowEmpty: true,
+		userName: "Test",
+		userEmail: "test@example.com",
+	});
 	const git = (args: string[]): void => {
 		execFileSync("git", args, { cwd: project.dir, stdio: "pipe" });
 	};
-	git(["init", "-q", "-b", "main"]);
-	git(["config", "user.name", "Test"]);
-	git(["config", "user.email", "test@example.com"]);
-	git(["commit", "-q", "--allow-empty", "-m", "init"]);
 	return {
 		...project,
 		git,

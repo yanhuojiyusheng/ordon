@@ -16,22 +16,14 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const buildDir = join(tmpdir(), "steward-terminal-probe-build");
-execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDir", buildDir, "--declaration", "false"], {
-	cwd: root,
-	stdio: "inherit",
-});
-for (const name of readdirSync(join(root, "src/prompts"))) {
-	if (name.endsWith(".md") && name !== "AGENTS.md") {
-		cpSync(join(root, "src/prompts", name), join(buildDir, "prompts", name));
-	}
-}
-
-const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
-const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
-
+const buildDir = mkdtempSync(join(tmpdir(), "steward-terminal-probe-build-"));
 const workdir = mkdtempSync(join(tmpdir(), "steward-terminal-probe-"));
-const paths = stewardPaths(workdir);
+const cleanup = () => {
+	rmSync(workdir, { recursive: true, force: true });
+	rmSync(buildDir, { recursive: true, force: true });
+};
+
+let pool;
 let failed = 0;
 const check = (name, ok, detail) => {
 	console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `：${detail}` : ""}`);
@@ -39,13 +31,28 @@ const check = (name, ok, detail) => {
 };
 
 const timeout = setTimeout(() => {
-		console.log("FAIL  the probe timed out (240s)");
+	console.log("FAIL  the probe timed out (240s)");
+	pool?.shutdown();
+	cleanup();
 	process.exit(1);
 }, 240_000);
 timeout.unref();
 
-let pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 try {
+	execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDir", buildDir, "--declaration", "false"], {
+		cwd: root,
+		stdio: "inherit",
+	});
+	for (const name of readdirSync(join(root, "src/prompts"))) {
+		if (name.endsWith(".md") && name !== "AGENTS.md") {
+			cpSync(join(root, "src/prompts", name), join(buildDir, "prompts", name));
+		}
+	}
+
+	const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
+	const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
+	const paths = stewardPaths(workdir);
+	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 	const wire = (p) => {
 		p.bindSession("w1", sessionFile(paths, "w1", 1));
 		p.bindGeneration("w1", 1);
@@ -104,8 +111,8 @@ try {
 } catch (error) {
 	check("the terminal probe finished", false, error.message);
 } finally {
-	pool.shutdown();
-	rmSync(workdir, { recursive: true, force: true });
+	pool?.shutdown();
+	cleanup();
 }
 
 console.log();

@@ -1,5 +1,5 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+
+import { mkdtempSync, rmSync, } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -18,6 +18,7 @@ import {
 } from "../../src/workflow/capacity.js";
 import { isNotificationStillValid, pruneQueuedNotification, type QueuedFollowUp } from "../../src/workflow/followup-batch.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -41,19 +42,9 @@ afterEach(async () => {
 	}
 });
 
-function gitIn(dir: string, ...args: string[]): string {
-	return execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
-}
-
 function freshGitRepo(prefix: string): string {
-	const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
+	const dir = freshTemplateRepo(prefix, { branch: "master", files: { "README.md": "# test\n" }, userName: "Test User", userEmail: "test@example.com" });
 	tmpDirs.push(dir);
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.name", "Test User");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	writeFileSync(join(dir, "README.md"), "# test\n", "utf8");
-	gitIn(dir, "add", "README.md");
-	gitIn(dir, "commit", "-m", "init");
 	return dir;
 }
 

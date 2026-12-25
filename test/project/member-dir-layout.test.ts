@@ -37,6 +37,7 @@ import {
 	pruneStaleWorktreeArtifactsDetailed,
 	worktreePath,
 } from "../../src/workflow/worktree.ts";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 afterEach(() => {
@@ -44,14 +45,8 @@ afterEach(() => {
 });
 
 function freshGitDir(tag: string): string {
-	const dir = mkdtempSync(join(tmpdir(), `steward-layout-${tag}-`));
+	const dir = freshTemplateRepo(`layout-${tag}`, { files: { "README.md": "hello\n" }, userName: "Test", userEmail: "test@example.com" });
 	tmpDirs.push(dir);
-	execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
-	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
-	execFileSync("git", ["config", "user.name", "Test"], { cwd: dir, stdio: "ignore" });
-	writeFileSync(join(dir, "README.md"), "hello\n", "utf8");
-	execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
-	execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
 	return dir;
 }
 

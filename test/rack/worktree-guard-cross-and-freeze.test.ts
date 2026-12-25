@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -12,6 +12,7 @@ import {
 	WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON,
 	worktreeTaskIdFromCwd,
 } from "../../src/rack/worktree-guard.ts";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const cleanupDirs: string[] = [];
 
@@ -26,13 +27,7 @@ function createWorktreeFixture() {
 	const root = mkdtempSync(join(tmpdir(), "steward-wt-guard-"));
 	cleanupDirs.push(root);
 	const repo = join(root, "repo");
-	mkdirSync(repo, { recursive: true });
-	execFileSync("git", ["init", "-b", "master"], { cwd: repo, stdio: "pipe" });
-	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, stdio: "pipe" });
-	execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, stdio: "pipe" });
-	writeFileSync(join(repo, "README.md"), "base\n", "utf8");
-	execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "pipe" });
-	execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "pipe" });
+	copyTemplateRepoInto(repo, { branch: "master", files: { "README.md": "base\n" }, userName: "Test", userEmail: "test@example.com" });
 
 	const stewardBase = join(repo, ".pi", "steward", "teams", "default");
 	const ownWt = join(stewardBase, "members", "w1", "worktrees", "t-own");

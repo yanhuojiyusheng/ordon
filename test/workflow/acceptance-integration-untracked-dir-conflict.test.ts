@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { AcceptanceRunner, runIntegrationCandidateChecks } from "../../src/workflow/acceptance-runner.js";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 
@@ -24,14 +24,8 @@ function gitIn(dir: string, ...args: string[]): string {
 }
 
 function freshGitRepo(prefix: string): string {
-	const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
+	const dir = freshTemplateRepo(prefix, { branch: "master", files: { "README.md": "# Demo\n" }, userName: "Test User", userEmail: "test@example.com" });
 	tmpDirs.push(dir);
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.name", "Test User");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	writeFileSync(join(dir, "README.md"), "# Demo\n", "utf8");
-	gitIn(dir, "add", ".");
-	gitIn(dir, "commit", "-m", "init");
 	return dir;
 }
 

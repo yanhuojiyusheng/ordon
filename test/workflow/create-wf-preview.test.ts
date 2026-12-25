@@ -7,9 +7,7 @@
  * explicit outputs), rework preview, validation failures, and strict zero side effects.
  */
 
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
@@ -17,21 +15,10 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team
 import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
-
-function gitIn(dir: string, ...args: string[]): string {
-	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
+import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	gitIn(dir, "config", "user.name", "Test");
-	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-	gitIn(dir, "add", "a.ts");
-	gitIn(dir, "commit", "-m", "init");
-	return dir;
+	return freshTemplateRepo(tag, { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 function makeRuntime(dir: string): { rt: StewardRuntime; runCalls: string[] } {

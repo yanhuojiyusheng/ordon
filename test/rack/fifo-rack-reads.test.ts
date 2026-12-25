@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { actingVacantDeptsOf, readDiskTaskLedger, readDiskWorkflows } from "../../src/rack/member-tasks.ts";
 import { memberLanguageOf, memberWaitTimeoutMsOf } from "../../src/rack/rack-protocol.ts";
 import * as wt from "../../src/workflow/worktree.ts";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const created: string[] = [];
 
@@ -40,16 +41,8 @@ function installFifo(path: string): void {
 
 /** A clean git repository so the worktree loader really reaches its index read. */
 function freshGitRepo(tag: string): string {
-	const dir = mkdtempSync(join(tmpdir(), `fifo-${tag}-`));
+	const dir = freshTemplateRepo(`fifo-${tag}`, { files: { "README.md": "hello\n" } });
 	created.push(dir);
-	writeFileSync(join(dir, "README.md"), "hello\n");
-	const git = (args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
-	git(["init", "-q", "-b", "main"]);
-	git(["config", "user.email", "t@example.com"]);
-	git(["config", "user.name", "t"]);
-	git(["config", "commit.gpgsign", "false"]);
-	git(["add", "-A"]);
-	git(["commit", "-q", "-m", "init"]);
 	return dir;
 }
 

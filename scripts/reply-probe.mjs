@@ -16,18 +16,14 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const buildDir = join(tmpdir(), "steward-reply-probe-build");
-execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDir", buildDir, "--declaration", "false"], {
-	cwd: root,
-	stdio: "inherit",
-});
-
-const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
-const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
-
+const buildDir = mkdtempSync(join(tmpdir(), "steward-reply-probe-build-"));
 const workdir = mkdtempSync(join(tmpdir(), "steward-reply-probe-"));
-const paths = stewardPaths(workdir);
-const file = sessionFile(paths, "w1", 1);
+const cleanup = () => {
+	rmSync(workdir, { recursive: true, force: true });
+	rmSync(buildDir, { recursive: true, force: true });
+};
+
+let pool;
 let failed = 0;
 const check = (name, ok, detail) => {
 	console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `：${detail}` : ""}`);
@@ -36,28 +32,40 @@ const check = (name, ok, detail) => {
 
 const timeout = setTimeout(() => {
 	console.log("FAIL  the probe timed out (240s)");
+	pool?.shutdown();
+	cleanup();
 	process.exit(1);
 }, 240_000);
 timeout.unref();
 
-const entries = () =>
-	existsSync(file)
-		? readFileSync(file, "utf8")
-				.split("\n")
-				.filter((line) => line.trim())
-				.map((line) => {
-					try {
-						return JSON.parse(line);
-					} catch {
-						return {};
-					}
-				})
-		: [];
-const assistants = () => entries().filter((e) => e.type === "message" && e.message?.role === "assistant").length;
-const receipts = () => entries().filter((e) => e.type === "custom_message" && e.customType === "steward-receipt").length;
-
-const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 try {
+	execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDir", buildDir, "--declaration", "false"], {
+		cwd: root,
+		stdio: "inherit",
+	});
+
+	const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
+	const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
+
+	const paths = stewardPaths(workdir);
+	const file = sessionFile(paths, "w1", 1);
+	const entries = () =>
+		existsSync(file)
+			? readFileSync(file, "utf8")
+					.split("\n")
+					.filter((line) => line.trim())
+					.map((line) => {
+						try {
+							return JSON.parse(line);
+						} catch {
+							return {};
+						}
+					})
+			: [];
+	const assistants = () => entries().filter((e) => e.type === "message" && e.message?.role === "assistant").length;
+	const receipts = () => entries().filter((e) => e.type === "custom_message" && e.customType === "steward-receipt").length;
+
+	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 	pool.bindSession("w1", file);
 	pool.bindGeneration("w1", 1);
 	pool.bindRole("w1", "worker", "You are the probe member.");
@@ -88,8 +96,8 @@ try {
 } catch (error) {
 	check("the reply probe finished", false, error.message);
 } finally {
-	pool.shutdown();
-	rmSync(workdir, { recursive: true, force: true });
+	pool?.shutdown();
+	cleanup();
 }
 
 console.log();

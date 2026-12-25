@@ -1,6 +1,5 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { checkMemberWait, type RackEvent } from "../../src/rack/rack-protocol.ts";
@@ -11,6 +10,7 @@ import { normalizeDeliverableFields } from "../../src/workflow/deliverable.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { WaitRequest } from "../../src/workflow/wait-barrier.ts";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const cleanupDirs: string[] = [];
 const activeRuntimes: StewardRuntime[] = [];
@@ -34,19 +34,9 @@ function emitRackEvent(rt: StewardRuntime, member: string, event: RackEvent): vo
 	}
 }
 
-function gitIn(dir: string, ...args: string[]): string {
-	return execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
-}
-
 function freshGitRepo(prefix: string): string {
-	const dir = mkdtempSync(join(tmpdir(), `pi-steward-${prefix}-`));
+	const dir = freshTemplateRepo(`pi-steward-${prefix}`, { branch: "master", files: { "README.md": "# demo\n" }, userName: "Test", userEmail: "test@example.com" });
 	cleanupDirs.push(dir);
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.name", "Test");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	writeFileSync(join(dir, "README.md"), "# demo\n", "utf8");
-	gitIn(dir, "add", "README.md");
-	gitIn(dir, "commit", "-m", "init");
 	return dir;
 }
 

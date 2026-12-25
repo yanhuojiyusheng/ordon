@@ -15,17 +15,14 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const buildDir = join(tmpdir(), "steward-generation");
-execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDir", buildDir, "--declaration", "false"], {
-	cwd: root,
-	stdio: "inherit",
-});
-
-const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
-const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
-
+const buildDir = mkdtempSync(join(tmpdir(), "steward-generation-build-"));
 const workdir = mkdtempSync(join(tmpdir(), "steward-generation-probe-"));
-const paths = stewardPaths(workdir);
+const cleanup = () => {
+	rmSync(workdir, { recursive: true, force: true });
+	rmSync(buildDir, { recursive: true, force: true });
+};
+
+let pool;
 let failed = 0;
 const check = (name, ok, detail) => {
 	console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `：${detail}` : ""}`);
@@ -34,12 +31,22 @@ const check = (name, ok, detail) => {
 
 const timeout = setTimeout(() => {
 	console.log("FAIL  the probe timed out (240s)");
+	pool?.shutdown();
+	cleanup();
 	process.exit(1);
 }, 240_000);
 timeout.unref();
 
-const pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 try {
+	execFileSync(join(root, "node_modules/.bin/tsc"), ["--noEmit", "false", "--outDir", buildDir, "--declaration", "false"], {
+		cwd: root,
+		stdio: "inherit",
+	});
+
+	const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
+	const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
+	const paths = stewardPaths(workdir);
+	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 	// Generation 1: hire normally, say one sentence, and leave a trace in the session file.
 	pool.bindSession("lin", sessionFile(paths, "lin", 1));
 	pool.bindGeneration("lin", 1);
@@ -81,8 +88,8 @@ try {
 } catch (error) {
 	check("the generation probe finished", false, error.message);
 } finally {
-	pool.shutdown();
-	rmSync(workdir, { recursive: true, force: true });
+	pool?.shutdown();
+	cleanup();
 }
 
 console.log();

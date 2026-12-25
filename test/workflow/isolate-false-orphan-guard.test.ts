@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
@@ -10,6 +9,7 @@ import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { normalizeDispatchSpecLenient } from "../../src/workflow/task-deps.js";
 import { newPendingTaskForHost } from "../../src/workflow/tasks/dispatch.js";
 import { createWorktree } from "../../src/workflow/worktree.js";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -32,14 +32,8 @@ function git(cwd: string, args: string[]): string {
 }
 
 function initRepo(): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-isolate-false-guard-"));
+	const dir = freshTemplateRepo("isolate-false-guard", { branch: "master", files: { "README.md": "# base\n" }, userName: "Test", userEmail: "test@example.com" });
 	tempDirs.push(dir);
-	git(dir, ["init", "-b", "master"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	writeFileSync(join(dir, "README.md"), "# base\n");
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
 	return dir;
 }
 
