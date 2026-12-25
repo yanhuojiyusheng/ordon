@@ -1653,3 +1653,38 @@ it("status log fallback strips bg log framing so silent logs and tail=1 never re
 		manager.cancel("boss", id, "test cleanup");
 	}
 });
+
+it("unsettled department manager bg_task passes through read-only bwrap sandbox without conflicting static-allowlist rejection", async (ctx) => {
+	const dir = freshGitRepo("bg-mgr-unsettled-bwrap");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-mgr-unsettled-bwrap",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.insert = async () => "";
+
+	hireMembers(rt.team, rt.paths, [{ name: "lead", codename: "Lin", role: "manager", department: "dev" }]);
+	saveTeam(rt.paths, rt.team);
+	rt.start();
+
+	// Check whether bwrap read-only sandbox is active on this host; skip if unavailable.
+	const probe = rt.shellGate("node -e 'console.log(1)'", true);
+	if (!probe.allow || !probe.argv || !rt.sandboxed) {
+		ctx.skip("Linux bwrap read-only sandbox unavailable in this environment");
+	}
+
+	// Manager has NOT called worktree init yet: running a test command outside the static allowlist
+	// must be approved inside bwrap rather than rejected by the second execution-policy gate.
+	const started = rt.runBgTask("lead", { action: "start", command: "node -e 'console.log(\"bwrap-ok\")'" }, 1);
+	expect(started.ok, started.text).toBe(true);
+	if (started.task?.id) {
+		await waitFor(() => rt.bgTasks.status("lead", started.task!.id).task?.status !== "running");
+		const st = rt.bgTasks.status("lead", started.task.id);
+		expect(st.task?.status).toBe("passed");
+	}
+});

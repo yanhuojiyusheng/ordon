@@ -1837,7 +1837,8 @@ export default function (pi: ExtensionAPI) {
 		if (!options?.skipPause && runtime) {
 			cancelBossWait();
 			try {
-				const paused = await runtime.pauseWork(t(`Auto-paused by team switch (${prevTeam} -> ${normalized})`, `切换团队（${prevTeam} -> ${normalized}）自动暂停`));
+				// Class A: persisted pause reasons are injected verbatim into the Boss `[STEWARD ACTIVE]` block, so keep them English-only.
+				const paused = await runtime.pauseWork(`Auto-paused by team switch (${prevTeam} -> ${normalized})`);
 				if (paused.ok && (paused.pausedTasks > 0 || paused.pausedMembers.length > 0)) {
 					pausedNote = t(
 						`; auto-paused ${paused.pausedTasks} task(s) of previous team "${prevTeam}" (${paused.pausedMembers.length} working member(s)); /steward resume restores them after switching back`,
@@ -2715,7 +2716,8 @@ export default function (pi: ExtensionAPI) {
 			// `parked` means an in-memory batcher owns the released batch and flushes it on the next idle: sending the fallback timeout wake as well would
 			// wake the boss twice for one closeout (the reviewer's real chain: park → fallback wake → parked copy steered).
 			if (flushed?.delivered || flushed?.parked) return;
-			const suffix = flushed?.remaining.length
+			const enSuffix = flushed?.remaining.length ? ` (still in flight: ${flushed.remaining.join(", ")})` : "";
+			const uiSuffix = flushed?.remaining.length
 				? t(
 						` (still in flight: ${flushed.remaining.join(", ")})`,
 						`（仍在途：${flushed.remaining.join("、")}）`,
@@ -2725,13 +2727,13 @@ export default function (pi: ExtensionAPI) {
 			const capacityFooter = runtime?.formatCapacityFooter("boss", { forceFull: true }) ?? "";
 			// The wake-up body goes into the boss context: class A, English only.
 			const wakeMsg = progress
-				? `[steward] Wait timeout${suffix}. Current in-flight progress:\n${progress}\nSync progress with the user, adjust assignments, or keep waiting as needed.${capacityFooter}`
-				: `[steward] Wait timeout${suffix}. Check current progress and continue.${capacityFooter}`;
+				? `[steward] Wait timeout${enSuffix}. Current in-flight progress:\n${progress}\nSync progress with the user, adjust assignments, or keep waiting as needed.${capacityFooter}`
+				: `[steward] Wait timeout${enSuffix}. Check current progress and continue.${capacityFooter}`;
 			viewFeed.pushMessage({
 				from: "system",
 				to: "boss",
 				kind: "system",
-				summary: `${t("Wait timeout", "等待到期")}${suffix}`,
+				summary: `${t("Wait timeout", "等待到期")}${uiSuffix}`,
 			});
 			markBossWaking();
 			pi.sendMessage(

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -134,4 +134,29 @@ it("settles as aborted when cancelled while an escaped child keeps stdio pipes o
 	} finally {
 		killRecordedProcess(pidFile);
 	}
+});
+
+it("AcceptanceRunner injects node_modules/.bin PATH and pnpm_config_verify_deps_before_run=false for isolated worktrees", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-accept-env-"));
+	tmpDirs.push(dir);
+	const wt = join(dir, ".pi", "steward", "teams", "default", "worktrees", "wf-env-test");
+	const binDir = join(wt, "node_modules", ".bin");
+	mkdirSync(binDir, { recursive: true });
+	const fakeBin = join(binDir, "steward-local-gate-tool");
+	writeFileSync(fakeBin, "#!/usr/bin/env bash\necho \"LOCAL_OK:$pnpm_config_verify_deps_before_run\"\n", "utf8");
+	chmodSync(fakeBin, 0o755);
+
+	const runner = new AcceptanceRunner();
+	const res = await runner.runChecks({
+		paths: stewardPaths(dir),
+		taskId: "wf-env-test",
+		version: 1,
+		owner: "boss",
+		cwd: wt,
+		checks: ["steward-local-gate-tool"],
+		timeoutMs: 5000,
+	});
+	expect(res.ok, res.firstFailure?.errorSnippet).toBe(true);
+	const logContent = readFileSync(join(dir, res.results[0]!.logPath!), "utf8");
+	expect(logContent).toContain("LOCAL_OK:false");
 });

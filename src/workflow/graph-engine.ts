@@ -2467,7 +2467,7 @@ function launchRun(
 
 	const ownerOwnWorktreesDir = wf.owner !== "boss" ? workflowOwnerOwnWorktreesDir(host, wf.owner) : undefined;
 	const nonBossSandboxWrap =
-		wf.owner !== "boss" && target.isolated
+		wf.owner !== "boss" && target.isolated && host.config.readonlySandbox !== false
 			? (cmd: string, dir: string): string[] | undefined =>
 					sandboxAvailable(dir)
 						? worktreeSandboxCommand(cmd, dir, {
