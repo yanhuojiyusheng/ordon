@@ -70,11 +70,63 @@ function failAllPending(reason: string): void {
 	}
 }
 
+const WORKER_SKIPPED_PARENT_FLAGS = new Set([
+	"--experimental-strip-types",
+	"--no-warnings",
+	"--inspect",
+	"--inspect-brk",
+	"--inspect-wait",
+	"--debug",
+	"--debug-brk",
+	"--prof",
+]);
+
+const WORKER_SKIPPED_VALUE_FLAGS = new Set(["--inspect-port", "--debug-port", "--cpu-prof-dir", "--heap-prof-dir"]);
+
+/**
+ * Build `Worker` `execArgv` consistent with `host.ts`: inherits safe parent runtime flags (memory/TLS/CA/DNS),
+ * suppresses experimental TypeScript stripping warnings via `--no-warnings`, drops debugger/profiler flags that
+ * conflict with worker threads, and guarantees `--experimental-strip-types` when booting `.ts` source directly.
+ */
+export function buildMemberTasksWorkerExecArgv(
+	workerFile: string,
+	parentExecArgv: readonly string[] = process.execArgv,
+): string[] {
+	const isTs = workerFile.endsWith(".ts");
+	const out: string[] = [];
+	for (let i = 0; i < parentExecArgv.length; i += 1) {
+		const arg = parentExecArgv[i]!;
+		if (isTs && arg === "--no-experimental-strip-types") continue;
+		if (WORKER_SKIPPED_PARENT_FLAGS.has(arg)) continue;
+		if (
+			arg.startsWith("--inspect=") ||
+			arg.startsWith("--inspect-brk=") ||
+			arg.startsWith("--inspect-wait=") ||
+			arg.startsWith("--inspect-port=") ||
+			arg.startsWith("--debug=") ||
+			arg.startsWith("--debug-brk=") ||
+			arg.startsWith("--debug-port=") ||
+			arg.startsWith("--cpu-prof") ||
+			arg.startsWith("--heap-prof")
+		) {
+			continue;
+		}
+		if (WORKER_SKIPPED_VALUE_FLAGS.has(arg)) {
+			i += 1;
+			continue;
+		}
+		out.push(arg);
+	}
+	if (isTs) out.push("--experimental-strip-types");
+	out.push("--no-warnings");
+	return out;
+}
+
 function ensureWorker(): Worker {
 	if (activeWorker) return activeWorker;
 	const workerFile = import.meta.url.endsWith(".js") ? "./member-tasks-worker.js" : "./member-tasks-worker.ts";
 	const workerUrl = new URL(workerFile, import.meta.url);
-	const execArgv = workerFile.endsWith(".ts") ? ["--experimental-strip-types"] : [];
+	const execArgv = buildMemberTasksWorkerExecArgv(workerFile);
 	const worker = new Worker(workerUrl, { execArgv });
 	worker.unref();
 	worker.on("message", (msg: { id: number; ok: boolean; result?: MemberTasksWorkerResult; error?: string }) => {

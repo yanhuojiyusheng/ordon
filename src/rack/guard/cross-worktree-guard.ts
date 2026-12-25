@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { commandBasename } from "../../workflow/shell-lex.ts";
+import type { ShellProgram } from "../../workflow/shell-program.ts";
 import { canonicalExistingPath, isWorktreeOutOfBoundsWritePath, resolveWorktreeMainRoot } from "./path-policy.ts";
 import {
 	ALIAS_MAX_HOPS,
@@ -5427,8 +5428,20 @@ export function containsCrossWorktreeWriteCommand(
 	repoRoot?: string,
 	depth = 0,
 	ownWorktreesDir?: string,
+	parsedProgram?: ShellProgram,
 ): boolean {
-	return containsCrossWorktreeWriteCommandWithContext(command, baseCwd, repoRoot, depth, ownWorktreesDir);
+	return containsCrossWorktreeWriteCommandWithContext(
+		command,
+		baseCwd,
+		repoRoot,
+		depth,
+		ownWorktreesDir,
+		undefined,
+		undefined,
+		undefined,
+		0,
+		parsedProgram,
+	);
 }
 
 function hasForeignRepoPathArgument(
@@ -5469,6 +5482,7 @@ function containsCrossWorktreeWriteCommandWithContext(
 	initialEnv?: Map<string, string>,
 	initialCwd?: string,
 	initialHops = 0,
+	parsedProgram?: ShellProgram,
 ): boolean {
 	if (!command || depth > 4) return false;
 	return inspectShellCommand(
@@ -5650,5 +5664,8 @@ function containsCrossWorktreeWriteCommandWithContext(
 		initialCwd ?? baseCwd,
 		undefined,
 		true,
+		undefined,
+		undefined,
+		parsedProgram,
 	);
 }

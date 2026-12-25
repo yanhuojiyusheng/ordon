@@ -429,4 +429,47 @@ describe("shell-program unified IR & policy visitor", () => {
 		expect(formatPrintfOutput("%250000000s%s", ["git", "stash"])).toBe(" gitstash");
 		expect(formatPrintfOutput("%01000d", ["1"])).toBeUndefined();
 	});
+
+	it("wires one parsed ShellProgram IR through checkWorktreeToolCall across stash, dep-install, symlink, sleep, and commondir guards", () => {
+		const repo = "/tmp/steward-ir-hotpath-repo";
+		const wt = `${repo}/.pi/steward/teams/default/worktrees/wf-ir`;
+		// Every policy runs over the single pre-parsed ShellProgram without regressions.
+		const stashBlocked = checkWorktreeToolCall({ toolName: "bash", input: { command: "git status && git stash" } }, wt, {
+			isolated: true,
+			repoRoot: repo,
+			kernelWorktreeSandbox: true,
+		});
+		expect(stashBlocked?.block).toBe(true);
+
+		const depBlocked = checkWorktreeToolCall({ toolName: "bash", input: { command: "pnpm install" } }, wt, {
+			isolated: true,
+			repoRoot: repo,
+			kernelWorktreeSandbox: true,
+		});
+		expect(depBlocked?.reason).toBe(WORKTREE_DEP_INSTALL_BLOCK_REASON);
+
+		const symlinkBlocked = checkWorktreeToolCall(
+			{ toolName: "bash", input: { command: "ln -s /repo/node_modules node_modules" } },
+			wt,
+			{ isolated: true, repoRoot: repo, kernelWorktreeSandbox: true },
+		);
+		expect(symlinkBlocked?.block).toBe(true);
+
+		const sleepBlocked = checkWorktreeToolCall({ toolName: "bash", input: { command: "sleep 30" } }, wt, {
+			isolated: true,
+			repoRoot: repo,
+			role: "manager",
+			kernelWorktreeSandbox: true,
+		});
+		expect(sleepBlocked?.block).toBe(true);
+
+		// Safe multi-segment command traverses all active policies cleanly over the single IR.
+		expect(
+			checkWorktreeToolCall({ toolName: "bash", input: { command: "git status && pnpm unit" } }, wt, {
+				isolated: true,
+				repoRoot: repo,
+				kernelWorktreeSandbox: true,
+			}),
+		).toBeUndefined();
+	});
 });

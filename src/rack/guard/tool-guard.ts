@@ -1,6 +1,7 @@
 import { isAbsolute, resolve } from "node:path";
 import type { WriteScopeEntry } from "../../workflow/brief.ts";
 import { isReadOnlyCommand, rewriteReadOnlyBashToolCall } from "../../workflow/readonly.ts";
+import { parseShellProgram, visitShellProgram } from "../../workflow/shell-program.ts";
 import { containsCrossWorktreeWriteCommand } from "./cross-worktree-guard.ts";
 import {
 	containsGitStashCommand,
@@ -160,28 +161,49 @@ export function checkWorktreeToolCall(
 	if (options.deliveredFrozen && !isReadOnlyCommand(command, cwd)) {
 		return { block: true, reason: frozenReason };
 	}
-	if (options.role === "manager" && isPureSleepCommand(command)) {
+	// Parse `command` once into a reusable `ShellProgram` IR and evaluate every active static policy over it
+	// (short-circuiting on the first violation without re-lexing or re-tokenizing up to 5 times).
+	const program = parseShellProgram(command);
+	if (options.role === "manager" && visitShellProgram(program, { onProgram: (p) => isPureSleepCommand(command, 0, p) })) {
 		return { block: true, reason: WORKTREE_PURE_SLEEP_BLOCK_REASON };
 	}
-	if (options.isolated !== false && containsWorktreeNodeModulesSymlinkCommand(command)) {
+	if (
+		options.isolated !== false &&
+		visitShellProgram(program, { onProgram: (p) => containsWorktreeNodeModulesSymlinkCommand(command, 0, p) })
+	) {
 		return { block: true, reason: WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON };
 	}
-	if (!isolated && containsRawGitWorktreeMutateCommand(command, cwd, options.repoRoot)) {
+	if (
+		!isolated &&
+		visitShellProgram(program, { onProgram: (p) => containsRawGitWorktreeMutateCommand(command, cwd, options.repoRoot, 0, p) })
+	) {
 		return { block: true, reason: WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON };
 	}
 	const targetsWorktree = isolated || (options.isolated !== false && STEWARD_WORKTREE_PATH.test(command));
 	if (!targetsWorktree) return undefined;
 	if (isolated) {
 		if (options.kernelWorktreeSandbox) {
-			if (containsSharedGitCommonDirMutateCommand(command, cwd, options.repoRoot)) {
+			if (
+				visitShellProgram(program, {
+					onProgram: (p) => containsSharedGitCommonDirMutateCommand(command, cwd, options.repoRoot, 0, p),
+				})
+			) {
 				return { block: true, reason: WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON };
 			}
-		} else if (containsCrossWorktreeWriteCommand(command, cwd, options.repoRoot, 0, options.ownWorktreesDir)) {
+		} else if (
+			visitShellProgram(program, {
+				onProgram: (p) => containsCrossWorktreeWriteCommand(command, cwd, options.repoRoot, 0, options.ownWorktreesDir, p),
+			})
+		) {
 			return { block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON };
 		}
 	}
-	if (containsGitStashCommand(command, 0, cwd)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
-	if (containsWorktreeDepInstallCommand(command, 0, cwd)) return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };
+	if (visitShellProgram(program, { onProgram: (p) => containsGitStashCommand(command, 0, cwd, p) })) {
+		return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
+	}
+	if (visitShellProgram(program, { onProgram: (p) => containsWorktreeDepInstallCommand(command, 0, cwd, p) })) {
+		return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };
+	}
 	return undefined;
 }
 

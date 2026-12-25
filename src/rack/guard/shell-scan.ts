@@ -31,6 +31,7 @@ import {
 	EXECUTABLE_GIT_ENV_VARS,
 	expandShellPositionals,
 	inferSimpleCommandSubstitutionOutput,
+	type ShellProgram,
 	type ShellWord,
 	splitShellSegments,
 	tokenizeShellSegment as tokenizeSegment,
@@ -926,9 +927,16 @@ export function inspectShellCommand(
 	strictXargs = false,
 	initialExecutableEnv?: ReadonlyMap<string, string>,
 	initialGitAliasOverlay?: GitAliasOverlay,
+	parsedProgram?: ShellProgram,
 ): boolean {
 	if (!command || depth > 4) return false;
-	const { segments, substitutions } = splitShellSegments(command);
+	const usePreparsed = Boolean(parsedProgram && parsedProgram.source === command);
+	const { segments, substitutions } = usePreparsed
+		? {
+				segments: parsedProgram!.segments.map((seg) => seg.raw),
+				substitutions: parsedProgram!.substitutions.map((sub) => sub.body),
+			}
+		: splitShellSegments(command);
 	const shellState: ShellInspectState = sharedState ?? {
 		cwd: baseCwd,
 		dirStack: [],
@@ -940,7 +948,8 @@ export function inspectShellCommand(
 	const dirStack = shellState.dirStack;
 	let cwd = shellState.cwd;
 	const handledSubstitutions = new Set<number>();
-	for (const segment of segments) {
+	for (let segIndex = 0; segIndex < segments.length; segIndex++) {
+		const segment = segments[segIndex]!;
 		// Command substitutions in this segment execute before the segment's command and before any following segment
 		// (e.g. `echo $(git config alias.q stash) && git q`). Inspect them now so same-command alias writes land in order.
 		if (depth < 4 && substitutions.length > 0 && segment.includes("__STEWARD_SUB_")) {
@@ -967,7 +976,7 @@ export function inspectShellCommand(
 				}
 			}
 		}
-		const variants = tokenizeSegment(segment);
+		const variants = usePreparsed ? parsedProgram!.segments[segIndex]!.wordVariants : tokenizeSegment(segment);
 		updateShellVarsFromSegment(variants[0] ?? [], shellVars, substitutions);
 		applyExecutableGitEnvSegment(variants[0] ?? [], shellState.executableGitEnv);
 		for (let variantIndex = 0; variantIndex < variants.length; variantIndex++) {

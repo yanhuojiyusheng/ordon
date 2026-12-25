@@ -10,6 +10,7 @@ import {
 	resetDiskMemberWfChangesBaseline,
 } from "../../src/rack/member-tasks.ts";
 import {
+	buildMemberTasksWorkerExecArgv,
 	disposeMemberTasksWorker,
 	isMemberTasksWorkerActive,
 	readMemberTasksAsync,
@@ -433,5 +434,33 @@ describe("member-tasks-async-worker-and-rpc-timeout", () => {
 			await disposeMemberTasksWorker();
 			expect(isMemberTasksWorkerActive()).toBe(false);
 		}
+	});
+
+	it("buildMemberTasksWorkerExecArgv adds --no-warnings, inherits safe parent flags, and strips conflicting debug/strip-types flags", () => {
+		expect(
+			buildMemberTasksWorkerExecArgv("./member-tasks-worker.ts", [
+				"--max-old-space-size=4096",
+				"--no-experimental-strip-types",
+				"--inspect-brk=9229",
+				"--inspect-port",
+				"9230",
+				"--dns-result-order=ipv4first",
+				"--no-warnings",
+			]),
+		).toEqual([
+			"--max-old-space-size=4096",
+			"--dns-result-order=ipv4first",
+			"--experimental-strip-types",
+			"--no-warnings",
+		]);
+
+		// Compiled `.js` worker omits `--experimental-strip-types` while still passing `--no-warnings` and parent runtime flags.
+		expect(
+			buildMemberTasksWorkerExecArgv("./member-tasks-worker.js", [
+				"--max-old-space-size=2048",
+				"--experimental-strip-types",
+				"--inspect",
+			]),
+		).toEqual(["--max-old-space-size=2048", "--no-warnings"]);
 	});
 });

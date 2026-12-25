@@ -1,4 +1,5 @@
 import { isAbsolute, resolve } from "node:path";
+import type { ShellProgram } from "../../workflow/shell-program.ts";
 import {
 	analyzeAwkCommand,
 	BUN_BOOL_OPTS,
@@ -266,11 +267,22 @@ function tokensLinkWorktreeNodeModules(cmd: string, rest: string[]): boolean {
  * subcommands). A command position built by an expansion (`git $(echo stash)`, `SUB=stash; git $SUB`) fails closed: the
  * shell may fold it into the real word or drop it and shift the next word into that slot.
  */
-export function containsGitStashCommand(command: string, depth = 0, cwd?: string): boolean {
-	return containsGitStashInternal(command, depth, cwd);
+export function containsGitStashCommand(
+	command: string,
+	depth = 0,
+	cwd?: string,
+	parsedProgram?: ShellProgram,
+): boolean {
+	return containsGitStashInternal(command, depth, cwd, undefined, parsedProgram);
 }
 
-function containsGitStashInternal(command: string, depth: number, cwd?: string, overlay?: GitAliasOverlay): boolean {
+function containsGitStashInternal(
+	command: string,
+	depth: number,
+	cwd?: string,
+	overlay?: GitAliasOverlay,
+	parsedProgram?: ShellProgram,
+): boolean {
 	if (!command || depth > 4) return false;
 	// No cheap substring gate here: the shell can split the subcommand across adjacent quoted/escaped fragments
 	// (`git 'st'ash`, `git "st"ash`, `git st\ash`), which a plain /\bstash\b/ pre-check misses. The tokenizer below
@@ -317,6 +329,7 @@ function containsGitStashInternal(command: string, depth: number, cwd?: string, 
 		false,
 		undefined,
 		overlay,
+		parsedProgram,
 	);
 }
 
@@ -397,8 +410,13 @@ function tokensInvokeGitDepInstall(
  * `pnpm check`/`unit`/`typecheck`/`lint`/`run` and the like). Launchers (`npx`, `bunx`, `corepack`, `<manager> dlx|exec`) are
  * followed to their target binary, and an expansion-built command position fails closed for the same reason as `git`.
  */
-export function containsWorktreeDepInstallCommand(command: string, depth = 0, cwd?: string): boolean {
-	return containsWorktreeDepInstallInternal(command, depth, cwd, undefined, undefined);
+export function containsWorktreeDepInstallCommand(
+	command: string,
+	depth = 0,
+	cwd?: string,
+	parsedProgram?: ShellProgram,
+): boolean {
+	return containsWorktreeDepInstallInternal(command, depth, cwd, undefined, undefined, parsedProgram);
 }
 
 function containsWorktreeDepInstallInternal(
@@ -407,6 +425,7 @@ function containsWorktreeDepInstallInternal(
 	cwd: string | undefined,
 	inherited: InheritedGitConfig | undefined,
 	overlay: GitAliasOverlay | undefined,
+	parsedProgram?: ShellProgram,
 ): boolean {
 	if (!command || depth > 4) return false;
 	// No substring pre-gate: quotes/escapes can split the binary name itself (`p'n'pm`, `pn'pm'`), and a raw gate would miss it
@@ -454,32 +473,47 @@ function containsWorktreeDepInstallInternal(
 		false,
 		undefined,
 		overlay,
+		parsedProgram,
 	);
 }
 
 /** Check whether a shell command tries to symlink the whole `node_modules` directory into the workspace via `ln -s` (allowing symlinks that point at a `/tmp` build directory). */
-export function containsWorktreeNodeModulesSymlinkCommand(command: string, depth = 0): boolean {
+export function containsWorktreeNodeModulesSymlinkCommand(
+	command: string,
+	depth = 0,
+	parsedProgram?: ShellProgram,
+): boolean {
 	if (!command || depth > 4) return false;
 	// Same reasoning as the install check: `l'n'` / `l\n` spell `ln`, and `node_'modules'` spells the protected target, so the
 	// cheap substring pre-gate would answer false before tokenization could merge the fragments.
-	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw, _segment, headExpanded) => {
-		if (headExpanded) {
-			const words = [cmd, ...rest];
-			for (let i = 0; i < words.length; i++) {
-				const word = words[i]!;
-				if (LN_BINARIES.has(commandBasename(word)) && tokensLinkWorktreeNodeModules(commandBasename(word), words.slice(i + 1))) {
-					return true;
+	return inspectShellCommand(
+		command,
+		depth,
+		(cmd, rest, _env, _cwd, raw, _segment, headExpanded) => {
+			if (headExpanded) {
+				const words = [cmd, ...rest];
+				for (let i = 0; i < words.length; i++) {
+					const word = words[i]!;
+					if (LN_BINARIES.has(commandBasename(word)) && tokensLinkWorktreeNodeModules(commandBasename(word), words.slice(i + 1))) {
+						return true;
+					}
 				}
+				// The binary itself came from an expansion (`$(echo ln) -s /x node_modules`), so the literal `ln` never
+				// reaches `tokensLinkWorktreeNodeModules`; any dynamic head touching `ln`/`node_modules` must stay blocked.
+				if (words.some((word) => LN_BINARIES.has(commandBasename(word)) || isNodeModulesPath(word))) return true;
 			}
-			// The binary itself came from an expansion (`$(echo ln) -s /x node_modules`), so the literal `ln` never
-			// reaches `tokensLinkWorktreeNodeModules`; any dynamic head touching `ln`/`node_modules` must stay blocked.
-			if (words.some((word) => LN_BINARIES.has(commandBasename(word)) || isNodeModulesPath(word))) return true;
-		}
-		if (tokensLinkWorktreeNodeModules(cmd, rest)) return true;
-		return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest) =>
-			tokensLinkWorktreeNodeModules(inner, innerRest),
-		);
-	});
+			if (tokensLinkWorktreeNodeModules(cmd, rest)) return true;
+			return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest) =>
+				tokensLinkWorktreeNodeModules(inner, innerRest),
+			);
+		},
+		undefined,
+		undefined,
+		false,
+		undefined,
+		undefined,
+		parsedProgram,
+	);
 }
 
 const PURE_SLEEP_HEADS = new Set(["sleep", "sleep.exe", "start-sleep"]);
@@ -493,13 +527,21 @@ const PURE_SLEEP_NOOP_HEADS = new Set(["true", ":"]);
  * Compound commands that actually do work (e.g. `node server.js & sleep 2 && curl ...`, `for ...; do curl ...; sleep 1; done`,
  * `sleep 1 && git status`, or `rg "sleep 30"`) return `false` and remain allowed.
  */
-export function isPureSleepCommand(command: string, depth = 0): boolean {
+export function isPureSleepCommand(command: string, depth = 0, parsedProgram?: ShellProgram): boolean {
 	if (!command || !command.trim() || depth > 4) return false;
-	const { segments, substitutions } = splitShellSegments(command);
+	const usePreparsed = Boolean(parsedProgram && parsedProgram.source === command);
+	const { segments, substitutions } = usePreparsed
+		? {
+				segments: parsedProgram!.segments.map((seg) => seg.raw),
+				substitutions: parsedProgram!.substitutions.map((sub) => sub.body),
+			}
+		: splitShellSegments(command);
 	if (substitutions.length > 0) return false;
 	let sawSleep = false;
-	for (const segment of segments) {
-		for (const rawWords of tokenizeSegment(segment)) {
+	for (let segIndex = 0; segIndex < segments.length; segIndex++) {
+		const segment = segments[segIndex]!;
+		const variants = usePreparsed ? parsedProgram!.segments[segIndex]!.wordVariants : tokenizeSegment(segment);
+		for (const rawWords of variants) {
 			const words = rawWords;
 			const tokens = words.map((word) => word.text);
 			if (tokens.length === 0) continue;
@@ -642,6 +684,7 @@ function scanProjectGitMutations(
 	depth: number,
 	matchesMutation: (sub: string | undefined, subArgs: string[]) => { mutates: boolean; scopeAgnostic?: boolean },
 	expandedHeadMatches: (words: readonly string[]) => boolean,
+	parsedProgram?: ShellProgram,
 ): boolean {
 	if (!command || depth > 4) return false;
 	const projectRoots = [repoRoot ? canonicalExistingPath(repoRoot) : undefined, findNearestGitRoot(baseCwd)]
@@ -664,6 +707,7 @@ function scanProjectGitMutations(
 		initialEnv?: Map<string, string>,
 		initialHops = 0,
 		overlay?: GitAliasOverlay,
+		preparsed?: ShellProgram,
 	): boolean {
 		if (!shellCommand || scanDepth > 4) return false;
 		return inspectShellCommand(
@@ -715,6 +759,7 @@ function scanProjectGitMutations(
 			false,
 			undefined,
 			overlay,
+			preparsed,
 		);
 	}
 	function detectsGitMutation(
@@ -839,7 +884,7 @@ function scanProjectGitMutations(
 		if (!verdict.mutates) return false;
 		return verdict.scopeAgnostic ? true : targetsProject;
 	}
-	return scanRawShell(command, depth, baseCwd);
+	return scanRawShell(command, depth, baseCwd, undefined, undefined, 0, undefined, parsedProgram);
 }
 
 /**
@@ -852,6 +897,7 @@ export function containsRawGitWorktreeMutateCommand(
 	baseCwd: string,
 	repoRoot?: string,
 	depth = 0,
+	parsedProgram?: ShellProgram,
 ): boolean {
 	return scanProjectGitMutations(
 		command,
@@ -865,6 +911,7 @@ export function containsRawGitWorktreeMutateCommand(
 			const wtIdx = words.findIndex((word) => word.toLowerCase() === "worktree");
 			return wtIdx >= 0 && !isReadOnlyGitAction("worktree", words.slice(wtIdx + 1));
 		},
+		parsedProgram,
 	);
 }
 
@@ -882,6 +929,7 @@ export function containsSharedGitCommonDirMutateCommand(
 	baseCwd: string,
 	repoRoot?: string,
 	depth = 0,
+	parsedProgram?: ShellProgram,
 ): boolean {
 	return scanProjectGitMutations(
 		command,
@@ -902,5 +950,6 @@ export function containsSharedGitCommonDirMutateCommand(
 			}
 			return false;
 		},
+		parsedProgram,
 	);
 }
