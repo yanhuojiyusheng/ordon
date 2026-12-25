@@ -19,6 +19,7 @@ import { wfProgress } from "./wf-snapshot.js";
 import {
 	defaultWfNode,
 	type OverviewSelectableNode,
+	resolveWfCursor,
 	type WfPaneGeometry,
 	type WfPaneState,
 	wfStatusIcon,
@@ -686,7 +687,7 @@ function resolveOverviewSelected(
 	state: WfPaneState,
 ): OverviewSelectableNode | undefined {
 	if (nodes.length === 0) return undefined;
-	const currentWf = workflows[Math.max(0, Math.min(state.cursor, workflows.length - 1))];
+	const currentWf = workflows[resolveWfCursor(workflows, state)];
 	if (currentWf) {
 		if (state.nodeId) {
 			const exact = nodes.find((n) => n.wfId === currentWf.id && n.nodeId === state.nodeId);

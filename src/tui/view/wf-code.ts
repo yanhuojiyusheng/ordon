@@ -147,12 +147,14 @@ function edgeComment(edge: ViewWfEdge | undefined, opts: WfCodeOpts): Segment[] 
 	];
 }
 
-function wrapColumns(text: string, maxCols: number): string[] {
-	const budget = Math.max(8, maxCols);
-	if (visibleWidth(text) <= budget) return [text];
+function wrapColumns(text: string, firstMaxCols: number, contMaxCols = firstMaxCols): string[] {
+	const firstBudget = Math.max(8, firstMaxCols);
+	const contBudget = Math.max(8, contMaxCols);
+	if (visibleWidth(text) <= firstBudget) return [text];
 	const out: string[] = [];
 	let rest = text;
 	while (rest.length > 0) {
+		const budget = out.length === 0 ? firstBudget : contBudget;
 		if (visibleWidth(rest) <= budget) {
 			out.push(rest);
 			break;
@@ -167,6 +169,14 @@ function wrapColumns(text: string, maxCols: number): string[] {
 			const lastSpace = slice.lastIndexOf(" ");
 			if (lastSpace > Math.floor(slice.length / 2)) {
 				slice = slice.slice(0, lastSpace + 1);
+			}
+			// Never split right in the middle of a JSON escape sequence (e.g. `\"` or `\\`).
+			let trailingBackslashes = 0;
+			for (let i = slice.length - 1; i >= 0 && slice[i] === "\\"; i -= 1) {
+				trailingBackslashes += 1;
+			}
+			if (trailingBackslashes % 2 === 1 && slice.length > 1) {
+				slice = slice.slice(0, -1);
 			}
 		}
 		out.push(slice);
@@ -203,13 +213,17 @@ function pushWrappedStringProp(
 		});
 		return;
 	}
-	const wrapBudget = Math.max(16, contentWidth - visibleWidth(indent) - 6);
-	const wrapped = wrapColumns(value.replace(/\r?\n/g, " "), wrapBudget);
 	const contIndent = `${indent}  `;
-	wrapped.forEach((chunk, idx) => {
+	// Escape BEFORE wrapping so JSON escape expansions (`\"`, `\\`) are measured accurately, and subtract the full
+	// first-line prefix (`indent + "key": "`) from line 1's wrap budget so line 1 never overflows and gets ellipsized.
+	const flatEscaped = JSON.stringify(value.replace(/\r?\n/g, " ")).slice(1, -1);
+	const tailReserve = 1 + comma.length; // closing `"` + optional `,`
+	const firstBudget = Math.max(8, contentWidth - visibleWidth(singlePrefix) - 1 - tailReserve);
+	const contBudget = Math.max(8, contentWidth - visibleWidth(contIndent) - tailReserve);
+	const wrapped = wrapColumns(flatEscaped, firstBudget, contBudget);
+	wrapped.forEach((escaped, idx) => {
 		const isFirst = idx === 0;
 		const isLast = idx === wrapped.length - 1;
-		const escaped = JSON.stringify(chunk).slice(1, -1);
 		if (isFirst) {
 			lines.push({
 				lineNo: nextLineNo(),

@@ -30,6 +30,8 @@ export interface OverviewSelectableNode {
 
 export interface WfPaneState {
 	cursor: number;
+	/** Stable workflow ID corresponding to `cursor`, keeping selection anchored across background re-sorts. */
+	wfId?: string;
 	focus: WfFocus;
 	nodeId?: string;
 	/** Manual density override (`z`); undefined = automatic by available space. */
@@ -122,6 +124,41 @@ export function resolveWfDensity(override: WfDensity | undefined, _viewW: number
 	return override ?? "card";
 }
 
+/**
+ * Resolve the active workflow index, preferring `state.wfId` so background `updatedAt` re-sorting never
+ * silently jumps detail/code/graph views to a different workflow. Keeps `state.cursor` and `state.wfId` in sync.
+ */
+export function resolveWfCursor(workflows: readonly ViewWorkflow[], state: WfPaneState): number {
+	if (workflows.length === 0) {
+		state.cursor = 0;
+		return 0;
+	}
+	if (state.wfId) {
+		const idx = workflows.findIndex((w) => w.id === state.wfId);
+		if (idx >= 0) {
+			state.cursor = idx;
+			return idx;
+		}
+	}
+	const clamped = Math.max(0, Math.min(state.cursor, workflows.length - 1));
+	state.cursor = clamped;
+	state.wfId = workflows[clamped]?.id;
+	return clamped;
+}
+
+/** Update both `state.cursor` and `state.wfId` atomically when the user moves to another workflow row. */
+export function selectWfCursor(workflows: readonly ViewWorkflow[], state: WfPaneState, index: number): number {
+	if (workflows.length === 0) {
+		state.cursor = 0;
+		state.wfId = undefined;
+		return 0;
+	}
+	const clamped = Math.max(0, Math.min(index, workflows.length - 1));
+	state.cursor = clamped;
+	state.wfId = workflows[clamped]?.id;
+	return clamped;
+}
+
 export function drawWorkflowsPane(canvas: Canvas, workflows: readonly ViewWorkflow[], area: Rect, opts: PaneOpts): WfPaneGeometry {
 	const { palette, lang, state } = opts;
 	const ascii = palette.ascii;
@@ -130,7 +167,7 @@ export function drawWorkflowsPane(canvas: Canvas, workflows: readonly ViewWorkfl
 		canvas.drawText(area.x, area.y, pickLang(lang, TXT.wf.empty), palette.style("dim"), area.w, true, ascii);
 		return geometry;
 	}
-	const index = Math.max(0, Math.min(state.cursor, workflows.length - 1));
+	const index = resolveWfCursor(workflows, state);
 	geometry.wfIndex = index;
 	const wf = workflows[index]!;
 
@@ -549,7 +586,7 @@ export function workflowSelectedNode(
 	state: WfPaneState | undefined,
 ): { wf: ViewWorkflow; node: ViewWfNode } | undefined {
 	if (!state || workflows.length === 0) return undefined;
-	const wf = workflows[Math.max(0, Math.min(state.cursor, workflows.length - 1))]!;
+	const wf = workflows[resolveWfCursor(workflows, state)]!;
 	const nodeId = state.nodeId && wf.nodes.some((n) => n.id === state.nodeId) ? state.nodeId : defaultWfNode(wf);
 	const node = wf.nodes.find((n) => n.id === nodeId);
 	return node ? { wf, node } : undefined;

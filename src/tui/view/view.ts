@@ -22,7 +22,15 @@ import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
 import { buildHistoryTaskTreeRows, buildInflightTaskTreeRows, buildWaitingTreeRows, findTaskHistoryById, roleTasksOf } from "./task-tree.js";
 import { layoutWorkflowGraph, wfNavigate } from "./wf-layout.js";
 import { overviewNavigate } from "./wf-overview.js";
-import { defaultWfNode, type WfPaneGeometry, type WfPaneState, workflowSelectedNode, workflowSelectedTaskId } from "./wf-pane.js";
+import {
+	defaultWfNode,
+	resolveWfCursor,
+	selectWfCursor,
+	type WfPaneGeometry,
+	type WfPaneState,
+	workflowSelectedNode,
+	workflowSelectedTaskId,
+} from "./wf-pane.js";
 import { fill, pickLang, type StewardLanguage, TXT } from "./text.js";
 import {
 	DeliverableContentCache,
@@ -639,6 +647,7 @@ export class StewardViewComponent implements Component {
 		const overviewSelected = geo?.overviewSelected;
 		if (this.wfState.overview && !this.wfState.codeMode && overviewSelected) {
 			this.wfState.cursor = overviewSelected.wfIndex;
+			this.wfState.wfId = overviewSelected.wfId;
 			this.wfState.nodeId = overviewSelected.nodeId;
 		}
 		if (this.wfState.codeMode && geo?.codeMaxScroll !== undefined) {
@@ -667,7 +676,7 @@ export class StewardViewComponent implements Component {
 			(Boolean(this.detailId) && (this.detailMode === "tasks" || this.detailMode === "task_detail") && snapshot.tasks.length > 0);
 		if (needsLoop && !this.disposed && !this.timer) {
 			const selectedWf = liveWorkflowsVisible
-				? workflows[Math.min(this.wfState.cursor, Math.max(0, workflows.length - 1))]
+				? workflows[resolveWfCursor(workflows, this.wfState)]
 				: undefined;
 			const flowing =
 				liveWorkflowsVisible &&
@@ -979,13 +988,16 @@ export class StewardViewComponent implements Component {
 							const next = overviewNavigate(nodes, geo?.overviewSelected, delta > 0 ? "down" : "up");
 							if (next) {
 								this.wfState.cursor = next.wfIndex;
+								this.wfState.wfId = next.wfId;
 								this.wfState.nodeId = next.nodeId;
 							}
 						} else {
-							const maxIdx = Math.max(0, this.currentTasksCount() - 1);
-							const next = Math.max(0, Math.min(maxIdx, this.wfState.cursor + (delta > 0 ? 1 : -1)));
-							if (next !== this.wfState.cursor) this.wfState.nodeId = undefined;
-							this.wfState.cursor = next;
+							const workflows = this.lastSnapshot?.workflows ?? [];
+							const prevIdx = resolveWfCursor(workflows, this.wfState);
+							const maxIdx = Math.max(0, workflows.length - 1);
+							const next = Math.max(0, Math.min(maxIdx, prevIdx + (delta > 0 ? 1 : -1)));
+							if (next !== prevIdx) this.wfState.nodeId = undefined;
+							selectWfCursor(workflows, this.wfState, next);
 						}
 					} else {
 						const maxIdx = Math.max(0, this.currentTasksCount() - 1);
@@ -1398,13 +1410,14 @@ export class StewardViewComponent implements Component {
 		const workflows = this.lastSnapshot?.workflows ?? [];
 		const st = this.wfState;
 		const maxIdx = Math.max(0, workflows.length - 1);
-		st.cursor = Math.min(st.cursor, maxIdx);
+		resolveWfCursor(workflows, st);
 		const wf = workflows[st.cursor];
 		if (data === "c" || data === "C") {
 			if (st.overview && !st.codeMode) {
 				const cur = this.wfOut.geometry?.overviewSelected ?? this.wfOut.geometry?.overviewNodes?.[0];
 				if (!cur) return true;
 				st.cursor = cur.wfIndex;
+				st.wfId = cur.wfId;
 				st.nodeId = cur.nodeId;
 			}
 			if (workflows.length > 0) {
@@ -1430,7 +1443,7 @@ export class StewardViewComponent implements Component {
 				if (matchesKey(data, "up")) {
 					const next = Math.max(0, st.cursor - 1);
 					if (next !== st.cursor) {
-						st.cursor = next;
+						selectWfCursor(workflows, st, next);
 						st.nodeId = undefined;
 						st.codeScroll = 0;
 					}
@@ -1440,7 +1453,7 @@ export class StewardViewComponent implements Component {
 				if (matchesKey(data, "down")) {
 					const next = Math.min(maxIdx, st.cursor + 1);
 					if (next !== st.cursor) {
-						st.cursor = next;
+						selectWfCursor(workflows, st, next);
 						st.nodeId = undefined;
 						st.codeScroll = 0;
 					}
@@ -1499,6 +1512,7 @@ export class StewardViewComponent implements Component {
 				const next = overviewNavigate(nodes, current, dir);
 				if (next) {
 					st.cursor = next.wfIndex;
+					st.wfId = next.wfId;
 					st.nodeId = next.nodeId;
 				}
 				this.tui.requestRender();
@@ -1508,6 +1522,7 @@ export class StewardViewComponent implements Component {
 				const first = nodes[0];
 				if (first) {
 					st.cursor = first.wfIndex;
+					st.wfId = first.wfId;
 					st.nodeId = first.nodeId;
 				}
 				this.tui.requestRender();
@@ -1517,17 +1532,18 @@ export class StewardViewComponent implements Component {
 				const last = nodes[nodes.length - 1];
 				if (last) {
 					st.cursor = last.wfIndex;
+					st.wfId = last.wfId;
 					st.nodeId = last.nodeId;
 				}
 				this.tui.requestRender();
 				return true;
 			}
-			const selectedFallback = workflowSelectedNode(workflows, st);
-			if ((matchesKey(data, "enter") || matchesKey(data, "return")) && (current || selectedFallback)) {
-				if (current) {
-					st.cursor = current.wfIndex;
-					st.nodeId = current.nodeId;
-				}
+			// Only open detail when a visible running workflow node is selected in the Global Overview;
+			// when `nodes.length === 0` (empty state), Enter/t must be a no-op instead of opening a hidden archived/settled workflow.
+			if ((matchesKey(data, "enter") || matchesKey(data, "return")) && current) {
+				st.cursor = current.wfIndex;
+				st.wfId = current.wfId;
+				st.nodeId = current.nodeId;
 				this.tasksDetailOpen = true;
 				this.wfDetailMode = "output";
 				this.wfDetailExpanded = false;
@@ -1536,11 +1552,10 @@ export class StewardViewComponent implements Component {
 				this.tui.requestRender();
 				return true;
 			}
-			if ((data === "t" || data === "T") && (current || selectedFallback)) {
-				if (current) {
-					st.cursor = current.wfIndex;
-					st.nodeId = current.nodeId;
-				}
+			if ((data === "t" || data === "T") && current) {
+				st.cursor = current.wfIndex;
+				st.wfId = current.wfId;
+				st.nodeId = current.nodeId;
 				const sel = workflowSelectedNode(workflows, st);
 				if (sel?.node.kind === "agent") {
 					this.tasksDetailOpen = true;
@@ -1570,7 +1585,7 @@ export class StewardViewComponent implements Component {
 			} else return false;
 			next = Math.max(0, Math.min(maxIdx, next));
 			if (next !== st.cursor) {
-				st.cursor = next;
+				selectWfCursor(workflows, st, next);
 				st.nodeId = undefined;
 			}
 			this.tui.requestRender();
@@ -1633,6 +1648,7 @@ export class StewardViewComponent implements Component {
 			for (const box of nodes) {
 				if (gx >= box.x && gx < box.x + box.w && gy >= box.y && gy < box.y + box.h) {
 					this.wfState.cursor = box.wfIndex;
+					this.wfState.wfId = box.wfId;
 					this.wfState.nodeId = box.nodeId;
 					if ((event.clickCount ?? 1) >= 2) {
 						this.tasksDetailOpen = true;
@@ -1648,11 +1664,12 @@ export class StewardViewComponent implements Component {
 		}
 		const row = geo.listRows.find((r) => r.y === event.y && event.x >= r.x && event.x < r.x + r.w);
 		if (row) {
+			const workflows = this.lastSnapshot?.workflows ?? [];
 			if (row.index !== this.wfState.cursor) {
 				this.wfState.nodeId = undefined;
 				this.wfState.codeScroll = 0;
 			}
-			this.wfState.cursor = row.index;
+			selectWfCursor(workflows, this.wfState, row.index);
 			this.wfState.focus = "list";
 			return;
 		}

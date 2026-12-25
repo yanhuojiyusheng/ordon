@@ -1355,4 +1355,105 @@ describe("k pane [5] Workflows tab", () => {
 		expect(detailText).toContain("Waiting for an idle member in pool finalcheck to claim this step");
 		comp.dispose();
 	});
+
+	it("wraps long goal/context line 1 inside contentWidth without truncation, keeps empty overview Enter/t inert, and anchors code/detail view by wfId across background re-sorts", () => {
+		const team = makeTeamFixture(1, 2);
+		const longGoal =
+			"ALPHA_START_001 verify billing ledger reconciliation across multi-source deletion restore snapshots and emit exact reproduction steps OMEGA_END_999";
+		const wfATime = NOW - 30_000;
+		let wfBTime = NOW - 60_000;
+
+		const makeWf = (id: string, name: string, status: GraphWorkflowRecord["status"], goal: string, updatedAt: number): GraphWorkflowRecord => ({
+			version: 3,
+			id,
+			name,
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			entryNodes: ["step"],
+			outputNodes: ["step"],
+			status,
+			nodes: {
+				step: {
+					id: "step",
+					kind: "agent",
+					state: status === "running" ? "running" : "done",
+					pipe: "none",
+					target: "m1",
+					assignedMember: "m1",
+					readOnly: true,
+					goal,
+					activations: 1,
+					updatedAt,
+				},
+			},
+			nodeOrder: ["step"],
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+			activitySeq: 1,
+			createdAt: NOW - 120_000,
+			roundStartedAt: NOW - 120_000,
+			updatedAt,
+		});
+
+		let liveList: GraphWorkflowRecord[] = [
+			makeWf("wf-first", "first-wf", "awaiting_settlement", longGoal, wfATime),
+			makeWf("wf-second", "second-wf", "awaiting_settlement", "SECOND_WF_GOAL_MARKER", wfBTime),
+		];
+		const source: SnapshotSource = {
+			...makeSnapshotSource(team),
+			workflows: () => ({ live: liveList, history: [] }),
+		};
+		const feed = new ViewFeed();
+		const tui = dev<TUI>({ terminal: { rows: 34, columns: 96 }, requestRender: () => {} });
+		const bridge: ViewHostBridge = {
+			getCtx: () => undefined,
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
+		};
+		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		const plain = (w = 96) => comp.render(w).map((l) => stripTerminalSequences(l)).join("\n");
+
+		// 1. Code view (`c`) on a narrow 96-col terminal must wrap line 1 of `goal` cleanly with zero dropped/ellipsized characters.
+		comp.handleInput("w");
+		plain(96);
+		comp.handleInput("c");
+		const codeOut = plain(96);
+		expect(codeOut).toContain("ALPHA_START_001");
+		expect(codeOut).toContain("OMEGA_END_999");
+		// Every word of `longGoal` must survive intact across the wrapped lines (no `…` dropping characters off line 1).
+		for (const token of ["reconciliation", "multi-source", "reproduction", "snapshots"]) {
+			expect(codeOut, `code view must preserve "${token}" without truncating line 1`).toContain(token);
+		}
+
+		// 2. Background re-sort: while viewing `wf-first` in code mode, `wf-second` gets a newer `updatedAt` and moves to index 0.
+		// Selection MUST stay anchored on `wf-first` (via `wfId`) instead of jumping to `wf-second`!
+		wfBTime = NOW - 1_000;
+		liveList = [
+			makeWf("wf-second", "second-wf", "awaiting_settlement", "SECOND_WF_GOAL_MARKER", wfBTime),
+			makeWf("wf-first", "first-wf", "awaiting_settlement", longGoal, wfATime),
+		];
+		const afterResort = plain(96);
+		expect(afterResort).toContain("first-wf");
+		expect(afterResort).toContain("ALPHA_START_001");
+		expect(afterResort).not.toContain("SECOND_WF_GOAL_MARKER");
+
+		// Exit code mode back to list/graph, then enter empty Global Overview (`a`) while zero running workflows exist.
+		comp.handleInput("c");
+		comp.handleInput("a");
+		const emptyOverview = plain(96);
+		expect(emptyOverview).toContain("No running workflows");
+
+		// 3. Pressing Enter or `t` in empty Global Overview must NOT open an archived/awaiting workflow's detail view.
+		comp.handleInput("\r");
+		expect(plain(96)).toContain("No running workflows");
+		comp.handleInput("t");
+		expect(plain(96)).toContain("No running workflows");
+		comp.dispose();
+	});
 });
