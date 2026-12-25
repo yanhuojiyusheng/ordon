@@ -49,6 +49,15 @@ export interface GateQueueSnapshot {
 	lastSample?: SystemLoadSnapshot;
 }
 
+/** Live per-gate queue/execution timing entry exposed to read-only display surfaces (`/steward view`). */
+export interface GateQueueEntryInfo {
+	status: "queued" | "running";
+	/** 1-based FIFO position when `status === "queued"`. */
+	position?: number;
+	/** Epoch ms when the gate entered `GateQueue` (`queued`) or started executing (`running`). */
+	sinceAt: number;
+}
+
 export interface GatePermit {
 	readonly key: string;
 	release(): void;
@@ -187,6 +196,7 @@ export class SystemLoadSampler {
 
 interface QueuedWaiter {
 	key: string;
+	enqueuedAt: number;
 	signal?: AbortSignal;
 	onAbort?: () => void;
 	resolve: (permit: GatePermit | null) => void;
@@ -200,7 +210,7 @@ export class GateQueue {
 	private readonly resetLoadBaseline: () => void;
 	private readonly now: () => number;
 
-	private readonly running = new Set<GatePermit>();
+	private readonly running = new Map<GatePermit, number>();
 	private readonly queued: QueuedWaiter[] = [];
 	private lastAdmitAt = 0;
 	private lastSample?: SystemLoadSnapshot;
@@ -241,6 +251,19 @@ export class GateQueue {
 		};
 	}
 
+	/** Snapshot of every currently running or FIFO-queued gate keyed by its task/run key. */
+	entries(): Map<string, GateQueueEntryInfo> {
+		const out = new Map<string, GateQueueEntryInfo>();
+		for (const [permit, startedAt] of this.running) {
+			out.set(permit.key, { status: "running", sinceAt: startedAt });
+		}
+		for (let i = 0; i < this.queued.length; i += 1) {
+			const item = this.queued[i]!;
+			out.set(item.key, { status: "queued", position: i + 1, sinceAt: item.enqueuedAt });
+		}
+		return out;
+	}
+
 	/**
 	 * Enqueue a gate for execution in strict FIFO order.
 	 * Returns a `GatePermit` once admitted, or `null` if aborted/cleared while waiting.
@@ -248,7 +271,7 @@ export class GateQueue {
 	acquire(key: string, signal?: AbortSignal): Promise<GatePermit | null> {
 		if (signal?.aborted) return Promise.resolve(null);
 		return new Promise<GatePermit | null>((resolve) => {
-			const waiter: QueuedWaiter = { key, signal, resolve };
+			const waiter: QueuedWaiter = { key, enqueuedAt: this.now(), signal, resolve };
 			if (signal) {
 				const onAbort = (): void => {
 					this.removeQueuedWaiter(waiter, null);
@@ -300,8 +323,9 @@ export class GateQueue {
 				this.evaluate();
 			},
 		};
-		this.running.add(permit);
-		this.lastAdmitAt = this.now();
+		const admittedAt = this.now();
+		this.running.set(permit, admittedAt);
+		this.lastAdmitAt = admittedAt;
 		this.throttled = false;
 		// Reset CPU tick baseline on admission so the post-warmup probe captures the new gate's real load.
 		this.resetLoadBaseline();

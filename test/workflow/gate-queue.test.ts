@@ -244,6 +244,46 @@ describe("GateQueue (domain-agnostic load-aware staggered FIFO scheduler)", () =
 
 		permit3!.release();
 		expect(queue.snapshot().runningCount).toBe(0);
+		expect(queue.entries().size).toBe(0);
+	});
+
+	it("exposes live per-key running and queued timestamps and FIFO positions via entries()", async () => {
+		vi.useFakeTimers();
+		let now = 20_000;
+		const saturated = makeLoad({ cpuRatio: 0.96, availableMemRatio: 0.05 });
+		const queue = new GateQueue({
+			config: { maxConcurrency: 3, warmupMs: 500, pollMs: 500 },
+			sampleLoad: () => saturated,
+			now: () => now,
+		});
+
+		const c2 = new AbortController();
+		const r1 = queue.acquire("wf:a:test");
+		now = 21_500;
+		const r2 = queue.acquire("wf:b:test", c2.signal);
+		now = 23_000;
+		const r3 = queue.acquire("wf:c:test");
+
+		const p1 = await r1;
+		expect(queue.entries().get("wf:a:test")).toEqual({ status: "running", sinceAt: 20_000 });
+		expect(queue.entries().get("wf:b:test")).toEqual({ status: "queued", position: 1, sinceAt: 21_500 });
+		expect(queue.entries().get("wf:c:test")).toEqual({ status: "queued", position: 2, sinceAt: 23_000 });
+
+		// Abort queued #1 -> #2 slides to position 1 keeping its original enqueuedAt.
+		c2.abort();
+		expect(await r2).toBeNull();
+		expect(queue.entries().get("wf:b:test")).toBeUndefined();
+		expect(queue.entries().get("wf:c:test")).toEqual({ status: "queued", position: 1, sinceAt: 23_000 });
+
+		// Release p1 at now=28_000 -> wf:c:test transitions to running with fresh sinceAt=28_000.
+		now = 28_000;
+		p1!.release();
+		const p3 = await r3;
+		expect(queue.entries().get("wf:a:test")).toBeUndefined();
+		expect(queue.entries().get("wf:c:test")).toEqual({ status: "running", sinceAt: 28_000 });
+
+		p3!.release();
+		expect(queue.entries().size).toBe(0);
 	});
 
 	it("AcceptanceRunner enforces FIFO queuing under high load, preserves wait() visibility while queued, and cancels queued gates without spawning", async () => {

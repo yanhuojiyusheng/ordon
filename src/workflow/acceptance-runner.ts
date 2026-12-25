@@ -35,9 +35,12 @@ import {
 	GateQueue,
 	type GatePermit,
 	type GateQueueConfig,
+	type GateQueueEntryInfo,
 	type GateQueueOptions,
 	type GateQueueSnapshot,
 } from "./gate-queue.js";
+
+export type { GateQueueEntryInfo };
 import { clipText, redactCommandSecrets } from "./report.js";
 import type { RuntimeHost } from "./runtime-types.js";
 import {
@@ -250,6 +253,10 @@ export class AcceptanceRunner {
 
 	gateQueueSnapshot(): GateQueueSnapshot {
 		return this.gateQueue.snapshot();
+	}
+
+	gateStates(): Map<string, GateQueueEntryInfo> {
+		return this.gateQueue.entries();
 	}
 
 	isRunning(taskId: string): boolean {

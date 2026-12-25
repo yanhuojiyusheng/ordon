@@ -6356,6 +6356,11 @@ export class StewardRuntime {
 		}
 	}
 
+	/** Return live host GateQueue running/queued state entries for `/steward view`. */
+	gateStates(): Map<string, import("./gate-queue.js").GateQueueEntryInfo> {
+		return this.acceptanceRunner.gateStates();
+	}
+
 	/** /** Return the locally persisted history of closed/stopped tasks (newest first). */
 	taskHistory(limit = 200): TaskHistoryRecord[] {
 		return readTaskHistory(this.paths, limit).reverse();
