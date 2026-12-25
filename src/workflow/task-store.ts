@@ -2208,18 +2208,21 @@ export class TaskStore {
 					return { applied: false, reason: "write" };
 				}
 			}
-   // Memory is synced only after a real write to disk (or when no write was needed): memory/disk consistency converges only here.
+			// Memory is synced only after a real write to disk (or when no write was needed): memory/disk consistency converges only here.
 			this.syncMemory(disk);
 			this.statKey = this.currentStatKey();
-			if (options?.afterWrite) {
-				try {
-					options.afterWrite(result);
-				} catch {
-     // afterWrite is companion persistence under the same lock after the ledger has been committed; exceptions are collected inside the caller and never forged into "ledger not persisted".
-				}
-			}
 			return { applied: true, value: result };
 		}, { timeoutMs: 0 });
+		if (committed.applied && options?.afterWrite) {
+			try {
+				// Run companion persistence (report writes, task-history append, metrics.sqlite, member-profiles.sqlite)
+				// AFTER releasing the 500ms `state.sqlite` lock so secondary SQLite locks and disk I/O never nest under it.
+				// Exceptions are collected inside the caller and never forged into "ledger not persisted".
+				options.afterWrite(committed.value);
+			} catch {
+				// Best-effort companion persistence after ledger commit.
+			}
+		}
 		return committed;
 	}
 

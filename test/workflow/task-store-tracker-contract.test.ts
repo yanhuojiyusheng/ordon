@@ -10,8 +10,10 @@
  */
 
 import { rmSync } from "node:fs";
+import { join } from "node:path";
 import { types } from "node:util";
 import { expect, it } from "vitest";
+import { acquireProjectLock, ProjectBusyError } from "../../src/project/lock.ts";
 import { reportFile, stewardPaths } from "../../src/project/paths.ts";
 import { createPlanTool } from "../../src/tools/boss/plan.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
@@ -297,6 +299,45 @@ it("task-store-tracker/C9: repeated unchanged boss plan calls return structuredC
 		expect(planEntries.length).toBe(2);
 	} finally {
 		runtime.stop();
+		rmSync(fixture.dir, { recursive: true, force: true });
+	}
+});
+
+it("task-store-tracker/C10: afterWrite runs after releasing state.sqlite lock so companion persistence never nests inside withStateLock", () => {
+	const fixture = freshProject("store-tracker-afterwrite-unlocked");
+	try {
+		const paths = stewardPaths(fixture.dir);
+		seedLedger(paths, [buildRecord(paths, "t-lock-1")]);
+		const store = new TaskStore(paths, { retry: NO_RETRY });
+
+		const stateLockPath = join(paths.locks, "state.sqlite");
+		let lockHeldInMutate = false;
+		let lockFreeInAfterWrite = false;
+		const res = store.mutate(
+			(tasks) => {
+				try {
+					const release = acquireProjectLock(stateLockPath, "exclusive", 0);
+					release();
+				} catch (err) {
+					if (err instanceof ProjectBusyError) lockHeldInMutate = true;
+				}
+				const rec = tasks.get("t-lock-1")!;
+				rec.state = "pending_review";
+				return rec.taskId;
+			},
+			{
+				afterWrite: () => {
+					const release = acquireProjectLock(stateLockPath, "exclusive", 0);
+					release();
+					lockFreeInAfterWrite = true;
+				},
+			},
+		);
+
+		expect(res.applied).toBe(true);
+		expect(lockHeldInMutate, "state lock must be held while mutating the ledger").toBe(true);
+		expect(lockFreeInAfterWrite, "state lock must be released BEFORE afterWrite runs metrics/profile/report persistence").toBe(true);
+	} finally {
 		rmSync(fixture.dir, { recursive: true, force: true });
 	}
 });

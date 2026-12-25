@@ -241,6 +241,7 @@ export async function updateTaskForHost(
 			onFailure: restoreBody,
 			afterWrite: () => {
 				if (!oldBodyPath) return;
+				if (host.assignedTasks.get(cleanId)?.taskFile === oldBodyPath) return;
 				try {
 					unlinkSync(oldBodyPath);
 				} catch (error) {

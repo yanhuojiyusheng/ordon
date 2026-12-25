@@ -848,6 +848,17 @@ export async function insertTaskForHost(
 	let resolvedLineage: { parentTaskId?: string; rootTaskId: string } = { rootTaskId: taskId };
 	const { sessionId } = host.options;
 	if (sessionId) host.releaseTaskSession ??= lockTaskSession(host.paths, sessionId);
+	// Pre-sample worktree metadata BEFORE entering `mutateAssignedTasks` so single-record lookups and dependency
+	// checks never spawn git worktree discovery inside the 500ms `state.sqlite` lock.
+	const preWorktreeBranch = opts.worktreeId ? host.worktreeOf(opts.worktreeId)?.branch : undefined;
+	const preDepWorktrees = new Map<string, boolean>();
+	if (normalizedDeps && normalizedDeps.length > 0) {
+		for (const dep of normalizedDeps) {
+			if (!preDepWorktrees.has(dep.taskId)) {
+				preDepWorktrees.set(dep.taskId, Boolean(host.worktreeOf(dep.taskId)));
+			}
+		}
+	}
 	try {
 		hooks.mutateAssignedTasks((tasks, markDirty) => {
 			const activeRuns: StoredTask[] = [];
@@ -903,7 +914,8 @@ export async function insertTaskForHost(
 					...(opts.assigner !== undefined ? { assigner: opts.assigner } : {}),
 					assignerDept: assignerMember?.department ?? "",
 					team: host.team,
-					hasLiveWorktree: (id) => Boolean(host.worktreeOf(id)),
+					hasLiveWorktree: (id) =>
+						preDepWorktrees.has(id) ? preDepWorktrees.get(id)! : Boolean(host.worktreeOf(id)),
 				});
 				if (depCheck.waiting) {
 					waitingDependency = true;
@@ -959,9 +971,7 @@ export async function insertTaskForHost(
 				...(opts.workflowNodeKind ? { workflowNodeKind: opts.workflowNodeKind } : {}),
 				...(opts.requireVerdict ? { requireVerdict: true } : {}),
 				...(opts.worktreeId ? { worktreeId: opts.worktreeId } : {}),
-				...(opts.worktreeId && host.worktreeOf(opts.worktreeId)?.branch
-					? { worktreeBranch: host.worktreeOf(opts.worktreeId)!.branch }
-					: {}),
+				...(preWorktreeBranch ? { worktreeBranch: preWorktreeBranch } : {}),
 				...(opts.reviewOfVersion !== undefined ? { reviewOfVersion: opts.reviewOfVersion } : {}),
 				...(opts.followUpOf ? { followUpOf: opts.followUpOf } : {}),
 				...(normalizeFindingRef(opts.findingRef) ? { findingRef: normalizeFindingRef(opts.findingRef) } : {}),

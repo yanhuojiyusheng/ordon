@@ -982,6 +982,242 @@ export interface WorktreeListResult {
 	probeFailures: WorktreeProbeFailure[];
 }
 
+function parseWorktreeIndexRecord(
+	state: string,
+	stateRoot: string,
+	root: string,
+	file: string,
+	teamName: string,
+	preParsed?: Record<string, unknown>,
+): WorktreeRecord | undefined {
+	try {
+		let stored: Record<string, unknown> | undefined = preParsed;
+		if (!stored) {
+			// Non-blocking read: a FIFO/special placeholder in the index directory is skipped instead of hanging the load.
+			const text = readRegularFileSync(join(state, "worktree-index", file));
+			if (text === undefined) return undefined;
+			const raw = JSON.parse(text);
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+			stored = raw as Record<string, unknown>;
+		}
+		const {
+			taskId,
+			base,
+			baseCommit,
+			createdAt,
+			owner,
+			ownerGeneration,
+			department,
+			assigner,
+			branch,
+			kind,
+			ownerTaskId,
+			parentPath,
+			parentTaskId,
+			snapshotMeta,
+			landings,
+		} = stored;
+		if (
+			typeof taskId !== "string" ||
+			`${slug(taskId)}.json` !== file ||
+			typeof base !== "string" ||
+			typeof baseCommit !== "string" ||
+			!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) ||
+			typeof createdAt !== "number"
+		) {
+			return undefined;
+		}
+		const storedPath = typeof stored.path === "string" && stored.path.trim() ? canonicalDir(stored.path) : undefined;
+		const derivedPath = canonicalDir(
+			kind === "department" || looksLikeDepartmentId(taskId)
+				? join(state, "departments", slug(taskId), "worktree")
+				: kind === "snapshot"
+					? join(state, "worktrees", slug(taskId))
+					: typeof owner === "string" && owner
+						? join(
+								memberDir(
+									{ root: state, members: join(state, "members") },
+									owner,
+									typeof ownerGeneration === "number" ? ownerGeneration : 1,
+								),
+								"worktrees",
+								slug(taskId),
+							)
+						: join(state, "worktrees", slug(taskId)),
+		);
+		const path = storedPath && pathWithinState(state, storedPath) ? storedPath : derivedPath;
+		// Member-owned scenes must also stay inside `members/` once the symlinked member directory is resolved: a rebuild
+		// that adopts an outside target hands it to cleanup/prune as a deletable scene.
+		if (
+			typeof owner === "string" &&
+			owner &&
+			kind !== "snapshot" &&
+			!(kind === "department" || looksLikeDepartmentId(taskId)) &&
+			!memberPathInside({ root: state, members: join(state, "members") }, path)
+		) {
+			return undefined;
+		}
+		let cleanSnapshotMeta: WorktreeSnapshotMeta | undefined;
+		if (kind === "snapshot" && snapshotMeta && typeof snapshotMeta === "object" && !Array.isArray(snapshotMeta)) {
+			const sm = snapshotMeta as Partial<WorktreeSnapshotMeta>;
+			const inputs = Array.isArray(sm.inputs)
+				? sm.inputs
+						.filter(
+							(item): item is WorktreeSnapshotInput =>
+								Boolean(item && typeof item === "object" && typeof item.id === "string" && typeof item.commit === "string"),
+						)
+						.map((item) => ({ id: item.id, commit: item.commit }))
+				: [];
+			if (
+				typeof sm.treeSha === "string" &&
+				sm.treeSha &&
+				(sm.mode === "squash" || sm.mode === "no-ff" || sm.mode === "linear")
+			) {
+				cleanSnapshotMeta = {
+					treeSha: sm.treeSha,
+					mode: sm.mode,
+					inputs,
+					...(typeof sm.subjectId === "string" && sm.subjectId ? { subjectId: sm.subjectId } : {}),
+					...(typeof sm.subjectCommit === "string" && sm.subjectCommit ? { subjectCommit: sm.subjectCommit } : {}),
+				};
+			}
+		}
+		const cleanLandings = sanitizeWorktreeLandings(landings);
+		return {
+			taskId,
+			root,
+			stateRoot: typeof stored.stateRoot === "string" && stored.stateRoot ? stored.stateRoot : stateRoot,
+			path,
+			branch:
+				kind === "snapshot"
+					? ""
+					: typeof branch === "string" && branch
+						? branch
+						: worktreeBranch(taskId, teamName),
+			base,
+			baseCommit,
+			createdAt,
+			...(typeof owner === "string" ? { owner } : {}),
+			...(typeof ownerGeneration === "number" ? { ownerGeneration } : {}),
+			...(typeof department === "string" ? { department: department.trim() } : {}),
+			...(typeof assigner === "string" ? { assigner } : {}),
+			...(kind === "task" || kind === "department" || kind === "scratch" || kind === "snapshot" ? { kind } : {}),
+			...(typeof ownerTaskId === "string" && ownerTaskId ? { ownerTaskId } : {}),
+			...(typeof parentPath === "string" && parentPath ? { parentPath: canonicalDir(parentPath) } : {}),
+			...(typeof parentTaskId === "string" && parentTaskId ? { parentTaskId } : {}),
+			...(cleanSnapshotMeta ? { snapshotMeta: cleanSnapshotMeta } : {}),
+			...(cleanLandings.length > 0 ? { landings: cleanLandings } : {}),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function hasGitMetadata(repoDir: string): boolean {
+	const st = lstatSync(join(repoDir, ".git"), { throwIfNoEntry: false });
+	if (!st) return false;
+	if (st.isDirectory()) return existsSync(join(repoDir, ".git", "HEAD"));
+	return st.isFile();
+}
+
+function hasAnyAncestorGit(startDir: string): boolean {
+	let cur = startDir;
+	for (;;) {
+		if (existsSync(join(cur, ".git"))) return true;
+		const parent = dirname(cur);
+		if (parent === cur) return false;
+		cur = parent;
+	}
+}
+
+function hasCandidateWorktreeDirForSlug(states: readonly string[], idSlug: string): boolean {
+	for (const state of states) {
+		if (existsSync(join(state, "worktrees", idSlug))) return true;
+		if (existsSync(join(state, "departments", idSlug, "worktree"))) return true;
+		const membersDir = join(state, "members");
+		if (!existsSync(membersDir)) continue;
+		try {
+			for (const entry of readdirSync(membersDir, { withFileTypes: true })) {
+				if (!entry.isDirectory()) continue;
+				if (existsSync(join(membersDir, entry.name, "worktrees", idSlug))) return true;
+			}
+		} catch {
+			return true;
+		}
+	}
+	return false;
+}
+
+function hasRegisteredGitWorktreeForSlug(repoRootDir: string, idSlug: string): boolean {
+	const wtAdminDir = join(repoRootDir, ".git", "worktrees");
+	if (!existsSync(wtAdminDir)) return false;
+	const needle1 = `/${idSlug}/.git`;
+	const needle2 = `/${idSlug}/worktree/.git`;
+	try {
+		for (const entry of readdirSync(wtAdminDir, { withFileTypes: true })) {
+			if (!entry.isDirectory()) continue;
+			const gitdirRaw = readRegularFileSync(join(wtAdminDir, entry.name, "gitdir"));
+			if (gitdirRaw === undefined) return true;
+			const normalized = gitdirRaw.replace(/\\/g, "/").trim();
+			if (normalized.endsWith(needle1) || normalized.endsWith(needle2)) return true;
+		}
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+/**
+ * Single-record lookup for `worktreeOf(taskId)`: reads `<state>/worktree-index/<slug>.json` directly
+ * without spawning `git rev-parse` or `git worktree list` on the fast path, and falls back to
+ * `loadWorktreesDetailed` only when an orphan checkout, corrupt/missing index, or subdirectory/nested
+ * repo layout requires full Git discovery.
+ */
+export function loadWorktreeById(
+	dir: string,
+	taskId: string,
+	teamName: string = DEFAULT_TEAM,
+): WorktreeRecord | undefined {
+	const cleanId = taskId.trim();
+	if (!cleanId) return undefined;
+	const anchor = canonicalDir(dir);
+	const idSlug = slug(cleanId);
+	const file = `${idSlug}.json`;
+	const anchorStates = teamStateDirs(anchor, teamName);
+
+	// Fast hit path: read the single `<state>/worktree-index/<slug>.json` entry directly with zero git subprocesses.
+	for (const state of anchorStates) {
+		const raw = readRegularFileSync(join(state, "worktree-index", file));
+		if (raw === undefined) continue;
+		try {
+			const parsed = JSON.parse(raw);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+			const stored = parsed as Record<string, unknown>;
+			if (typeof stored.root !== "string" || !stored.root.trim()) continue;
+			const storedRoot = canonicalDir(stored.root);
+			if (!hasGitMetadata(storedRoot)) continue;
+			const record = parseWorktreeIndexRecord(state, anchor, storedRoot, file, teamName, stored);
+			if (record && record.taskId === cleanId) return record;
+		} catch {
+			// Fall through to full scan on malformed JSON.
+		}
+	}
+
+	// Fast miss path: at a standard repo root checkout (`.git` directory directly in `anchor`), if neither a
+	// candidate checkout directory nor a registered `.git/worktrees/*/gitdir` points at `idSlug`, return undefined
+	// without spawning git. Non-Git workspaces likewise return undefined without spawning git.
+	const dotGitStat = lstatSync(join(anchor, ".git"), { throwIfNoEntry: false });
+	if (dotGitStat?.isDirectory() && existsSync(join(anchor, ".git", "HEAD"))) {
+		if (!hasCandidateWorktreeDirForSlug(anchorStates, idSlug) && !hasRegisteredGitWorktreeForSlug(anchor, idSlug)) {
+			return undefined;
+		}
+	} else if (!dotGitStat && !hasAnyAncestorGit(anchor)) {
+		return undefined;
+	}
+
+	return loadWorktreesDetailed(dir, teamName).records.find((record) => record.taskId === cleanId);
+}
+
 /**
  * Restore the acceptance entry point from the persisted index, tolerating old git worktrees without a baseline record.
  *
@@ -1023,87 +1259,8 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 		if (!existsSync(index)) continue;
 		const stateRoot = stateRootOf(state);
 		for (const file of readdirSync(index)) {
-			try {
-				// Non-blocking read: a FIFO/special placeholder in the index directory is skipped instead of hanging the load.
-				const text = readRegularFileSync(join(index, file));
-				if (text === undefined) continue;
-				const stored = JSON.parse(text);
-				const { taskId, base, baseCommit, createdAt, owner, ownerGeneration, department, assigner, branch, kind, ownerTaskId, parentPath, parentTaskId, snapshotMeta, landings } = stored;
-				if (typeof taskId !== "string" || `${slug(taskId)}.json` !== file || typeof base !== "string" ||
-					typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) || typeof createdAt !== "number") continue;
-				const storedPath = typeof stored.path === "string" && stored.path.trim() ? canonicalDir(stored.path) : undefined;
-				const derivedPath = canonicalDir(
-					kind === "department" || looksLikeDepartmentId(taskId)
-						? join(state, "departments", slug(taskId), "worktree")
-						: kind === "snapshot"
-							? join(state, "worktrees", slug(taskId))
-							: typeof owner === "string" && owner
-								? join(
-										memberDir(
-											{ root: state, members: join(state, "members") },
-											owner,
-											typeof ownerGeneration === "number" ? ownerGeneration : 1,
-										),
-										"worktrees",
-										slug(taskId),
-									)
-								: join(state, "worktrees", slug(taskId)),
-				);
-				const path = storedPath && pathWithinState(state, storedPath) ? storedPath : derivedPath;
-				// Member-owned scenes must also stay inside `members/` once the symlinked member directory is resolved: a rebuild
-				// that adopts an outside target hands it to cleanup/prune as a deletable scene.
-				if (
-					typeof owner === "string" &&
-					owner &&
-					kind !== "snapshot" &&
-					!(kind === "department" || looksLikeDepartmentId(taskId)) &&
-					!memberPathInside({ root: state, members: join(state, "members") }, path)
-				) continue;
-				let cleanSnapshotMeta: WorktreeSnapshotMeta | undefined;
-				if (kind === "snapshot" && snapshotMeta && typeof snapshotMeta === "object" && !Array.isArray(snapshotMeta)) {
-					const sm = snapshotMeta as Partial<WorktreeSnapshotMeta>;
-					const inputs = Array.isArray(sm.inputs)
-						? sm.inputs
-								.filter(
-									(item): item is WorktreeSnapshotInput =>
-										Boolean(item && typeof item === "object" && typeof item.id === "string" && typeof item.commit === "string"),
-								)
-								.map((item) => ({ id: item.id, commit: item.commit }))
-						: [];
-					if (typeof sm.treeSha === "string" && sm.treeSha && (sm.mode === "squash" || sm.mode === "no-ff" || sm.mode === "linear")) {
-						cleanSnapshotMeta = {
-							treeSha: sm.treeSha,
-							mode: sm.mode,
-							inputs,
-							...(typeof sm.subjectId === "string" && sm.subjectId ? { subjectId: sm.subjectId } : {}),
-							...(typeof sm.subjectCommit === "string" && sm.subjectCommit ? { subjectCommit: sm.subjectCommit } : {}),
-						};
-					}
-				}
-				const cleanLandings = sanitizeWorktreeLandings(landings);
-				records.set(path, {
-					taskId,
-					root,
-					stateRoot: typeof stored.stateRoot === "string" && stored.stateRoot ? stored.stateRoot : stateRoot,
-					path,
-					branch: kind === "snapshot" ? "" : typeof branch === "string" && branch ? branch : worktreeBranch(taskId, teamName),
-					base,
-					baseCommit,
-					createdAt,
-					...(typeof owner === "string" ? { owner } : {}),
-					...(typeof ownerGeneration === "number" ? { ownerGeneration } : {}),
-					...(typeof department === "string" ? { department: department.trim() } : {}),
-					...(typeof assigner === "string" ? { assigner } : {}),
-					...(kind === "task" || kind === "department" || kind === "scratch" || kind === "snapshot" ? { kind } : {}),
-					...(typeof ownerTaskId === "string" && ownerTaskId ? { ownerTaskId } : {}),
-					...(typeof parentPath === "string" && parentPath ? { parentPath: canonicalDir(parentPath) } : {}),
-					...(typeof parentTaskId === "string" && parentTaskId ? { parentTaskId } : {}),
-					...(cleanSnapshotMeta ? { snapshotMeta: cleanSnapshotMeta } : {}),
-					...(cleanLandings.length > 0 ? { landings: cleanLandings } : {}),
-				});
-			} catch {
-				// Old checkouts or a corrupt index can still be recovered via git's path and branch; never guess the merge target.
-			}
+			const record = parseWorktreeIndexRecord(state, stateRoot, root, file, teamName);
+			if (record) records.set(record.path, record);
 		}
 	}
 	const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);

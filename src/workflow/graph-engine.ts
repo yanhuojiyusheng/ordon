@@ -82,6 +82,7 @@ import {
 	type GraphRoundNodeSummary,
 	type GraphTopologyRevision,
 	type GraphWorkflowHistoryRecord,
+	type GraphWorkflowLedger,
 	type GraphWorkflowRecord,
 	archivedTopologyOf,
 	isTerminalNodeState,
@@ -132,6 +133,7 @@ import {
 	repoRoot,
 	shouldKeepWorktree,
 	type WorktreeMergeStrategy,
+	type WorktreeRecord,
 	worktreeChangeState,
 	worktreePath,
 } from "./worktree.js";
@@ -803,13 +805,22 @@ function evaluateExternalEdge(ctx: EngineCtx, e: GraphEdge): GraphEdgeToken {
 	return "skipped";
 }
 
-function hasPendingExternal(host: RuntimeHost, wf: GraphWorkflowRecord): boolean {
-	const liveLedger = readWorkflowLedger(host.paths);
-	let wfHist: Map<string, GraphWorkflowHistoryRecord> | undefined;
-	let taskHist: Map<string, TaskHistoryRecord> | undefined;
+function hasPendingExternal(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	snapshots?: {
+		liveLedger?: GraphWorkflowLedger;
+		wfHist?: Map<string, GraphWorkflowHistoryRecord>;
+		taskHist?: Map<string, TaskHistoryRecord>;
+	},
+): boolean {
+	let liveLedger = snapshots?.liveLedger;
+	let wfHist = snapshots?.wfHist;
+	let taskHist = snapshots?.taskHist;
 	return wf.edges.some((e) => {
 		if (ownNode(wf, e.from)) return false;
 		if ((ownEdgeStateOf(wf, e.id)?.token ?? "none") !== "none") return false;
+		liveLedger ??= readWorkflowLedger(host.paths);
 		const extWf = ownWorkflow(liveLedger, e.from);
 		if (extWf && extWf.status === "running") return true;
 		if (host.pending.has(e.from) || host.assignedTasks.has(e.from)) return true;
@@ -2194,6 +2205,12 @@ async function dispatchAgent(
 			...(excludeTargets.length ? { excludeTargets } : {}),
 			...(options?.vizSource ? { vizSource: options.vizSource } : {}),
 		});
+		// Sample the live content digest BEFORE entering `mutateWorkflowLedger` so git subprocesses and untracked-file
+		// SHA-256 scans never execute inside the 500ms `state.sqlite` lock.
+		const preStartDigest =
+			node.readOnly === true && workflowHasMutableContent(refreshedWf)
+				? sampleWorkflowLiveDigest(host, refreshedWf)
+				: undefined;
 		const bound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 			const liveWf = ownWorkflow(ledger, wfId);
 			const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
@@ -2207,12 +2224,9 @@ async function dispatchAgent(
 				return false;
 			}
 			cur.taskId = res.taskId;
-			if (cur.readOnly === true && workflowHasMutableContent(liveWf)) {
-				const startDigest = sampleWorkflowLiveDigest(host, liveWf);
-				if (startDigest) {
-					recordWorkflowContentRevision(liveWf, startDigest, Date.now());
-					cur.startArtifactDigest = startDigest;
-				}
+			if (cur.readOnly === true && workflowHasMutableContent(liveWf) && preStartDigest) {
+				recordWorkflowContentRevision(liveWf, preStartDigest, Date.now());
+				cur.startArtifactDigest = preStartDigest;
 			}
 			if (!cur.assignedMember && !res.waitingPool && res.target && !res.target.startsWith("pool:")) {
 				cur.assignedMember = res.target;
@@ -2851,10 +2865,40 @@ function settleQuiescence(
 	cancelledSnapshot?: GraphWorkflowRecord;
 	cancelledReason?: string;
 } {
+	// Pre-sample history maps and worktree records BEFORE entering `mutateWorkflowLedger` so quiescence checks never
+	// scan workflow/task JSONL histories or invoke `git worktree list` while holding the 500ms `state.sqlite` lock.
+	const preLedger = readWorkflowLedger(host.paths);
+	const preWf = ownWorkflow(preLedger, wfId);
+	if (!preWf || preWf.status !== "running") return {};
+	const hasUnresolvedExternal = preWf.edges.some(
+		(e) => !ownNode(preWf, e.from) && (ownEdgeStateOf(preWf, e.id)?.token ?? "none") === "none",
+	);
+	const preWfHist = hasUnresolvedExternal ? buildWfHistoryMap(host) : undefined;
+	const preTaskHist = hasUnresolvedExternal ? buildTaskHistoryMap(host) : undefined;
+	const preWorktreeById = new Map<string, WorktreeRecord | undefined>();
+	const lookupWorktree = (id: string): WorktreeRecord | undefined => {
+		if (preWorktreeById.has(id)) return preWorktreeById.get(id);
+		const found = host.worktreeOf(id);
+		preWorktreeById.set(id, found);
+		return found;
+	};
+	if (preWf.worktreeId) {
+		lookupWorktree(preWf.worktreeId);
+	} else {
+		for (const n of Object.values(preWf.nodes)) {
+			if (n.taskId) lookupWorktree(n.taskId);
+			if (n.historyTaskIds) {
+				for (const hid of n.historyTaskIds) lookupWorktree(hid);
+			}
+		}
+	}
+
 	const out = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const wf = ownWorkflow(ledger, wfId);
 		if (!wf || wf.status !== "running") return undefined;
-		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) return undefined;
+		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf, { liveLedger: ledger, wfHist: preWfHist, taskHist: preTaskHist })) {
+			return undefined;
+		}
 
 		const nodes = Object.values(wf.nodes);
 		const blockedNode = nodes.find((n) => n.state === "blocked");
@@ -2884,7 +2928,7 @@ function settleQuiescence(
 		}
 
 		// Reached clean completion! Check whether this pipeline holds an active git worktree.
-		let wt = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : undefined;
+		let wt = wf.worktreeId ? lookupWorktree(wf.worktreeId) : undefined;
 		// Defensive invariant: if any step task of this workflow unexpectedly holds a live non-department worktree
 		// on disk while `wf.worktreeId` is unset, NEVER auto-archive as `completed` and strand an orphan worktree.
 		if (!wt && !wf.worktreeId) {
@@ -2895,9 +2939,12 @@ function settleQuiescence(
 					for (const hid of n.historyTaskIds) stepIds.add(hid);
 				}
 			}
-			for (const candidate of host.worktreeList()) {
-				if (isDepartmentWorktree(candidate) || isScratchWorktree(candidate) || isSnapshotWorktree(candidate)) continue;
-				if (stepIds.has(candidate.taskId) && existsSync(candidate.path)) {
+			for (const stepId of stepIds) {
+				const candidate = lookupWorktree(stepId);
+				if (!candidate || isDepartmentWorktree(candidate) || isScratchWorktree(candidate) || isSnapshotWorktree(candidate)) {
+					continue;
+				}
+				if (existsSync(candidate.path)) {
 					wt = candidate;
 					wf.worktreeId = candidate.taskId;
 					break;
@@ -3007,6 +3054,20 @@ export function onWorkflowTaskDeliveredForHost(
 		taskHistoryMap: buildTaskHistoryMap(host),
 		now: Date.now(),
 	};
+	// Sample the live content digest BEFORE entering `mutateWorkflowLedger` so git subprocesses and SHA-256 scans
+	// never execute inside the 500ms `state.sqlite` lock (for non-Git write nodes, include the new deliverablePath
+	// in the pre-lock view so artifact hashing matches the post-update node record identically).
+	const digestView: GraphWorkflowRecord =
+		input.deliverablePath && nodeBefore.outputPath !== input.deliverablePath
+			? {
+					...before,
+					nodes: {
+						...before.nodes,
+						[input.workflowNodeId]: { ...nodeBefore, outputPath: input.deliverablePath },
+					},
+				}
+			: before;
+	const preEndDigest = workflowHasMutableContent(digestView) ? sampleWorkflowLiveDigest(host, digestView) : undefined;
 	const fx = newEffects();
 	const routed = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const wf = ownWorkflow(ledger, input.workflowId);
@@ -3047,7 +3108,7 @@ export function onWorkflowTaskDeliveredForHost(
 			wf.contributors.push(input.sender.name);
 		}
 		if (workflowHasMutableContent(wf)) {
-			const endDigest = sampleWorkflowLiveDigest(host, wf);
+			const endDigest = preEndDigest;
 			if (node.readOnly) {
 				const startDigest = node.startArtifactDigest;
 				if (startDigest && endDigest && startDigest !== endDigest) {

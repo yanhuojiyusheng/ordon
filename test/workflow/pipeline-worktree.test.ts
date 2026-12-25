@@ -17,6 +17,7 @@ import {
 	createWorktree,
 	headCommitOf,
 	listChangedFiles,
+	loadWorktreeById,
 	loadWorktreesDetailed,
 	mergeWorktree,
 } from "../../src/workflow/worktree.ts";
@@ -278,4 +279,32 @@ it("pruneWorktrees and dropWorktree respect step worktreeId claims and running w
 	const dropWhileWfRunning = await rt.discardWorktree("wf-live1");
 	expect(dropWhileWfRunning.ok).toBe(false);
 	expect(dropWhileWfRunning.message).toContain("wf-live1");
+});
+
+it("loadWorktreeById resolves single-record index hits and misses cleanly while preserving orphan checkout fallback", () => {
+	const dir = freshGitRepo("steward-wt-by-id");
+	const paths = stewardPaths(dir);
+	const created = createWorktree({ root: dir, taskId: "wf-fast-hit", teamName: "default", allowDirty: true });
+
+	// 1) Direct single-file hit matches full loadWorktreesDetailed record.
+	const hit = loadWorktreeById(dir, "wf-fast-hit", "default");
+	const full = loadWorktreesDetailed(dir, "default").records.find((r) => r.taskId === "wf-fast-hit");
+	expect(hit).toEqual(full);
+	expect(hit?.path).toBe(created.path);
+
+	// 2) Clean miss returns undefined.
+	expect(loadWorktreeById(dir, "wf-does-not-exist", "default")).toBeUndefined();
+
+	// 3) Deleting the index file leaves an orphan directory on disk: fallback scan still discovers it.
+	const indexFile = join(paths.root, "worktree-index", "wf-fast-hit.json");
+	expect(existsSync(indexFile)).toBe(true);
+	rmSync(indexFile);
+	const orphan = loadWorktreeById(dir, "wf-fast-hit", "default");
+	expect(orphan?.taskId).toBe("wf-fast-hit");
+	expect(orphan?.path).toBe(created.path);
+
+	// 4) Non-Git directory cleanly returns undefined.
+	const nonGitDir = mkdtempSync(join(tmpdir(), "steward-wt-nongit-"));
+	tmpDirs.push(nonGitDir);
+	expect(loadWorktreeById(nonGitDir, "wf-anything", "default")).toBeUndefined();
 });

@@ -44,6 +44,7 @@ import {
 	isDepartmentWorktree,
 	isScratchWorktree,
 	isSnapshotWorktree,
+	loadWorktreeById,
 	loadWorktreesDetailed,
 	makeSnapshotWorktreeId,
 	mergeWorktree,
@@ -1324,7 +1325,7 @@ export class WorktreeCoordinator {
 	}
 
 	worktreeOf(taskId: string): WorktreeRecord | undefined {
-		return this.worktreeList().find((record) => record.taskId === taskId);
+		return loadWorktreeById(this.cwd, taskId, this.paths.teamName);
 	}
 
 	/** Find the currently active department main-branch worktree of a department (undefined when none). */
@@ -1332,7 +1333,8 @@ export class WorktreeCoordinator {
 		const name = department.trim();
 		if (!name) return undefined;
 		const id = departmentWorktreeId(name);
-		return this.worktreeList().find((record) => record.taskId === id && (isDepartmentWorktree(record) || record.department === name));
+		const rec = this.worktreeOf(id);
+		return rec && (isDepartmentWorktree(rec) || rec.department === name) ? rec : undefined;
 	}
 
 	/**
