@@ -1425,6 +1425,7 @@ export async function handleMemberRpcForHost(
 						version: outcome.version,
 						bodyChars: outcome.bodyChars,
 						inline: outcome.inline,
+						...(outcome.closureMode ? { closureMode: outcome.closureMode } : {}),
 						...(outcome.renumbered ? { renumbered: true, expectedVersion: outcome.expectedVersion } : {}),
 						...(outcome.replayed ? { replayed: true } : {}),
 					},

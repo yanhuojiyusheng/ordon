@@ -9,6 +9,35 @@ import {
 import type { MemberActiveTaskRef } from "./plan.ts";
 import { nextRequestId, refused, type CallHostRpc, type EmitMemberEvent } from "./request.ts";
 
+type DeliverClosureMode = "explorer" | "workflow_step" | "linked_review" | "pending_review";
+
+function parseClosureMode(value: unknown): DeliverClosureMode | undefined {
+	if (value === "explorer" || value === "workflow_step" || value === "linked_review" || value === "pending_review") {
+		return value;
+	}
+	return undefined;
+}
+
+function inferClosureMode(role: string | undefined, task: MemberActiveTaskRef | undefined): DeliverClosureMode {
+	if (task?.workflowId) return "workflow_step";
+	if (role === "explorer") return "explorer";
+	if (task?.reviewOf) return "linked_review";
+	return "pending_review";
+}
+
+function formatClosureNote(mode: DeliverClosureMode): string {
+	switch (mode) {
+		case "workflow_step":
+			return "This workflow step auto-closes and advances the pipeline automatically; if no other task is in flight, end this turn now.";
+		case "explorer":
+			return "Your explorer task will auto-close; if no other task is in flight, end this turn now.";
+		case "linked_review":
+			return "Your review task auto-closes on delivery; if no other task is in flight, end this turn now.";
+		case "pending_review":
+			return "Awaiting superior acceptance, after which finish_wf closes it (the related plan is archived automatically; if no other task is in flight, end this turn now).";
+	}
+}
+
 type DeliverDetails =
 	| { status: "delivered"; taskId: string; version: number; bodyChars: number; inline: boolean; requestId?: string }
 	| { status: "submitted"; taskId: string; version: number; bodyChars: number; inline: boolean }
@@ -157,10 +186,7 @@ export function createDeliverTool(
 			}
 
 			const requestId = nextRequestId("deliver");
-			const closureNote =
-				role === "explorer"
-					? "Your explorer task will auto-close; end this turn now."
-					: "Awaiting superior acceptance, after which finish_wf closes it (the related plan is archived automatically; if no other task is in flight, end this turn now).";
+			const fallbackClosureMode = inferClosureMode(role, matchedTask);
 
 			// Real rack run: the host is the only authority on persistence and on the version sequence.
 			// The member is told "Delivered vN" only after the deliverable file **and** the ledger pointer are both committed, and `vN` is the host's authoritative number.
@@ -208,6 +234,7 @@ export function createDeliverTool(
 				const deliveryMode = inline
 					? "shown inline in the superior's receipt"
 					: "saved as a versioned deliverable file with a compact summary + path sent to your superior";
+				const closureNote = formatClosureNote(parseClosureMode(reply.details?.closureMode) ?? fallbackClosureMode);
 				return {
 					content: [
 						{
@@ -247,6 +274,7 @@ export function createDeliverTool(
 			const deliveryMode = checked.inline
 				? "shown inline in the superior's receipt"
 				: "saved as a versioned deliverable file with a compact summary + path sent to your superior";
+			const closureNote = formatClosureNote(fallbackClosureMode);
 			return {
 				content: [
 					{

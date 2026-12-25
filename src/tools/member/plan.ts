@@ -28,6 +28,8 @@ type MemberPlanDetails =
 export interface MemberActiveTaskRef {
 	taskId: string;
 	state?: string;
+	workflowId?: string;
+	reviewOf?: string;
 	reportedDone?: boolean;
 	requireVerdict?: boolean;
 	reworkCount?: number;

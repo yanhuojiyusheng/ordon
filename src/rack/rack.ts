@@ -1819,6 +1819,8 @@ async function openMemberSession(
 			return [
 				{
 					taskId: r.taskId,
+					...(typeof r.workflowId === "string" && r.workflowId.trim() ? { workflowId: r.workflowId.trim() } : {}),
+					...(typeof r.reviewOf === "string" && r.reviewOf.trim() ? { reviewOf: r.reviewOf.trim() } : {}),
 					...(typeof r.worktreeId === "string" && r.worktreeId.trim() ? { worktreeId: r.worktreeId.trim() } : {}),
 					...(r.state ? { state: r.state } : {}),
 					...(r.readOnly === true ? { readOnly: true } : {}),

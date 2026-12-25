@@ -192,6 +192,8 @@ type DoneRegistration =
 			};
 	  };
 
+export type DeliverClosureMode = "explorer" | "workflow_step" | "linked_review" | "pending_review";
+
 /** The observable outcome of `deliver`: `ok` only once the deliverable file **and** the ledger pointer are committed. */
 export type DeliverOutcome =
 	| {
@@ -200,6 +202,8 @@ export type DeliverOutcome =
 			bodyChars: number;
 			inline: boolean;
 			renumbered: boolean;
+			/** How this delivered task closes on the host so the member's `deliver` receipt matches v3 runtime semantics. */
+			closureMode?: DeliverClosureMode;
 			/** The identical deliverable was already committed: the committed version is replayed and nothing was written. */
 			replayed?: boolean;
 			expectedVersion?: number;
@@ -583,6 +587,7 @@ export function deliverReportForHost(
 									...(rec.deliverablePath ? { deliverablePath: rec.deliverablePath } : {}),
 									...(rec.stateRevision !== undefined ? { stateRevision: rec.stateRevision } : {}),
 									reworkCount: rec.reworkCount ?? 0,
+									...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
 									...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
 									...(rec.workflowNodeId ? { workflowNodeId: rec.workflowNodeId } : {}),
 									...(rec.workflowNodeKind ? { workflowNodeKind: rec.workflowNodeKind } : {}),
@@ -1134,12 +1139,20 @@ export function deliverReportForHost(
 			// The committed deliverable already reached the superior: nothing was rewritten, so no second receipt may be sent.
 			if (outcome && !outcome.value) {
 				const replayBodyChars = deliverable?.body.length ?? 0;
+				const replayClosureMode: DeliverClosureMode = replayedWorkflowId
+					? "workflow_step"
+					: isExplorerDone
+						? "explorer"
+						: routeTask?.reviewOf
+							? "linked_review"
+							: "pending_review";
 				outcome.value = {
 					ok: true,
 					version: replayedDeliverableVersion,
 					bodyChars: replayBodyChars,
 					inline: replayBodyChars <= DELIVERABLE_INLINE_MAX_CHARS,
 					renumbered: deliverable?.expectedVersion !== undefined && deliverable.expectedVersion !== replayedDeliverableVersion,
+					closureMode: replayClosureMode,
 					replayed: true,
 					...(deliverable?.expectedVersion !== undefined ? { expectedVersion: deliverable.expectedVersion } : {}),
 				};
@@ -1324,6 +1337,13 @@ export function deliverReportForHost(
 				};
 			} else if (deliverable && outcome && !outcome.value && registeredRecord?.deliverableVersion !== undefined) {
 				// The member's copy of the version is not the authority: report the stored version and flag a silent renumber explicitly.
+				const closureMode: DeliverClosureMode = registeredRecord.workflowId
+					? "workflow_step"
+					: isExplorerDone
+						? "explorer"
+						: registeredRecord.reviewOf
+							? "linked_review"
+							: "pending_review";
 				outcome.value = {
 					ok: true,
 					version: registeredRecord.deliverableVersion,
@@ -1331,6 +1351,7 @@ export function deliverReportForHost(
 					inline: deliverable.body.length <= DELIVERABLE_INLINE_MAX_CHARS,
 					renumbered:
 						deliverable.expectedVersion !== undefined && deliverable.expectedVersion !== registeredRecord.deliverableVersion,
+					closureMode,
 					...(deliverable.expectedVersion !== undefined ? { expectedVersion: deliverable.expectedVersion } : {}),
 				};
 			}

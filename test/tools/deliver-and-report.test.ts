@@ -713,6 +713,113 @@ it("deliver: returns terminate=true only when onDelivered seals the sole remaini
 	expect((failRes as { terminate?: boolean }).terminate, "refused deliver must never terminate the turn").toBeUndefined();
 });
 
+it("deliver: closure receipt matches v3 task semantics (workflow step / explorer / linked review / standalone)", async () => {
+	const wfTool = createDeliverTool(
+		1,
+		"worker",
+		() => true,
+		() => [{ taskId: "wf-demo:work", state: "active", workflowId: "wf-demo" }],
+		() => false,
+		async () => ({
+			ok: true,
+			text: "Delivered v1",
+			details: { version: 1, bodyChars: 20, inline: true, closureMode: "workflow_step" },
+		}),
+	);
+	const wfRes = await wfTool.execute("d-mode-wf", { taskId: "wf-demo:work", summary: "implemented" }, undefined, undefined, TOOL_CTX);
+	const wfText = toolText(wfRes);
+	expect(wfText).toContain("This workflow step auto-closes and advances the pipeline automatically");
+	expect(wfText).toContain("if no other task is in flight, end this turn now");
+	expect(wfText).not.toContain("finish_wf closes it");
+
+	// Even if a host reply omits closureMode, workflowId on MemberActiveTaskRef infers workflow_step accurately.
+	const wfFallbackTool = createDeliverTool(
+		1,
+		"reviewer",
+		() => true,
+		() => [{ taskId: "wf-demo:eval", state: "active", workflowId: "wf-demo" }],
+		() => true,
+		async () => ({ ok: true, text: "Delivered v1", details: { version: 1, bodyChars: 20, inline: true } }),
+	);
+	const wfFallbackText = toolText(
+		await wfFallbackTool.execute("d-mode-wf-fb", { taskId: "wf-demo:eval", summary: "looks good", verdict: "pass" }, undefined, undefined, TOOL_CTX),
+	);
+	expect(wfFallbackText).toContain("This workflow step auto-closes and advances the pipeline automatically");
+	expect(wfFallbackText).not.toContain("finish_wf closes it");
+
+	const reviewTool = createDeliverTool(
+		1,
+		"reviewer",
+		() => true,
+		() => [{ taskId: "t-rev", state: "active", reviewOf: "t-orig" }],
+		() => true,
+		async () => ({
+			ok: true,
+			text: "Delivered v1",
+			details: { version: 1, bodyChars: 20, inline: true, closureMode: "linked_review" },
+		}),
+	);
+	const reviewText = toolText(
+		await reviewTool.execute("d-mode-rev", { taskId: "t-rev", summary: "accepted", verdict: "pass" }, undefined, undefined, TOOL_CTX),
+	);
+	expect(reviewText).toContain("Your review task auto-closes on delivery");
+	expect(reviewText).not.toContain("finish_wf closes it");
+
+	const explorerTool = createDeliverTool(
+		1,
+		"explorer",
+		() => true,
+		() => [{ taskId: "t-exp", state: "active" }],
+		() => true,
+		async () => ({
+			ok: true,
+			text: "Delivered v1",
+			details: { version: 1, bodyChars: 20, inline: true, closureMode: "explorer" },
+		}),
+	);
+	const explorerText = toolText(
+		await explorerTool.execute("d-mode-exp", { taskId: "t-exp", summary: "probe findings" }, undefined, undefined, TOOL_CTX),
+	);
+	expect(explorerText).toContain("Your explorer task will auto-close");
+	expect(explorerText).not.toContain("finish_wf closes it");
+
+	// Host deliver RPC round-trip on a workflow step emits closureMode: "workflow_step".
+	const dir = mkdtempSync(join(tmpdir(), "steward-deliver-closure-mode-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+	try {
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => {};
+		rt.pool.runTask = () => new Promise(() => {});
+		const created = await rt.createWf("boss", {
+			nodes: { step: { target: "w1", goal: "Check module", readOnly: true } },
+		});
+		expect(created.ok, created.message).toBe(true);
+		const stepTaskId = [...rt.assignedTasks.values()].find((t) => t.workflowId === created.wfId)?.taskId;
+		expect(stepTaskId).toBeTruthy();
+		const reply = await rt.handleMemberRpc("w1", {
+			kind: "deliver",
+			requestId: "req-wf-closure",
+			generation: 1,
+			taskId: stepTaskId!,
+			fields: { summary: "Module checked" },
+			body: "Module checked",
+			expectedVersion: 1,
+		});
+		expect(reply.ok, reply.text).toBe(true);
+		expect(reply.details?.closureMode).toBe("workflow_step");
+	} finally {
+		await rt.stopAndWait();
+	}
+});
+
 it("deliver: the rack's member_rpc seal obeys the sole-task condition, so a second active task keeps the turn open", async () => {
 	// Red/green: the RPC seal hook used to call `sealClosingTurn` unconditionally, so a member with two active tasks was sealed after delivering the
 	// first one and `checkPostDoneToolCall` blocked every tool call for the second task. `sealDeliveredTurn` is exactly what `src/rack/rack.ts` installs.
