@@ -78,6 +78,9 @@ export interface TaskOutcome {
 	timeoutContext?: TimeoutDiagnostic;
 }
 
+/** Process-level role tier: managers run in dedicated OS rack processes isolated from heavy-I/O workers/reviewers/explorers. */
+export type RackRoleTier = "manager" | "worker";
+
 export interface HostOptions {
 	cwd: string;
 	/** How many members each rack process hosts. */
@@ -690,6 +693,8 @@ export class RackProcess {
 	private readonly rackSize: number;
 	/** Process-level bili isolation lane: `false` keeps billion-context completely out of this OS process (preventing global fetch/WebSocket wire-mode hijacking). */
 	readonly allowBili: boolean;
+	/** Process-level role tier: keeps sitting managers out of worker racks so worker OOM / frame-cap / release-dir kills never take down manager orchestration. */
+	readonly roleTier: RackRoleTier;
 	/** Context compaction config for member sessions. */
 	private memberCompaction: MemberCompactionSpec | undefined;
 	/** User-configured rack environment overrides (takes effect on the next spawn/respawn). */
@@ -723,7 +728,7 @@ export class RackProcess {
 		codemode = true,
 		stewardRoot?: string,
 		readonlySandbox = true,
-		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec; sessionsDir?: string; allowBili?: boolean; rackEnv?: Record<string, string | null> } = {},
+		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec; sessionsDir?: string; allowBili?: boolean; roleTier?: RackRoleTier; rackEnv?: Record<string, string | null> } = {},
 	) {
 		this.name = name;
 		this.cwd = cwd;
@@ -735,6 +740,7 @@ export class RackProcess {
 		this.rackSize = options.rackSize ?? 6;
 		this.sessionsDir = options.sessionsDir;
 		this.allowBili = options.allowBili ?? (options.memberCompaction?.bili !== false);
+		this.roleTier = options.roleTier ?? "worker";
 		this.memberCompaction = this.allowBili
 			? options.memberCompaction
 			: { ...options.memberCompaction, bili: false };
@@ -2159,6 +2165,16 @@ export class RackPool implements Host {
 		return this.memberRole.get(member)?.role !== "explorer";
 	}
 
+	/** Process-level role tier: sitting managers run in dedicated OS rack processes isolated from heavy-I/O worker/reviewer/explorer processes. */
+	private memberRoleTier(member: string): RackRoleTier {
+		return this.memberRole.get(member)?.role === "manager" ? "manager" : "worker";
+	}
+
+	/** Whether `rack` belongs to the exact OS-process isolation lane (`allowBili` × `roleTier`) required by `member`. */
+	private rackMatchesMemberLane(rack: RackProcess, member: string): boolean {
+		return (rack.allowBili ?? true) === this.memberAllowsBili(member) && (rack.roleTier ?? "worker") === this.memberRoleTier(member);
+	}
+
 	private rackFor(member: string): RackProcess {
 		const name = this.memberRack.get(member);
 		const rack = name ? this.racks.get(name) : undefined;
@@ -2166,17 +2182,18 @@ export class RackPool implements Host {
 		return this.place(member);
 	}
 
-	/** Assign the member to a rack: fill existing processes in the same `allowBili` lane first, otherwise create a new one by rotating on rackSize. */
+	/** Assign the member to a rack: fill existing processes in the same `(allowBili, roleTier)` lane first, otherwise create a new one by rotating on rackSize. */
 	private place(member: string): RackProcess {
 		const allowBili = this.memberAllowsBili(member);
+		const roleTier = this.memberRoleTier(member);
 		for (const rack of this.racks.values()) {
-			if (rack.allowBili === allowBili && rack.memberCount < this.options.rackSize) {
+			if (rack.allowBili === allowBili && rack.roleTier === roleTier && rack.memberCount < this.options.rackSize) {
 				rack.assign(member);
 				this.memberRack.set(member, rack.name);
 				return rack;
 			}
 		}
-		const name = `rack-${++this.seq}`;
+		const name = roleTier === "manager" ? `rack-mgr-${++this.seq}` : `rack-${++this.seq}`;
 		const rack = new RackProcess(
 			name,
 			this.options.cwd,
@@ -2190,6 +2207,7 @@ export class RackPool implements Host {
 					: { ...this.options.memberCompaction, bili: false },
 				sessionsDir: this.options.sessionsDir,
 				allowBili,
+				roleTier,
 				...(this.options.rackEnv ? { rackEnv: this.options.rackEnv } : {}),
 			},
 		);
@@ -2245,12 +2263,12 @@ export class RackPool implements Host {
 		return rack;
 	}
 
-	/** Whether the member still has a deferred binding change (pending rebind or cross-`allowBili` lane migration) waiting for idle. */
+	/** Whether the member still has a deferred binding change (pending rebind or cross-lane OS-process migration) waiting for idle. */
 	private hasPendingBindingWork(member: string): boolean {
 		if (this.rolesToRefresh.has(member)) return true;
 		const rackName = this.memberRack.get(member);
 		const rack = rackName ? this.racks.get(rackName) : undefined;
-		return rack !== undefined && (rack.allowBili ?? true) !== this.memberAllowsBili(member);
+		return rack !== undefined && !this.rackMatchesMemberLane(rack, member);
 	}
 
 	/**
@@ -2304,7 +2322,6 @@ export class RackPool implements Host {
 		// the dispose provably landed (or the old process is gone with its rack record).
 		await this.verifyDroppedSessions(member);
 		let rack = this.rackFor(member);
-		const wantBili = this.memberAllowsBili(member);
 		let readiness: { rebind: boolean; migrate: boolean } | undefined;
 		const memberReadiness = async (): Promise<{ rebind: boolean; migrate: boolean }> => {
 			if (readiness === undefined) {
@@ -2313,11 +2330,11 @@ export class RackPool implements Host {
 			return readiness;
 		};
 		let laneMigrationDeferred = false;
-		if ((rack.allowBili ?? true) !== wantBili) {
-			// Bili patches process-global fetch/WebSocket on module load, so crossing the allowBili boundary (role change to/from explorer
-			// or toggling memberCompaction.bili) must migrate the member to a matching OS process rather than rebinding inside the old rack.
-			// While the member still has an in-flight turn, wait, inflight task or pending steer, disposing the session would abort it; keep the
-			// old lane for this delivery and let the deferred reconcile migrate once no task/wait/steer remains.
+		if (!this.rackMatchesMemberLane(rack, member)) {
+			// Crossing either the `allowBili` boundary (bili patches process-global fetch/WebSocket on module load) or the
+			// manager/worker `roleTier` boundary (process blast-radius isolation) must migrate the member to a matching OS process
+			// rather than rebinding inside the old rack. While the member still has an in-flight turn, wait, inflight task or pending
+			// steer, disposing the session would abort it; keep the old lane for this delivery and let the deferred reconcile migrate once idle.
 			if (!(rack.isUp && rack.hasMember(member)) || (await memberReadiness()).migrate) {
 				if (rack.isUp && rack.hasMember(member)) {
 					// `dropSession` reports whether the dispose really landed; on timeout the old process may still hold this session file, and
@@ -2580,12 +2597,12 @@ export class RackPool implements Host {
 			...(Array.isArray(identity?.skills) ? { skills: [...identity.skills] } : {}),
 		};
 		this.memberRole.set(member, next);
-		// If the member was assigned to a mismatched allowBili rack before its role was known (or after a role switch to/from explorer)
-		// and has not spawned there yet, release that slot immediately so it places into the right OS process lane on spawn.
+		// If the member was assigned to a mismatched OS-process lane (`allowBili` or manager/worker `roleTier`) before its role was known
+		// (or after a role switch such as worker <-> manager / explorer) and has not spawned there yet, release that slot immediately so it
+		// places into the right OS process lane on spawn.
 		const assignedRackName = this.memberRack.get(member);
 		const assignedRack = assignedRackName ? this.racks.get(assignedRackName) : undefined;
-		const wantBili = this.memberAllowsBili(member);
-		if (assignedRack && (assignedRack.allowBili ?? true) !== wantBili) {
+		if (assignedRack && !this.rackMatchesMemberLane(assignedRack, member)) {
 			if (!assignedRack.hasMember(member)) {
 				assignedRack.forgetDir?.(member);
 				assignedRack.unassign(member);

@@ -353,3 +353,94 @@ describe("trace-extract-batch-task-id", () => {
 		expect(serialized).not.toContain("secret-legacy-body");
 	});
 });
+
+describe("rack-manager-worker-tier-isolation", () => {
+	it("places managers into dedicated manager-tier racks isolated from worker/reviewer/explorer racks and migrates across promotions/demotions", async () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-tier-")));
+		const sessionsDir = join(dir, "sessions");
+		const pool = new RackPool({ cwd: dir, rackSize: 6, sessionsDir, stewardRoot: join(dir, ".pi", "steward") });
+		const internal = pool as unknown as {
+			racks: Map<string, RackProcess>;
+			rackFor(name: string): RackProcess;
+			ensureBoundMember(name: string): Promise<RackProcess>;
+			hasPendingBindingWork(name: string): boolean;
+		};
+		try {
+			pool.bindRole("w1", "worker", "worker prompt");
+			pool.bindRole("r1", "reviewer", "reviewer prompt");
+			pool.bindRole("m1", "manager", "manager prompt");
+			pool.bindRole("m2", "manager", "manager prompt");
+			pool.bindRole("e1", "explorer", "explorer prompt");
+
+			const w1Rack = internal.rackFor("w1");
+			const r1Rack = internal.rackFor("r1");
+			const m1Rack = internal.rackFor("m1");
+			const m2Rack = internal.rackFor("m2");
+			const e1Rack = internal.rackFor("e1");
+
+			expect(w1Rack.roleTier).toBe("worker");
+			expect(r1Rack.name).toBe(w1Rack.name);
+			expect(m1Rack.roleTier).toBe("manager");
+			expect(m1Rack.name).toMatch(/^rack-mgr-/);
+			expect(m1Rack.name).not.toBe(w1Rack.name);
+			expect(m2Rack.name).toBe(m1Rack.name);
+			expect(e1Rack.roleTier).toBe("worker");
+			expect(e1Rack.allowBili).toBe(false);
+			expect(e1Rack.name).not.toBe(m1Rack.name);
+			expect(e1Rack.name).not.toBe(w1Rack.name);
+
+			// bindSession before bindRole("manager") releases the provisional worker slot immediately while unspawned
+			pool.bindSession("m3", join(sessionsDir, "m3", "session.jsonl"));
+			expect(pool.rackOf("m3")).toBe(w1Rack.name);
+			pool.bindRole("m3", "manager", "manager prompt");
+			expect(pool.rackOf("m3")).toBeUndefined();
+			const m3Rack = internal.rackFor("m3");
+			expect(m3Rack.roleTier).toBe("manager");
+			expect(m3Rack.name).toBe(m1Rack.name);
+
+			// Promoting a live worker to manager migrates off the worker rack onto the manager rack once idle
+			let droppedFromWorker = false;
+			const liveWorkerInternals = w1Rack as unknown as {
+				spawned: Set<string>;
+				dropSession: (name: string) => Promise<boolean>;
+				memberBindingReadiness: (name: string) => Promise<{ rebind: boolean; migrate: boolean }>;
+			};
+			liveWorkerInternals.spawned.add("w1");
+			Object.defineProperty(w1Rack, "isUp", { configurable: true, get: () => true });
+			liveWorkerInternals.memberBindingReadiness = async () => ({ rebind: true, migrate: true });
+			liveWorkerInternals.dropSession = async (name: string) => {
+				if (name === "w1") droppedFromWorker = true;
+				liveWorkerInternals.spawned.delete(name);
+				return true;
+			};
+			(m1Rack as unknown as { spawnMember: (name: string) => Promise<void> }).spawnMember = async () => {};
+
+			pool.bindRole("w1", "manager", "promoted manager");
+			expect(internal.hasPendingBindingWork("w1")).toBe(true);
+			const migrated = await internal.ensureBoundMember("w1");
+			expect(droppedFromWorker).toBe(true);
+			expect(migrated.roleTier).toBe("manager");
+			expect(migrated.name).toBe(m1Rack.name);
+			expect(pool.rackOf("w1")).toBe(m1Rack.name);
+
+			// Demoting a live manager back to worker while busy defers migration without aborting the live turn
+			const liveMgrInternals = m1Rack as unknown as {
+				spawned: Set<string>;
+				memberBindingReadiness: (name: string) => Promise<{ rebind: boolean; migrate: boolean }>;
+				updateBinding: (name: string) => Promise<boolean>;
+			};
+			liveMgrInternals.spawned.add("w1");
+			Object.defineProperty(m1Rack, "isUp", { configurable: true, get: () => true });
+			liveMgrInternals.memberBindingReadiness = async () => ({ rebind: false, migrate: false });
+			liveMgrInternals.updateBinding = async () => true;
+
+			pool.bindRole("w1", "worker", "demoted worker");
+			expect(internal.hasPendingBindingWork("w1")).toBe(true);
+			const deferred = await internal.ensureBoundMember("w1");
+			expect(deferred.name).toBe(m1Rack.name);
+			expect(internal.hasPendingBindingWork("w1")).toBe(true);
+		} finally {
+			await pool.shutdown();
+		}
+	});
+});
