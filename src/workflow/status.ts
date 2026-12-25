@@ -786,6 +786,8 @@ export class StatusTracker {
 	private stuckWarned = new Set<string>();
  /* A member streaming over the network live: judged by the SDK stream lifecycle, not by silent seconds. */
 	private streaming = new Set<string>();
+	/** In-memory wall-clock wait deadline (ms) reported by the rack when a member enters `waiting`. */
+	private waitDeadlines = new Map<string, number>();
 	private timer: NodeJS.Timeout | undefined;
 	/** Per-member timestamp of the last status write, used to throttle `tool_update` heartbeats (see TOOL_UPDATE_PERSIST_INTERVAL_MS). */
 	private lastPersistAt = new Map<string, number>();
@@ -906,6 +908,11 @@ export class StatusTracker {
 			}
 		}
 		return 1;
+	}
+
+	/** Wall-clock deadline (ms) reported by the rack when this member entered `waiting`, if known. */
+	waitDeadlineOf(name: string): number | undefined {
+		return this.waitDeadlines.get(name);
 	}
 
 	private remoteStatus(name: string): MemberStatus | undefined {
@@ -1477,6 +1484,7 @@ export class StatusTracker {
 
 		switch (event.kind) {
 			case "agent_start":
+				this.waitDeadlines.delete(name);
 				this.activeSessions.add(name);
 				delete status.retry;
 				delete status.compactingSince;
@@ -1600,6 +1608,9 @@ export class StatusTracker {
 				this.settleRunSegment(status, now, true);
 				status.state = "waiting";
 				status.waitStartedAt = now;
+				if (typeof event.deadlineAt === "number" && Number.isFinite(event.deadlineAt)) {
+					this.waitDeadlines.set(name, event.deadlineAt);
+				}
 				status.lastEventAt = now;
 				delete status.currentTool;
 				delete status.currentToolName;
@@ -1615,6 +1626,7 @@ export class StatusTracker {
 			case "settled": {
 				finishFocusLine(status);
 				if (event.kind === "settled") {
+					this.waitDeadlines.delete(name);
 					this.revision += 1;
 					status.state = "idle";
 					status.lastEventAt = now;

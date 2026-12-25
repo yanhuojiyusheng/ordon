@@ -589,13 +589,14 @@ export function deliverBarrierReleaseForHost(
 	});
 }
 
-/** Persist every member-side barrier's buffered receipts into the durable handover book before the runtime gate closes (boss has its own replay channel). */
+/** Persist every member-side barrier's buffered receipts into the durable handover book before the runtime gate closes (boss has its own replay channel; reload-preserved owners are carried in-memory). */
 export function preserveWaitBarriersForHost(
 	host: RuntimeHost,
 	hooks: Pick<WaitBarrierHooks, "cancelIdleCoalesce" | "markReceiptsDoneFor">,
+	skipOwners?: ReadonlySet<string>,
 ): void {
 	for (const owner of host.waitBarriers.owners()) {
-		if (owner === "boss") continue;
+		if (owner === "boss" || skipOwners?.has(owner)) continue;
 		handoverWaitBarrierForHost(host, hooks, owner, host.team.members[owner]?.department, { silent: true });
 	}
 }

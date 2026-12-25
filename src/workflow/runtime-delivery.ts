@@ -1690,8 +1690,8 @@ export class DeliveryController {
 		return deliverBarrierReleaseForHost(this.host, this.waitBarrierHooks(), entry, taskId);
 	}
 
-	preserveWaitBarriers(): void {
-		preserveWaitBarriersForHost(this.host, this.waitBarrierHooks());
+	preserveWaitBarriers(skipOwners?: ReadonlySet<string>): void {
+		preserveWaitBarriersForHost(this.host, this.waitBarrierHooks(), skipOwners);
 	}
 
 	/** After dispatch a lost acknowledgement can mean the session already accepted the message. Never replay blindly. */

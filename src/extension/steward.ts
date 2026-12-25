@@ -56,7 +56,7 @@ import {
 	formatBossFaultPauseReason,
 	type BossFault,
 } from "../workflow/boss-fault.js";
-import { messageFrom, StewardRuntime, type PauseResult, type PauseWorkOptions, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
+import { messageFrom, StewardRuntime, type PauseResult, type PauseWorkOptions, type ReloadTask, type ReloadWaitState, type ResumeResult } from "../workflow/runtime.js";
 import { IDLE_COALESCE_MAX_MS, IDLE_COALESCE_MS, type QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { appendTextToToolResultContent, PlanReminderTracker, selectUnfinishedPlanTask } from "../workflow/task-plan.js";
@@ -1252,6 +1252,15 @@ const reloadState = globalThis as typeof globalThis & {
 		bossTiming?: { totalActiveMs: number; lastEventAt: number; priorRunMs: number };
 		/** Boss follow-up entries not yet delivered when the gate closed. */
 		bossBuffer?: QueuedFollowUp[];
+		/** Waiting members and active wait barriers preserved across `/reload` so waiting roles are not woken up. */
+		waitState?: ReloadWaitState;
+		/** Boss foreground wait timer snapshot preserved across `/reload`. */
+		bossWait?: {
+			remainingMs: number;
+			barrier: boolean;
+			idleTimeoutMs?: number;
+			tasks?: string[];
+		};
 	};
 };
 
@@ -1986,11 +1995,31 @@ export default function (pi: ExtensionAPI) {
 			// When the ledger is corrupt, recovery can only degrade: warn and still backfill the boss buffer, so one bad ledger does not interrupt the whole reload.
 			if (!active.isPaused) {
 				try {
-					active.resumeTasks(handoff.tasks);
+					active.resumeTasks(handoff.tasks, handoff.waitState);
 				} catch (error) {
 					const notice = t(`Task ledger unreadable; interrupted-work recovery skipped: ${(error as Error).message}`, `任务账本不可读，中断恢复已跳过：${(error as Error).message}`);
 					logRuntimeWarning(active.paths, notice);
 					if (ctx.hasUI) notify(ctx, notice, "warning");
+				}
+				// Restore Boss's pre-reload `wait` state without waking Boss if awaited work is still in flight.
+				if (handoff.bossWait) {
+					const stillWaiting =
+						active.hasWaitBarrier("boss") ||
+						active.checkBossWait({ tasks: handoff.bossWait.tasks }, false).allowed;
+					if (stillWaiting) {
+						const remainingMs = Math.max(1_000, handoff.bossWait.remainingMs);
+						bossWait = {
+							deadline: performance.now() + remainingMs,
+							barrier: active.hasWaitBarrier("boss"),
+							...(handoff.bossWait.idleTimeoutMs !== undefined ? { idleTimeoutMs: handoff.bossWait.idleTimeoutMs } : {}),
+							...(handoff.bossWait.tasks?.length ? { tasks: [...handoff.bossWait.tasks] } : {}),
+						};
+						active.setBossState("waiting");
+						viewFeed.onBossWait(Date.now() + remainingMs);
+						armBossWaitTimers(ctx);
+					} else if (active.hasWaitBarrier("boss")) {
+						active.releaseWaitBarrier("boss", "interrupted", true);
+					}
 				}
 			}
 			// The backfill must come after resumeTasks: restore tasks first to decide whether receipts need topping up, otherwise a receipt may reach the boss before the task really resumes.
@@ -2105,6 +2134,16 @@ export default function (pi: ExtensionAPI) {
 		const bossTiming = viewFeed.flushBossTiming();
 		runtime?.persistBossTiming(bossTiming);
 		const bossActive = runtime?.bossActivePlan();
+		const bossWaitSnap =
+			bossWait !== undefined
+				? {
+						remainingMs: Math.max(1_000, bossWait.deadline - performance.now()),
+						barrier: Boolean(bossWait.barrier),
+						...(bossWait.idleTimeoutMs !== undefined ? { idleTimeoutMs: bossWait.idleTimeoutMs } : {}),
+						...(bossWait.tasks?.length ? { tasks: [...bossWait.tasks] } : {}),
+					}
+				: undefined;
+		const waitState = runtime && sessionId ? runtime.snapshotReloadWaitState() : undefined;
 		const handoff = runtime && sessionId ? {
 			cwd: runtime.cwd, sessionId, teamName: runtime.paths.teamName, tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
 			focus: runtime.focus,
@@ -2117,7 +2156,10 @@ export default function (pi: ExtensionAPI) {
 			bossTiming,
 			// Follow-ups not yet delivered in the buffer: take them out and clear (no flush), and backfill by original entry when the same session is rebuilt,
 			// so "the boss's buffer after the gate closes" does not evaporate with the runtime.
-			bossBuffer: runtime.takeBossBuffer(),
+			// When Boss is in `wait`, keep Boss's wait barrier out of `bossBuffer` so buffered `mode="all"` receipts do not wake Boss on reload.
+			bossBuffer: runtime.takeBossBuffer({ keepBarrier: Boolean(bossWaitSnap) }),
+			...(waitState ? { waitState } : {}),
+			...(bossWaitSnap ? { bossWait: bossWaitSnap } : {}),
 		} : undefined;
 		// A non-reload exit (e.g. process shutdown) likewise writes the undelivered boss buffer to this team's directory, so it survives a restart.
 		if (runtime && !handoff) {
@@ -2649,6 +2691,10 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		runtime?.setBossState(bossWait ? "waiting" : "idle");
+		armBossWaitTimers(ctx);
+	});
+
+	function armBossWaitTimers(ctx: ExtensionContext): void {
 		const wait = bossWait;
 		if (!wait || wait.timer) return;
 		wait.timer = setTimeout(() => {
@@ -2715,7 +2761,7 @@ export default function (pi: ExtensionAPI) {
 			}, pollMs);
 			wait.stallTimer.unref();
 		}
-	});
+	}
 	// After the history is rewritten (compaction / session-tree switch) the old anchor is invalid and is dropped outright.
 	pi.on("session_compact", (event, ctx) => {
 		live.clear(sessionKey(ctx));

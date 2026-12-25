@@ -1103,7 +1103,8 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 				entry.busy = false;
 				if (record.aborted) cancelWait(entry);
 				if (entry.wait) {
-					send({ type: "event", name, event: stamp({ kind: "waiting" }) });
+					const deadlineAt = Date.now() + Math.max(0, Math.round(entry.wait.deadline - performance.now()));
+					send({ type: "event", name, event: stamp({ kind: "waiting", deadlineAt }) });
 					armWait(entry);
 				} else {
 					settleTasks(entry, record.aborted ? "task aborted" : undefined, delivered && !record.aborted);
@@ -2819,8 +2820,36 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				if (promptId) {
 					entry.inflight.set(promptId, { text: "", from: entry.session.messages.length });
 				}
-				if (entry.wait) send({ type: "event", name: entry.name, event: { kind: "waiting", generation: entry.generation } });
+				if (entry.wait) {
+					const deadlineAt = Date.now() + Math.max(0, Math.round(entry.wait.deadline - performance.now()));
+					send({ type: "event", name: entry.name, event: { kind: "waiting", generation: entry.generation, deadlineAt } });
+				}
 				reply(id, true, { settled: false });
+				return;
+			}
+			case "resume-wait": {
+				// Restore a pre-reload `wait()` without sending a prompt or waking an LLM turn.
+				// If a real receipt/talk already arrived and made the member busy before this command landed,
+				// attach `promptId` to the active turn instead of re-arming `entry.wait`.
+				const entry = requireSession(String(cmd.name));
+				const promptId = typeof cmd.promptId === "string" && cmd.promptId ? cmd.promptId : "";
+				if (promptId) {
+					entry.inflight.set(promptId, { text: "", from: entry.session.messages.length });
+				}
+				if (entry.busy || entry.pendingSteers.size > 0) {
+					reply(id, true, { waiting: false });
+					return;
+				}
+				const rawSeconds = typeof cmd.seconds === "number" ? cmd.seconds : 3600;
+				const seconds = Number.isFinite(rawSeconds) && rawSeconds > 0 ? rawSeconds : 3600;
+				const notifyHost = cmd.notifyHost === true;
+				cancelWait(entry);
+				const deadline = performance.now() + seconds * 1000;
+				const deadlineAt = Date.now() + Math.round(seconds * 1000);
+				entry.wait = { deadline, ...(notifyHost ? { notifyHost: true } : {}) };
+				send({ type: "event", name: entry.name, event: { kind: "waiting", generation: entry.generation, deadlineAt } });
+				armWait(entry);
+				reply(id, true, { waiting: true, deadlineAt });
 				return;
 			}
 			case "status": {

@@ -65,6 +65,7 @@ import type {
 	FinishTaskResult,
 	QueuedTask,
 	ReloadTask,
+	ReloadWaitState,
 	RuntimeHost,
 	SendTalkResult,
 	TalkResult,
@@ -788,7 +789,7 @@ export class TaskController {
 		return newPendingTaskForHost(this.host, target, text, assigner, sender, isolate, files, readOnly, writeScope);
 	}
 
-	resumeTasks(interrupted?: readonly ReloadTask[]): number {
+	resumeTasks(interrupted?: readonly ReloadTask[], waitState?: ReloadWaitState): number {
 		return resumeTasksForHost(
 			this.host,
 			{
@@ -800,6 +801,7 @@ export class TaskController {
 				unresumedTaskIds: this.unresumedTaskIds,
 			},
 			interrupted,
+			waitState,
 		);
 	}
 

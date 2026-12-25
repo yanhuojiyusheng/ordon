@@ -227,6 +227,8 @@ export type QueuedTask = PendingTask &
 	resuming?: boolean;
 	/** /** Not yet `reportedDone` when this resume was enqueued: if the task submits early during a queue-head turn, dequeue goes through `settleDeliveredReport` instead of re-running. */
 	resumedBeforeDelivery?: boolean;
+	/** Set on `/reload` when the target member was in `wait`: re-arm its wait timer without sending a resume prompt or waking an LLM turn. */
+	resumeWait?: { seconds: number; notifyHost: boolean };
 	/** /** The superior already called finish_task(done) before the original turn ended, so wrap-up must not overwrite the report or send an extra receipt. */
 	settledByFinish?: boolean;
 	/** Deliverables registered during this run for **other** tasks (the member may deliver a task other than the job it is running); the turn-end receipt for this job must not claim that body. */
@@ -243,6 +245,18 @@ export type QueuedTask = PendingTask &
 };
 
 export type ReloadTask = Omit<QueuedTask, "cancellation"> & { taskId: string };
+
+export interface ReloadWaitingMember {
+	member: string;
+	generation: number;
+	remainingSeconds: number;
+	notifyHost: boolean;
+}
+
+export interface ReloadWaitState {
+	members: ReloadWaitingMember[];
+	barriers: import("./wait-barrier.js").WaitBarrierSnapshot[];
+}
 
 export interface StewardRuntimeOptions {
 	cwd: string;

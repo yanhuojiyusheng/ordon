@@ -1715,15 +1715,26 @@ export async function executeTaskBodyForHost(
 			hooks.lastTimeoutByMember.delete(target);
 		}
 		let crashedOnFirstTry = false;
+		const runOrHoldWait = () =>
+			pending.resumeWait && typeof host.pool.resumeWait === "function"
+				? host.pool.resumeWait(
+						target,
+						pending.resumeWait.seconds,
+						pending.resumeWait.notifyHost,
+						host.config.taskTimeoutMs,
+						cancellation.signal,
+						host.config.maxTaskDurationMs,
+					)
+				: host.pool.runTask(
+						target,
+						prompt,
+						host.config.taskTimeoutMs,
+						cancellation.signal,
+						host.config.maxTaskDurationMs,
+						taskStreaming,
+					);
 		try {
-			outcome = await host.pool.runTask(
-				target,
-				prompt,
-				host.config.taskTimeoutMs,
-				cancellation.signal,
-				host.config.maxTaskDurationMs,
-				taskStreaming,
-			);
+			outcome = await runOrHoldWait();
 			if (outcome.status === "failed" && outcome.crash === true) {
 				crashedOnFirstTry = true;
 			}
@@ -1753,14 +1764,7 @@ export async function executeTaskBodyForHost(
 				host.onChange();
 				return;
 			}
-			outcome = await host.pool.runTask(
-				target,
-				prompt,
-				host.config.taskTimeoutMs,
-				cancellation.signal,
-				host.config.maxTaskDurationMs,
-				taskStreaming,
-			);
+			outcome = await runOrHoldWait();
 		}
 		if (outcome.status !== "failed") {
 			host.memberSnapshots.set(target, nextSnapshot);

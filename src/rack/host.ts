@@ -1625,7 +1625,8 @@ export class RackProcess {
 		const line = `${JSON.stringify({ id, ...cmd })}\n`;
 		// label prefers the caller-provided entry name (a timeout receipt must show which step timed out), falling back to cmd.type.
 		const label = timeoutLabel ?? (cmd.type === "prompt" && cmd.promptId ? "prompt delivery"
-			: cmd.type === "wait-settled" ? "wait-settled registration" : String(cmd.type));
+			: cmd.type === "wait-settled" ? "wait-settled registration"
+			: cmd.type === "resume-wait" ? "resume-wait registration" : String(cmd.type));
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
@@ -3124,6 +3125,84 @@ export class RackPool implements Host {
 		if (settled.delivered) return { status: "done", text: "" };
 		// Success without a body: record `unknown` truthfully rather than fetching the session's last message as success (H4).
 		return { status: "unknown", text: "" };
+	}
+
+	async resumeWait(
+		name: string,
+		seconds: number,
+		notifyHost = false,
+		timeoutMs = 15 * 60_000,
+		signal?: AbortSignal,
+		maxDurationMs = 0,
+	): Promise<TaskOutcome> {
+		const rack = await this.ensureMember(name, signal);
+		signal?.throwIfAborted();
+		const promptId = this.nextPromptId();
+		const wait = this.waitPrompt(promptId, timeoutMs, rack.name, name, maxDurationMs);
+		let aborted = false;
+		const onAbort = () => {
+			aborted = true;
+			this.releasePrompt(promptId, undefined, "cancelled");
+			void this.abort(name).catch(() => {});
+		};
+		if (signal) {
+			if (signal.aborted) {
+				onAbort();
+			} else {
+				signal.addEventListener("abort", onAbort, { once: true });
+			}
+		}
+		const ackTimeoutMs = timeoutMs > 0 ? Math.min(Math.max(timeoutMs, 10_000), 60_000) : 60_000;
+		if (!aborted) {
+			try {
+				await rack.send({ type: "resume-wait", name, seconds, notifyHost, promptId }, ackTimeoutMs);
+			} catch (error) {
+				this.releasePrompt(promptId, undefined, (error as Error).message, !rack.isUp);
+			}
+		}
+		let settled: PromptSettlement;
+		try {
+			settled = await wait;
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+		}
+		if (aborted) {
+			if (this.racks) {
+				await this.abort(name).catch(() => {});
+			}
+			return { status: "failed", text: "", error: "cancelled" };
+		}
+		if (settled.timedOut) {
+			const timeoutContext = this.captureTimeoutDiagnostic(name, settled.timeoutKind, timeoutMs, maxDurationMs);
+			this.memberToolState?.delete(name);
+			if (this.racks) {
+				await this.abort(name).catch(() => {});
+			}
+			const error = settled.timeoutKind === "max"
+				? `no settle (max duration ${Math.round(maxDurationMs / 1000)}s)`
+				: settled.timeoutKind === "idle"
+					? `no settle (idle ${Math.round(timeoutMs / 1000)}s)`
+					: `no settle within ${Math.round(timeoutMs / 1000)}s`;
+			return { status: "failed", text: "", error, timeoutContext };
+		}
+		if (settled.error) {
+			return {
+				status: "failed",
+				text: "",
+				error: settled.error,
+				...(settled.crash ? { crash: true } : {}),
+			};
+		}
+		const answer = typeof settled.text === "string" ? settled.text : "";
+		if (answer.trim().length > 0) return { status: "done", text: answer };
+		if (settled.delivered) return { status: "done", text: "" };
+		return { status: "unknown", text: "" };
+	}
+
+	/** Restore a member's wait timer without an open tracked task (e.g. a wait entered during a direct `talk` turn). */
+	async restoreBareWait(name: string, seconds: number, notifyHost = false): Promise<void> {
+		const rack = await this.ensureMember(name);
+		await rack.send({ type: "resume-wait", name, seconds, notifyHost }, 30_000);
 	}
 
 	async abort(name: string): Promise<void> {

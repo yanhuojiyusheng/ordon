@@ -579,6 +579,8 @@ export type RackCommand =
 	/** Toggle the read-only analysis guard and/or declared `writeScope` of the member's current task live (no session rebuild, so the prefix cache is kept). */
 	| { id: string; type: "task-mode"; name: string; readOnly?: boolean; writeScope?: WriteScopeEntry[] | null }
 	| { id: string; type: "prompt"; name: string; text: string; promptId?: string; streaming?: "steer" | "followUp" }
+	/** Re-arm an idle member's wait timer and attach `promptId` without triggering an LLM turn (used by `/reload`). */
+	| { id: string; type: "resume-wait"; name: string; seconds: number; notifyHost?: boolean; promptId?: string }
 	/** Reply only after the handover message has been written into the member's session. */
 	| { id: string; type: "handover"; name: string; text: string; deliveryId: string }
 	/** Append a notification (report M5): writes session history only, no model call. */
@@ -694,7 +696,7 @@ export type RackEvent =
 	  }
 	| { kind: "agent_start"; generation?: number }
 	| { kind: "agent_end"; generation?: number }
-	| { kind: "waiting"; generation?: number }
+	| { kind: "waiting"; generation?: number; deadlineAt?: number }
 	/** The member opened a mode="all" gather-wait or event-filtered wait barrier; the foreground buffers non-matching/routine receipts accordingly. */
 	| {
 			kind: "wait_barrier";

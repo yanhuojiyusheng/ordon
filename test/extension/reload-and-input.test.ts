@@ -53,9 +53,16 @@ const followUpBatcherOf = (runtime: unknown): {
 	};
 }).followUpBatcher;
 const waitBarriersOf = (runtime: unknown): {
-	arm(who: string, ids: string[]): void;
+	arm(who: string, ids: string[], opts?: { mode?: "any" | "all" }): void;
 	intercept(who: string, item: { taskId: string; from: string; text: string; department?: string }): void;
-} => (runtime as { waitBarriers: { arm(who: string, ids: string[]): void; intercept(who: string, item: { taskId: string; from: string; text: string; department?: string }): void } }).waitBarriers;
+	get(who: string): { remaining: Set<string>; collected: Array<{ text: string }> } | undefined;
+} => (runtime as {
+	waitBarriers: {
+		arm(who: string, ids: string[], opts?: { mode?: "any" | "all" }): void;
+		intercept(who: string, item: { taskId: string; from: string; text: string; department?: string }): void;
+		get(who: string): { remaining: Set<string>; collected: Array<{ text: string }> } | undefined;
+	};
+}).waitBarriers;
 
 /** Assert on comment-stripped source: comments mention strings like sendUserMessage or "already dispatched" that must not count as implementation. */
 function stripComments(source: string): string {
@@ -1694,6 +1701,198 @@ it("cleanup diagnostics: UI-cleanup and stop-failure warnings must keep the conf
 		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
 		if (prevGlobalEnv === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
 		else process.env.PI_STEWARD_GLOBAL_CONFIG = prevGlobalEnv;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("/reload preserves waiting members and active wait barriers without waking them with a resume prompt", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { readHandover } = __load1;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-reload-wait-member-")));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "Alan", role: "manager", department: "core" },
+			{ name: "w1", codename: "Wen", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+
+		const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-wait-reload-1", deliverToBoss: () => true });
+		rt1.pool.setMemberDir = async () => {};
+		rt1.pool.runTask = () => new Promise(() => {});
+		rt1.pool.abort = async () => {};
+		rt1.pool.shutdownAndWait = async () => {};
+
+		const mgrTask = await rt1.talk("m1", "coordinate core fixes", false, "boss");
+		const workerTask = await rt1.talk("w1", "fix parser bug", false, "m1");
+		await new Promise((r) => setTimeout(r, 20));
+
+		// Put m1 into `waiting` state with an explicit deadline and a mode="all" wait barrier holding 1 buffered receipt.
+		rt1.tracker.observe("m1", { kind: "waiting", generation: 1, deadlineAt: Date.now() + 90_000 });
+		waitBarriersOf(rt1).arm("m1", [workerTask.taskId, "t-already-collected"], { mode: "all" });
+		waitBarriersOf(rt1).intercept("m1", {
+			taskId: "t-already-collected",
+			from: "w2",
+			department: "core",
+			text: "w2 delivered before reload",
+		});
+
+		const reloadTasks = rt1.snapshotReloadTasks();
+		const reloadWaitState = rt1.snapshotReloadWaitState();
+		expect(reloadWaitState.members.map((m) => m.member)).toEqual(["m1"]);
+		expect(reloadWaitState.members[0]!.remainingSeconds).toBeGreaterThan(30);
+		expect(reloadWaitState.barriers.some((b) => b.owner === "m1")).toBe(true);
+
+		await rt1.stopAndWait();
+		// Preserved barrier receipts must NOT be dumped into the handover book during reload shutdown.
+		expect(readHandover(paths, "core").some((h) => h.text.includes("w2 delivered before reload"))).toBe(false);
+
+		// Post-reload runtime: running worker w1 resumes via runTask; waiting manager m1 holds via resumeWait (ZERO runTask wakeup!).
+		const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-wait-reload-1", deliverToBoss: () => true });
+		const runTaskCalls: string[] = [];
+		const resumeWaitCalls: Array<{ name: string; seconds: number; notifyHost: boolean }> = [];
+		rt2.pool.setMemberDir = async () => {};
+		rt2.pool.runTask = (name) => {
+			runTaskCalls.push(name);
+			return new Promise(() => {});
+		};
+		rt2.pool.resumeWait = (name, seconds, notifyHost = false) => {
+			resumeWaitCalls.push({ name, seconds, notifyHost });
+			rt2.tracker.observe(name, { kind: "waiting", generation: 1, deadlineAt: Date.now() + seconds * 1000 });
+			return new Promise(() => {});
+		};
+		rt2.pool.abort = async () => {};
+		rt2.pool.shutdownAndWait = async () => {};
+
+		rt2.resumeTasks(reloadTasks, reloadWaitState);
+		await new Promise((r) => setTimeout(r, 30));
+
+		expect(runTaskCalls).toEqual(["w1"]);
+		expect(resumeWaitCalls.length).toBe(1);
+		expect(resumeWaitCalls[0]!.name).toBe("m1");
+		expect(resumeWaitCalls[0]!.notifyHost).toBe(true);
+		expect(rt2.tracker.get("m1")?.state).toBe("waiting");
+
+		const restoredBarrier = waitBarriersOf(rt2).get("m1");
+		expect(restoredBarrier).toBeDefined();
+		expect([...restoredBarrier!.remaining]).toEqual([workerTask.taskId]);
+		expect(restoredBarrier!.collected.some((c) => c.text.includes("w2 delivered before reload"))).toBe(true);
+		expect(mgrTask.taskId).toBeTruthy();
+
+		await rt2.stopAndWait();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("/reload preserves Boss foreground wait timer and barrier without waking Boss prematurely", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { default: install } = __load4;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-reload-wait-boss-")));
+	const started: Array<InstanceType<typeof StewardRuntime>> = [];
+	const origStart = StewardRuntime.prototype.start;
+	const origStopAndWait = StewardRuntime.prototype.stopAndWait;
+	StewardRuntime.prototype.start = function patchedStart() {
+		started.push(this);
+		this.pool.setMemberDir = async () => {};
+		this.pool.runTask = () => new Promise(() => {});
+		this.pool.resumeWait = () => new Promise(() => {});
+		this.pool.abort = async () => {};
+		this.pool.shutdownAndWait = async () => {};
+		return origStart.call(this);
+	};
+	StewardRuntime.prototype.stopAndWait = async function patchedStopAndWait() {
+		this.stop();
+	};
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Wen", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+
+		const handlers = new Map<string, Handler>();
+		const commands = new Map<string, { handler: Handler }>();
+		const tools = new Map<string, { execute: Handler }>();
+		const sentMessages: unknown[] = [];
+		const sentUser: string[] = [];
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: (name: string, def: { handler: Handler }) => {
+				commands.set(name, def);
+			},
+			registerTool: (def: { name: string; execute: Handler }) => {
+				tools.set(def.name, def);
+			},
+			appendEntry: () => {},
+			sendUserMessage: (text: string) => {
+				sentUser.push(text);
+			},
+			sendMessage: (msg: unknown) => {
+				sentMessages.push(msg);
+			},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+
+		const ctx = {
+			cwd: dir,
+			hasUI: false,
+			isIdle: () => true,
+			hasPendingMessages: () => false,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-boss-wait-reload",
+				getEntries: () => [],
+				getBranch: () => [],
+				getSessionFile: () => join(dir, "boss.jsonl"),
+			},
+		};
+
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+		await commands.get("steward")?.handler("attach", ctx);
+		expect(started.length).toBe(1);
+		const rt1 = started[0]!;
+		const dispatched = await rt1.talk("w1", "long running work", false, "boss");
+		await new Promise((r) => setTimeout(r, 20));
+
+		// Boss calls wait({ targets: [dispatched.taskId], mode: "all" }) and settles its turn.
+		await tools.get("wait")!.execute("call-wait-1", { targets: [dispatched.taskId], mode: "all" }, undefined, undefined, ctx);
+		await hookOf(handlers, "agent_settled")({}, ctx);
+		expect(rt1.bossState).toBe("waiting");
+		expect(rt1.hasWaitBarrier("boss")).toBe(true);
+
+		// Simulate `/reload` (`session_shutdown` + `session_start` with `reason: "reload"`).
+		await hookOf(handlers, "session_shutdown")({ reason: "reload" }, ctx);
+		await hookOf(handlers, "session_start")({ reason: "reload" }, ctx);
+		await new Promise((r) => setTimeout(r, 30));
+
+		expect(started.length).toBe(2);
+		const rt2 = started[1]!;
+		expect(rt2.bossState).toBe("waiting");
+		expect(rt2.hasWaitBarrier("boss")).toBe(true);
+		expect(sentMessages.length).toBe(0);
+		expect(sentUser.length).toBe(0);
+	} finally {
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// ignore
+			}
+		}
+		StewardRuntime.prototype.start = origStart;
+		StewardRuntime.prototype.stopAndWait = origStopAndWait;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

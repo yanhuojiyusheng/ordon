@@ -145,6 +145,8 @@ import {
 	type PauseWorkOptions,
 	type QueuedTask,
 	type ReloadTask,
+	type ReloadWaitState,
+	type ReloadWaitingMember,
 	type ResumeResult,
 	type RuntimeHost,
 	type SendTalkResult,
@@ -159,7 +161,7 @@ import { readTaskHistory, readTaskHistoryAll, type InFlightTaskRecord, type Task
 import { readRegularFileSync } from "./safe-read-file.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
-import { detectWaitStalls, WaitBarrierManager, type BarrierEntry, type NotificationGuard, type WaitEventType, type WaitMode, type WaitRequest } from "./wait-barrier.js";
+import { detectWaitStalls, resolveWaitSeconds, WaitBarrierManager, type BarrierEntry, type NotificationGuard, type WaitEventType, type WaitMode, type WaitRequest } from "./wait-barrier.js";
 import {
 	headTreeOf,
 	inspectSnapshotDrift,
@@ -184,6 +186,8 @@ export type {
 	PauseResult,
 	PauseWorkOptions,
 	ReloadTask,
+	ReloadWaitState,
+	ReloadWaitingMember,
 	ResumeResult,
 	SendTalkResult,
 	StewardRuntimeOptions,
@@ -428,6 +432,8 @@ export class StewardRuntime {
 	private retryMembers = new Map<string, number>();
 	/** /** FIFO serial queue for pause/resume: only one may run at a time, later callers queue behind the previous one until it settles. */
 	private lifecycle: Promise<void> = Promise.resolve();
+	/** Barrier owners whose in-memory barriers were snapshotted for a `/reload` handoff (skip handover-book dump on shutdown). */
+	private reloadPreservedBarrierOwners: Set<string> | undefined;
 	/** /** Timer for the background sweep of idle temp directories (first run 15 seconds after startup, then every 30 minutes). */
 	private tmpSweepTimer: NodeJS.Timeout | undefined;
 	private tmpSweepInterval: NodeJS.Timeout | undefined;
@@ -1186,7 +1192,8 @@ export class StewardRuntime {
 		// Member-side barriers have no replay channel of their own: persist their buffered receipts into the durable handover book before the gate closes,
 		// otherwise a stop would drop an acceptance notice whose marker the ledger still keeps. It must run BEFORE the parking below: a failed book write
 		// re-enters the item into the batchers, and parking afterwards is the only chance to keep its original text instead of a generic recovery notice.
-		this.delivery.preserveWaitBarriers();
+		this.delivery.preserveWaitBarriers(this.reloadPreservedBarrierOwners);
+		this.reloadPreservedBarrierOwners = undefined;
 		// Boss undelivered entries have their own durable channel: park them before the batchers are cleared below, so a stop neither loses a receipt
 		// nor leaves the ledger marker dangling. Member leftovers that could not reach the handover book are parked in the deferred file and re-routed once
 		// at the next startup.
@@ -3217,13 +3224,14 @@ export class StewardRuntime {
 	}
 
 	/** Take Boss's raw undelivered entries for reload handover or shutdown persistence. The existing replay queue takes priority. */
-	takeBossBuffer(): QueuedFollowUp[] {
+	takeBossBuffer(options?: { keepBarrier?: boolean }): QueuedFollowUp[] {
 		this.delivery.cancelIdleCoalesce("boss");
 		const replayed = this.replayedBoss;
 		this.replayedBoss = [];
+		const keepBarrier = options?.keepBarrier === true || this.reloadPreservedBarrierOwners?.has("boss") === true;
 		return [
 			...replayed,
-			...this.drainBossBarrierBuffer(),
+			...(keepBarrier ? [] : this.drainBossBarrierBuffer()),
 			...this.steerBatcher.take("boss"),
 			...this.followUpBatcher.take("boss"),
 		];
@@ -4112,11 +4120,55 @@ export class StewardRuntime {
 		return cleared;
 	}
 
-	private resumeTasksCore(interrupted?: readonly ReloadTask[]): number {
-		const resumed = this.tasks.resumeTasks(interrupted);
+	hasWaitBarrier(owner: string): boolean {
+		return this.waitBarriers.has(owner);
+	}
+
+	private restoreWaitStateAfterReload(waitState: ReloadWaitState): void {
+		const waitingByMember = new Map<string, ReloadWaitingMember>();
+		for (const wm of waitState.members) {
+			const member = this.team.members[wm.member];
+			if (!member || (member.generation ?? 1) !== wm.generation) continue;
+			waitingByMember.set(wm.member, wm);
+		}
+		for (const snap of waitState.barriers) {
+			if (snap.owner !== "boss" && !waitingByMember.has(snap.owner)) continue;
+			const runningBgIds = new Set(this.bgTasks.runningIdsOf(snap.owner));
+			const activeRemaining = snap.remaining.filter(
+				(id) =>
+					this.pending.has(id) ||
+					this.hasActiveWorkflowForOwner(snap.owner, id) ||
+					runningBgIds.has(id),
+			);
+			const restored = this.waitBarriers.restore({ ...snap, remaining: activeRemaining });
+			if (restored && snap.mode === "all" && activeRemaining.length === 0) {
+				// All awaited targets already settled before/during reload: release any buffered receipts cleanly.
+				this.releaseWaitBarrier(snap.owner, "interrupted", true);
+			}
+		}
+		// Restore wait timers for waiting members who have no pending task (e.g. a wait entered during a direct `talk` turn).
+		const pendingTargets = new Set<string>();
+		for (const task of this.pending.values()) pendingTargets.add(task.target);
+		for (const wm of waitingByMember.values()) {
+			if (pendingTargets.has(wm.member)) continue;
+			const hasSubordinateWork =
+				this.waitBarriers.has(wm.member) ||
+				this.hasActiveWorkflowForOwner(wm.member) ||
+				[...this.pending.values()].some((t) => t.assigner === wm.member);
+			if (!hasSubordinateWork) continue;
+			void this.pool.restoreBareWait?.(wm.member, wm.remainingSeconds, wm.notifyHost).catch(() => {});
+		}
+	}
+
+	private resumeTasksCore(interrupted?: readonly ReloadTask[], waitState?: ReloadWaitState): number {
+		const resumed = this.tasks.resumeTasks(interrupted, waitState);
 		this.tasks.reconcileDependentTasks();
 		this.drainPoolQueue();
 		resumeRunningWorkflowGatesForHost(this.host, this.workflowEngineHooks());
+		if (waitState) {
+			// Restore wait barriers BEFORE replaying handovers / pending receipts so buffered receipts stay held.
+			this.restoreWaitStateAfterReload(waitState);
+		}
 		if (resumed > 0) {
 			this.roster.replayHandovers();
 			this.delivery.recoverPendingReceipts();
@@ -4124,8 +4176,8 @@ export class StewardRuntime {
 		return resumed;
 	}
 
-	resumeTasks(interrupted?: readonly ReloadTask[]): number {
-		const resumed = this.resumeTasksCore(interrupted);
+	resumeTasks(interrupted?: readonly ReloadTask[], waitState?: ReloadWaitState): number {
+		const resumed = this.resumeTasksCore(interrupted, waitState);
 		if (!this.paused && this.pausedTalkMembers.length === 0 && this.retryMembers.size === 0) {
 			this.clearIdleInterruptedMembers();
 		}
@@ -4645,6 +4697,32 @@ export class StewardRuntime {
 	snapshotReloadTasks(): ReloadTask[] {
 		// // Memory-only bookkeeping: the pause/retry snapshot must not carry the foreign task ids of an unfinished run (they are used once, for the turn-end receipt).
 		return Array.from(this.pending, ([taskId, { cancellation: _cancellation, foreignDeliveries: _foreignDeliveries, ...task }]) => ({ taskId, ...task }));
+	}
+
+	/**
+	 * Capture all currently waiting members and active wait barriers right before `/reload` shutdown
+	 * so waiting roles stay in `wait` across reload instead of being woken with a resume prompt.
+	 */
+	snapshotReloadWaitState(): ReloadWaitState {
+		const now = Date.now();
+		const fallbackSec = resolveWaitSeconds(this.config.waitTimeoutMs);
+		const members: ReloadWaitingMember[] = [];
+		for (const member of Object.values(this.team.members)) {
+			const status = this.tracker.get(member.name);
+			if (!status || status.state !== "waiting" || this.tracker.isForeignRun(member.name)) continue;
+			const deadlineAt = this.tracker.waitDeadlineOf(member.name);
+			const remainingSeconds =
+				deadlineAt !== undefined ? Math.max(1, (deadlineAt - now) / 1000) : fallbackSec;
+			members.push({
+				member: member.name,
+				generation: member.generation ?? 1,
+				remainingSeconds,
+				notifyHost: member.role === "manager" || this.waitBarriers.has(member.name),
+			});
+		}
+		const barriers = this.waitBarriers.snapshotAll();
+		this.reloadPreservedBarrierOwners = new Set(barriers.map((b) => b.owner));
+		return { members, barriers };
 	}
 
 	private isolationVerdict(target: string, forceIsolate = false) {

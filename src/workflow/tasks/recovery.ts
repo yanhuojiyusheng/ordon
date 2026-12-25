@@ -10,6 +10,8 @@ import {
 	type AssignedTaskRecord,
 	type QueuedTask,
 	type ReloadTask,
+	type ReloadWaitState,
+	type ReloadWaitingMember,
 	type RuntimeHost,
 } from "../runtime-types.js";
 import { appendTaskHistory } from "../task-history.js";
@@ -424,6 +426,7 @@ function resumeTasksInner(
 	host: RuntimeHost,
 	hooks: RecoveryHooks,
 	interrupted?: readonly ReloadTask[],
+	waitState?: ReloadWaitState,
 ): number {
 	// Crash recovery: rows that only wrote `worktreeClaim` but no `run` have no session snapshot to re-deliver,
 	// yet the claim would occupy the worktree forever until prune/merge/drop. So the recovery entry releases orphaned claims safely first,
@@ -461,6 +464,10 @@ function resumeTasksInner(
 	// body runs, so a tail ticket submitted during the head round is not recorded as 0 for not being dequeued yet. Registration is
 	// synchronous (queueTask only schedules its body as a microtask), so collecting the targets and backfilling once after the loop is
 	// still ahead of every body. A failed resumeOne is remembered in `unresumedTaskIds`, so all later backfills skip it too.
+	const waitingByMember = new Map<string, ReloadWaitingMember>();
+	for (const wm of waitState?.members ?? []) {
+		waitingByMember.set(wm.member, wm);
+	}
 	const backfillTargets = new Map<string, { target: string; generation: number }>();
 	let resumed = 0;
 	for (const { taskId, ...task } of pending) {
@@ -470,11 +477,14 @@ function resumeTasksInner(
 			if (!backfillTargets.has(key)) backfillTargets.set(key, { target: task.target, generation: task.generation });
 		}
 		const alreadyReportedAtResume = host.assignedTasks.get(taskId)?.reportedDone === true;
+		const wm = waitingByMember.get(task.target);
+		const preserveWait = Boolean(wm && wm.generation === task.generation && !alreadyReportedAtResume);
 		const resumingPending: QueuedTask = {
 			...task,
 			cancellation: new AbortController(),
 			resuming: true,
 			...(!alreadyReportedAtResume ? { resumedBeforeDelivery: true } : {}),
+			...(preserveWait && wm ? { resumeWait: { seconds: wm.remainingSeconds, notifyHost: wm.notifyHost } } : {}),
 		};
 		// Register first, then queue the turn: a failed registration (ledger / tasks.json cannot be written to disk) only loses this one restore,
 		// and neither the snapshot nor pending is left with an aborted zombie, so the next `resumeTasks` can pick it up again.
@@ -500,12 +510,13 @@ export function resumeTasksForHost(
 	host: RuntimeHost,
 	hooks: RecoveryHooks,
 	interrupted?: readonly ReloadTask[],
+	waitState?: ReloadWaitState,
 ): number {
 	// When the ledger is corrupted the entire crash recovery must degrade to "skip + warn": since 724249e a bad read throws
 	// TaskLedgerCorruptError, and if it escapes into the reload/resume main chain it also breaks the boss buffer replay that follows.
 	// The fail-closed rule is unchanged: the ledger stays untouched, and the unreadable state keeps being reported by get_task/the status block.
 	try {
-		return resumeTasksInner(host, hooks, interrupted);
+		return resumeTasksInner(host, hooks, interrupted, waitState);
 	} catch (error) {
 		host.onWarning(`Task ledger unreadable; interrupted-task recovery is paused for this round with the scene preserved: ${(error as Error).message}`);
 		return 0;

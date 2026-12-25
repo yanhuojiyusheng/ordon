@@ -231,6 +231,15 @@ export function formatBarrierBatch(
 	return body ? `${header}\n\n${body}` : header;
 }
 
+export interface WaitBarrierSnapshot {
+	owner: string;
+	mode: WaitMode;
+	targets: string[];
+	remaining: string[];
+	events?: WaitEventType[];
+	collected: BufferedReceipt[];
+}
+
 /**
  * Owns the join barrier of every waiter (`"boss"` and each `manager` member).
  * Pure in-memory data structure with zero disk I/O, so tests can drive it directly.
@@ -249,6 +258,42 @@ export class WaitBarrierManager {
 
 	get(owner: string): BarrierEntry | undefined {
 		return this.barriers.get(owner);
+	}
+
+	/** Capture all active wait barriers for seamless `/reload` handoff (preserving remaining targets and buffered receipts). */
+	snapshotAll(): WaitBarrierSnapshot[] {
+		const out: WaitBarrierSnapshot[] = [];
+		for (const entry of this.barriers.values()) {
+			out.push({
+				owner: entry.owner,
+				mode: entry.mode,
+				targets: [...entry.targets],
+				remaining: [...entry.remaining],
+				...(entry.events && entry.events.size > 0 ? { events: [...entry.events] } : {}),
+				collected: entry.collected.map((item) => ({ ...item })),
+			});
+		}
+		return out;
+	}
+
+	/** Restore a previously snapshotted wait barrier without losing buffered receipts. */
+	restore(snap: WaitBarrierSnapshot): BarrierEntry | undefined {
+		const targets = [...new Set(snap.targets.filter(Boolean))];
+		const remaining = new Set(snap.remaining.filter(Boolean));
+		const eventList = snap.events?.filter(Boolean);
+		const events = eventList && eventList.length > 0 ? new Set<WaitEventType>(eventList) : undefined;
+		if (snap.mode === "all" && targets.length === 0 && snap.collected.length === 0) return undefined;
+		if (snap.mode === "any" && !events && targets.length === 0) return undefined;
+		const entry: BarrierEntry = {
+			owner: snap.owner,
+			mode: snap.mode,
+			targets,
+			remaining: snap.mode === "all" ? remaining : new Set(),
+			...(events ? { events } : {}),
+			collected: snap.collected.map((item) => ({ ...item })),
+		};
+		this.barriers.set(snap.owner, entry);
+		return entry;
 	}
 
 	/**
