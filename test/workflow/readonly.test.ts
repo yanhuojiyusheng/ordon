@@ -200,6 +200,7 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 		"cargo test --workspace -- --nocapture",
 		"cargo check --all-targets",
 		"cargo clippy --all-targets -- -D warnings",
+		"cargo clippy -- -W clippy::pedantic -A clippy::needless_return",
 		"cargo -q check --offline",
 		// Go
 		"go test ./...",
@@ -208,7 +209,7 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 		"go vet ./...",
 		// Python
 		"pytest",
-		"pytest -q tests/test_auth.py -k 'login and not slow'",
+		"pytest -q tests/test_auth.py::test_login -k 'login and not slow'",
 		"ruff check src tests",
 		"ruff format --check src",
 		"ruff format --diff src",
@@ -225,7 +226,7 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 	}
 
 	const blocked = [
-		// Cargo write/exec/config bypasses
+		// Cargo write/exec/config bypasses (including post-`--` rustc/clippy-driver/libtest escapes)
 		"cargo build",
 		"cargo run",
 		"cargo fmt",
@@ -235,16 +236,28 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 		"cargo check --target-dir /tmp/out",
 		"cargo test -Z unstable-options",
 		"cargo test --manifest-path /tmp/evil/Cargo.toml",
-		// Go write/exec bypasses
+		"cargo clippy -- -o /tmp/pwn",
+		"cargo clippy -- --out-dir /tmp/pwn",
+		"cargo clippy -- --emit=asm=/tmp/pwn",
+		"cargo clippy -- @.pi/steward/tmp/args.txt",
+		"cargo test -- --logfile /tmp/out.log",
+		"cargo test -- -Z unstable-options",
+		// Go write/exec/profile/fuzz bypasses
 		"go run main.go",
 		"go build ./...",
 		"go test -exec 'sh -c id' ./...",
 		"go test -toolexec=/tmp/evil ./...",
 		"go vet -vettool=/tmp/evil ./...",
 		"go test -coverprofile=cov.out ./...",
+		"go test -test.coverprofile=cov.out ./...",
+		"go test -test.outputdir=/tmp/out ./...",
+		"go test -gocoverdir=/tmp/cov ./...",
+		"go test -fuzz=FuzzParser ./...",
+		"go test ./... -- -test.coverprofile=cov.out",
+		"go test ./.pi/steward/tmp/pwn",
 		"go test -c -o /tmp/test.bin ./...",
 		"go test -mod=mod ./...",
-		// Pytest write/config/plugin bypasses
+		// Pytest write/config/plugin/tmp-target bypasses
 		"pytest -c /tmp/evil.ini",
 		"pytest --config-file=/tmp/evil.ini",
 		"pytest -o addopts='--cov=src'",
@@ -253,6 +266,10 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 		"pytest --junitxml=out.xml",
 		"pytest --basetemp=/tmp/x",
 		"pytest --snapshot-update",
+		"pytest .pi/steward/tmp/pwn_test.py",
+		"pytest .pi/steward/tmp/pwn_test.py::test_exploit",
+		"pytest -- .pi/steward/tmp/pwn_test.py",
+		"pytest /tmp/pwn_test.py",
 		// Ruff write/config bypasses
 		"ruff format src",
 		"ruff check --fix src",
@@ -260,13 +277,16 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 		"ruff check -c /tmp/ruff.toml src",
 		"ruff check -o out.txt src",
 		"ruff check --watch src",
-		// Mypy exec/report/config bypasses
+		// Mypy exec/report/config/response-file/tmp-target bypasses
 		"mypy -c 'import os; os.system(\"id\")'",
 		"mypy --config-file /tmp/mypy.ini src",
 		"mypy --html-report /tmp/rep src",
 		"mypy --cache-dir /tmp/cache src",
 		"mypy --install-types src",
-		// Vitest watch/write/config bypasses
+		"mypy @.pi/steward/tmp/flags.txt",
+		"mypy -- @.pi/steward/tmp/flags.txt",
+		"mypy .pi/steward/tmp/pwn.py",
+		// Vitest watch/write/config/execArgv/diff/tmp-target bypasses (direct & pnpm pass-through)
 		"vitest",
 		"vitest run -u",
 		"vitest run --update",
@@ -274,12 +294,28 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 		"vitest run --config /tmp/vitest.config.ts",
 		"vitest run --outputFile out.json",
 		"vitest run --watch",
-		// Biome write/suppress/config bypasses
+		"vitest run --execArgv=--eval=process.exit(1)",
+		"vitest run --exec-argv=--eval=process.exit(1)",
+		"vitest run --diff=.pi/steward/tmp/x.mjs",
+		"vitest run --diff .pi/steward/tmp/x.mjs",
+		"vitest run .pi/steward/tmp/x.test.ts",
+		"vitest run -- .pi/steward/tmp/x.test.ts",
+		"vitest run -r.pi/steward/tmp",
+		"vitest run -r .pi/steward/tmp",
+		"pnpm unit -- --execArgv=--eval=process.exit(1)",
+		"pnpm unit -- --exec-argv=--eval=process.exit(1)",
+		"pnpm unit -- --diff=.pi/steward/tmp/x.mjs",
+		"pnpm unit -- -r.pi/steward/tmp",
+		"pnpm unit -- .pi/steward/tmp/x.test.ts",
+		"pnpm unit .pi/steward/tmp/x.test.ts",
+		// Biome write/suppress/config/reporter-file bypasses
 		"biome format src",
 		"biome lint --write src",
 		"biome check --write --unsafe src",
 		"biome lint --suppress src",
 		"biome lint --config-path /tmp/biome.json src",
+		"biome lint --reporter-file=src/index.ts src",
+		"biome check --reporter-file src/index.ts src",
 		"biome check --apply src",
 	];
 	for (const command of blocked) {

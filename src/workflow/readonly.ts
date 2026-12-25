@@ -76,8 +76,9 @@ const PACKAGE_SCRIPT_PREFIX = /^(check|test|unit|lint|typecheck|probe|e2e)([:.].
 
 /* Dangerous flags on read-only package-manager subcommands that trigger file writes, snapshot changes or install side effects. */
 const PACKAGE_WRITE_FLAGS = /^--(?:fix|fix-type|write|update|update-snapshots|updatesnapshot|autofix|apply|save|save-dev|save-optional|global|unsafe)(?:=|$)/i;
-/* Package-script flags whose names start with these stems write report/coverage/cache files, rewrite files in place (`biome lint --suppress`) or load (and therefore execute) a config file. */
-const PACKAGE_EXEC_OR_WRITE_FLAGS = /^--(?:report|config|output|coverage|cache|suppress)/i;
+/* Package-script flags whose names start with these stems write report/coverage/cache files, rewrite files in place (`biome lint --suppress`) or load/execute arbitrary code/config/modules (`--execArgv`, `--diff`, `--setupFiles`, `--globalSetup`). */
+const PACKAGE_EXEC_OR_WRITE_FLAGS =
+	/^--(?:report|config|output|coverage|cache|suppress)|^--(?:exec-?argv|diff|setup-?files|global-?setup|merge-reports|standalone)(?:=|$)/i;
 
 /*
  * Value-checked package-script options: these are safe only in their known non-writing forms.
@@ -170,6 +171,27 @@ function isSafePackageManagerOptionValue(flag: string, value: string, cwd?: stri
 	if (!cwd) {
 		// Without a cwd to resolve against: absolute values must not be system scratch, relative values must not climb.
 		if (isAbsolute(normalized)) return !PKG_SYSTEM_TMP_PATH.test(normalized);
+		return !normalized.split("/").includes("..");
+	}
+	const root = projectTreeRoot(cwd);
+	const resolved = canonicalPath(isAbsolute(normalized) ? normalized : resolve(cwd, normalized));
+	if (resolved !== root && !resolved.startsWith(`${root}/`)) return false;
+	const rel = resolved === root ? "" : resolved.slice(root.length + 1);
+	return !PKG_STEWARD_TMP_PATH.test(rel) && !PKG_STEWARD_TMP_PATH.test(resolved);
+}
+
+/*
+ * Whether a test/typecheck positional path argument stays outside writable scratch areas (`.pi/steward/tmp`,
+ * `/tmp`, `~`, `$...`, or paths escaping the project tree). Prevents degraded read-only test runners
+ * (`vitest`, `pnpm unit`, `pytest`, `mypy`, `go test`) from executing scripts planted in `.pi/steward/tmp/`.
+ */
+function isSafeReadOnlyTestPathArg(raw: string, cwd?: string): boolean {
+	const trimmed = raw.trim();
+	if (!trimmed) return true;
+	if (trimmed.startsWith("~") || trimmed.includes("$")) return false;
+	const normalized = posix.normalize(trimmed.replace(/\\/g, "/"));
+	if (PKG_STEWARD_TMP_PATH.test(normalized) || PKG_SYSTEM_TMP_PATH.test(normalized)) return false;
+	if (!cwd) {
 		return !normalized.split("/").includes("..");
 	}
 	const root = projectTreeRoot(cwd);
@@ -504,6 +526,65 @@ function isTscNoEmitCheck(args: readonly string[], cwd?: string): boolean {
 const CARGO_READ_ONLY_SUBCOMMANDS = new Set(["test", "check", "clippy"]);
 const CARGO_SAFE_GLOBAL_BOOL_FLAGS = new Set(["-q", "--quiet", "-v", "-vv", "--verbose", "--offline", "--frozen", "--locked"]);
 const CARGO_UNSAFE_FLAGS = /^--(?:fix|allow-dirty|allow-staged|allow-no-vcs|config|target-dir|out-dir|artifact-dir|output)(?:=|$)/i;
+const CARGO_CLIPPY_LINT_VALUE_FLAGS = new Set(["-W", "-A", "-D", "-F", "--warn", "--allow", "--deny", "--forbid", "--cap-lints", "--force-warn"]);
+const CARGO_CLIPPY_SAFE_BOOL_FLAGS = new Set(["--no-deps", "--help", "-h", "-V", "--version"]);
+const CARGO_CLIPPY_SAFE_VALUE_FLAGS = new Set(["--color", "--error-format", "--json"]);
+const CARGO_TEST_POST_DD_UNSAFE_FLAGS = /^(?:-Z|-o|--logfile|--out-dir|--output)(?:=|$)/i;
+
+function isSafeClippyLintName(val: string | undefined): boolean {
+	return Boolean(val && /^[a-z0-9_:-]+$/i.test(val));
+}
+
+function isReadOnlyCargoPostDoubleDash(sub: string, tail: readonly string[]): boolean {
+	if (tail.length === 0) return true;
+	if (sub === "clippy") {
+		for (let i = 0; i < tail.length; i += 1) {
+			const w = tail[i]!;
+			if (w.startsWith("@")) return false;
+			if (CARGO_CLIPPY_SAFE_BOOL_FLAGS.has(w)) continue;
+			if (CARGO_CLIPPY_LINT_VALUE_FLAGS.has(w)) {
+				if (!isSafeClippyLintName(tail[i + 1])) return false;
+				i += 1;
+				continue;
+			}
+			const attachedShort = /^-[WADF](.+)$/.exec(w);
+			if (attachedShort) {
+				if (!isSafeClippyLintName(attachedShort[1])) return false;
+				continue;
+			}
+			const eq = w.indexOf("=");
+			if (eq > 0) {
+				const name = w.slice(0, eq);
+				const val = w.slice(eq + 1);
+				if (CARGO_CLIPPY_LINT_VALUE_FLAGS.has(name)) {
+					if (!isSafeClippyLintName(val)) return false;
+					continue;
+				}
+				if (CARGO_CLIPPY_SAFE_VALUE_FLAGS.has(name) && val && !val.startsWith("-")) continue;
+				return false;
+			}
+			if (CARGO_CLIPPY_SAFE_VALUE_FLAGS.has(w)) {
+				if (!tail[i + 1] || tail[i + 1]!.startsWith("-")) return false;
+				i += 1;
+				continue;
+			}
+			// Any other rustc / clippy-driver flag (`-o`, `--out-dir`, `--emit`, `-L`, `-Z`, `-C`, ...) is refused.
+			return false;
+		}
+		return true;
+	}
+	if (sub === "test") {
+		for (let i = 0; i < tail.length; i += 1) {
+			const w = tail[i]!;
+			if (w.startsWith("@")) return false;
+			if (CARGO_TEST_POST_DD_UNSAFE_FLAGS.test(w)) return false;
+			if (w.startsWith("-Z") || (w.startsWith("-o") && !w.startsWith("--") && w.length > 2)) return false;
+		}
+		return true;
+	}
+	// `cargo check` does not need post-`--` rustc arguments in read-only mode.
+	return false;
+}
 
 function isReadOnlyCargoArgs(args: readonly string[], cwd?: string): boolean {
 	let idx = 0;
@@ -529,7 +610,9 @@ function isReadOnlyCargoArgs(args: readonly string[], cwd?: string): boolean {
 	const rest = args.slice(idx + 1);
 	for (let i = 0; i < rest.length; i += 1) {
 		const w = rest[i]!;
-		if (w === "--") break;
+		if (w === "--") {
+			return isReadOnlyCargoPostDoubleDash(sub, rest.slice(i + 1));
+		}
 		if (CARGO_UNSAFE_FLAGS.test(w)) return false;
 		if (w === "-Z" || w.startsWith("-Z") || w === "-C" || w.startsWith("-C")) return false;
 		if (w === "--manifest-path" || w.startsWith("--manifest-path=")) {
@@ -542,25 +625,38 @@ function isReadOnlyCargoArgs(args: readonly string[], cwd?: string): boolean {
 }
 
 const GO_READ_ONLY_SUBCOMMANDS = new Set(["test", "vet"]);
-const GO_UNSAFE_FLAGS = /^-{1,2}(?:exec|toolexec|vettool|c|o|coverprofile|cpuprofile|memprofile|blockprofile|mutexprofile|trace|outputdir|overlay|modfile|C)(?:=|$)/;
+const GO_UNSAFE_FLAGS =
+	/^-{1,2}(?:exec|toolexec|vettool|c|o|gocoverdir|fuzz|fuzztime|fuzzminimizetime|fuzzcachedir|coverprofile|cpuprofile|memprofile|blockprofile|mutexprofile|trace|outputdir|overlay|modfile|C|test\.(?:coverprofile|cpuprofile|memprofile|blockprofile|mutexprofile|trace|outputdir|fuzz|fuzztime|fuzzminimizetime|fuzzcachedir))(?:=|$)/;
 
-function isReadOnlyGoArgs(args: readonly string[]): boolean {
+function isReadOnlyGoArgs(args: readonly string[], cwd?: string): boolean {
 	const sub = (args[0] ?? "").toLowerCase();
 	if (!GO_READ_ONLY_SUBCOMMANDS.has(sub)) return false;
+	let afterDoubleDash = false;
 	for (let i = 1; i < args.length; i += 1) {
 		const w = args[i]!;
-		if (w === "--") break;
-		if (GO_UNSAFE_FLAGS.test(w)) return false;
-		if (w === "-mod" || w === "--mod") {
-			const val = (args[i + 1] ?? "").toLowerCase();
-			if (val !== "readonly" && val !== "vendor") return false;
-			i += 1;
+		if (!afterDoubleDash && w === "--") {
+			afterDoubleDash = true;
 			continue;
 		}
-		if (/^-{1,2}mod=(.+)$/i.test(w)) {
-			const val = w.slice(w.indexOf("=") + 1).toLowerCase();
-			if (val !== "readonly" && val !== "vendor") return false;
+		if (GO_UNSAFE_FLAGS.test(w)) return false;
+		if (!afterDoubleDash) {
+			if (w === "-mod" || w === "--mod") {
+				const val = (args[i + 1] ?? "").toLowerCase();
+				if (val !== "readonly" && val !== "vendor") return false;
+				i += 1;
+				continue;
+			}
+			if (/^-{1,2}mod=(.+)$/i.test(w)) {
+				const val = w.slice(w.indexOf("=") + 1).toLowerCase();
+				if (val !== "readonly" && val !== "vendor") return false;
+				continue;
+			}
+			if (w === "-run" || w === "--run" || w === "-skip" || w === "--skip" || w === "-bench" || w === "--bench" || w === "-tags" || w === "--tags" || w === "-timeout" || w === "--timeout" || w === "-count" || w === "--count" || w === "-parallel" || w === "--parallel") {
+				i += 1;
+				continue;
+			}
 		}
+		if (!w.startsWith("-") && !isSafeReadOnlyTestPathArg(w, cwd)) return false;
 	}
 	return true;
 }
@@ -568,12 +664,26 @@ function isReadOnlyGoArgs(args: readonly string[]): boolean {
 const PYTEST_UNSAFE_LONG_FLAGS =
 	/^--(?:config-file|rootdir|override-ini|basetemp|cache-clear|junitxml|junit-xml|result-log|log-file|cov|cov-report|cov-config|html|self-contained-html|output|report|snapshot-update|update-snapshots|force-regen|regen-all|plugins?)(?:=|$)/i;
 
-function isReadOnlyPytestArgs(args: readonly string[]): boolean {
+function isReadOnlyPytestArgs(args: readonly string[], cwd?: string): boolean {
+	let afterDoubleDash = false;
 	for (let i = 0; i < args.length; i += 1) {
 		const w = args[i]!;
-		if (w === "--") break;
-		if (PYTEST_UNSAFE_LONG_FLAGS.test(w)) return false;
-		if (hasShortFlag(w, "c") || hasShortFlag(w, "o") || hasShortFlag(w, "p")) return false;
+		if (w.startsWith("@")) return false;
+		if (!afterDoubleDash && w === "--") {
+			afterDoubleDash = true;
+			continue;
+		}
+		if (!afterDoubleDash) {
+			if (PYTEST_UNSAFE_LONG_FLAGS.test(w)) return false;
+			if (hasShortFlag(w, "c") || hasShortFlag(w, "o") || hasShortFlag(w, "p")) return false;
+			if (w === "-k" || w === "-m") {
+				i += 1;
+				continue;
+			}
+			if (w.startsWith("-")) continue;
+		}
+		const filePart = w.split("::")[0] ?? w;
+		if (filePart && !isSafeReadOnlyTestPathArg(filePart, cwd)) return false;
 	}
 	return true;
 }
@@ -601,12 +711,26 @@ function isReadOnlyRuffArgs(args: readonly string[]): boolean {
 const MYPY_UNSAFE_LONG_FLAGS =
 	/^--(?:command|config-file|shadow-file|custom-typeshed-dir|cache-dir|sqlite-cache|install-types|junit-xml|junit-format|output|.*-report)(?:=|$)/i;
 
-function isReadOnlyMypyArgs(args: readonly string[]): boolean {
+function isReadOnlyMypyArgs(args: readonly string[], cwd?: string): boolean {
+	let afterDoubleDash = false;
 	for (let i = 0; i < args.length; i += 1) {
 		const w = args[i]!;
-		if (w === "--") break;
-		if (MYPY_UNSAFE_LONG_FLAGS.test(w)) return false;
-		if (hasShortFlag(w, "c")) return false;
+		// `mypy @flags.txt` expands response files containing arbitrary `--config-file` / plugin flags before `--`.
+		if (w.startsWith("@")) return false;
+		if (!afterDoubleDash && w === "--") {
+			afterDoubleDash = true;
+			continue;
+		}
+		if (!afterDoubleDash) {
+			if (MYPY_UNSAFE_LONG_FLAGS.test(w)) return false;
+			if (hasShortFlag(w, "c")) return false;
+			if (w === "-m" || w === "--module" || w === "-p" || w === "--package") {
+				i += 1;
+				continue;
+			}
+			if (w.startsWith("-")) continue;
+		}
+		if (!isSafeReadOnlyTestPathArg(w, cwd)) return false;
 	}
 	return true;
 }
@@ -618,33 +742,52 @@ function isReadOnlyVitestArgs(args: readonly string[], cwd?: string): boolean {
 	if (!hasExplicitRunSub && !hasRunFlag) return false;
 	const rest = hasExplicitRunSub ? args.slice(1) : args;
 	const hasPkgWriteShort = (w: string): boolean => PACKAGE_WRITE_SHORT_CHARS.some((c) => hasShortFlag(w, c));
+	let afterDoubleDash = false;
 	for (let i = 0; i < rest.length; i += 1) {
 		const raw = rest[i]!;
-		if (raw === "--") break;
-		const name = raw.toLowerCase().split("=")[0] ?? raw.toLowerCase();
-		if (PACKAGE_WRITE_FLAGS.test(raw) || hasPkgWriteShort(raw) || hasShortFlag(raw, "c")) return false;
-		if (name === "--watch" || name === "--merge-reports" || name === "--standalone") return false;
-		if (name === "--root" || name === "--dir" || name === "-r") {
-			const val = raw.includes("=") ? raw.slice(raw.indexOf("=") + 1) : rest[i + 1];
-			if (!val || !isSafePackageManagerOptionValue("--dir", val, cwd)) return false;
-			if (!raw.includes("=")) i += 1;
+		if (!afterDoubleDash && raw === "--") {
+			afterDoubleDash = true;
 			continue;
 		}
-		const safeValues = PACKAGE_SAFE_OPTION_VALUES.get(name);
-		if (safeValues) {
-			const eq = raw.indexOf("=");
-			const value = eq >= 0 ? raw.slice(eq + 1) : rest[i + 1];
-			if (value === undefined || !safeValues.includes(value.toLowerCase())) return false;
-			if (eq < 0) i += 1;
-			continue;
+		if (!afterDoubleDash) {
+			const name = raw.toLowerCase().split("=")[0] ?? raw.toLowerCase();
+			if (PACKAGE_WRITE_FLAGS.test(raw) || hasPkgWriteShort(raw) || hasShortFlag(raw, "c")) return false;
+			if (name === "--watch" || name === "--merge-reports" || name === "--standalone") return false;
+			if (name === "--root" || name === "--dir" || name === "-r" || (raw.startsWith("-r") && !raw.startsWith("--") && raw.length > 2)) {
+				const val =
+					raw.startsWith("-r") && !raw.startsWith("--") && raw.length > 2
+						? raw.slice(2)
+						: raw.includes("=")
+							? raw.slice(raw.indexOf("=") + 1)
+							: rest[i + 1];
+				if (!val || !isSafePackageManagerOptionValue("--dir", val, cwd)) return false;
+				if (raw === "--root" || raw === "--dir" || raw === "-r") i += 1;
+				continue;
+			}
+			if (hasShortFlag(raw, "r")) return false;
+			const safeValues = PACKAGE_SAFE_OPTION_VALUES.get(name);
+			if (safeValues) {
+				const eq = raw.indexOf("=");
+				const value = eq >= 0 ? raw.slice(eq + 1) : rest[i + 1];
+				if (value === undefined || !safeValues.includes(value.toLowerCase())) return false;
+				if (eq < 0) i += 1;
+				continue;
+			}
+			if (PACKAGE_EXEC_OR_WRITE_FLAGS.test(raw)) return false;
+			if (raw === "-t" || raw === "--testNamePattern" || raw === "--test-name-pattern") {
+				i += 1;
+				continue;
+			}
+			if (raw.startsWith("-")) continue;
 		}
-		if (PACKAGE_EXEC_OR_WRITE_FLAGS.test(raw)) return false;
+		if (!isSafeReadOnlyTestPathArg(raw, cwd)) return false;
 	}
 	return true;
 }
 
 const BIOME_READ_ONLY_SUBCOMMANDS = new Set(["lint", "check", "ci"]);
-const BIOME_UNSAFE_FLAGS = /^--(?:write|unsafe|apply|apply-unsafe|fix|suppress|config-path|reporter-output|log-path|log-file)(?:=|$)/i;
+const BIOME_UNSAFE_FLAGS =
+	/^--(?:write|unsafe|apply|apply-unsafe|fix|suppress|config-path|reporter-file|reporter-output|log-path|log-file)(?:=|$)/i;
 
 function isReadOnlyBiomeArgs(args: readonly string[]): boolean {
 	const sub = (args[0] ?? "").toLowerCase();
@@ -823,8 +966,25 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
 		const hasPkgWriteShort = (w: string): boolean => PACKAGE_WRITE_SHORT_CHARS.some((c) => hasShortFlag(w, c));
 		for (let i = 0; i < restArgs.length; i++) {
 			const raw = restArgs[i]!;
+			if (raw === "--") continue;
 			const name = raw.toLowerCase().split("=")[0] ?? raw.toLowerCase();
 			if (PACKAGE_WRITE_FLAGS.test(raw) || hasPkgWriteShort(raw)) return false;
+			if (name === "--root" || name === "--dir" || (raw.startsWith("-r") && !raw.startsWith("--") && raw.length > 2)) {
+				const val =
+					raw.startsWith("-r") && !raw.startsWith("--") && raw.length > 2
+						? raw.slice(2)
+						: raw.includes("=")
+							? raw.slice(raw.indexOf("=") + 1)
+							: restArgs[i + 1];
+				if (!val || !isSafePackageManagerOptionValue("--dir", val, cwd)) return false;
+				if (raw === "--root" || raw === "--dir") i += 1;
+				continue;
+			}
+			if (raw === "-r" && restArgs[i + 1] && !restArgs[i + 1]!.startsWith("-")) {
+				if (!isSafePackageManagerOptionValue("--dir", restArgs[i + 1]!, cwd)) return false;
+				i += 1;
+				continue;
+			}
 			// Value-checked options: only the built-in non-writing form passes (`--reporter=verbose`, `--configLoader native`), in either spelling.
 			const safeValues = PACKAGE_SAFE_OPTION_VALUES.get(name);
 			if (safeValues) {
@@ -835,16 +995,21 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
 				continue;
 			}
 			if (PACKAGE_EXEC_OR_WRITE_FLAGS.test(raw)) return false;
+			if (raw === "-t" || raw === "--testNamePattern" || raw === "--test-name-pattern" || raw === "--grep") {
+				i += 1;
+				continue;
+			}
+			if (!raw.startsWith("-") && !isSafeReadOnlyTestPathArg(raw, cwd)) return false;
 		}
 		// `pnpm typecheck --noEmit false` / `--incremental` / `--tsBuildInfoFile …` forward to `tsc` and write files just like a direct call.
 		if (hasTscEmitBypass(restArgs)) return false;
 		return true;
 	}
 	if (cmd === "cargo") return isReadOnlyCargoArgs(args, cwd);
-	if (cmd === "go") return isReadOnlyGoArgs(args);
-	if (cmd === "pytest") return isReadOnlyPytestArgs(args);
+	if (cmd === "go") return isReadOnlyGoArgs(args, cwd);
+	if (cmd === "pytest") return isReadOnlyPytestArgs(args, cwd);
 	if (cmd === "ruff") return isReadOnlyRuffArgs(args);
-	if (cmd === "mypy") return isReadOnlyMypyArgs(args);
+	if (cmd === "mypy") return isReadOnlyMypyArgs(args, cwd);
 	if (cmd === "vitest") return isReadOnlyVitestArgs(args, cwd);
 	if (cmd === "biome") return isReadOnlyBiomeArgs(args);
  // `node` / `npx` / `env` can execute anything: they are not on this allowlist and never pass.
