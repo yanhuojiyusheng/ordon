@@ -359,8 +359,12 @@ export interface ViewWfNode {
 	blockReason?: string;
 	/** Id of the source node whose loop edge triggered the current activation. */
 	enteredVia?: string;
-	/** Epoch ms when the bound in-flight step task started (live running nodes only). */
+	/** Epoch ms when the bound in-flight step task or running gate started (live running nodes only). */
 	startedAt?: number;
+	/** 1-based FIFO position when a live `run` gate is waiting in the host GateQueue. */
+	gateQueuePos?: number;
+	/** Epoch ms when a live `run` gate entered the host GateQueue (for live queue-wait clock). */
+	gateQueuedAt?: number;
 	updatedAt?: number;
 	isEntry?: boolean;
 	isOutput?: boolean;

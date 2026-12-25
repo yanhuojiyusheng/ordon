@@ -1449,6 +1449,7 @@ export default function (pi: ExtensionAPI) {
 		inFlightTasks: (worktreeBranches) => rt.inFlightTasks(worktreeBranches),
 		taskHistory: () => taskHistoryReaderOf(rt)(),
 		workflows: () => workflowReaderOf(rt)(),
+		gateStates: () => rt.gateStates(),
 		waitingTargets: () => rt.waitingTargetsMap(),
 		resolveMemberModel: (member) => rt.resolvedModelOf(member),
 		memberSessionPath: (name) => {

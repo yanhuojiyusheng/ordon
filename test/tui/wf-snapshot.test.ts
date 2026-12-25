@@ -297,4 +297,37 @@ describe("buildViewWorkflows", () => {
 		expect(fourth).not.toBe(third);
 		expect(fourth[0]?.nodes.find((n) => n.id === "impl")?.startedAt).toBe(600);
 	});
+
+	it("surfaces live GateQueue queued position/timer and running gate start time, invalidating cache on transitions", () => {
+		const live = [
+			makeLive("wf-gate-q", {
+				nodes: {
+					impl: { id: "impl", kind: "agent", state: "done", pipe: "summary", target: "w1", activations: 1, updatedAt: 1_000 },
+					test: { id: "test", kind: "run", state: "running", pipe: "none", run: ["pnpm unit"], activations: 1, updatedAt: 2_000 },
+				},
+				nodeOrder: ["impl", "test"],
+				edges: [{ id: "e1", from: "impl", to: "test", when: "always", back: false }],
+				edgeStates: { e1: { token: "fired", runs: 1 } },
+			}),
+		];
+		const history: GraphWorkflowHistoryRecord[] = [];
+		const q1 = new Map([["wf:wf-gate-q:test", { status: "queued" as const, position: 2, sinceAt: 2_500 }]]);
+		const snap1 = buildViewWorkflows({ live, history }, TEAM, [], q1);
+		const gate1 = snap1[0]?.nodes.find((n) => n.id === "test");
+		expect(gate1?.gateQueuePos).toBe(2);
+		expect(gate1?.gateQueuedAt).toBe(2_500);
+		expect(gate1?.startedAt).toBeUndefined();
+
+		// Same gateStates hits memo cache.
+		expect(buildViewWorkflows({ live, history }, TEAM, [], q1)).toBe(snap1);
+
+		// Advancing from queued #2 -> running invalidates cache and sets startedAt.
+		const q2 = new Map([["wf:wf-gate-q:test", { status: "running" as const, sinceAt: 3_500 }]]);
+		const snap2 = buildViewWorkflows({ live, history }, TEAM, [], q2);
+		expect(snap2).not.toBe(snap1);
+		const gate2 = snap2[0]?.nodes.find((n) => n.id === "test");
+		expect(gate2?.gateQueuePos).toBeUndefined();
+		expect(gate2?.gateQueuedAt).toBeUndefined();
+		expect(gate2?.startedAt).toBe(3_500);
+	});
 });

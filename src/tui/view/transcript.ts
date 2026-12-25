@@ -814,7 +814,9 @@ export class GateLogCache {
 				const lines = this.readCachedLines(abs);
 				const status: GateCheckLogEntry["status"] =
 					node.state === "running"
-						? "running"
+						? node.gateQueuePos !== undefined
+							? "waiting"
+							: "running"
 						: node.state === "passed"
 							? "passed"
 							: node.state === "failed" || node.state === "blocked"

@@ -8,7 +8,7 @@
 
 import type { Canvas, CellStyle } from "./canvas.js";
 import type { ViewPalette } from "./palette.js";
-import { type StewardLanguage, pickLang, TXT } from "./text.js";
+import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
 import type { Rect, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
 import { type WfEdgeRoute, type WfGraphLayout, wfPillText, wfStateIcon } from "./wf-layout.js";
 
@@ -82,6 +82,9 @@ export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
 	const base = node.kind === "run" ? "single" : "rounded";
 	switch (node.state) {
 		case "running":
+			if (node.gateQueuePos !== undefined) {
+				return { color: "warning", bold: true, dim: false, border: "dashed" };
+			}
 			return { color: "accent", bold: true, dim: false, border: "heavy" };
 		case "passed":
 		case "done":
@@ -104,7 +107,7 @@ export function wfStateWord(node: ViewWfNode, lang: StewardLanguage): string {
 	const T = TXT.wfState;
 	switch (node.state) {
 		case "running":
-			return pickLang(lang, T.running);
+			return node.gateQueuePos !== undefined ? pickLang(lang, T.queued) : pickLang(lang, T.running);
 		case "passed":
 			return pickLang(lang, T.passed);
 		case "failed":
@@ -249,7 +252,12 @@ export function drawWorkflowGraph(
 			const y = oy + box.y;
 			const vis = wfNodeVisual(node);
 			const selected = node.id === opts.selectedId;
-			const breathe = opts.motion && node.state === "running" && Math.floor(opts.now / 600) % 2 === 1;
+			const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
+			// Queued gates pulse at a distinct 900ms cadence in amber (`warning`), vs 600ms magenta (`accent`) for actively executing nodes.
+			const breathe =
+				opts.motion &&
+				node.state === "running" &&
+				Math.floor(opts.now / (isQueuedGate ? 900 : 600)) % 2 === 1;
 			const color: CellStyle = palette.style(vis.color, {
 				bold: vis.bold || selected,
 				...(vis.dim || breathe ? { dim: true } : {}),
@@ -270,7 +278,8 @@ export function drawWorkflowGraph(
 				canvas.setCell(x, y + box.h - 1, "╰", color);
 				canvas.setCell(x + box.w - 1, y + box.h - 1, "╯", color);
 			}
-			const title = ` ${wfStateIcon(node.state, ascii)} ${node.id} `;
+			const titleIcon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+			const title = ` ${titleIcon} ${node.id} `;
 			canvas.drawText(x + 1, y, title, selected ? { ...color, inverse: true, bold: true } : color, box.w - 2, true, ascii);
 			// Middle row: executor / command + write marker.
 			const marker = node.kind === "agent" ? (node.readOnly ? "ro" : ascii ? "w" : "✎") : "";
@@ -283,7 +292,15 @@ export function drawWorkflowGraph(
 				canvas.drawText(x + box.w - 2 - marker.length, y + 1, marker, ms, marker.length, false, ascii);
 			}
 			// Bottom border: state word / clock · ×N; terminal output nodes draw an external `─▶⇥` tail when room is free.
-			let status = node.state === "running" && node.startedAt ? wfClock(opts.now - node.startedAt) : wfStateWord(node, lang);
+			const runSince = node.state === "running" && !isQueuedGate ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
+			let status = isQueuedGate
+				? fill(lang, TXT.wf.gateQueuedCard, {
+						pos: node.gateQueuePos!,
+						dur: wfClock(opts.now - (node.gateQueuedAt ?? node.updatedAt ?? opts.now)),
+					})
+				: runSince !== undefined
+					? wfClock(opts.now - runSince)
+					: wfStateWord(node, lang);
 			if (node.activations > 1) status += ` ${ascii ? "x" : "×"}${node.activations}`;
 			const tailFree =
 				Boolean(node.isOutput) &&
@@ -388,7 +405,7 @@ export function drawWorkflowGraph(
 				}
 			}
 			const target = nodeById.get(edge.to);
-			if (opts.motion && !route.back && edge.token === "fired" && target?.state === "running") {
+			if (opts.motion && !route.back && edge.token === "fired" && target?.state === "running" && target.gateQueuePos === undefined) {
 				const cells = routeCells(route);
 				if (cells.length > 1) {
 					const c = cells[Math.floor(opts.now / 90) % cells.length]!;

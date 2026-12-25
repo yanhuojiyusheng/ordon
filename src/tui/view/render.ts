@@ -50,7 +50,7 @@ import type {
 	ViewWorkflow,
 	WfDetailMode,
 } from "./types.js";
-import { wfNodeVisual, wfStateWord } from "./wf-draw.js";
+import { wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
 import { wfStateIcon } from "./wf-layout.js";
 import { drawWorkflowsPane, type WfPaneGeometry, type WfPaneState, workflowSelectedNode, workflowSelectedTaskId } from "./wf-pane.js";
 
@@ -2012,8 +2012,17 @@ function drawWorkflowNodeOutputContent(input: {
 	}
 
 	const vis = wfNodeVisual(node);
-	const stateIcon = wfStateIcon(node.state, ascii);
-	const stateText = wfStateWord(node, lang);
+	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
+	const runSince = node.state === "running" && !isQueuedGate ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
+	const stateIcon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+	const stateText = isQueuedGate
+		? fill(lang, TXT.wf.gateQueuedInspector, {
+				pos: node.gateQueuePos!,
+				dur: wfClock(now - (node.gateQueuedAt ?? node.updatedAt ?? now)),
+			})
+		: runSince !== undefined
+			? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
+			: wfStateWord(node, lang);
 
 	if (node.kind === "run") {
 		// Gate header metadata
@@ -2064,6 +2073,16 @@ function drawWorkflowNodeOutputContent(input: {
 
 		const rows: DetailVisualRow[] = [];
 		const entries = gateOutput?.entries ?? [];
+		if (isQueuedGate && entries.length > 0) {
+			rows.push({
+				text: fill(lang, TXT.wf.gateQueuedDetail, {
+					pos: node.gateQueuePos!,
+					dur: wfClock(now - (node.gateQueuedAt ?? node.updatedAt ?? now)),
+				}),
+				style: palette.style("warning", { bold: true }),
+			});
+			rows.push({ text: "", style: palette.style("dim") });
+		}
 		for (let idx = 0; idx < entries.length; idx++) {
 			const entry = entries[idx]!;
 			if (idx > 0) rows.push({ text: "", style: palette.style("dim") });
@@ -2088,7 +2107,11 @@ function drawWorkflowNodeOutputContent(input: {
 				metaParts.push(fill(lang, TXT.wf.gateCached, { from: entry.cachedFrom ?? "cache" }));
 			} else {
 				if (entry.exitCode !== undefined && entry.exitCode !== null) metaParts.push(`exit ${entry.exitCode}`);
-				if (entry.durationMs !== undefined) metaParts.push(formatDuration(entry.durationMs));
+				if (entry.durationMs !== undefined) {
+					metaParts.push(formatDuration(entry.durationMs));
+				} else if (entry.status === "running" && runSince !== undefined) {
+					metaParts.push(wfClock(now - runSince));
+				}
 			}
 			const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(" · ")})` : "";
 			for (const part of wrapLogLine(`${badge} $ ${entry.command}${metaSuffix}`, innerW)) {
@@ -2132,13 +2155,25 @@ function drawWorkflowNodeOutputContent(input: {
 		}
 
 		if (rows.length === 0) {
-			const emptyText =
-				node.state === "running"
+			const emptyText = isQueuedGate
+				? fill(lang, TXT.wf.gateQueuedDetail, {
+						pos: node.gateQueuePos!,
+						dur: wfClock(now - (node.gateQueuedAt ?? node.updatedAt ?? now)),
+					})
+				: node.state === "running"
 					? pickLang(lang, TXT.wf.gateRunningEmpty)
 					: node.state === "skipped"
 						? pickLang(lang, TXT.wf.gateSkipped)
 						: pickLang(lang, TXT.wf.gateWaiting);
-			canvas.drawText(innerX, curY, emptyText, palette.style("dim"), innerW, true, ascii);
+			canvas.drawText(
+				innerX,
+				curY,
+				emptyText,
+				isQueuedGate ? palette.style("warning", { bold: true }) : palette.style("dim"),
+				innerW,
+				true,
+				ascii,
+			);
 			return 0;
 		}
 

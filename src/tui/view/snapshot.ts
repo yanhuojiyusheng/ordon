@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import { departmentTreeOrder } from "../../team/department.js";
 import type { Member, MemberPool, MemberStatus, Team } from "../../team/types.js";
+import type { GateQueueEntryInfo } from "../../workflow/gate-queue.js";
 import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { ViewFeed } from "./feed.js";
 import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
@@ -34,6 +35,8 @@ export interface SnapshotSource {
 	taskHistory?(): ViewTaskHistoryItem[];
 	/** Live workflow ledger + archived workflow records (the adapter caches by file mtime). */
 	workflows?(): RawWorkflows;
+	/** Live host GateQueue running/queued state per `wf:<wfId>:<nodeId>` key. */
+	gateStates?(): ReadonlyMap<string, GateQueueEntryInfo>;
 	waitingTargets?(): Map<string, string[]>;
 	resolveMemberModel?(member: Member): { model?: string; thinkingLevel?: string };
 	memberSessionPath?(name: string): string | undefined;
@@ -406,7 +409,7 @@ export function buildViewSnapshot(
 			});
 	const taskHistory: ViewTaskHistoryItem[] = source.taskHistory?.() ?? [];
 	const rawWorkflows = source.workflows?.();
-	const workflows = rawWorkflows ? buildViewWorkflows(rawWorkflows, team, tasks) : [];
+	const workflows = rawWorkflows ? buildViewWorkflows(rawWorkflows, team, tasks, source.gateStates?.()) : [];
 
 	const bossPlan = planByTarget.get("boss");
 	const bossWithExtras = {

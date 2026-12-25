@@ -639,4 +639,89 @@ describe("k pane [5] Workflows tab", () => {
 		expect(onFix).toContain("↺ verify✗ 0/2, review✗ 0/2");
 		comp.dispose();
 	});
+
+	it("shows live elapsed timers on running gates and queue-wait timers on queued gates across card, inspector, and detail view", () => {
+		const team = makeTeamFixture(1, 1);
+		const now = Date.now();
+		const runningWf: GraphWorkflowRecord = {
+			version: 3,
+			id: "wf-rungate",
+			name: "running-gate-clock",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			worktreeId: "wf-rungate",
+			entryNodes: ["check"],
+			outputNodes: ["check"],
+			status: "running",
+			nodes: {
+				check: { id: "check", kind: "run", state: "running", pipe: "none", run: ["pnpm test"], activations: 1, updatedAt: now - 90_000 },
+			},
+			nodeOrder: ["check"],
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+			activitySeq: 0,
+			createdAt: now - 120_000,
+			roundStartedAt: now - 120_000,
+			updatedAt: now - 90_000,
+		};
+		const queuedWf: GraphWorkflowRecord = {
+			...runningWf,
+			id: "wf-qgate",
+			name: "queued-gate-clock",
+			worktreeId: "wf-qgate",
+			nodes: {
+				check: { id: "check", kind: "run", state: "running", pipe: "none", run: ["pnpm test"], activations: 1, updatedAt: now - 45_000 },
+			},
+		};
+		const feed = new ViewFeed();
+		const source: SnapshotSource = {
+			...makeSnapshotSource(team),
+			workflows: () => ({ live: [runningWf, queuedWf], history: [] }),
+			gateStates: () =>
+				new Map([
+					["wf:wf-rungate:check", { status: "running", sinceAt: now - 90_000 }],
+					["wf:wf-qgate:check", { status: "queued", position: 2, sinceAt: now - 45_000 }],
+				]),
+		};
+		const tui = dev<TUI>({ terminal: { rows: 36, columns: 130 }, requestRender: () => {} });
+		const bridge: ViewHostBridge = {
+			getCtx: () => undefined,
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
+		};
+		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		const plain = () => comp.render(130).map((l) => stripTerminalSequences(l)).join("\n");
+
+		comp.render(130);
+		comp.handleInput("w");
+		comp.handleInput("\r"); // enter wf-rungate graph -> `check`
+		const runGraph = plain();
+		expect(runGraph).toMatch(/● check · running 01:3[0-5]/);
+
+		comp.handleInput("\r"); // enter wf-rungate gate detail
+		const runDetail = plain();
+		expect(runDetail).toMatch(/● check · running 01:3[0-5]/);
+		expect(runDetail).toMatch(/● \$ pnpm test \(01:3[0-5]\)/);
+
+		comp.handleInput("\x1b"); // back to graph
+		comp.handleInput("\x1b"); // back to list
+		comp.handleInput("\x1b[B"); // select wf-qgate
+		comp.handleInput("\r"); // enter wf-qgate graph -> `check`
+		const qGraph = plain();
+		expect(qGraph).toMatch(/Q#2 00:4[5-9]/);
+		expect(qGraph).toMatch(/◌ check · queued #2 \(00:4[5-9]\)/);
+
+		comp.handleInput("\r"); // enter wf-qgate gate detail
+		const qDetail = plain();
+		expect(qDetail).toMatch(/◌ check · queued #2 \(00:4[5-9]\)/);
+		expect(qDetail).toMatch(/Queued for gate slot #2 · waiting 00:4[5-9]…/);
+		expect(qDetail).toContain("○ $ pnpm test");
+		comp.dispose();
+	});
 });

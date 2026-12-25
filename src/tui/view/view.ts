@@ -520,7 +520,7 @@ export class StewardViewComponent implements Component {
 				cfg?.motion !== "off" &&
 				!this.tasksDetailOpen &&
 				!this.showHelp &&
-				Boolean(selectedWf?.live && selectedWf.nodes.some((n) => n.state === "running"));
+				Boolean(selectedWf?.live && selectedWf.nodes.some((n) => n.state === "running" && n.gateQueuePos === undefined));
 			const delay = visibleMainAnimation
 				? ANIM_FRAME_MS
 				: flowing

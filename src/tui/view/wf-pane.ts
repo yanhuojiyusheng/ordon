@@ -11,7 +11,7 @@ import { formatClock, formatDuration } from "./messages.js";
 import type { ViewPalette } from "./palette.js";
 import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
 import type { Rect, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
-import { drawWorkflowGraph, wfNodeVisual, wfStateWord } from "./wf-draw.js";
+import { drawWorkflowGraph, wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
 import { layoutWorkflowGraph, type WfDensity, type WfGraphLayout, wfStateIcon } from "./wf-layout.js";
 import { wfProgress } from "./wf-snapshot.js";
 
@@ -343,11 +343,22 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 	if (!node) return [];
 	const vis = wfNodeVisual(node);
 	const dot = [" · ", palette.style("dim")] as Segment;
+	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
+	const runSince = node.state === "running" && !isQueuedGate ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
+	const stateIcon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+	const stateLabel = isQueuedGate
+		? fill(lang, TXT.wf.gateQueuedInspector, {
+				pos: node.gateQueuePos!,
+				dur: wfClock(opts.now - (node.gateQueuedAt ?? node.updatedAt ?? opts.now)),
+			})
+		: runSince !== undefined
+			? `${wfStateWord(node, lang)} ${wfClock(opts.now - runSince)}`
+			: wfStateWord(node, lang);
 	const head: Segment[] = [
 		[`${ascii ? ">" : "▸"} `, palette.style("accent", { bold: true })],
-		[`${wfStateIcon(node.state, ascii)} ${node.id}`, palette.style(vis.color, { bold: true })],
+		[`${stateIcon} ${node.id}`, palette.style(vis.color, { bold: true })],
 		dot,
-		[wfStateWord(node, lang), palette.style(vis.color)],
+		[stateLabel, palette.style(vis.color)],
 	];
 	// Surface bounded edges (`max` defined) right after the node state so long `writeScope` lists never clip
 	// forward-edge loop limits (e.g. `verify -> fix (fail, max=2)` paired with an unbounded `fix -> verify` back edge).
@@ -412,7 +423,7 @@ function drawTextTopology(
 	selectedNode: string | undefined,
 	opts: PaneOpts,
 ): void {
-	const { palette, state } = opts;
+	const { palette, state, lang, now } = opts;
 	const ascii = palette.ascii;
 	const byId = new Map(wf.nodes.map((n) => [n.id, n]));
 	const order = layout.layers.flat();
@@ -422,12 +433,21 @@ function drawTextTopology(
 		if (!n) continue;
 		const vis = wfNodeVisual(n);
 		const sel = state.focus === "graph" && id === selectedNode;
+		const isQueuedGate = n.state === "running" && n.gateQueuePos !== undefined;
+		const runSince = n.state === "running" && !isQueuedGate ? (n.startedAt ?? (n.kind === "run" ? n.updatedAt : undefined)) : undefined;
+		const icon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(n.state, ascii);
+		const timerBadge = isQueuedGate
+			? ` ${fill(lang, TXT.wf.gateQueuedCard, { pos: n.gateQueuePos!, dur: wfClock(now - (n.gateQueuedAt ?? n.updatedAt ?? now)) })}`
+			: runSince !== undefined
+				? ` ${wfClock(now - runSince)}`
+				: "";
 		lines.push({
 			nodeId: id,
 			segs: [
 				[sel ? (ascii ? "> " : "▸ ") : "  ", palette.style("accent", { bold: true })],
-				[`${wfStateIcon(n.state, ascii)} `, palette.style(vis.color, { bold: vis.bold })],
+				[`${icon} `, palette.style(vis.color, { bold: vis.bold })],
 				[n.id, palette.style(vis.color, { bold: true, ...(sel ? { inverse: true } : {}) })],
+				...(timerBadge ? [[timerBadge, palette.style(vis.color)] as Segment] : []),
 				[`  ${n.label}${n.activations > 1 ? ` ${ascii ? "x" : "×"}${n.activations}` : ""}`, palette.style("muted")],
 			],
 		});

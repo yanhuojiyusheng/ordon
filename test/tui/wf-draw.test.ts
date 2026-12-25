@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { Canvas } from "../../src/tui/view/canvas.js";
 import { createPalette } from "../../src/tui/view/palette.js";
-import { drawWorkflowGraph, routeCells, wfClock } from "../../src/tui/view/wf-draw.js";
+import { drawWorkflowGraph, routeCells, wfClock, wfNodeVisual } from "../../src/tui/view/wf-draw.js";
 import { layoutWorkflowGraph, type WfDensity } from "../../src/tui/view/wf-layout.js";
 import { fakeTheme } from "./_view-helpers.js";
 import { sampleWorkflow, wfEdge, wfNode } from "./_wf-fixtures.js";
@@ -263,5 +263,78 @@ describe("workflow graph drawing", () => {
 			],
 		});
 		expect(renderText(fanOutLoop)).toContain("2/4");
+	});
+
+	it("highlights queued gates in warning dashed style with live queue position and wait timer, and shows running gate clock", () => {
+		const queuedWf = sampleWorkflow({
+			nodes: [
+				wfNode("work", { state: "done", isEntry: true }),
+				wfNode("test", {
+					kind: "run",
+					state: "running",
+					label: "$ pnpm unit",
+					gateQueuePos: 1,
+					gateQueuedAt: NOW - 65_000,
+				}),
+			],
+			edges: [wfEdge("work", "test", { token: "fired", runs: 1 })],
+		});
+		const qVis = wfNodeVisual(queuedWf.nodes[1]!);
+		expect(qVis).toEqual({ color: "warning", bold: true, dim: false, border: "dashed" });
+
+		const layout = layoutWorkflowGraph(queuedWf, "card");
+		const canvasZh = new Canvas(layout.width + 2, layout.height + 2);
+		drawWorkflowGraph(canvasZh, queuedWf, layout, { x: 1, y: 1, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+			palette: createPalette(fakeTheme(), false, "zh"),
+			lang: "zh",
+			now: NOW,
+			motion: true,
+		});
+		const zhText = canvasZh.toLines().map(strip).join("\n");
+		expect(zhText).toContain("◌ test");
+		expect(zhText).toContain("排队#1 01:05");
+
+		const canvasEn = new Canvas(layout.width + 2, layout.height + 2);
+		drawWorkflowGraph(canvasEn, queuedWf, layout, { x: 1, y: 1, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+			palette: createPalette(fakeTheme(), false, "en"),
+			lang: "en",
+			now: NOW,
+			motion: false,
+		});
+		expect(canvasEn.toLines().map(strip).join("\n")).toContain("Q#1 01:05");
+
+		// Pill density shows queued icon + FIFO slot number.
+		const pillLayout = layoutWorkflowGraph(queuedWf, "pill");
+		const canvasPill = new Canvas(pillLayout.width + 2, pillLayout.height + 2);
+		drawWorkflowGraph(canvasPill, queuedWf, pillLayout, { x: 1, y: 1, w: pillLayout.width, h: pillLayout.height }, { x: 0, y: 0 }, {
+			palette: createPalette(fakeTheme(), false, "zh"),
+			lang: "zh",
+			now: NOW,
+			motion: false,
+		});
+		expect(canvasPill.toLines().map(strip).join("\n")).toContain("[◌$test #1]");
+
+		// Actively running gate shows live mm:ss execution clock.
+		const runningGateWf = sampleWorkflow({
+			nodes: [
+				wfNode("work", { state: "done", isEntry: true }),
+				wfNode("test", {
+					kind: "run",
+					state: "running",
+					label: "$ pnpm unit",
+					startedAt: NOW - 125_000,
+				}),
+			],
+			edges: [wfEdge("work", "test", { token: "fired", runs: 1 })],
+		});
+		const runLayout = layoutWorkflowGraph(runningGateWf, "card");
+		const canvasRun = new Canvas(runLayout.width + 2, runLayout.height + 2);
+		drawWorkflowGraph(canvasRun, runningGateWf, runLayout, { x: 1, y: 1, w: runLayout.width, h: runLayout.height }, { x: 0, y: 0 }, {
+			palette: createPalette(fakeTheme(), false, "zh"),
+			lang: "zh",
+			now: NOW,
+			motion: false,
+		});
+		expect(canvasRun.toLines().map(strip).join("\n")).toContain("02:05");
 	});
 });
