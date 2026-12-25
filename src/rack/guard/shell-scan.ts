@@ -16,6 +16,8 @@ import {
 	firstPositionalIndex as findFirstPositionalIndex,
 	type HeredocSpec,
 	ifsExpansionEnd,
+	isExplicitCommandLauncher,
+	isShellPayloadLauncher,
 	LAUNCH_SUBCOMMANDS,
 	LAUNCHER_OPTS_WITH_VALUE,
 	NPM_BOOL_OPTS,
@@ -2058,12 +2060,42 @@ function scanLauncherWordStartsAt(
 	if (isKnownCommandHead(cmd)) return false;
 	// `watch 'git stash'` folds the quoted command into the head itself, so the head can be a whole command line.
 	if (/\s/.test(cmd) && asShellCommand(cmd)) return true;
+	// Only explicit process/toolchain launchers (`flock`, `setsid`, `script`, `watch`, `uv run`, `poetry run`,
+	// `bundle exec`, `docker exec`, etc.) forward arguments as commands. Non-launcher tools (`pytest`, `vitest`,
+	// `cargo test`, `go test`, `gh`, `cmake`) are skipped in O(1) so quoted test names / PR bodies are never
+	// misread as shell code and large file lists never incur O(N²) slicing.
+	if (!isExplicitCommandLauncher(cmd, rest)) return false;
+	const acceptsShellPayload = isShellPayloadLauncher(cmd, rest);
 	for (let i = 0; i < rest.length; i++) {
 		const word = rest[i]!;
 		if (!word) continue;
-		if (detect(commandBasename(word), rest.slice(i + 1), raw?.slice(i + 1))) return true;
-		// A separate word carrying whitespace was quoted (`setsid 'git stash'`, `script -qc 'git stash' /dev/null`).
-		if (/\s/.test(word) && asShellCommand(word)) return true;
+		// GNU `parallel ... ::: <inputs...>` places data operands after `:::`; stop scanning command heads there.
+		if (word === ":::" || word === "::::") break;
+		if (/\s/.test(word)) {
+			if (acceptsShellPayload && asShellCommand(word)) return true;
+			continue;
+		}
+		if (word.startsWith("-")) continue;
+		const innerHead = commandBasename(word);
+		const innerRest = rest.slice(i + 1);
+		const innerRaw = raw?.slice(i + 1);
+		if (detect(innerHead, innerRest, innerRaw)) return true;
+		// Exec-argv launchers wrapping a shell or secondary launcher (`uv run bash -c 'git stash'`,
+		// `poetry run npx -c 'pnpm install'`, `docker exec c sh -c 'git stash'`): delegate to the inner command.
+		if (SHELL_BINARIES.has(innerHead) || isExplicitCommandLauncher(innerHead, innerRest)) {
+			if (SHELL_BINARIES.has(innerHead)) {
+				const words: ShellWord[] = [
+					{ text: innerHead, expanded: false },
+					...(innerRaw ?? innerRest.map((text) => ({ text, expanded: false }))),
+				];
+				if (asShellCommand(joinShellWords(words))) return true;
+			} else if (
+				hops < LAUNCHER_MAX_HOPS &&
+				scanLauncherWordStartsAt(innerHead, innerRest, innerRaw, cwd, depth, detect, strictXargs, hops + 1, overlay)
+			) {
+				return true;
+			}
+		}
 	}
 	return false;
 }

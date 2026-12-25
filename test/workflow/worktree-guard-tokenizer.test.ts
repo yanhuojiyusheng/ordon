@@ -629,6 +629,52 @@ it("worktree guard tokenizer: an unknown launcher cannot run the command sitting
 		expect(containsWorktreeDepInstallCommand(cmd), `an unknown launcher must be caught: ${cmd}`).toBe(true);
 	}
 	expect(containsWorktreeDepInstallCommand("rg 'pnpm install' docs"), "a passive head stays allowed").toBe(false);
+
+	// Explicit multi-language toolchain launchers (`uv run`, `poetry run`, `bundle exec`, `conda run`, `mise exec`, `direnv exec`, `cargo watch`) stay caught.
+	for (const cmd of [
+		"uv run git stash",
+		"poetry run git stash",
+		"bundle exec git stash",
+		"conda run -n dev git stash",
+		"mise exec -- git stash",
+		"direnv exec . git stash",
+		"uv run bash -c 'git stash'",
+		"cargo watch -x 'git stash'",
+	]) {
+		expect(containsGitStashCommand(cmd), `explicit toolchain launcher must be caught: ${cmd}`).toBe(true);
+	}
+	expect(containsWorktreeDepInstallCommand("uv run pnpm install")).toBe(true);
+	expect(containsWorktreeDepInstallCommand("poetry run npm install")).toBe(true);
+
+	// Non-launcher multi-language tools (`pytest`, `vitest`, `cargo test`, `go test`, `gh`, `cmake`) and exec-argv wrappers running them must NEVER treat quoted arguments as shell code.
+	for (const cmd of [
+		'pytest -k "git stash"',
+		'vitest run -t "handles git stash safely"',
+		'cargo test "git stash"',
+		'go test -run "git stash" ./...',
+		'gh pr create --title "Handle git stash" --body "Do not run git stash"',
+		'cmake -DTEST_MSG="git stash" .',
+		'uv run pytest -k "git stash"',
+		'poetry run pytest -k "git stash"',
+		'bundle exec rspec -e "git stash"',
+		'docker exec app pytest -k "git stash"',
+	]) {
+		expect(containsGitStashCommand(cmd), `non-launcher quoted arg must stay allowed: ${cmd}`).toBe(false);
+	}
+	for (const cmd of [
+		'vitest run -t "handles pnpm install"',
+		'pytest -k "handles npm install"',
+		'gh pr create --body "Run npm install in CI"',
+		'uv run pytest -k "pnpm install"',
+	]) {
+		expect(containsWorktreeDepInstallCommand(cmd), `non-launcher quoted dep text must stay allowed: ${cmd}`).toBe(false);
+	}
+
+	// Non-launcher commands with thousands of file arguments must stay O(N) instead of O(N²) slicing.
+	const manyFiles = Array.from({ length: 1500 }, (_, i) => `tests/test_case_${i}.py`).join(" ");
+	const startedAt = Date.now();
+	expect(containsGitStashCommand(`pytest ${manyFiles}`)).toBe(false);
+	expect(Date.now() - startedAt).toBeLessThan(500);
 });
 
 it("worktree guard tokenizer: a builtin name is case-sensitive, so `alias.LOG=stash LOG` really stashes", () => {

@@ -161,12 +161,187 @@ export const PASSIVE_HEADS: ReadonlySet<string> = new Set([
 	"python",
 	"python3",
 	"patch",
-	"cargo",
 	"go",
 	"rustc",
 	"gcc",
 	"clang",
 ]);
+
+/**
+ * Explicit process/command launchers whose arguments contain an inner command to execute
+ * (replaces the old "every unknown program is a shell launcher" heuristic that caused false
+ * positives on `pytest -k "git stash"`, `vitest run -t "handles pnpm install"`, and
+ * `gh pr create --body "Run npm install"`).
+ */
+export const EXPLICIT_COMMAND_LAUNCHERS: ReadonlySet<string> = new Set([
+	// POSIX / Linux process & session wrappers
+	"env",
+	"command",
+	"exec",
+	"eval",
+	"nohup",
+	"sudo",
+	"doas",
+	"su",
+	"runuser",
+	"time",
+	"timeout",
+	"nice",
+	"ionice",
+	"stdbuf",
+	"setsid",
+	"chrt",
+	"taskset",
+	"xargs",
+	"watch",
+	"flock",
+	"script",
+	"chroot",
+	"unshare",
+	"nsenter",
+	"strace",
+	"ltrace",
+	"bwrap",
+	"firejail",
+	"prlimit",
+	"setarch",
+	"linux32",
+	"linux64",
+	"numactl",
+	"schedtool",
+	"faketime",
+	"proxychains",
+	"proxychains4",
+	"torsocks",
+	"rlwrap",
+	"unbuffer",
+	"expect",
+	"ssh",
+	"mosh",
+	"parallel",
+	"entr",
+	"watchexec",
+	"nodemon",
+	"concurrently",
+	"systemd-run",
+	"tmux",
+	"screen",
+	"dtach",
+	"abduco",
+	"run-parts",
+	"start-stop-daemon",
+	"find",
+	"fd",
+	"fdfind",
+	// Direct toolchain / package binary runners
+	"uvx",
+	"pipx",
+	"nix-shell",
+	"npx",
+	"pnpx",
+	"bunx",
+	"corepack",
+]);
+
+/**
+ * Multi-purpose tools that act as command launchers only under specific subcommands
+ * (e.g. `uv run <cmd>`, `poetry run <cmd>`, `bundle exec <cmd>`, `docker exec <container> <cmd>`),
+ * while ordinary subcommands (e.g. `cargo test "git stash"`) do not launch shell commands.
+ */
+export const SUBCOMMAND_COMMAND_LAUNCHERS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+	["uv", new Set(["run", "tool"])],
+	["poetry", new Set(["run"])],
+	["pipenv", new Set(["run"])],
+	["pdm", new Set(["run"])],
+	["hatch", new Set(["run"])],
+	["rye", new Set(["run"])],
+	["conda", new Set(["run"])],
+	["mamba", new Set(["run"])],
+	["micromamba", new Set(["run"])],
+	["bundle", new Set(["exec"])],
+	["bundler", new Set(["exec"])],
+	["mise", new Set(["exec", "x", "run"])],
+	["rtx", new Set(["exec", "x", "run"])],
+	["asdf", new Set(["exec"])],
+	["direnv", new Set(["exec"])],
+	["volta", new Set(["run"])],
+	["docker", new Set(["run", "exec"])],
+	["podman", new Set(["run", "exec"])],
+	["nerdctl", new Set(["run", "exec"])],
+	["kubectl", new Set(["exec", "run"])],
+	["limactl", new Set(["shell"])],
+	["vagrant", new Set(["ssh"])],
+	["nix", new Set(["run", "shell", "develop"])],
+	["cargo", new Set(["watch"])],
+]);
+
+/**
+ * Launchers that pass a quoted whitespace argument directly to a shell (e.g. `script -qc 'git stash' /dev/null`,
+ * `watch -n 1 'git push'`, `flock /tmp/l -c 'git stash'`, `ssh host 'git push'`, `nix-shell --run '...'`).
+ * Pure exec-argv launchers (`uv run`, `poetry run`, `bundle exec`, `setsid`, `docker exec`) execute `argv[k]` as a
+ * binary instead of evaluating quoted arguments as shell code, so `uv run pytest -k "git stash"` stays allowed.
+ */
+export const SHELL_PAYLOAD_LAUNCHERS: ReadonlySet<string> = new Set([
+	"script",
+	"watch",
+	"flock",
+	"su",
+	"ssh",
+	"mosh",
+	"parallel",
+	"entr",
+	"watchexec",
+	"nodemon",
+	"concurrently",
+	"tmux",
+	"screen",
+	"systemd-run",
+	"nix-shell",
+	"expect",
+]);
+
+/** Subcommand launchers whose subcommand accepts a shell command string (`cargo watch -x '...'`, `nix develop -c ...`). */
+const SHELL_PAYLOAD_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+	["cargo", new Set(["watch"])],
+	["vagrant", new Set(["ssh"])],
+]);
+
+function normalizeLauncherHead(cmd: string): string {
+	return commandBasename(cmd, { stripExe: true }).toLowerCase();
+}
+
+function matchesSubcommandLauncher(
+	table: ReadonlyMap<string, ReadonlySet<string>>,
+	head: string,
+	rest: readonly string[],
+): boolean {
+	const subs = table.get(head);
+	if (!subs) return false;
+	let scanned = 0;
+	for (let i = 0; i < rest.length && scanned < 8; i++) {
+		const token = rest[i]!;
+		if (!token) continue;
+		if (token === "--") break;
+		if (token.startsWith("-")) continue;
+		scanned += 1;
+		if (subs.has(token.toLowerCase())) return true;
+	}
+	return false;
+}
+
+/** O(1) check for whether `(cmd, rest)` is an explicit command/process launcher whose inner command words must be scanned. */
+export function isExplicitCommandLauncher(cmd: string, rest: readonly string[]): boolean {
+	const head = normalizeLauncherHead(cmd);
+	if (EXPLICIT_COMMAND_LAUNCHERS.has(head)) return true;
+	return matchesSubcommandLauncher(SUBCOMMAND_COMMAND_LAUNCHERS, head, rest);
+}
+
+/** Whether `(cmd, rest)` can evaluate a quoted whitespace argument directly as a shell command string. */
+export function isShellPayloadLauncher(cmd: string, rest: readonly string[]): boolean {
+	const head = normalizeLauncherHead(cmd);
+	if (SHELL_PAYLOAD_LAUNCHERS.has(head)) return true;
+	return matchesSubcommandLauncher(SHELL_PAYLOAD_SUBCOMMANDS, head, rest);
+}
 
 /** Canonical package manager names recognized by launcher forwarding (`corepack`, `npx`, `dlx`, etc.). */
 export const PACKAGE_MANAGER_NAMES: ReadonlySet<string> = new Set(["pnpm", "pn", "npm", "yarn", "bun"]);

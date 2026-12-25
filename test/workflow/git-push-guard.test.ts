@@ -788,6 +788,33 @@ it("guard keeps the nesting depth cap and stays linear across launcher chains", 
 	// Ordinary nesting stays accurate in both directions.
 	expect(containsGitPushCommand("flock /tmp/lock npx -y pnpm exec git push origin main")).toBe(true);
 	expect(containsGitPushCommand("flock /tmp/lock npx -y pnpm exec git status")).toBe(false);
+
+	// Explicit multi-language toolchain launchers stay caught while non-launcher tools allow quoted "git push" text.
+	for (const cmd of [
+		"uv run git push origin main",
+		"poetry run git push origin main",
+		"bundle exec git push origin main",
+		"conda run -n dev git push origin main",
+		"mise exec -- git push origin main",
+		"direnv exec . git push origin main",
+		"docker exec app git push origin main",
+		"cargo watch -x 'git push origin main'",
+	]) {
+		expect(containsGitPushCommand(cmd), `explicit launcher must be caught: ${cmd}`).toBe(true);
+	}
+	for (const cmd of [
+		'pytest -k "git push"',
+		'vitest run -t "blocks git push"',
+		'cargo test "git push"',
+		'go test -run "git push" ./...',
+		'gh pr create --body "Do not run git push"',
+		'uv run pytest -k "git push"',
+		'poetry run pytest -k "git push"',
+		'bundle exec rspec -e "git push"',
+		'docker exec app pytest -k "git push"',
+	]) {
+		expect(containsGitPushCommand(cmd), `non-launcher quoted arg must stay allowed: ${cmd}`).toBe(false);
+	}
 });
 
 it("guard does not flag normal verification and inspection commands", () => {

@@ -38,12 +38,15 @@ import {
 	decodeAnsiCEscapes,
 	extractLauncherShellPayload,
 	extractUnquotedHeredocSubstitutions,
+	EXPLICIT_COMMAND_LAUNCHERS,
 	findAnsiCQuoteEnd,
 	firstPositionalIndex,
 	type HeredocSpec,
 	ifsExpansionEnd,
+	isExplicitCommandLauncher,
 	isPosixShellExecutable,
 	isPwshExecutable,
+	isShellPayloadLauncher,
 	isVariableExpansionStart,
 	LAUNCH_SUBCOMMANDS,
 	LAUNCHER_OPTS_WITH_VALUE,
@@ -58,6 +61,7 @@ import {
 	parsePwshArgs,
 	redirectOperatorEnd,
 	splitRedirectGlueTokens as splitRedirectGlue,
+	SUBCOMMAND_COMMAND_LAUNCHERS,
 } from "./shell-lex.ts";
 
 /** Placeholder substituted for a command substitution inside the outer segment so its inner spaces never split the outer word. */
@@ -1749,37 +1753,46 @@ function isPotentialInnerHead(word: string): boolean {
 	const base = commandBasename(word);
 	return (
 		base === "git" ||
+		base === "git-push" ||
+		base === "git-send-pack" ||
+		base === "git-http-push" ||
+		base === "git-lfs" ||
 		SED_COMMAND_NAMES.has(base) ||
 		AWK_COMMAND_NAMES.has(base) ||
 		isPosixShellExecutable(word) ||
 		isPwshExecutable(word) ||
 		WRAPPER_NAMES.has(base) ||
+		EXPLICIT_COMMAND_LAUNCHERS.has(base) ||
+		SUBCOMMAND_COMMAND_LAUNCHERS.has(base) ||
 		isKnownLauncherHead(base)
 	);
 }
 
 /**
- * R1-equivalent scan from `worktree-guard.ts`: an unknown head may run the command sitting in its arguments
- * (`flock /tmp/l git push`, `script -qc 'git push' /dev/null`, `chroot /tmp git push`, `unshare -r git push`, ...).
- * Every argument word start is re-tested as a command, and a quoted word carrying shell text is parsed recursively;
- * nested unknown heads are not re-scanned here (their own arguments are visited by the outer loop), which keeps the scan
- * linear while every recursion still passes through the shared `MAX_COMMAND_NESTING_DEPTH` guard.
+ * Scan arguments of an explicit command launcher (`flock`, `script`, `chroot`, `unshare`, `uv run`,
+ * `poetry run`, `bundle exec`, `docker exec`, ...).
+ * Quoted whitespace payloads are parsed recursively ONLY for shell-payload launchers (`script`, `watch`,
+ * `flock`, `ssh`, `parallel`, ...) so `uv run pytest -k "git push"` never misreads a test filter as shell code.
  */
-function scanUnknownLauncher(
+function scanExplicitLauncher(
+	head: string,
 	rest: readonly string[],
 	depth: number,
 	gitEnv: GitEnvConfig,
 	aliasState: GitAliasState,
 ): boolean {
+	const acceptsShellPayload = isShellPayloadLauncher(head, rest);
 	for (let i = 0; i < rest.length; i++) {
 		const word = rest[i]!;
 		if (!word) continue;
+		if (word === ":::" || word === "::::") break;
 		if (/\s/.test(word)) {
-			if (commandContainsGitPush(word, depth + 1, gitEnv, aliasState)) return true;
+			if (acceptsShellPayload && commandContainsGitPush(word, depth + 1, gitEnv, aliasState)) return true;
 			continue;
 		}
 		if (!isPotentialInnerHead(word)) continue;
-		if (tokensRunGitPush(rest.slice(i), false, depth + 1, false, gitEnv, aliasState)) return true;
+		const allowNested = isExplicitCommandLauncher(word, rest.slice(i + 1));
+		if (tokensRunGitPush(rest.slice(i), false, depth + 1, allowNested, gitEnv, aliasState)) return true;
 	}
 	return false;
 }
@@ -2326,7 +2339,9 @@ function tokensRunGitPush(
 	if (scriptAnalysis) return scriptExecutionRunsGitPush(scriptAnalysis, depth, gitEnv, aliasState);
 	if (isKnownCommandHead(commandHead)) return false;
 	if (!allowUnknownLauncherScan) return false;
-	return scanUnknownLauncher(tokens.slice(i + 1), depth, gitEnv, aliasState);
+	const launcherRest = tokens.slice(i + 1);
+	if (!isExplicitCommandLauncher(commandHead, launcherRest)) return false;
+	return scanExplicitLauncher(commandHead, launcherRest, depth, gitEnv, aliasState);
 }
 
 /** `env -S` splits its payload into a command and appends trailing argv words; inspect the combined command. */
