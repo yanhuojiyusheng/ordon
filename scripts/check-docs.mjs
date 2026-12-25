@@ -197,10 +197,11 @@ check("H1: docs/DESIGN.md states the same read-only convention", () => {
 });
 
 // H1: `/tmp` must never be described as "always writable". `sandboxCommand()`'s `--tmpfs /tmp` lives for a
-// single command, and when the cwd sits under /tmp `covered()` skips the tmpfs entirely (/tmp is read-only
-// then). Calling it "only /tmp is writable" makes a reviewer build fixtures in /tmp across calls, and the
-// next command dies with ENOENT.
-check("H1: prompts and DESIGN state the /tmp semantics: single-command lifetime, no cross-call persistence, and read-only even when cwd is under /tmp", () => {
+// single command (never persisting across bash calls), `buildTmpAndRebindMounts()` re-binds `/tmp` project/cwd
+// subdirectories read-only on top of that tmpfs, and only when cwd is literally `/tmp` (`isExactTmpRoot()`) is
+// `--tmpfs /tmp` omitted. Calling it "only /tmp is writable" makes a reviewer build fixtures in `/tmp` across
+// calls, and the next command dies with ENOENT.
+check("H1: prompts and DESIGN state the /tmp semantics: single-command lifetime, no cross-call persistence, subdir re-bind, and exact /tmp root exception", () => {
 	const texts = [
 		["src/prompts/member.md", read("src/prompts/member.md")],
 		["src/prompts/boss.md", read("src/prompts/boss.md")],
@@ -233,8 +234,10 @@ check("H1: prompts and DESIGN state the /tmp semantics: single-command lifetime,
 	}
 	const design = read("docs/DESIGN.md");
 	assert(
-		(design.includes("single command") || design.includes("单条命令")) && design.includes("covered()"),
-		"DESIGN must spell out the tmpfs single-command lifetime and the cwd coverage exception",
+		(design.includes("single command") || design.includes("单条命令")) &&
+			design.includes("buildTmpAndRebindMounts()") &&
+			design.includes("isExactTmpRoot()"),
+		"DESIGN must spell out the tmpfs single-command lifetime, /tmp subdir read-only re-bind, and exact /tmp root exception",
 	);
 });
 
@@ -987,7 +990,16 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	const costAgents = read("src/tui/cost/AGENTS.md");
 	assert(costAgents.includes("member codename") && costAgents.includes("6 tabs"), "src/tui/cost/AGENTS.md must state the 6 tabs and the member-codename display rule");
 	const viewDoc = read("docs/DESIGN.md");
-	assert(!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) && viewDoc.includes("| `h` |") && viewDoc.includes("| `k` |") && viewDoc.includes("| `p` |") && viewDoc.includes("timeline.jsonl"), "docs/DESIGN.md must stay in sync with h help, k task panel, p plan tab and timeline.jsonl persistence");
+	assert(
+		!/\|\s*`\?`\s*\|\s*帮助/.test(viewDoc) &&
+			viewDoc.includes("| `h` |") &&
+			viewDoc.includes("| `k` |") &&
+			viewDoc.includes("| `p` |") &&
+			viewDoc.includes("| `a` |") &&
+			viewDoc.includes("| `c` |") &&
+			viewDoc.includes("timeline.jsonl"),
+		"docs/DESIGN.md must stay in sync with h help, k task panel, p plan tab, a global overview, c code view and timeline.jsonl persistence",
+	);
 });
 
 // The view-doc gate only checks the existing key table and the README plan entry: it avoids banning ordinary phrases
