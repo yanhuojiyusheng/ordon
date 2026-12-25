@@ -1,0 +1,1154 @@
+/**
+ * `create_wf` entry point, rework round N+1 launching, component creation,
+ * preview rendering, and isolation/scope validation for the unified v3 workflow engine.
+ */
+
+import { departmentBy } from "../../team/department.js";
+import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../../team/pool.js";
+import { findMember } from "../../team/team.js";
+import type { Team } from "../../team/types.js";
+import {
+	normalizeCreateWfRequest,
+	type BossCreateWfParams,
+	type MemberCreateWfParams,
+} from "../../tools/wf-schema.js";
+import {
+	findWriteScopeOverlaps,
+	normalizeWriteScopeList,
+	type ActiveWriteScope,
+} from "../brief.js";
+import {
+	compileWorkflowComponents,
+	isWriteNode,
+	nodeRequiresExplicitVerdict,
+	validateNodeId,
+	type CompiledComponent,
+	type GraphNodeInput,
+	type GraphNodeRecord,
+	type GraphWorkflowRecord,
+} from "../graph-model.js";
+import {
+	mutateWorkflowLedger,
+	ownNode,
+	ownWorkflow,
+	readWorkflowLedger,
+} from "../graph-store.js";
+import { clipText, redactCommandSecrets } from "../report.js";
+import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
+import { collectWriteScopeOverlapWarningsForHost, resolveTaskLineageForHost } from "../tasks/dispatch.js";
+import { computeActorReadScope } from "../wf-read-model.js";
+import { resolveWorkflowRefsBlock } from "../wf-refs.js";
+import {
+	isDepartmentWorktree,
+	isScratchWorktree,
+	isSnapshotWorktree,
+	repoRoot,
+} from "../worktree.js";
+import {
+	buildTaskHistoryMap,
+	buildWfHistoryMap,
+	canonicalizeNodes,
+	clearAutoReleasePendingForWorkflow,
+	cloneArchivedWorkflowDefinitionNodes,
+	cloneLiveWorkflowDefinitionNodes,
+	createTransitionCtx,
+	evictStaleWorkflowNotifications,
+	externalWfResolver,
+	mergePartialWorkflowNodes,
+	nodeIsNonReadOnlyManager,
+	nodeUsesPipelineWorktree,
+	renderGraph,
+	resolveActorScope,
+	resolveWorkflowRunTarget,
+	runNodeIsReadOnly,
+	staleWorkflowActor,
+	validateNonBossRunNodes,
+	workflowHasMutatingRun,
+	workflowNeedsPipelineWorktree,
+} from "./context.js";
+import { executeEffects } from "./effects.js";
+import {
+	advanceInLock,
+	applyReworkRoundInLock,
+	makeFreshWorkflowRecord,
+	newEffects,
+} from "./transitions.js";
+import {
+	makeWorkflowId,
+	MAX_WORKFLOW_NAME_CHARS,
+	type CreateWfResult,
+	type WorkflowEngineHooks,
+} from "./types.js";
+
+/** Compute forward DAG topological levels (ignoring cycle back-edges). */
+function computePreviewTopologicalLevels(comp: CompiledComponent): string[][] {
+	const forwardIncoming = new Map<string, string[]>();
+	const forwardOutgoing = new Map<string, string[]>();
+	for (const id of comp.nodeOrder) {
+		forwardIncoming.set(id, []);
+		forwardOutgoing.set(id, []);
+	}
+	for (const e of comp.edges) {
+		if (e.back) continue;
+		if (!comp.nodes[e.from] || !comp.nodes[e.to]) continue;
+		forwardIncoming.get(e.to)!.push(e.from);
+		forwardOutgoing.get(e.from)!.push(e.to);
+	}
+	const depth = new Map<string, number>();
+	const inDegree = new Map<string, number>();
+	for (const id of comp.nodeOrder) {
+		inDegree.set(id, forwardIncoming.get(id)!.length);
+	}
+	const queue: string[] = comp.nodeOrder.filter((id) => (inDegree.get(id) ?? 0) === 0);
+	for (const id of queue) depth.set(id, 0);
+	let head = 0;
+	while (head < queue.length) {
+		const cur = queue[head++]!;
+		const curDepth = depth.get(cur) ?? 0;
+		for (const next of forwardOutgoing.get(cur) ?? []) {
+			const candidate = curDepth + 1;
+			if ((depth.get(next) ?? 0) < candidate) depth.set(next, candidate);
+			const rem = (inDegree.get(next) ?? 1) - 1;
+			inDegree.set(next, rem);
+			if (rem === 0) queue.push(next);
+		}
+	}
+	// Fallback if any node wasn't visited (defensive against unusual back-edge cycles).
+	for (const id of comp.nodeOrder) {
+		if (!depth.has(id)) depth.set(id, 0);
+	}
+	const maxLevel = Math.max(0, ...depth.values());
+	const levels: string[][] = Array.from({ length: maxLevel + 1 }, () => []);
+	for (const id of comp.nodeOrder) {
+		levels[depth.get(id) ?? 0]!.push(id);
+	}
+	return levels.filter((level) => level.length > 0);
+}
+
+/** Pure, read-only `writeScope` overlap check for `create_wf({ preview: true })` (live tasks + cross-component batch collisions). */
+function collectPreviewWriteScopeOverlaps(
+	host: RuntimeHost,
+	team: Team,
+	actor: string,
+	ownerDepartment: string,
+	components: readonly CompiledComponent[],
+	reworkExisting?: GraphWorkflowRecord,
+): { warnings: string[]; parallelNotes: string[] } {
+	const warnings: string[] = [];
+	const parallelNotes: string[] = [];
+	const seenWarnings = new Set<string>();
+	const seenParallel = new Set<string>();
+	const pushWarning = (line: string): void => {
+		if (!seenWarnings.has(line)) {
+			seenWarnings.add(line);
+			warnings.push(line);
+		}
+	};
+	const pushParallel = (line: string): void => {
+		if (!seenParallel.has(line)) {
+			seenParallel.add(line);
+			parallelNotes.push(line);
+		}
+	};
+
+	const filteredLiveTasks = new Map<string, AssignedTaskRecord>();
+	for (const [tid, rec] of host.assignedTasks.entries()) {
+		if (reworkExisting && rec.workflowId === reworkExisting.id) continue;
+		filteredLiveTasks.set(tid, rec);
+	}
+	const livePoolActiveScopes: ActiveWriteScope[] = [];
+	for (const rec of filteredLiveTasks.values()) {
+		if (rec.target === "boss" || rec.readOnly === true || !host.isWriteTask(rec.target)) continue;
+		const member = team.members[rec.target];
+		const department = member?.department || rec.assignerDepartment || undefined;
+		if (rec.state === "active" || rec.state === "queued") {
+			const declared = normalizeWriteScopeList(
+				rec.brief?.writeScope ?? rec.run?.writeScope ?? host.pending.get(rec.taskId)?.writeScope,
+			);
+			if (declared.length === 0) continue;
+			livePoolActiveScopes.push({
+				taskId: rec.taskId,
+				target: rec.target,
+				codename: host.codenameOf(rec.target),
+				...(department ? { department } : {}),
+				state: rec.state,
+				writeScope: declared,
+			});
+		} else if (rec.state === "pending_review") {
+			const wt = host.worktreeOf(rec.taskId);
+			if (!wt || isDepartmentWorktree(wt)) continue;
+			const declared = normalizeWriteScopeList(rec.brief?.writeScope);
+			const touched = rec.deliverableTouchedFiles ?? [];
+			if (declared.length === 0 && touched.length === 0) continue;
+			livePoolActiveScopes.push({
+				taskId: rec.taskId,
+				target: rec.target,
+				codename: host.codenameOf(rec.target),
+				...(department ? { department } : {}),
+				state: "pending_review",
+				unmergedWorktree: true,
+				writeScope: declared,
+				...(touched.length > 0 ? { touchedFiles: touched } : {}),
+			});
+		}
+	}
+
+	const formatOverlapHits = (overlap: ReturnType<typeof findWriteScopeOverlaps>[number]): string =>
+		overlap.hits
+			.slice(0, 6)
+			.map((h) => {
+				const pathPart = h.incomingPattern === h.otherPath ? h.otherPath : `${h.incomingPattern} <-> ${h.otherPath}`;
+				if (h.sharedSymbols?.length) return `${pathPart} [symbol: ${h.sharedSymbols.join(", ")}]`;
+				if (h.otherSymbols?.length || h.incomingSymbols?.length) {
+					const side = h.otherSymbols?.length
+						? `other [${h.otherSymbols.join(", ")}]`
+						: `incoming [${h.incomingSymbols!.join(", ")}]`;
+					return `${pathPart} (${side} vs whole file)`;
+				}
+				return pathPart;
+			})
+			.join(", ");
+
+	const priorBatchScopes: ActiveWriteScope[] = [];
+	for (let i = 0; i < components.length; i += 1) {
+		const comp = components[i]!;
+		const compScopes: ActiveWriteScope[] = [];
+		for (const id of comp.nodeOrder) {
+			const node = comp.nodes[id];
+			if (!node || node.kind !== "agent" || node.readOnly === true) continue;
+			const declared = normalizeWriteScopeList(node.writeScope);
+			if (declared.length === 0) continue;
+			const rawTarget = node.target ?? "";
+			const pool = resolvePoolInScope(team, rawTarget, ownerDepartment);
+			const isWorkerPool = Boolean(pool && pool.role === "worker");
+			const targetForOverlap = isWorkerPool ? `pool:${pool!.name}` : rawTarget;
+			const ownerLabel = isWorkerPool ? `pool:${pool!.name}` : `${host.codenameOf(rawTarget)}(${rawTarget})`;
+
+			if (isWorkerPool) {
+				for (const overlap of findWriteScopeOverlaps(declared, livePoolActiveScopes, targetForOverlap)) {
+					const line = `${overlap.taskId} (${overlap.codename}(${overlap.target}) · ${overlap.state}) -> ${formatOverlapHits(overlap)}`;
+					if (overlap.severity === "disjoint_symbols") pushParallel(line);
+					else pushWarning(line);
+				}
+			} else {
+				const liveRes = collectWriteScopeOverlapWarningsForHost(host, actor, rawTarget, node.writeScope, {
+					readOnly: node.readOnly,
+					tasks: filteredLiveTasks,
+				});
+				for (const w of liveRes.warnings) pushWarning(w);
+				for (const p of liveRes.parallelNotes) pushParallel(p);
+			}
+
+			// Cross-component batch check (nodes in the same component share one pipeline worktree and are NOT flagged).
+			if (priorBatchScopes.length > 0) {
+				for (const overlap of findWriteScopeOverlaps(declared, priorBatchScopes, targetForOverlap)) {
+					const line = `Component ${i + 1}/${id} (${ownerLabel}) vs ${overlap.taskId} (${overlap.codename}) -> ${formatOverlapHits(overlap)}`;
+					if (overlap.severity === "disjoint_symbols") pushParallel(line);
+					else pushWarning(line);
+				}
+			}
+
+			compScopes.push({
+				taskId: `Component ${i + 1}/${id}`,
+				target: targetForOverlap,
+				codename: ownerLabel,
+				...(ownerDepartment ? { department: ownerDepartment } : {}),
+				state: "queued",
+				unmergedWorktree: true,
+				writeScope: declared,
+			});
+		}
+		priorBatchScopes.push(...compScopes);
+	}
+
+	return { warnings, parallelNotes };
+}
+
+function appendPreviewOverlapBlocks(baseMessage: string, overlap: { warnings: string[]; parallelNotes: string[] }): string {
+	const parts = [baseMessage];
+	if (overlap.warnings.length > 0) {
+		parts.push(`[Potential write overlap]\n${overlap.warnings.map((w) => `- ${w}`).join("\n")}`);
+	}
+	if (overlap.parallelNotes.length > 0) {
+		parts.push(`[Same-file parallel (disjoint symbols)]\n${overlap.parallelNotes.map((n) => `- ${n}`).join("\n")}`);
+	}
+	return parts.join("\n\n");
+}
+
+/** Pure, side-effect-free compilation preview renderer shared by Boss and Manager `create_wf({ preview: true })`. */
+function formatWorkflowPreview(
+	host: RuntimeHost,
+	team: Team,
+	owner: string,
+	ownerDepartment: string,
+	components: readonly CompiledComponent[],
+	rawNodes: Record<string, GraphNodeInput>,
+	options: {
+		topName?: string;
+		reworkExisting?: GraphWorkflowRecord;
+		paused?: boolean;
+	} = {},
+): string {
+	const totalNodes = components.reduce((sum, c) => sum + c.nodeOrder.length, 0);
+	const lines: string[] = ["[WORKFLOW PREVIEW]"];
+	if (options.reworkExisting) {
+		lines.push(
+			`Mode: rework round #${options.reworkExisting.round + 1} on ${options.reworkExisting.id} · Nodes: ${totalNodes} · Validation: OK · Side effects: none`,
+		);
+	} else {
+		lines.push(`Components: ${components.length} (${totalNodes} ${totalNodes === 1 ? "node" : "nodes"}) · Validation: OK · Side effects: none`);
+	}
+	if (options.paused) {
+		lines.push("(note: team is currently paused; resume before launching)");
+	}
+
+	const now = Date.now();
+	for (let i = 0; i < components.length; i += 1) {
+		const comp = components[i]!;
+		const entryId = comp.entryNodes[0] ?? comp.nodeOrder[0]!;
+		const entryTitle = comp.nodes[entryId]?.title;
+		const compLabel =
+			components.length === 1
+				? (options.topName ?? entryTitle)
+				: options.topName
+					? `${options.topName} · ${entryTitle ?? entryId}`
+					: (entryTitle ?? entryId);
+
+		// Build an ephemeral GraphWorkflowRecord strictly in memory so worktree & verdict rules run the EXACT live predicates.
+		const tempWf = makeFreshWorkflowRecord(options.reworkExisting?.id ?? `wf-preview-${i + 1}`, comp, {
+			...(compLabel ? { name: compLabel } : {}),
+			owner,
+			ownerDepartment,
+			now,
+		});
+		if (options.reworkExisting?.worktreeId) tempWf.worktreeId = options.reworkExisting.worktreeId;
+
+		const pipelineWriters = comp.nodeOrder.filter((id) => {
+			const node = comp.nodes[id];
+			return Boolean(node && nodeUsesPipelineWorktree(host, node));
+		});
+		const hasWritableAgent = comp.nodeOrder.some((id) => isWriteNode(comp.nodes[id]));
+		const hasWritableRun = workflowHasMutatingRun(host, tempWf);
+		const reusesWt = Boolean(options.reworkExisting?.worktreeId);
+		const needsWt = reusesWt || workflowNeedsPipelineWorktree(host, tempWf);
+		// Mirrors runtime lazy allocation: a worktree is guaranteed at start only when
+		// reusing an existing worktree or when an entry node is a `run` node or pipeline writer. If entry
+		// nodes are all read-only agents and writers only sit downstream (e.g. `review -> fix (fail)`),
+		// normal completion auto-completes whenever no worktree-allocating node is reached.
+		const entryAllocatesWt = comp.entryNodes.some((id) => {
+			const node = comp.nodes[id];
+			if (!node) return false;
+			return node.kind === "run" || nodeUsesPipelineWorktree(host, node);
+		});
+		const wtDesc = reusesWt
+			? `reuse wt/${options.reworkExisting!.worktreeId}`
+			: needsWt
+				? pipelineWriters.length > 0
+					? `lazy wt/<wfId> (shared writers: ${pipelineWriters.join(", ")})`
+					: "lazy wt/<wfId> (for { run } gate)"
+				: "none";
+		const accessDesc = hasWritableAgent || hasWritableRun ? "writable" : "read-only";
+		const hasNonReadOnlyManager = comp.nodeOrder.some((id) => nodeIsNonReadOnlyManager(host, comp.nodes[id]));
+		const entryRequiresManual =
+			(needsWt && entryAllocatesWt) || comp.entryNodes.some((id) => nodeIsNonReadOnlyManager(host, comp.nodes[id]));
+		const settlementDesc =
+			reusesWt || entryRequiresManual
+				? "manual (requires finish_wf)"
+				: needsWt && hasNonReadOnlyManager
+					? "conditional (manual if a worktree or non-read-only manager step runs, otherwise automatic)"
+					: needsWt
+						? "conditional (manual if a worktree is created, otherwise automatic)"
+						: hasNonReadOnlyManager
+							? "conditional (manual if a non-read-only manager step runs, otherwise automatic)"
+							: "automatic (auto-completes without finish_wf)";
+
+		lines.push(
+			"",
+			`Component ${i + 1}${compLabel ? ` (${redactCommandSecrets(compLabel)})` : ""}`,
+			`  Worktree: ${wtDesc}`,
+			`  Access: ${accessDesc}`,
+			`  Settlement: ${settlementDesc}`,
+		);
+
+		const levels = computePreviewTopologicalLevels(comp);
+		lines.push("  Topological levels (ignoring loop back-edges):");
+		for (let level = 0; level < levels.length; level += 1) {
+			lines.push(`    ${level + 1}: ${levels[level]!.join(", ")}`);
+		}
+
+		const idWidth = Math.max(4, ...comp.nodeOrder.map((id) => id.length));
+		const runBaseCwd = resolveWorkflowRunTarget(host, tempWf).cwd;
+		lines.push("  Nodes:");
+		for (const id of comp.nodeOrder) {
+			const node = comp.nodes[id]!;
+			const padId = id.padEnd(idWidth);
+			if (node.kind === "run") {
+				const cmds = node.run ?? [];
+				const integ = node.integration ? `, integration=${node.integration}` : "";
+				const runAccess = runNodeIsReadOnly(node, runBaseCwd) ? "read-only" : "writable";
+				lines.push(`    ${padId}  -> run (${cmds.length} ${cmds.length === 1 ? "cmd" : "cmds"}${integ}, 0-token host gate, ${runAccess})`);
+				continue;
+			}
+			const target = node.target ?? "?";
+			const targetPool = resolvePoolInScope(team, target, ownerDepartment);
+			const rawTarget = rawNodes[id]?.target?.trim();
+			const routedDept = rawTarget && departmentBy(team, rawTarget) && departmentBy(team, rawTarget)?.manager === target ? rawTarget : undefined;
+			const targetLabel = targetPool
+				? `pool:${targetPool.name} (${targetPool.role}×${targetPool.members.length}${targetPool.temporary ? ", temp" : ""})`
+				: routedDept
+					? `dept:${routedDept} -> ${host.codenameOf(target)}(${target})`
+					: `${host.codenameOf(target)}(${target})`;
+			const tags: string[] = [];
+			if (node.readOnly) tags.push("read-only");
+			else tags.push("writer");
+			if (!node.readOnly && node.isolate === false) tags.push("isolate=false");
+			if (node.independent) tags.push("independent");
+			if (nodeRequiresExplicitVerdict(tempWf, node)) tags.push("verdict required");
+			if (node.writeScope && node.writeScope.length > 0) tags.push(`writeScope:${node.writeScope.length}`);
+			lines.push(`    ${padId}  -> ${targetLabel} (${tags.join(", ")})`);
+		}
+
+		if (comp.edges.length > 0) {
+			lines.push("  Edges:");
+			for (const e of comp.edges) {
+				const fromTag = e.ref ? `${e.from}#${e.ref}` : e.from;
+				const guardTag = e.whenInferred ? `${e.when} [default]` : e.when;
+				const maxTag = e.max !== undefined ? `, max=${e.max}` : "";
+				const pipeTag = `, pipe=${e.pipe ?? "summary"}`;
+				const flags: string[] = [];
+				if (e.back) flags.push("[loop]");
+				if (!comp.nodes[e.from]) flags.push("[external]");
+				const flagTail = flags.length > 0 ? ` ${flags.join(" ")}` : "";
+				lines.push(`    ${fromTag} -> ${e.to} (${guardTag}${maxTag}${pipeTag})${flagTail}`);
+			}
+		}
+
+		lines.push(`  External deps: ${comp.externalRefs.length > 0 ? comp.externalRefs.join(", ") : "(none)"}`);
+		const loops = comp.edges.filter((e) => e.max !== undefined || e.back);
+		lines.push(
+			`  Loops: ${
+				loops.length > 0
+					? loops.map((e) => `${e.from} -> ${e.to} (${e.when}${e.max !== undefined ? `, max=${e.max}` : ""})`).join("; ")
+					: "(none)"
+			}`,
+		);
+		lines.push(`  Outputs: ${comp.outputNodes.join(", ")} [${comp.outputInferred ? "inferred" : "explicit"}]`);
+	}
+
+	return lines.join("\n");
+}
+
+/**
+ * Guard against unsafe `isolate: false` on writable workflow nodes inside a Git repository:
+ * - Rework on an existing workflow that already owns a pipeline worktree must stay on that worktree;
+ * - Parallel writable batches, pool targets, department-isolated members, or launches while other write tasks /
+ *   isolated worktrees are already active cannot safely bypass `wf-*` worktree isolation (doing so previously caused
+ *   `execution.ts` to silently allocate orphan step-level `t-*` worktrees while the workflow auto-archived on deliver).
+ */
+function validateWorkflowIsolateFalse(
+	host: RuntimeHost,
+	team: Team,
+	actor: string,
+	components: readonly CompiledComponent[],
+	existingReworkWf?: GraphWorkflowRecord,
+): { ok: true } | { ok: false; message: string } {
+	if (!repoRoot(host.cwd)) return { ok: true };
+	const writableComponents: Array<{ comp: CompiledComponent; noIsolateNodes: GraphNodeRecord[] }> = [];
+	for (const comp of components) {
+		const writableNodes = comp.nodeOrder
+			.map((id) => ownNode(comp, id))
+			.filter((n): n is GraphNodeRecord => {
+				if (!n || n.kind !== "agent" || n.readOnly) return false;
+				const targetMember = findMember(team, n.target ?? "");
+				return targetMember?.role !== "manager";
+			});
+		if (writableNodes.length > 0) {
+			writableComponents.push({
+				comp,
+				noIsolateNodes: writableNodes.filter((n) => n.isolate === false),
+			});
+		}
+	}
+	const allNoIsolate = writableComponents.flatMap((entry) => entry.noIsolateNodes);
+	if (allNoIsolate.length === 0) return { ok: true };
+
+	if (existingReworkWf?.worktreeId) {
+		return {
+			ok: false,
+			message: `Refused: workflow "${existingReworkWf.id}" already owns pipeline worktree "${existingReworkWf.worktreeId}"; omit isolate (or pass isolate: true) so rework stays on its worktree.`,
+		};
+	}
+
+	if (writableComponents.length > 1) {
+		const ids = allNoIsolate.map((n) => n.id).join(", ");
+		return {
+			ok: false,
+			message: `Refused: isolate: false cannot be used when launching multiple parallel writable workflows (${ids}); omit isolate so each workflow gets an isolated wf-* worktree (supports snapshot verification and finish_wf merge).`,
+		};
+	}
+
+	for (const node of allNoIsolate) {
+		const target = node.target ?? "";
+		if (poolBy(team, stripPoolPrefix(target).name)) {
+			return {
+				ok: false,
+				message: `Refused: isolate: false is not allowed on pool target "${target}" (node "${node.id}"); omit isolate so pool workflows use isolated wf-* worktrees.`,
+			};
+		}
+		if (host.requiresDepartmentIsolation(target, actor)) {
+			return {
+				ok: false,
+				message: `Refused: isolate: false is not allowed for department member "${target}" (node "${node.id}"); omit isolate so the workflow branches off the department worktree.`,
+			};
+		}
+	}
+
+	const activeWorktrees = host
+		.worktreeList()
+		.filter((wt) => !isScratchWorktree(wt) && !isSnapshotWorktree(wt) && !isDepartmentWorktree(wt));
+	if (activeWorktrees.length > 0) {
+		const preview = activeWorktrees.slice(0, 4).map((wt) => wt.taskId).join(", ");
+		const more = activeWorktrees.length > 4 ? ` +${activeWorktrees.length - 4} more` : "";
+		return {
+			ok: false,
+			message: `Refused: isolate: false cannot write directly to the main repository while ${activeWorktrees.length} active isolated worktree(s) exist (${preview}${more}); omit isolate so this workflow uses an isolated wf-* worktree.`,
+		};
+	}
+
+	const activeWriters: string[] = [];
+	for (const rec of host.assignedTasks.values()) {
+		if (rec.target === "boss" || rec.readOnly === true || rec.waitingDependency === true) continue;
+		if (rec.state !== "active" && rec.state !== "queued") continue;
+		if (!host.isWriteTask(rec.target)) continue;
+		activeWriters.push(rec.workflowId ?? rec.taskId);
+	}
+	if (activeWriters.length > 0) {
+		const unique = [...new Set(activeWriters)];
+		const preview = unique.slice(0, 4).join(", ");
+		const more = unique.length > 4 ? ` +${unique.length - 4} more` : "";
+		return {
+			ok: false,
+			message: `Refused: isolate: false cannot write directly to the main repository while other write task(s) are already in flight (${preview}${more}); omit isolate so this workflow uses an isolated wf-* worktree.`,
+		};
+	}
+
+	return { ok: true };
+}
+
+/** Unified `create_wf` entry point for Boss and sitting Managers. */
+export async function createWfForHost(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	actor: string,
+	rawParams: BossCreateWfParams | MemberCreateWfParams,
+	options?: { actorGeneration?: number },
+): Promise<CreateWfResult> {
+	const team = host.reload();
+	const scope = resolveActorScope(team, actor);
+	if (!scope.ok) return { ok: false, message: scope.message };
+	const staleActor = staleWorkflowActor(host, actor, options?.actorGeneration);
+	if (staleActor) return { ok: false, message: staleActor };
+	host.reloadAssignedTasks();
+
+	let req: ReturnType<typeof normalizeCreateWfRequest>;
+	try {
+		const rawNodes = (rawParams as { nodes?: unknown }).nodes;
+		if (rawNodes && typeof rawNodes === "object" && !Array.isArray(rawNodes)) {
+			for (const id of Object.keys(rawNodes)) validateNodeId(id);
+		}
+		req = normalizeCreateWfRequest(rawParams, { allowBossRoot: actor === "boss" });
+	} catch (error) {
+		return { ok: false, message: `Refused: ${(error as Error).message}` };
+	}
+
+	// 1) Boss root objective (`create_wf({ target: "boss", goal })`)
+	if (req.mode === "boss_root") {
+		if (req.preview === true) {
+			const lines = [
+				"[WORKFLOW PREVIEW]",
+				"Mode: boss root objective · Validation: OK · Side effects: none",
+				`Target: boss${req.title ? ` · Title: ${redactCommandSecrets(req.title)}` : ""}`,
+				...(req.files?.length ? [`Files: ${req.files.length}`] : []),
+			];
+			return { ok: true, preview: true, isBossRoot: true, message: lines.join("\n") };
+		}
+		const wfId = makeWorkflowId();
+		try {
+			const created = await hooks.createBossRoot({
+				wfId,
+				goal: req.goal,
+				...(req.title ? { title: req.title } : {}),
+				...(req.files?.length ? { files: req.files } : {}),
+				...(req.context ? { context: req.context } : {}),
+			});
+			return {
+				ok: true,
+				wfId: created.taskId,
+				wfIds: [created.taskId],
+				isBossRoot: true,
+				message: `Root workflow ${created.taskId} created${created.title ? ` (${created.title})` : ""}.`,
+			};
+		} catch (error) {
+			return { ok: false, message: `Refused: ${(error as Error).message}` };
+		}
+	}
+
+	if (host.isPaused && req.preview !== true) {
+		return { ok: false, code: "PAUSED", message: "The team is paused; call resume (or /steward resume) before creating workflows." };
+	}
+
+	// 1b) Topology-clone rework (`create_wf({ wfId, context?, ... })` without nodes/target):
+	//     clones the existing workflow's clean definition (resetting all edge counts) for round N+1,
+	//     and optionally applies top-level overrides onto its sole entry agent node.
+	if (req.mode === "rework_clone") {
+		const existing = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
+		if (!existing) {
+			const archived = buildWfHistoryMap(host).get(req.wfId);
+			if (archived) {
+				return {
+					ok: false,
+					message: `Refused: workflow "${req.wfId}" is already ${archived.status} and archived. Omit wfId to start a new workflow.`,
+				};
+			}
+			return { ok: false, message: `Refused: workflow "${req.wfId}" not found.` };
+		}
+		const actorReadScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : findMember(team, actor)?.role);
+		if (!actorReadScope.canOwnWorkflow(existing)) {
+			return { ok: false, message: `Refused: workflow "${req.wfId}" belongs to ${existing.owner}.` };
+		}
+		if (existing.status === "running") {
+			return {
+				ok: false,
+				message: `Refused: workflow "${req.wfId}" is still running (round #${existing.round}). Wait for it to return, amend its running node with update_wf({ wfId: "${req.wfId}", ... }), or cancel it with finish_wf({ wfId: "${req.wfId}", outcome: "cancelled" }).`,
+			};
+		}
+		if (existing.status !== "awaiting_settlement" && existing.status !== "blocked") {
+			return {
+				ok: false,
+				message: `Refused: workflow "${req.wfId}" has status "${existing.status}" and cannot start a rework round.`,
+			};
+		}
+		const cloned = cloneLiveWorkflowDefinitionNodes(existing);
+		const clonedNodes = cloned.nodes;
+		const overrideKeys: string[] = [];
+		if (req.title !== undefined) overrideKeys.push("title");
+		if (req.goal !== undefined) overrideKeys.push("goal");
+		if (req.files !== undefined) overrideKeys.push("files");
+		if (req.writeScope !== undefined) overrideKeys.push("writeScope");
+		if (req.context !== undefined) overrideKeys.push("context");
+		if (req.refs !== undefined) overrideKeys.push("refs");
+		if (overrideKeys.length > 0) {
+			const entryAgents = existing.entryNodes.filter((id) => ownNode(existing, id)?.kind === "agent");
+			if (entryAgents.length !== 1) {
+				return {
+					ok: false,
+					message: `Refused: workflow "${existing.id}" has ${entryAgents.length} entry agent node(s) (${entryAgents.join(", ") || "none"}); cannot apply top-level ${overrideKeys.join("/")} unambiguously. Pass nodes explicitly to reshape, or omit top-level overrides to re-run the existing topology verbatim.`,
+				};
+			}
+			const entryNode = clonedNodes[entryAgents[0]!]!;
+			if (req.goal !== undefined) {
+				const cleanGoal = req.goal.trim();
+				if (!cleanGoal) return { ok: false, message: "Refused: create_wf goal must be a non-empty string." };
+				entryNode.goal = cleanGoal;
+			}
+			if (req.title !== undefined) {
+				const cleanTitle = req.title.trim();
+				if (cleanTitle) entryNode.title = cleanTitle;
+				else delete entryNode.title;
+			}
+			if (req.context !== undefined) {
+				const cleanContext = req.context.trim();
+				if (cleanContext) entryNode.context = cleanContext;
+				else delete entryNode.context;
+			}
+			if (req.files !== undefined) entryNode.files = req.files;
+			if (req.writeScope !== undefined) entryNode.writeScope = req.writeScope;
+			if (req.refs !== undefined) entryNode.refs = req.refs;
+		}
+		const clonedName = req.name ?? cloned.name;
+		req = {
+			mode: "graph",
+			wfId: existing.id,
+			...(clonedName ? { name: clonedName } : {}),
+			nodes: clonedNodes,
+			...(cloned.edges?.length ? { edges: cloned.edges } : {}),
+			...(cloned.output?.length ? { output: cloned.output } : {}),
+			...(req.overrideManager ? { overrideManager: true } : {}),
+			...(req.preview ? { preview: true } : {}),
+		};
+	}
+
+	// 1c) Cross-workflow template clone (`create_wf({ fromWfId, nodes?, ... })`):
+	//     clones a live or archived workflow's topology into a brand-new independent workflow & worktree,
+	//     merging any named node patches and inheriting all unmentioned nodes and edges.
+	if (req.mode === "template_clone") {
+		const liveSrc = ownWorkflow(readWorkflowLedger(host.paths), req.fromWfId);
+		const histSrc = liveSrc ? undefined : buildWfHistoryMap(host).get(req.fromWfId);
+		if (!liveSrc && !histSrc) {
+			return { ok: false, message: `Refused: template workflow "${req.fromWfId}" not found.` };
+		}
+		const actorReadScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : findMember(team, actor)?.role);
+		const canViewTemplate = liveSrc
+			? actorReadScope.canViewWorkflow(liveSrc)
+			: actorReadScope.canViewArchivedWorkflow(histSrc!);
+		if (!canViewTemplate) {
+			return {
+				ok: false,
+				message: `Refused: template workflow "${req.fromWfId}" is outside your visible department scope.`,
+			};
+		}
+		let baseNodes: Record<string, GraphNodeInput>;
+		let baseEdges: string[] | undefined;
+		let baseOutput: string[] | undefined;
+		let baseName: string | undefined;
+		let baseEntryNodes: string[];
+		if (liveSrc) {
+			const cloned = cloneLiveWorkflowDefinitionNodes(liveSrc);
+			baseNodes = cloned.nodes;
+			baseEdges = cloned.edges;
+			baseOutput = cloned.output;
+			baseName = cloned.name;
+			baseEntryNodes = [...liveSrc.entryNodes];
+		} else {
+			const cloned = cloneArchivedWorkflowDefinitionNodes(histSrc!);
+			if (!cloned.ok) return { ok: false, message: `Refused: ${cloned.message}` };
+			baseNodes = cloned.nodes;
+			baseEdges = cloned.edges;
+			baseOutput = cloned.output;
+			baseName = cloned.name;
+			baseEntryNodes = cloned.entryNodes;
+		}
+
+		let finalNodes: Record<string, GraphNodeInput>;
+		const finalEdges = req.hasExplicitEdges ? req.edges : baseEdges;
+		const finalOutput = req.output ?? baseOutput;
+		if (req.nodes) {
+			if (!req.hasExplicitEdges && !req.output) {
+				const unknown = Object.keys(req.nodes).filter((nid) => !Object.hasOwn(baseNodes, nid));
+				if (unknown.length > 0) {
+					return {
+						ok: false,
+						message: `Refused: node(s) ${unknown.map((id) => `"${id}"`).join(", ")} do not exist in template workflow "${req.fromWfId}" (existing nodes: ${Object.keys(baseNodes).join(", ")}); pass edges explicitly if adding new nodes.`,
+					};
+				}
+			}
+			finalNodes = mergePartialWorkflowNodes(baseNodes, req.nodes);
+		} else {
+			finalNodes = baseNodes;
+			const overrideKeys: string[] = [];
+			if (req.title !== undefined) overrideKeys.push("title");
+			if (req.goal !== undefined) overrideKeys.push("goal");
+			if (req.files !== undefined) overrideKeys.push("files");
+			if (req.writeScope !== undefined) overrideKeys.push("writeScope");
+			if (req.context !== undefined) overrideKeys.push("context");
+			if (req.refs !== undefined) overrideKeys.push("refs");
+			if (overrideKeys.length > 0) {
+				const entryAgents = baseEntryNodes.filter((id) => {
+					const n = Object.hasOwn(finalNodes, id) ? finalNodes[id] : undefined;
+					return Boolean(n && n.run === undefined);
+				});
+				if (entryAgents.length !== 1) {
+					return {
+						ok: false,
+						message: `Refused: template workflow "${req.fromWfId}" has ${entryAgents.length} entry agent node(s) (${entryAgents.join(", ") || "none"}); pass nodes: { nodeId: { ... } } to apply ${overrideKeys.join("/")} unambiguously.`,
+					};
+				}
+				const entryNode = finalNodes[entryAgents[0]!]!;
+				if (req.goal !== undefined) {
+					const cleanGoal = req.goal.trim();
+					if (!cleanGoal) return { ok: false, message: "Refused: create_wf goal must be a non-empty string." };
+					entryNode.goal = cleanGoal;
+				}
+				if (req.title !== undefined) {
+					const cleanTitle = req.title.trim();
+					if (cleanTitle) entryNode.title = cleanTitle;
+					else delete entryNode.title;
+				}
+				if (req.context !== undefined) {
+					const cleanContext = req.context.trim();
+					if (cleanContext) entryNode.context = cleanContext;
+					else delete entryNode.context;
+				}
+				if (req.files !== undefined) entryNode.files = req.files;
+				if (req.writeScope !== undefined) entryNode.writeScope = req.writeScope;
+				if (req.refs !== undefined) entryNode.refs = req.refs;
+			}
+		}
+
+		const missingGoalNodes = Object.entries(finalNodes)
+			.filter(([, def]) => def.run === undefined && (!def.goal || !def.goal.trim()))
+			.map(([nid]) => nid);
+		if (missingGoalNodes.length > 0) {
+			return {
+				ok: false,
+				message: `Refused: template workflow "${req.fromWfId}" is missing goal on agent node(s) ${missingGoalNodes.join(", ")} (legacy archive); supply goal inside nodes: { ${missingGoalNodes[0]}: { goal: "..." } }.`,
+			};
+		}
+
+		const clonedName = req.name ?? baseName;
+		req = {
+			mode: "graph",
+			...(clonedName ? { name: clonedName } : {}),
+			...(req.parentWfId ? { parentWfId: req.parentWfId } : {}),
+			nodes: finalNodes,
+			...(finalEdges?.length ? { edges: finalEdges } : {}),
+			...(finalOutput?.length ? { output: finalOutput } : {}),
+			...(req.overrideManager ? { overrideManager: true } : {}),
+			...(req.preview ? { preview: true } : {}),
+		};
+	}
+
+	// 2) Graph mode (covers 1-node shortcut, parallel disconnected nodes/subgraphs, multi-step pipelines, and same-wfId rework round N+1!)
+	// A rework round on an existing workflow resolves targets (notably department pools) in that workflow's own
+	// department scope: boss reworks have the root scope (""), so an eng pool would otherwise be unresolvable.
+	const reworkExisting = req.wfId ? ownWorkflow(readWorkflowLedger(host.paths), req.wfId) : undefined;
+
+	// Partial-patch rework: when `wfId` is given with `nodes` whose keys all exist in `reworkExisting` and
+	// `edges`/`output` are omitted, merge patched fields onto the existing nodes and inherit all unmentioned nodes + edges!
+	if (
+		reworkExisting &&
+		!req.isSingleShortcut &&
+		!req.hasExplicitEdges &&
+		!req.output &&
+		reworkExisting.nodeOrder.length > 0 &&
+		Object.keys(req.nodes).every((nid) => Boolean(ownNode(reworkExisting, nid)))
+	) {
+		const actorReadScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : findMember(team, actor)?.role);
+		if (actorReadScope.canOwnWorkflow(reworkExisting)) {
+			const base = cloneLiveWorkflowDefinitionNodes(reworkExisting);
+			const mergedNodes = mergePartialWorkflowNodes(base.nodes, req.nodes);
+			req = {
+				...req,
+				...(req.name ? {} : base.name ? { name: base.name } : {}),
+				nodes: mergedNodes,
+				...(base.edges?.length ? { edges: base.edges } : {}),
+				...(base.output?.length ? { output: base.output } : {}),
+			};
+		}
+	}
+	const canon = canonicalizeNodes(
+		team,
+		actor,
+		reworkExisting ? reworkExisting.ownerDepartment : scope.ownerDepartment,
+		req.nodes,
+		req.overrideManager === true,
+	);
+	if (!canon.ok) return { ok: false, message: `Refused: ${canon.message}` };
+
+	const now = Date.now();
+	const wfHistoryMap = buildWfHistoryMap(host);
+	const taskHistoryMap = buildTaskHistoryMap(host);
+
+	let components: CompiledComponent[];
+	try {
+		components = compileWorkflowComponents(
+			{
+				nodes: canon.nodes,
+				...(req.edges ? { edges: req.edges } : {}),
+				...(req.output ? { output: req.output } : {}),
+			},
+			{
+				now,
+				isReadOnlyTarget: (t) => canon.readOnlyTargets.has(t),
+				resolveExternalWf: externalWfResolver(host, wfHistoryMap, taskHistoryMap),
+			},
+		);
+	} catch (error) {
+		return { ok: false, message: `Refused: ${(error as Error).message}` };
+	}
+
+	// Upfront fail-closed validation of all cross-workflow `refs` across every compiled node (syntax, existence, round, visibility).
+	{
+		const liveLedgerForRefs = readWorkflowLedger(host.paths);
+		const refActorRole = actor === "boss" ? "boss" : findMember(team, actor)?.role;
+		const refActorScope = computeActorReadScope(team, actor, refActorRole);
+		for (const comp of components) {
+			for (const nid of comp.nodeOrder) {
+				const n = comp.nodes[nid];
+				if (!n?.refs?.length) continue;
+				const checkedRefs = resolveWorkflowRefsBlock({
+					refs: n.refs,
+					liveWorkflows: liveLedgerForRefs.workflows,
+					wfHistoryMap,
+					canViewLiveWorkflow: (targetWf) => refActorScope.canViewWorkflow(targetWf),
+					canViewArchivedWorkflow: (targetHist) => refActorScope.canViewArchivedWorkflow(targetHist),
+					codenameOf: (m) => host.codenameOf(m),
+					projectRoot: host.paths.projectRoot,
+					membersDir: host.paths.members,
+				});
+				if (!checkedRefs.ok) {
+					return { ok: false, message: `Refused: node "${nid}": ${checkedRefs.error}` };
+				}
+			}
+		}
+	}
+
+	// 2a) Rework round N+1 on an existing wfId!
+	if (req.wfId) {
+		if (components.length !== 1) {
+			return {
+				ok: false,
+				message: `Refused: rework on existing wfId "${req.wfId}" must be a single connected pipeline bound to its worktree (got ${components.length} disconnected components); omit wfId to launch new parallel workflows.`,
+			};
+		}
+		const component = components[0]!;
+		const compIsSingle =
+			component.nodeOrder.length === 1 &&
+			component.edges.length === 0 &&
+			component.nodes[component.nodeOrder[0]!]?.kind === "agent";
+		const existing = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
+		if (!existing) {
+			const archived = wfHistoryMap.get(req.wfId);
+			if (archived) {
+				return {
+					ok: false,
+					message: `Refused: workflow "${req.wfId}" is already ${archived.status} and archived. Omit wfId to start a new workflow.`,
+				};
+			}
+			return { ok: false, message: `Refused: workflow "${req.wfId}" not found.` };
+		}
+		const actorReadScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : findMember(team, actor)?.role);
+		if (!actorReadScope.canOwnWorkflow(existing)) {
+			return { ok: false, message: `Refused: workflow "${req.wfId}" belongs to ${existing.owner}.` };
+		}
+		if (existing.status === "running") {
+			return {
+				ok: false,
+				message: `Refused: workflow "${req.wfId}" is still running (round #${existing.round}). Wait for it to return, amend its running node with update_wf({ wfId: "${req.wfId}", ... }), or cancel it with finish_wf({ wfId: "${req.wfId}", outcome: "cancelled" }).`,
+			};
+		}
+		if (existing.status !== "awaiting_settlement" && existing.status !== "blocked") {
+			return {
+				ok: false,
+				message: `Refused: workflow "${req.wfId}" has status "${existing.status}" and cannot start a rework round.`,
+			};
+		}
+		const guard = validateNonBossRunNodes(
+			host,
+			existing.owner,
+			existing.ownerDepartment,
+			existing.id,
+			component.nodes,
+			existing,
+		);
+		if (!guard.ok) return { ok: false, message: guard.message };
+		const isoGuard = validateWorkflowIsolateFalse(host, team, actor, [component], existing);
+		if (!isoGuard.ok) return { ok: false, message: isoGuard.message };
+
+		if (req.preview === true) {
+			const overlap = collectPreviewWriteScopeOverlaps(
+				host,
+				team,
+				actor,
+				existing.ownerDepartment,
+				[component],
+				existing,
+			);
+			const baseMsg = formatWorkflowPreview(host, team, existing.owner, existing.ownerDepartment, [component], req.nodes, {
+				topName: req.name ?? existing.name,
+				reworkExisting: existing,
+				paused: host.isPaused,
+			});
+			return {
+				ok: true,
+				preview: true,
+				wfId: existing.id,
+				round: existing.round + 1,
+				...(overlap.warnings.length > 0 ? { warnings: overlap.warnings } : {}),
+				...(overlap.parallelNotes.length > 0 ? { parallelNotes: overlap.parallelNotes } : {}),
+				message: appendPreviewOverlapBlocks(baseMsg, overlap),
+			};
+		}
+
+		const fx = newEffects();
+		const nextRoundResult = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const wf = ownWorkflow(ledger, req.wfId!);
+			if (!wf) {
+				return { ok: false as const, message: `Workflow "${req.wfId}" changed state concurrently; refresh with get_wf.` };
+			}
+			const ctx = createTransitionCtx(host, ledger, wfHistoryMap, taskHistoryMap, now);
+			const res = applyReworkRoundInLock(
+				ctx,
+				wf,
+				component,
+				{ ...(req.name ? { name: req.name } : {}), compIsSingle },
+				fx,
+			);
+			if (res.ok) markDirty();
+			return res;
+		});
+		if (!nextRoundResult.ok) return { ok: false, message: `Refused: ${nextRoundResult.message}` };
+		// Evict any still-buffered prior-round `[WF DONE]` / `[WF BLOCKED]` or old step notifications once Round N+1 is live.
+		evictStaleWorkflowNotifications(host, existing);
+		const nextRoundSnap = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
+		if (nextRoundSnap) clearAutoReleasePendingForWorkflow(host, nextRoundSnap);
+
+		const fxOut = await executeEffects(host, hooks, req.wfId, fx, {
+			inline: true,
+			actor,
+			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
+		});
+		const snap = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
+		const header = `Started round #${nextRoundResult.round} on ${req.wfId}${snap?.worktreeId ? ` (reusing worktree ${snap.worktreeId})` : ""}:`;
+		const body = snap ? renderGraph(host, snap, compIsSingle) : `Workflow ${req.wfId} completed immediately.`;
+		return {
+			ok: true,
+			wfId: req.wfId,
+			wfIds: [req.wfId],
+			round: nextRoundResult.round,
+			...(fxOut.warnings.length ? { warnings: fxOut.warnings } : {}),
+			...(fxOut.parallelNotes.length ? { parallelNotes: fxOut.parallelNotes } : {}),
+			message: [header, body, ...fxOut.notes].filter(Boolean).join("\n"),
+		};
+	}
+
+	// 3b) New workflow(s): each disconnected component becomes its own independent wf-* pipeline!
+	const isoGuard = validateWorkflowIsolateFalse(host, team, actor, components);
+	if (!isoGuard.ok) return { ok: false, message: isoGuard.message };
+	const explicitParentWfId = req.parentWfId?.trim() || undefined;
+	if (explicitParentWfId) {
+		try {
+			resolveTaskLineageForHost(host, "wf-check", actor, true, explicitParentWfId, host.assignedTasks);
+		} catch (error) {
+			return { ok: false, message: `Refused: ${(error as Error).message}` };
+		}
+	}
+	// When no explicit parentWfId was passed, infer the unambiguous single active/queued task of `actor`
+	// (matching `resolveTaskLineageForHost`) so parent->child workflow lineage survives even when child
+	// workflows are in `{ run }` gates or `awaiting_settlement` with no live `tasks.json` rows.
+	let effectiveParentWfId = explicitParentWfId;
+	if (!effectiveParentWfId) {
+		const ownTasks = [...host.assignedTasks.values()].filter(
+			(rec) => rec.target === actor && (rec.state === "active" || rec.state === "queued"),
+		);
+		const activeOwn = ownTasks.filter((rec) => rec.state === "active");
+		const ownPool = activeOwn.length > 0 ? activeOwn : ownTasks;
+		if (ownPool.length === 1) {
+			effectiveParentWfId = ownPool[0]!.taskId;
+		}
+	}
+
+	const componentWfIds = components.map(() => makeWorkflowId());
+	for (let i = 0; i < components.length; i += 1) {
+		const guard = validateNonBossRunNodes(
+			host,
+			scope.owner,
+			scope.ownerDepartment,
+			componentWfIds[i]!,
+			components[i]!.nodes,
+		);
+		if (!guard.ok) return { ok: false, message: guard.message };
+	}
+
+	if (req.preview === true) {
+		const overlap = collectPreviewWriteScopeOverlaps(
+			host,
+			team,
+			actor,
+			scope.ownerDepartment,
+			components,
+		);
+		const baseMsg = formatWorkflowPreview(host, team, scope.owner, scope.ownerDepartment, components, req.nodes, {
+			topName: req.name,
+			paused: host.isPaused,
+		});
+		return {
+			ok: true,
+			preview: true,
+			...(overlap.warnings.length > 0 ? { warnings: overlap.warnings } : {}),
+			...(overlap.parallelNotes.length > 0 ? { parallelNotes: overlap.parallelNotes } : {}),
+			message: appendPreviewOverlapBlocks(baseMsg, overlap),
+		};
+	}
+
+	const createdIds: string[] = [];
+	const renderedParts: string[] = [];
+	const allWarnings: string[] = [];
+	const allParallelNotes: string[] = [];
+	let allSingleReceipts = true;
+
+	for (let i = 0; i < components.length; i += 1) {
+		const comp = components[i]!;
+		const wfId = componentWfIds[i]!;
+		const compIsSingle =
+			comp.nodeOrder.length === 1 &&
+			comp.edges.length === 0 &&
+			comp.nodes[comp.nodeOrder[0]!]?.kind === "agent";
+		const entryId = comp.entryNodes[0] ?? comp.nodeOrder[0];
+		const entryTitle = entryId ? comp.nodes[entryId]?.title?.trim() || undefined : undefined;
+		let rawCompName: string | undefined;
+		if (components.length === 1) {
+			rawCompName = req.name ?? entryTitle;
+		} else {
+			const label = entryTitle ?? entryId;
+			rawCompName = req.name && label ? `${req.name} · ${label}` : (req.name ?? label);
+		}
+		const compName = rawCompName
+			? clipText(redactCommandSecrets(rawCompName), MAX_WORKFLOW_NAME_CHARS, "…")
+			: undefined;
+		const wf = makeFreshWorkflowRecord(wfId, comp, {
+			...(compName ? { name: compName } : {}),
+			owner: scope.owner,
+			ownerDepartment: scope.ownerDepartment,
+			...(effectiveParentWfId ? { parentWfId: effectiveParentWfId } : {}),
+			isSingleShortcut: compIsSingle,
+			now,
+		});
+		const fx = newEffects();
+		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			ledger.workflows[wfId] = wf;
+			const ctx = createTransitionCtx(host, ledger, wfHistoryMap, taskHistoryMap, now);
+			advanceInLock(ctx, wf, fx, true);
+			markDirty();
+		});
+		clearAutoReleasePendingForWorkflow(host, wf);
+		const fxOut = await executeEffects(host, hooks, wfId, fx, {
+			inline: true,
+			actor,
+			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
+		});
+		if (fxOut.warnings.length) allWarnings.push(...fxOut.warnings);
+		if (fxOut.parallelNotes.length) allParallelNotes.push(...fxOut.parallelNotes);
+		const snap = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+		createdIds.push(wfId);
+		if (compIsSingle) {
+			const onlyRecord = snap ?? wf;
+			const only = ownNode(onlyRecord, onlyRecord.nodeOrder[0]!)!;
+			const who = only.assignedMember ? host.codenameOf(only.assignedMember) : (only.target ?? "?");
+			const labelPart = components.length > 1 && onlyRecord.name ? ` (${onlyRecord.name})` : "";
+			renderedParts.push(
+				[
+					`Created ${wfId}${labelPart} -> ${who}${only.readOnly ? " (read-only)" : ""}${snap?.worktreeId ? ` [wt:${snap.worktreeId}]` : ""}.`,
+					...fxOut.notes,
+				]
+					.filter(Boolean)
+					.join("\n"),
+			);
+		} else {
+			allSingleReceipts = false;
+			renderedParts.push(
+				[
+					snap ? renderGraph(host, snap) : `[${wfId}] completed immediately`,
+					...fxOut.notes,
+				]
+					.filter(Boolean)
+					.join("\n"),
+			);
+		}
+	}
+
+	return {
+		ok: true,
+		wfId: createdIds[0],
+		wfIds: createdIds,
+		round: 1,
+		...(allWarnings.length ? { warnings: allWarnings } : {}),
+		...(allParallelNotes.length ? { parallelNotes: allParallelNotes } : {}),
+		message:
+			createdIds.length === 1
+				? renderedParts[0]!
+				: allSingleReceipts
+					? `Created ${createdIds.length} independent workflow pipeline(s) (${createdIds.join(", ")}):\n${renderedParts.map((p) => `- ${p}`).join("\n")}`
+					: `Created ${createdIds.length} independent workflow pipeline(s) (${createdIds.join(", ")}):\n\n${renderedParts.join("\n\n")}`,
+	};
+}

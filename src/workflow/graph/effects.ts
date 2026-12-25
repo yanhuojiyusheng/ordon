@@ -1,0 +1,1407 @@
+/**
+ * Asynchronous effect execution, archiving/closeout, agent dispatch, `{ run }` gate execution,
+ * quiescence settlement, downstream workflow wakeups, and runtime task-event hooks for the
+ * unified v3 workflow engine (`src/workflow/graph/*`).
+ *
+ * All ledger mutations delegate state-machine logic to pure synchronous helpers in `./transitions.js`
+ * and run git/FS/network/IPC side effects strictly outside `mutateWorkflowLedger`.
+ */
+
+import { existsSync } from "node:fs";
+import { appendCrashLog } from "../../project/crash-log.js";
+import { resolvePoolInScope } from "../../team/pool.js";
+import { findMember } from "../../team/team.js";
+import { computeIntegrationDrift, runIntegrationCandidateChecks } from "../acceptance-runner.js";
+import { sanitizeDeliverableDecisionBrief } from "../deliverable.js";
+import {
+	archivedTopologyOf,
+	isTerminalNodeState,
+	nodeRequiresExplicitVerdict,
+	recordWorkflowContentRevision,
+	workflowHasMutableContent,
+	type GraphNodeRecord,
+	type GraphWorkflowHistoryRecord,
+	type GraphWorkflowRecord,
+} from "../graph-model.js";
+import {
+	archiveWorkflowRecord,
+	mutateWorkflowLedger,
+	ownNode,
+	ownWorkflow,
+	readWorkflowLedger,
+} from "../graph-store.js";
+import { sandboxAvailable, worktreeSandboxCommand } from "../readonly.js";
+import { clipText, makeTaskId, redactCommandSecrets } from "../report.js";
+import type { RuntimeHost } from "../runtime-types.js";
+import { clearPendingWorktreeMergeMarker } from "../task-history.js";
+import { recordWorkflowPoolRoute } from "../tasks/pool-scheduler.js";
+import { clearTaskVerification } from "../verification-store.js";
+import { computeActorReadScope } from "../wf-read-model.js";
+import { resolveWorkflowRefsBlock } from "../wf-refs.js";
+import {
+	isDepartmentWorktree,
+	isScratchWorktree,
+	isSnapshotWorktree,
+	worktreePath,
+	type WorktreeRecord,
+} from "../worktree.js";
+import {
+	buildDownstreamGateBlock,
+	buildPriorRoundBlock,
+	buildTaskHistoryMap,
+	buildUpstreamPipeBlock,
+	buildWfHistoryMap,
+	buildWorkflowWorktreeSubjectBlock,
+	createTransitionCtx,
+	ensureWorkflowPipelineWorktree,
+	evictStaleWorkflowNotifications,
+	firstBlockedNonBossRunCommand,
+	formatBlockedCard,
+	formatCancelledCard,
+	formatCompletedOrSettlementCard,
+	formatGateSummary,
+	hasPendingExternal,
+	nodeIsNonReadOnlyManager,
+	nodeUsesPipelineWorktree,
+	notifyWorkflowOwner,
+	resolveWorkflowEffectiveActor,
+	resolveWorkflowNotificationRecipient,
+	resolveWorkflowRunTarget,
+	sampleWorkflowLiveDigest,
+	workflowNeedsPipelineWorktree,
+	workflowOwnerOwnWorktreesDir,
+	workflowParticipantMembers,
+	workflowParticipantPools,
+} from "./context.js";
+import {
+	advanceInLock,
+	applyRunOutcomeInLock,
+	applyTaskDeliveredInLock,
+	applyTaskFailedInLock,
+	applyTaskSettledInLock,
+	edgeState,
+	newEffects,
+	ownEdgeStateOf,
+	settleQuiescenceInLock,
+	summarizeRoundNodes,
+	type Effects,
+	type PreSampledWorktreeStatus,
+	type SiblingFailureNotice,
+} from "./transitions.js";
+import {
+	MAX_UPSTREAM_SUMMARY_CHARS,
+	runKey,
+	type WorkflowDeliveryInput,
+	type WorkflowDeliveryOutcome,
+	type WorkflowEngineHooks,
+} from "./types.js";
+
+// ---------------------------------------------------------------------------
+// Archiving, temporary participant release & closeout
+// ---------------------------------------------------------------------------
+
+export function archiveWorkflow(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	status: "completed" | "cancelled",
+	options: { reason?: string; mergedAt?: number; finishedAt?: number } = {},
+): { ok: true } | { ok: false; message: string } {
+	const record: GraphWorkflowHistoryRecord = {
+		version: 3,
+		id: wf.id,
+		...(wf.name ? { name: wf.name } : {}),
+		owner: wf.owner,
+		ownerDepartment: wf.ownerDepartment,
+		...(wf.parentWfId ? { parentWfId: wf.parentWfId } : {}),
+		round: wf.round,
+		reworkCount: wf.reworkCount,
+		...(wf.topologyVersion && wf.topologyVersion > 1 ? { topologyVersion: wf.topologyVersion } : {}),
+		contributors: [...wf.contributors],
+		...(wf.worktreeId ? { worktreeId: wf.worktreeId } : {}),
+		...(options.mergedAt ? { mergedAt: options.mergedAt } : {}),
+		status,
+		nodeCount: wf.nodeOrder.length,
+		edgeCount: wf.edges.length,
+		createdAt: wf.createdAt,
+		...(wf.enteredSettlementAt !== undefined ? { enteredSettlementAt: wf.enteredSettlementAt } : {}),
+		// The terminal transition stamped updatedAt, so a retried/reconciled archive keeps the original finish time.
+		finishedAt: options.finishedAt ?? wf.updatedAt,
+		...(options.reason ? { reason: options.reason } : {}),
+		nodeSummary: summarizeRoundNodes(wf),
+		...(wf.roundsHistory?.length ? { roundsHistory: wf.roundsHistory } : {}),
+		topology: archivedTopologyOf(wf),
+	};
+	try {
+		// Single state-lock transaction (append history, then drop the ledger row); a throwing append keeps the ledger row intact.
+		archiveWorkflowRecord(host.paths, record);
+	} catch (error) {
+		return { ok: false, message: error instanceof Error ? error.message : String(error) };
+	}
+	// Clean up per-workflow merge/verification artifacts (including prior rounds & steps) once durably archived.
+	clearPendingWorktreeMergeMarker(host.paths, wf.id);
+	const verIdsToClear = new Set<string>([wf.id]);
+	if (wf.worktreeId) {
+		clearPendingWorktreeMergeMarker(host.paths, wf.worktreeId);
+		verIdsToClear.add(wf.worktreeId);
+	}
+	for (const n of Object.values(wf.nodes)) {
+		if (n.taskId) verIdsToClear.add(n.taskId);
+		for (const hid of n.historyTaskIds ?? []) verIdsToClear.add(hid);
+	}
+	for (const round of wf.roundsHistory ?? []) {
+		for (const ns of round.nodeSummary) {
+			if (ns.taskId) verIdsToClear.add(ns.taskId);
+			for (const hid of ns.historyTaskIds ?? []) verIdsToClear.add(hid);
+		}
+	}
+	for (const vid of verIdsToClear) {
+		clearTaskVerification(host.paths, vid);
+	}
+	return { ok: true };
+}
+
+export async function releaseTemporaryParticipantsForWorkflow(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	actor: string,
+): Promise<string[]> {
+	if (host.stopped || host.closing || host.isPaused) return [];
+	const notes: string[] = [];
+	const seenNotes = new Set<string>();
+	const pools = workflowParticipantPools(host, wf);
+	for (const memberName of workflowParticipantMembers(host, wf)) {
+		const res = await host
+			.releaseTemporaryAfterTask(memberName, { actor, triggeredByTaskId: wf.id })
+			.catch(() => ({ released: false as const, note: undefined }));
+		if (res.note && !seenNotes.has(res.note)) {
+			seenNotes.add(res.note);
+			notes.push(res.note);
+		}
+	}
+	for (const poolName of pools) {
+		await host.onPoolTaskSettled(poolName).catch(() => {});
+	}
+	return notes;
+}
+
+/**
+ * Shared close-out for every successful terminal archive (`finish_wf` done/cancel, auto-completed/cancelled
+ * quiescence, terminal-leftover retry and startup/resume reconciliation): evict stale buffered notifications,
+ * wake downstream workflows bound to the settled workflow, release its temporary participants (the release guard
+ * keeps any member still referenced by another open workflow, and passes this workflow id so its already-removed
+ * ledger row never counts as an open reference), settle participant pools, then sweep deferred holds.
+ */
+export async function finishArchivedWorkflowCloseout(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wf: GraphWorkflowRecord,
+	actor: string,
+): Promise<string[]> {
+	evictStaleWorkflowNotifications(host, wf);
+	await triggerDownstreamWorkflows(host, hooks, wf.id);
+	const tempNotes = await releaseTemporaryParticipantsForWorkflow(host, wf, actor);
+	const sweepNotes =
+		!host.stopped && !host.closing && !host.isPaused
+			? await host.sweepDeferredTemporaryReleases({ actor }).catch(() => [] as string[])
+			: [];
+	return [...new Set([...tempNotes, ...sweepNotes])];
+}
+
+// ---------------------------------------------------------------------------
+// Effect execution (outside the lock)
+// ---------------------------------------------------------------------------
+
+function markNodeBlocked(
+	host: RuntimeHost,
+	wfId: string,
+	nodeId: string,
+	reason: string,
+	clearPreallocatedTaskId?: string,
+): boolean {
+	return mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const wf = ownWorkflow(ledger, wfId);
+		const node = wf ? ownNode(wf, nodeId) : undefined;
+		if (!wf || wf.status !== "running" || !node || isTerminalNodeState(node.state)) return false;
+		if (clearPreallocatedTaskId && node.taskId === clearPreallocatedTaskId) {
+			delete node.taskId;
+		}
+		node.state = "blocked";
+		node.blockReason = reason;
+		node.updatedAt = Date.now();
+		markDirty();
+		return true;
+	});
+}
+
+function isTaskLive(host: RuntimeHost, taskId: string): boolean {
+	return host.assignedTasks.has(taskId) || host.pending.has(taskId);
+}
+
+async function cancelStrandedDispatchTask(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wf: GraphWorkflowRecord,
+	nodeId: string,
+	taskId: string,
+): Promise<void> {
+	if (!isTaskLive(host, taskId)) return;
+	const summary = `Cancelled: workflow ${wf.id} node "${nodeId}" was cancelled or rebound while dispatch was in flight.`;
+	try {
+		const actor = resolveWorkflowEffectiveActor(host.reload(), wf);
+		const res = await hooks.finishTask(actor, taskId, "cancelled", { summary });
+		if (res.ok) return;
+	} catch (error) {
+		appendCrashLog({
+			source: "workflow-dispatch",
+			cwd: host.cwd,
+			summary: `workflow ${wf.id} node "${nodeId}": failed to cancel stranded dispatch task ${taskId}`,
+			error,
+		});
+	}
+}
+
+async function cancelLoopReentryTask(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wfId: string,
+	nodeId: string,
+	taskId: string,
+	options?: { actor?: string; actorGeneration?: number },
+): Promise<{ ok: boolean; reason?: string }> {
+	if (!isTaskLive(host, taskId)) return { ok: true };
+	const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+	if (!wf) return { ok: true };
+	const summary = `Cancelled: workflow ${wf.id} re-entered the loop and replaced in-flight node "${nodeId}" task.`;
+	const effectiveActor = options?.actor ?? resolveWorkflowEffectiveActor(host.reload(), wf);
+	const effectiveGeneration = options?.actor !== undefined ? options.actorGeneration : undefined;
+	try {
+		const res = await hooks.finishTask(effectiveActor, taskId, "cancelled", {
+			summary,
+			...(effectiveGeneration !== undefined ? { actorGeneration: effectiveGeneration } : {}),
+		});
+		if (res.ok) return { ok: true };
+		return { ok: false, reason: res.message };
+	} catch (error) {
+		appendCrashLog({
+			source: "workflow-loop-reentry",
+			cwd: host.cwd,
+			summary: `workflow ${wf.id} node "${nodeId}": failed to cancel in-flight loop-body task ${taskId}`,
+			error,
+		});
+		return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+	}
+}
+
+function formatSiblingFailureNotice(wfId: string, item: SiblingFailureNotice): string {
+	const budgetNote = item.exhausted ? " (loop budget reached)" : "";
+	const summary = clipText(redactCommandSecrets(item.summary || "failed"), 400, "…");
+	return [
+		`[PARALLEL SIBLING FAILED · ${wfId}/${item.fromNodeId}]`,
+		`Parallel branch "${item.fromNodeId}" (${item.fromLabel}) already reported fail on this round${budgetNote}; re-entry to "${item.targetNodeId}" is waiting for in-flight parallel branches to finish so findings are merged cleanly.`,
+		`Already reported: ${summary}`,
+		`Do not duplicate the findings above; finish checking your remaining scope and call deliver() when done.`,
+	].join("\n");
+}
+
+async function dispatchAgent(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wfId: string,
+	item: Effects["dispatch"][number],
+	options?: {
+		actor?: string;
+		actorGeneration?: number;
+		vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
+	},
+): Promise<{
+	failure?: { nodeId: string; reason: string };
+	warnings?: string[];
+	parallelNotes?: string[];
+}> {
+	const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+	const node = wf ? ownNode(wf, item.nodeId) : undefined;
+	if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.kind !== "agent") return {};
+
+	// Allocate (or reuse) the team-level pipeline worktree when dispatching a write node in a git repo.
+	let assignedWorktreeId = wf.worktreeId;
+	const wantsPipelineWorktree = nodeUsesPipelineWorktree(host, node);
+
+	if (wantsPipelineWorktree) {
+		const ensured = ensureWorkflowPipelineWorktree(host, wf);
+		if (ensured.ok) {
+			if (!ensured.nonGit) assignedWorktreeId = wf.id;
+			if (ensured.warning) host.onWarning(ensured.warning);
+		} else {
+			// Real worktree allocation failure (dirty/unreachable dept branch, etc.) -> fail-closed!
+			const reason = `failed to allocate pipeline worktree for "${node.id}": ${ensured.message}`;
+			return markNodeBlocked(host, wfId, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
+		}
+	}
+
+	const wfHistoryMap = buildWfHistoryMap(host);
+	const taskHistoryMap = buildTaskHistoryMap(host);
+	const pipe = buildUpstreamPipeBlock(host, wf, node, wfHistoryMap, taskHistoryMap);
+
+	const preallocatedTaskId = makeTaskId();
+	const preBound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const liveWf = ownWorkflow(ledger, wfId);
+		const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
+		if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
+		cur.taskId = preallocatedTaskId;
+		cur.updatedAt = Date.now();
+		markDirty();
+		return true;
+	});
+	if (!preBound) return {};
+
+	try {
+		const files = [...(node.files ?? [])];
+		const excludeTargets: string[] = [];
+		const parts: string[] = [];
+		if (pipe) parts.push(pipe);
+		if (item.feedback) parts.push(`[LOOP FEEDBACK]\n${item.feedback}`);
+		const refreshedWf = ownWorkflow(readWorkflowLedger(host.paths), wfId) ?? wf;
+		const priorRoundBlock = buildPriorRoundBlock(host, refreshedWf, node);
+		if (priorRoundBlock) parts.push(priorRoundBlock);
+		if (node.refs?.length && !node.independent) {
+			const liveLedger = readWorkflowLedger(host.paths);
+			const ownerActor = resolveWorkflowEffectiveActor(host.reload(), refreshedWf);
+			const ownerRole = ownerActor === "boss" ? "boss" : findMember(host.team, ownerActor)?.role;
+			const ownerScope = computeActorReadScope(host.team, ownerActor, ownerRole);
+			const refsRes = resolveWorkflowRefsBlock({
+				refs: node.refs,
+				liveWorkflows: liveLedger.workflows,
+				wfHistoryMap,
+				canViewLiveWorkflow: (targetWf) => ownerScope.canViewWorkflow(targetWf),
+				canViewArchivedWorkflow: (targetHist) => ownerScope.canViewArchivedWorkflow(targetHist),
+				codenameOf: (m) => host.codenameOf(m),
+				projectRoot: host.paths.projectRoot,
+				membersDir: host.paths.members,
+			});
+			if (refsRes.ok && refsRes.block) parts.push(refsRes.block);
+		}
+		if (node.readOnly) {
+			for (const c of refreshedWf.contributors) {
+				if (!excludeTargets.includes(c)) excludeTargets.push(c);
+			}
+			const subjectBlock = buildWorkflowWorktreeSubjectBlock(host, refreshedWf, files);
+			if (subjectBlock) parts.push(subjectBlock);
+		}
+		if (node.context) parts.push(node.context);
+		const downstreamGate = buildDownstreamGateBlock(refreshedWf, node);
+		if (downstreamGate) parts.push(downstreamGate);
+		const requireVerdict = nodeRequiresExplicitVerdict(refreshedWf, node);
+		const goal = requireVerdict
+			? `${node.goal ?? ""}\n\nFinish with deliver({ verdict: "pass" | "fail" }) and concise evidence.`.trim()
+			: (node.goal ?? "");
+		const effectiveActor = options?.actor ?? resolveWorkflowEffectiveActor(host.reload(), refreshedWf);
+		const effectiveGeneration = options?.actor !== undefined ? options.actorGeneration : undefined;
+		const res = await hooks.dispatchWorkflowTask({
+			taskId: preallocatedTaskId,
+			actor: effectiveActor,
+			...(effectiveGeneration !== undefined ? { actorGeneration: effectiveGeneration } : {}),
+			target: node.target!,
+			goal,
+			...(node.title ? { title: node.title } : {}),
+			...(parts.length ? { context: parts.join("\n\n") } : {}),
+			...(files.length ? { files } : {}),
+			...(node.writeScope?.length ? { writeScope: node.writeScope } : {}),
+			...(node.readOnly ? { readOnly: true } : {}),
+			...(assignedWorktreeId && !node.readOnly ? { worktreeId: assignedWorktreeId, isolate: true } : node.isolate !== undefined ? { isolate: node.isolate } : {}),
+			...(node.contextMode ? { contextMode: node.contextMode } : {}),
+			...(node.independent ? { independent: true } : {}),
+			...(wf.parentWfId && (effectiveActor === wf.owner || effectiveActor === "boss")
+				? { parentTaskId: wf.parentWfId }
+				: {}),
+			workflowId: wf.id,
+			workflowNodeId: node.id,
+			workflowNodeKind: node.readOnly ? "eval" : "work",
+			ownerDepartment: refreshedWf.ownerDepartment,
+			...(requireVerdict ? { requireVerdict: true } : {}),
+			...(excludeTargets.length ? { excludeTargets } : {}),
+			...(options?.vizSource ? { vizSource: options.vizSource } : {}),
+		});
+		// Sample the live content digest BEFORE entering `mutateWorkflowLedger` so git subprocesses and untracked-file
+		// SHA-256 scans never execute inside the 500ms `state.sqlite` lock.
+		const preStartDigest =
+			node.readOnly === true && workflowHasMutableContent(refreshedWf)
+				? sampleWorkflowLiveDigest(host, refreshedWf)
+				: undefined;
+		const bound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const liveWf = ownWorkflow(ledger, wfId);
+			const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
+			if (
+				!liveWf ||
+				liveWf.status !== "running" ||
+				!cur ||
+				cur.state !== "running" ||
+				cur.taskId !== preallocatedTaskId
+			) {
+				return false;
+			}
+			cur.taskId = res.taskId;
+			if (cur.readOnly === true && workflowHasMutableContent(liveWf) && preStartDigest) {
+				recordWorkflowContentRevision(liveWf, preStartDigest, Date.now());
+				cur.startArtifactDigest = preStartDigest;
+			}
+			if (!cur.assignedMember && !res.waitingPool && res.target && !res.target.startsWith("pool:")) {
+				cur.assignedMember = res.target;
+			}
+			if (!res.waitingPool && res.target && !res.target.startsWith("pool:")) {
+				const targetPool = cur.target ? resolvePoolInScope(host.team, cur.target, liveWf.ownerDepartment) : undefined;
+				if (targetPool) {
+					recordWorkflowPoolRoute(liveWf, targetPool.name, node.id, res.target);
+				}
+			}
+			cur.updatedAt = Date.now();
+			markDirty();
+			return true;
+		});
+		if (!bound) {
+			await cancelStrandedDispatchTask(host, hooks, wf, node.id, res.taskId);
+		}
+		return {
+			...(res.warnings?.length ? { warnings: res.warnings } : {}),
+			...(res.parallelNotes?.length ? { parallelNotes: res.parallelNotes } : {}),
+		};
+	} catch (error) {
+		const reason = `failed to dispatch node "${node.id}": ${(error as Error).message}`;
+		return markNodeBlocked(host, wfId, node.id, reason, preallocatedTaskId) ? { failure: { nodeId: node.id, reason } } : {};
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Visualization event emitters & `{ run }` gate execution
+// ---------------------------------------------------------------------------
+
+function resolveRunTriggerSenders(wf: GraphWorkflowRecord, node: GraphNodeRecord): string[] {
+	if (node.enteredVia) {
+		const via = wf.edges.find((e) => e.id === node.enteredVia);
+		const src = via ? ownNode(wf, via.from) : undefined;
+		if (src?.kind === "agent" && src.assignedMember) return [src.assignedMember];
+	}
+	const senders: string[] = [];
+	for (const e of wf.edges) {
+		if (e.back || e.to !== node.id) continue;
+		if (edgeState(wf, e).token !== "fired") continue;
+		const src = ownNode(wf, e.from);
+		if (src?.kind === "agent" && src.assignedMember && !senders.includes(src.assignedMember)) {
+			senders.push(src.assignedMember);
+		}
+	}
+	return senders.length > 0 ? senders : [wf.owner];
+}
+
+function emitRunLaunchViz(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
+	commands: readonly string[],
+	triggerSender?: string,
+): void {
+	const firstCmd = commands[0] ? redactCommandSecrets(commands[0]).replace(/\s+/g, " ").trim() : "";
+	const more = commands.length > 1 ? ` (+${commands.length - 1})` : "";
+	const summary = firstCmd ? `[${wf.id}/${node.id}] $ ${clipText(firstCmd, 72, "…")}${more}` : `[${wf.id}/${node.id}] run gate`;
+	const senders = triggerSender ? [triggerSender] : resolveRunTriggerSenders(wf, node);
+	for (const sender of senders) {
+		const senderLabel = sender === "boss" ? "boss" : host.codenameOf(sender);
+		const senderDept = sender !== "boss" ? host.team.members[sender]?.department || undefined : undefined;
+		host.emitViz({
+			kind: "message",
+			from: sender,
+			fromLabel: senderLabel,
+			to: "system",
+			toLabel: "⚙ steward",
+			messageKind: "system",
+			taskId: `${wf.id}:${node.id}`,
+			summary,
+			...(senderDept ? { department: senderDept } : {}),
+		});
+	}
+}
+
+function emitRunOutcomeViz(
+	host: RuntimeHost,
+	wf: Pick<GraphWorkflowRecord, "id" | "owner">,
+	nodeId: string,
+	ok: boolean,
+	detail?: string,
+): void {
+	const verdictTag = ok ? "PASS" : "FAIL";
+	const ownerLabel = wf.owner === "boss" ? "boss" : host.codenameOf(wf.owner);
+	const ownerDept = wf.owner !== "boss" ? host.team.members[wf.owner]?.department || undefined : undefined;
+	const cleanDetail = detail ? clipText(redactCommandSecrets(detail).replace(/\s+/g, " ").trim(), 80, "…") : "";
+	host.emitViz({
+		kind: "message",
+		from: "system",
+		fromLabel: "⚙ steward",
+		to: wf.owner,
+		toLabel: ownerLabel,
+		messageKind: "receipt",
+		ok,
+		taskId: `${wf.id}:${nodeId}`,
+		summary: `[${wf.id}/${nodeId} ${verdictTag}]${cleanDetail ? ` · ${cleanDetail}` : ""}`,
+		...(ownerDept ? { department: ownerDept } : {}),
+	});
+}
+
+function resolveWorkflowOwnerVizTarget(
+	host: RuntimeHost,
+	wf: Pick<GraphWorkflowRecord, "owner" | "ownerDepartment">,
+): { to: string; toLabel: string } {
+	const route = resolveWorkflowNotificationRecipient(host, wf);
+	if (route === "boss") return { to: "boss", toLabel: "boss" };
+	const recipient = host.team.members[route];
+	if (recipient) return { to: recipient.name, toLabel: recipient.codename };
+	if (wf.ownerDepartment) return { to: `dept:${wf.ownerDepartment}`, toLabel: `${wf.ownerDepartment} inbox` };
+	return { to: "boss", toLabel: "boss" };
+}
+
+function emitAgentDeliveryViz(
+	host: RuntimeHost,
+	wf: Pick<GraphWorkflowRecord, "id" | "owner" | "ownerDepartment">,
+	nodeId: string,
+	sender: { name: string; label: string; department?: string },
+	taskId: string,
+	summary: string,
+	verdict?: "pass" | "fail",
+): void {
+	const { to, toLabel } = resolveWorkflowOwnerVizTarget(host, wf);
+	const verdictTag = verdict ? ` ${verdict.toUpperCase()}` : "";
+	const cleanSummary = clipText(redactCommandSecrets(summary).replace(/\s+/g, " ").trim(), 120, "…");
+	const formattedSummary = verdictTag
+		? `[${wf.id}/${nodeId}${verdictTag}]${cleanSummary ? ` · ${cleanSummary}` : ""}`
+		: cleanSummary || `[${wf.id}/${nodeId}] delivered`;
+	host.emitViz({
+		kind: "message",
+		from: sender.name,
+		fromLabel: sender.label,
+		to,
+		toLabel,
+		messageKind: "report",
+		...(verdict ? { ok: verdict === "pass" } : {}),
+		taskId,
+		...(sender.department ? { department: sender.department } : {}),
+		summary: formattedSummary,
+	});
+}
+
+function emitAgentFailureViz(
+	host: RuntimeHost,
+	wf: Pick<GraphWorkflowRecord, "id" | "owner" | "ownerDepartment">,
+	nodeId: string,
+	senderName: string | undefined,
+	taskId: string,
+	reason: string,
+): void {
+	const { to, toLabel } = resolveWorkflowOwnerVizTarget(host, wf);
+	const from = senderName && senderName !== "boss" ? senderName : "system";
+	const fromLabel = from === "system" ? "⚙ steward" : host.codenameOf(from);
+	const senderDept = from !== "system" ? host.team.members[from]?.department || undefined : undefined;
+	const cleanReason = clipText(redactCommandSecrets(reason).replace(/\s+/g, " ").trim(), 120, "…");
+	host.emitViz({
+		kind: "message",
+		from,
+		fromLabel,
+		to,
+		toLabel,
+		messageKind: "receipt",
+		ok: false,
+		taskId,
+		...(senderDept ? { department: senderDept } : {}),
+		summary: `[${wf.id}/${nodeId} FAILED]${cleanReason ? ` · ${cleanReason}` : ""}`,
+	});
+}
+
+export function launchRun(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wfId: string,
+	nodeId: string,
+	triggerSender?: string,
+): { failure?: { nodeId: string; reason: string } } {
+	let wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+	let node = wf ? ownNode(wf, nodeId) : undefined;
+	if (!wf || !node || wf.status !== "running" || node.kind !== "run" || node.state !== "running") return {};
+	const activation = node.activations;
+	const key = runKey(wf.id, node.id);
+	const commands = node.run ?? [];
+	const blockRun = (reason: string): { failure?: { nodeId: string; reason: string } } => {
+		if (!markNodeBlocked(host, wf!.id, node!.id, reason)) return {};
+		emitRunOutcomeViz(host, wf!, node!.id, false, reason);
+		return { failure: { nodeId: node!.id, reason } };
+	};
+
+	// A write pipeline executes its run nodes inside the workflow's own pipeline worktree (never the repository root or
+	// the department main-branch worktree). This check must run on every launch — including workflows whose worktree was
+	// already allocated once (`wf.worktreeId === wf.id`) — because the directory can vanish while the ledger record/index
+	// survives; a missing or unusable worktree fails closed instead of falling back to the main repository/department
+	// directory. Outside a git repository (when no worktree was ever allocated), fall back to the main directory just
+	// like `dispatchAgent`.
+	const needsPipelineWorktree = workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id;
+	let allowNonGitFallback = false;
+	if (needsPipelineWorktree) {
+		if (wf.owner !== "boss" && wf.worktreeId !== wf.id) {
+			const prospectiveCwd = worktreePath(host.cwd, wf.id, host.paths.teamName);
+			const preBad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, prospectiveCwd, commands);
+			if (preBad) {
+				const reason = preBad.isCrossWorktree
+					? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(preBad.command), 160, "…")}`
+					: `Run command blocked by execution policy: ${preBad.reason}`;
+				return blockRun(reason);
+			}
+		}
+		const ensured = ensureWorkflowPipelineWorktree(host, wf);
+		if (!ensured.ok) {
+			const reason = `failed to allocate isolated worktree for run node "${node.id}": ${ensured.message}`;
+			return blockRun(reason);
+		}
+		if (ensured.nonGit) {
+			if (wf.worktreeId === wf.id) {
+				const reason = `failed to allocate isolated worktree for run node "${node.id}": ${ensured.message ?? "not inside a git repository"}`;
+				return blockRun(reason);
+			}
+			allowNonGitFallback = true;
+		}
+		if (ensured.warning) host.onWarning(ensured.warning);
+		wf = ensured.wf;
+		node = ownNode(wf, nodeId) ?? node;
+	}
+	const target = resolveWorkflowRunTarget(host, wf);
+	if (needsPipelineWorktree && !allowNonGitFallback && !target.isolated) {
+		const reason = `failed to resolve isolated worktree for run node "${node.id}"`;
+		return blockRun(reason);
+	}
+	if (wf.owner !== "boss") {
+		const bad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, target.cwd, commands);
+		if (bad) {
+			const reason = bad.isCrossWorktree
+				? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(bad.command), 160, "…")}`
+				: `Run command blocked by execution policy: ${bad.reason}`;
+			return blockRun(reason);
+		}
+	}
+
+	emitRunLaunchViz(host, wf, node, commands, triggerSender);
+	const runStartDigest = sampleWorkflowLiveDigest(host, wf);
+
+	const ownerOwnWorktreesDir = wf.owner !== "boss" ? workflowOwnerOwnWorktreesDir(host, wf.owner) : undefined;
+	const nonBossSandboxWrap =
+		wf.owner !== "boss" && target.isolated && host.config.readonlySandbox !== false
+			? (cmd: string, dir: string): string[] | undefined =>
+					sandboxAvailable(dir)
+						? worktreeSandboxCommand(cmd, dir, {
+								projectRoot: host.cwd,
+								...(ownerOwnWorktreesDir ? { ownWorktreesDir: ownerOwnWorktreesDir } : {}),
+							})
+						: undefined
+			: undefined;
+
+	void (async () => {
+		const run = await hooks.acceptanceRunner.runChecks({
+			paths: host.paths,
+			taskId: key,
+			version: wf.round,
+			owner: wf.owner,
+			cwd: target.cwd,
+			checks: commands,
+			logTag: "gate",
+			...(nonBossSandboxWrap ? { sandboxWrap: nonBossSandboxWrap } : {}),
+		});
+		if (run.aborted) return;
+		let ok = run.ok;
+		let results = run.results;
+		let failReason = run.firstFailure
+			? `Run command failed: ${redactCommandSecrets(run.firstFailure.command)}${run.firstFailure.errorSnippet ? `\n${redactCommandSecrets(run.firstFailure.errorSnippet)}` : ""}`
+			: "";
+		if (ok && target.isolated && node.integration && node.integration !== "never") {
+			const drift = computeIntegrationDrift({
+				worktreePath: target.cwd,
+				targetDir: target.targetDir,
+				...(target.baseBranch ? { baseBranch: target.baseBranch } : {}),
+			});
+			const needsIntegration =
+				node.integration === "always"
+					? drift.diverged || drift.aheadCommits > 0
+					: drift.overlappingFiles.length > 0 || drift.relatedModuleFiles.length > 0;
+			if (needsIntegration) {
+				const integ = await runIntegrationCandidateChecks({
+					paths: host.paths,
+					taskId: key,
+					version: wf.round,
+					owner: wf.owner,
+					worktreePath: target.cwd,
+					targetDir: target.targetDir,
+					...(target.baseBranch ? { baseBranch: target.baseBranch } : {}),
+					checks: commands,
+					runner: hooks.acceptanceRunner,
+					...(nonBossSandboxWrap ? { sandboxWrap: nonBossSandboxWrap } : {}),
+				});
+				if (integ.aborted) return;
+				if (integ.status !== "passed") {
+					ok = false;
+					if (integ.results.length) results = integ.results;
+					failReason =
+						integ.status === "conflict"
+							? `Integration trial-merge conflict on ${integ.conflictFiles?.join(", ") || "base branch"}`
+							: integ.firstFailure
+								? `Integration check failed: ${redactCommandSecrets(integ.firstFailure.command)}${integ.firstFailure.errorSnippet ? `\n${redactCommandSecrets(integ.firstFailure.errorSnippet)}` : ""}`
+								: integ.errorMessage || "Integration candidate check failed";
+				}
+			}
+		}
+		const runEndDigest = sampleWorkflowLiveDigest(host, wf);
+		await applyRunOutcome(host, hooks, wfId, nodeId, activation, (n, liveWf, now) => {
+			n.verdict = ok ? "pass" : "fail";
+			n.state = ok ? "passed" : "failed";
+			n.evaluatedVersion = liveWf.round;
+			n.gateResults = results;
+			n.outputSummary = formatGateSummary(results);
+			if (runStartDigest && runEndDigest && runStartDigest !== runEndDigest) {
+				n.artifactStaleOnComplete = true;
+				delete n.artifactDigest;
+				delete n.artifactRev;
+			} else if (runEndDigest) {
+				const rev = recordWorkflowContentRevision(liveWf, runEndDigest, now);
+				n.artifactDigest = runEndDigest;
+				if (rev !== undefined) n.artifactRev = rev;
+				delete n.artifactStaleOnComplete;
+			} else {
+				delete n.artifactDigest;
+				delete n.artifactRev;
+				delete n.artifactStaleOnComplete;
+			}
+			return ok ? undefined : failReason || "Run command failed.";
+		});
+	})().catch((error) => {
+		appendCrashLog({
+			source: "workflow-run",
+			cwd: host.cwd,
+			summary: `workflow run error for ${wfId}/${nodeId}: ${(error as Error).message}`,
+			error,
+		});
+	});
+	return {};
+}
+
+async function applyRunOutcome(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wfId: string,
+	nodeId: string,
+	activation: number,
+	apply: (node: GraphNodeRecord, wf: GraphWorkflowRecord, now: number) => string | undefined,
+): Promise<void> {
+	const wfHistoryMap = buildWfHistoryMap(host);
+	const taskHistoryMap = buildTaskHistoryMap(host);
+	const now = Date.now();
+	const fx = newEffects();
+	const applied = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const wf = ownWorkflow(ledger, wfId);
+		if (!wf) return undefined;
+		const ctx = createTransitionCtx(host, ledger, wfHistoryMap, taskHistoryMap, now);
+		const res = applyRunOutcomeInLock(ctx, wf, nodeId, activation, apply, fx);
+		if (!res) return undefined;
+		markDirty();
+		return res;
+	});
+	if (!applied) return;
+	const recipient = resolveWorkflowNotificationRecipient(host, {
+		owner: applied.owner,
+		ownerDepartment: ownWorkflow(readWorkflowLedger(host.paths), wfId)?.ownerDepartment ?? "",
+	});
+	const hadBarrier = host.waitBarriers.has(recipient);
+	const afterRunCheckStalls = (): void => {
+		const liveAfter = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+		const wfSettledNow = !liveAfter || liveAfter.status !== "running";
+		const stillBuffered = hadBarrier && host.waitBarriers.has(recipient);
+		const justWoken = wfSettledNow && !stillBuffered ? new Set([recipient]) : undefined;
+		host.checkWaitStalls(justWoken);
+	};
+	host.markWorkflowEffectInFlight?.(wfId, applied.owner, true);
+	try {
+		const verdictTag = applied.ok ? "PASS" : "FAIL";
+		if (fx.dispatch.length > 0) {
+			const gateVizSource = {
+				from: "system",
+				fromLabel: "⚙ steward",
+				summaryPrefix: `[${applied.id}/${nodeId} ${verdictTag}] `,
+			};
+			const res = await executeEffects(host, hooks, wfId, fx, { vizSource: gateVizSource });
+			if (res.dispatchedCount === 0) {
+				emitRunOutcomeViz(host, applied, nodeId, applied.ok, applied.detail);
+			}
+			return;
+		}
+		emitRunOutcomeViz(host, applied, nodeId, applied.ok, applied.detail);
+		await executeEffects(host, hooks, wfId, fx);
+	} finally {
+		host.markWorkflowEffectInFlight?.(wfId, applied.owner, false);
+		afterRunCheckStalls();
+	}
+}
+
+/** Notify any other running workflows that depend on `sourceWfId` as an external upstream edge source. */
+export async function triggerDownstreamWorkflows(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	sourceWfId: string,
+): Promise<void> {
+	const ledger = readWorkflowLedger(host.paths);
+	const dependents = Object.values(ledger.workflows)
+		.filter((wf) => wf.status === "running" && wf.edges.some((e) => e.from === sourceWfId && !ownNode(wf, e.from)))
+		.map((wf) => wf.id);
+	if (dependents.length === 0) return;
+	const wfHistoryMap = buildWfHistoryMap(host);
+	const taskHistoryMap = buildTaskHistoryMap(host);
+	const now = Date.now();
+	for (const depId of dependents) {
+		const fx = newEffects();
+		const changed = mutateWorkflowLedger(host.paths, (next, markDirty) => {
+			const wf = ownWorkflow(next, depId);
+			if (!wf || wf.status !== "running") return false;
+			const ctx = createTransitionCtx(host, next, wfHistoryMap, taskHistoryMap, now);
+			if (!advanceInLock(ctx, wf, fx)) return false;
+			markDirty();
+			return true;
+		});
+		if (changed) await executeEffects(host, hooks, depId, fx);
+	}
+}
+
+export async function executeEffects(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wfId: string,
+	fx: Effects,
+	options: {
+		inline?: boolean;
+		actor?: string;
+		actorGeneration?: number;
+		vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
+	} = {},
+): Promise<{ notes: string[]; warnings: string[]; parallelNotes: string[]; dispatchedCount: number }> {
+	for (const id of fx.abortRuns) hooks.acceptanceRunner.cancel(runKey(wfId, id));
+	const cancelFailures: Array<{ nodeId: string; taskId: string; reason: string }> = [];
+	for (const item of fx.cancelTasks) {
+		const cancelled = await cancelLoopReentryTask(host, hooks, wfId, item.nodeId, item.taskId, options);
+		if (!cancelled.ok) cancelFailures.push({ ...item, reason: cancelled.reason ?? "cancellation refused" });
+	}
+	const blocked = [...fx.blocked];
+	const warnings: string[] = [];
+	const parallelNotes: string[] = [];
+	let dispatchedCount = 0;
+	if (cancelFailures.length > 0) {
+		// Fail closed: an in-flight loop task could not be cancelled (e.g. still running in another live front-end
+		// session). Do not dispatch the new activation on top of it; roll the queued activations back and block the
+		// affected node so the workflow stays visible, the old task id stays tracked in node.historyTaskIds for a
+		// later finish_wf(cancelled), and the worktree is never dropped while the old task is still live.
+		const failureReason = `Loop re-entry aborted: could not cancel in-flight task(s) ${cancelFailures.map((f) => `${f.taskId} (${f.reason})`).join("; ")}`;
+		const abortedActivations = new Set<string>([
+			...fx.dispatch.map((d) => d.nodeId),
+			...fx.runs.map((r) => r.nodeId),
+		]);
+		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const wf = ownWorkflow(ledger, wfId);
+			if (!wf || wf.status !== "running") return;
+			let dirty = false;
+			for (const nodeId of abortedActivations) {
+				const n = ownNode(wf, nodeId);
+				if (!n || n.state !== "running" || n.taskId) continue;
+				n.state = "waiting";
+				n.activations = Math.max(0, n.activations - 1);
+				n.updatedAt = Date.now();
+				dirty = true;
+			}
+			for (const f of cancelFailures) {
+				const n = ownNode(wf, f.nodeId);
+				if (!n) continue;
+				n.state = "blocked";
+				n.blockReason = failureReason;
+				n.updatedAt = Date.now();
+				dirty = true;
+			}
+			if (dirty) markDirty();
+		});
+		for (const f of cancelFailures) blocked.push({ nodeId: f.nodeId, reason: failureReason });
+	} else {
+		// Allocate the pipeline worktree before starting run nodes or dispatching write steps so every effect of this
+		// batch resolves the same workflow worktree. Pure read-only steps of a write pipeline stay lazy (no worktree
+		// until a run node or write step actually needs it), and a failure is handled per node by launchRun / dispatchAgent.
+		if (fx.runs.length > 0 || fx.dispatch.length > 0) {
+			const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+			if (wf && wf.status === "running") {
+				const needsWorktreeNow =
+					(fx.runs.length > 0 && (workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id)) ||
+					fx.dispatch.some((item) => {
+						const node = ownNode(wf, item.nodeId);
+						return Boolean(node && nodeUsesPipelineWorktree(host, node));
+					});
+				if (needsWorktreeNow) {
+					const ensured = ensureWorkflowPipelineWorktree(host, wf);
+					if (ensured.ok && ensured.warning) host.onWarning(ensured.warning);
+				}
+			}
+		}
+		for (const run of fx.runs) {
+			const launched = launchRun(host, hooks, wfId, run.nodeId, run.triggerSender);
+			if (launched.failure) blocked.push(launched.failure);
+		}
+		for (const item of fx.dispatch) {
+			const dispatched = await dispatchAgent(host, hooks, wfId, item, options);
+			if (dispatched.failure) blocked.push(dispatched.failure);
+			else dispatchedCount += 1;
+			if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
+			if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
+		}
+		for (const item of fx.siblingNotices) {
+			const liveWf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+			const liveSib = liveWf ? ownNode(liveWf, item.nodeId) : undefined;
+			if (!liveWf || liveWf.status !== "running" || !liveSib || liveSib.state !== "running") continue;
+			if (item.taskId && liveSib.taskId && liveSib.taskId !== item.taskId) continue;
+			const recipient = liveSib.assignedMember ?? item.member;
+			if (!recipient) continue;
+			const notice = formatSiblingFailureNotice(wfId, item);
+			void host.pool.say(recipient, notice, { spawn: false }).catch(() => {});
+		}
+	}
+	const inlineNotes: string[] = [];
+	if (warnings.length > 0) {
+		inlineNotes.push(`[Potential write overlap]\n${warnings.map((w) => `- ${w}`).join("\n")}`);
+	}
+	if (parallelNotes.length > 0) {
+		inlineNotes.push(`[Same-file parallel (disjoint symbols)]\n${parallelNotes.map((n) => `- ${n}`).join("\n")}`);
+	}
+	const settled = settleQuiescence(host, wfId, blocked, options);
+	if (settled.inlineNote) inlineNotes.push(settled.inlineNote);
+	if (settled.cancelledSnapshot) {
+		const cancelled = settled.cancelledSnapshot;
+		const reason = settled.cancelledReason ?? "workflow cancelled";
+		if (cancelled.worktreeId && host.worktreeOf(cancelled.worktreeId)) {
+			const dropped = await host.settleWorktree(cancelled.worktreeId, "drop", { force: true });
+			if (!dropped.ok) {
+				// Fail closed: a cancelled workflow whose worktree could not be cleaned up must not be archived (archiving
+				// removes it from the ledger and releases its worktree ownership guard, stranding the uncleaned worktree).
+				// Put it back to awaiting_settlement with its worktree record intact so the cancel can be retried.
+				mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+					const live = ownWorkflow(ledger, cancelled.id);
+					if (!live) return;
+					live.status = "awaiting_settlement";
+					live.updatedAt = Date.now();
+					markDirty();
+				});
+				const warning = `workflow ${cancelled.id} was cancelled but its worktree cleanup failed: ${dropped.message}`;
+				host.onWarning(warning);
+				warnings.push(warning);
+				const card = [
+					`[WF CANCEL INCOMPLETE] ${cancelled.id}${cancelled.name ? ` · ${cancelled.name}` : ""}`,
+					`Reason: ${clipText(redactCommandSecrets(reason), 500, "…")}`,
+					`Worktree cleanup failed: ${clipText(redactCommandSecrets(dropped.message), 300, "…")}`,
+					`The workflow stays awaiting_settlement with its worktree record; retry finish_wf({ wfId: "${cancelled.id}", outcome: "cancelled" }) after the blocking condition clears.`,
+				].join("\n");
+				if (options.inline) inlineNotes.push(card);
+				else notifyWorkflowOwner(host, hooks, { ...cancelled, status: "awaiting_settlement" }, card, { urgent: false, eventType: "delivery" });
+				hooks.onChange();
+				return { notes: inlineNotes, warnings, parallelNotes, dispatchedCount };
+			}
+		}
+		const archived = archiveWorkflow(host, cancelled, "cancelled", { reason });
+		const cardBase = formatCancelledCard(host, cancelled, reason);
+		const card = archived.ok
+			? cardBase
+			: `${cardBase}\n[archive pending] ${clipText(redactCommandSecrets(archived.message), 240, "…")} (the workflow stays cancelled in the ledger; retry finish_wf or restart to reconcile the archive)`;
+		if (!archived.ok) {
+			const warning = `workflow ${cancelled.id} was cancelled but its archive could not be written: ${archived.message}`;
+			host.onWarning(warning);
+			warnings.push(warning);
+		}
+		// State-Before-Notify: finish downstream wakeups, temporary member/department release, pool re-allocation,
+		// and stale-notification eviction BEFORE emitting the owner notification so its attached `[Capacity]`/`[ORG]`/`[READY]`
+		// footer reflects the settled post-transition state.
+		const tempNotes = await finishArchivedWorkflowCloseout(host, hooks, cancelled, cancelled.owner);
+		if (options.inline) {
+			inlineNotes.push(card);
+			if (tempNotes.length > 0) inlineNotes.push(...tempNotes);
+		} else {
+			const finalCard = tempNotes.length > 0 ? `${card}\n${tempNotes.join("\n")}` : card;
+			notifyWorkflowOwner(host, hooks, cancelled, finalCard, { urgent: false, eventType: "delivery" });
+		}
+	} else if (settled.completedSnapshot) {
+		// State-Before-Notify for auto-completed read-only / no-worktree workflows.
+		const tempNotes = await finishArchivedWorkflowCloseout(
+			host,
+			hooks,
+			settled.completedSnapshot,
+			settled.completedSnapshot.owner,
+		);
+		if (options.inline) {
+			if (tempNotes.length > 0) inlineNotes.push(...tempNotes);
+		} else if (settled.pendingNotification) {
+			const finalCard =
+				tempNotes.length > 0
+					? `${settled.pendingNotification.card}\n${tempNotes.join("\n")}`
+					: settled.pendingNotification.card;
+			notifyWorkflowOwner(host, hooks, settled.pendingNotification.snapshot, finalCard, {
+				urgent: settled.pendingNotification.urgent,
+				eventType: settled.pendingNotification.eventType,
+			});
+		}
+	} else {
+		// State-Before-Notify for `awaiting_settlement` and `blocked`: wake downstream workflows and drain
+		// participant pools before rendering the notification footer.
+		if (settled.triggerWfId) {
+			await triggerDownstreamWorkflows(host, hooks, settled.triggerWfId);
+		}
+		if (settled.pendingNotification) {
+			for (const poolName of workflowParticipantPools(host, settled.pendingNotification.snapshot)) {
+				await host.onPoolTaskSettled(poolName).catch(() => {});
+			}
+			notifyWorkflowOwner(host, hooks, settled.pendingNotification.snapshot, settled.pendingNotification.card, {
+				urgent: settled.pendingNotification.urgent,
+				eventType: settled.pendingNotification.eventType,
+			});
+		}
+	}
+	hooks.onChange();
+	return { notes: inlineNotes, warnings, parallelNotes, dispatchedCount };
+}
+
+export function settleQuiescence(
+	host: RuntimeHost,
+	wfId: string,
+	freshBlocked: Array<{ nodeId: string; reason: string }>,
+	options: { inline?: boolean },
+): {
+	inlineNote?: string;
+	pendingNotification?: {
+		snapshot: GraphWorkflowRecord;
+		card: string;
+		urgent: boolean;
+		eventType: "delivery" | "blocker";
+	};
+	triggerWfId?: string;
+	completedSnapshot?: GraphWorkflowRecord;
+	cancelledSnapshot?: GraphWorkflowRecord;
+	cancelledReason?: string;
+} {
+	// Pre-sample history maps and worktree records (including directory existence) BEFORE entering
+	// `mutateWorkflowLedger` so quiescence checks never scan workflow/task JSONL histories, touch
+	// `existsSync`, or invoke `git worktree list` while holding the 500ms `state.sqlite` lock.
+	const preLedger = readWorkflowLedger(host.paths);
+	const preWf = ownWorkflow(preLedger, wfId);
+	if (!preWf || preWf.status !== "running") return {};
+	const hasUnresolvedExternal = preWf.edges.some(
+		(e) => !ownNode(preWf, e.from) && (ownEdgeStateOf(preWf, e.id)?.token ?? "none") === "none",
+	);
+	const preWfHist = hasUnresolvedExternal ? buildWfHistoryMap(host) : undefined;
+	const preTaskHist = hasUnresolvedExternal ? buildTaskHistoryMap(host) : undefined;
+	const preWorktreeById = new Map<string, PreSampledWorktreeStatus | undefined>();
+	const toWorktreeStatus = (found: WorktreeRecord | undefined): PreSampledWorktreeStatus | undefined => {
+		if (!found) return undefined;
+		const nonDept = !isDepartmentWorktree(found);
+		const pathExists = nonDept && existsSync(found.path);
+		return {
+			taskId: found.taskId,
+			isLiveNonDept: nonDept && pathExists,
+			isLivePipelineCandidate: nonDept && !isScratchWorktree(found) && !isSnapshotWorktree(found) && pathExists,
+		};
+	};
+	const lookupWorktree = (id: string): PreSampledWorktreeStatus | undefined => {
+		if (preWorktreeById.has(id)) return preWorktreeById.get(id);
+		const status = toWorktreeStatus(host.worktreeOf(id));
+		preWorktreeById.set(id, status);
+		return status;
+	};
+	if (preWf.worktreeId) {
+		lookupWorktree(preWf.worktreeId);
+	} else {
+		for (const n of Object.values(preWf.nodes)) {
+			if (n.taskId) lookupWorktree(n.taskId);
+			if (n.historyTaskIds) {
+				for (const hid of n.historyTaskIds) lookupWorktree(hid);
+			}
+		}
+	}
+
+	const out = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const wf = ownWorkflow(ledger, wfId);
+		if (!wf || wf.status !== "running") return undefined;
+		const pendingExternal = hasPendingExternal(host, wf, {
+			liveLedger: ledger,
+			wfHist: preWfHist,
+			taskHist: preTaskHist,
+		});
+		const decision = settleQuiescenceInLock(wf, {
+			now: Date.now(),
+			hasPendingExternal: pendingExternal,
+			freshBlocked,
+			lookupWorktree,
+			isNonReadOnlyManager: (n) => nodeIsNonReadOnlyManager(host, n),
+		});
+		if (!decision) return undefined;
+		markDirty();
+		return decision;
+	});
+
+	if (!out) return {};
+
+	if (out.kind === "blocked") {
+		const card = formatBlockedCard(host, out.snapshot, out.blockedNode, out.reason);
+		if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id };
+		return {
+			triggerWfId: out.snapshot.id,
+			pendingNotification: { snapshot: out.snapshot, card, urgent: true, eventType: "blocker" },
+		};
+	}
+
+	if (out.kind === "cancelled") {
+		// Worktree drop is async, so archive/notify/downstream wake-up run in executeEffects after the drop attempt.
+		return { cancelledSnapshot: out.snapshot, cancelledReason: out.reason };
+	}
+
+	if (out.kind === "awaiting_settlement") {
+		const card = formatCompletedOrSettlementCard(host, out.snapshot, true);
+		if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id };
+		return {
+			triggerWfId: out.snapshot.id,
+			pendingNotification: { snapshot: out.snapshot, card, urgent: false, eventType: "delivery" },
+		};
+	}
+
+	// kind === "completed" (auto-archived pure read-only / no-worktree workflow)
+	const cardBase = formatCompletedOrSettlementCard(host, out.snapshot, false);
+	const archived = archiveWorkflow(host, out.snapshot, "completed");
+	const card = archived.ok
+		? cardBase
+		: `${cardBase}\n[archive pending] ${clipText(redactCommandSecrets(archived.message), 240, "…")} (the workflow stays completed in the ledger; retry finish_wf or restart to reconcile the archive)`;
+	if (!archived.ok) {
+		host.onWarning(`workflow ${out.snapshot.id} completed but its archive could not be written: ${archived.message}`);
+	}
+	if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id, completedSnapshot: out.snapshot };
+	return {
+		triggerWfId: out.snapshot.id,
+		completedSnapshot: out.snapshot,
+		pendingNotification: { snapshot: out.snapshot, card, urgent: false, eventType: "delivery" },
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Runtime event hooks
+// ---------------------------------------------------------------------------
+
+/**
+ * Called by `submission.ts` whenever a step task bound to a workflow node calls `deliver`.
+ * Returns `{ suppressDefaultReceipt: true }` when the workflow engine owns the notification lifecycle.
+ */
+export function onWorkflowTaskDeliveredForHost(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	input: WorkflowDeliveryInput,
+): WorkflowDeliveryOutcome {
+	const summaryLine = clipText(redactCommandSecrets(input.summary || input.body), MAX_UPSTREAM_SUMMARY_CHARS, "…");
+	const before = ownWorkflow(readWorkflowLedger(host.paths), input.workflowId);
+	const nodeBefore = before ? ownNode(before, input.workflowNodeId) : undefined;
+	if (
+		!before ||
+		!nodeBefore ||
+		before.status !== "running" ||
+		nodeBefore.kind !== "agent" ||
+		nodeBefore.historyTaskIds?.includes(input.taskId) ||
+		(nodeBefore.taskId !== undefined && nodeBefore.taskId !== input.taskId)
+	) {
+		return { suppressDefaultReceipt: false };
+	}
+	const wfHistoryMap = buildWfHistoryMap(host);
+	const taskHistoryMap = buildTaskHistoryMap(host);
+	const now = Date.now();
+	// Sample the live content digest BEFORE entering `mutateWorkflowLedger` so git subprocesses and SHA-256 scans
+	// never execute inside the 500ms `state.sqlite` lock (for non-Git write nodes, include the new deliverablePath
+	// in the pre-lock view so artifact hashing matches the post-update node record identically).
+	const digestView: GraphWorkflowRecord =
+		input.deliverablePath && nodeBefore.outputPath !== input.deliverablePath
+			? {
+					...before,
+					nodes: {
+						...before.nodes,
+						[input.workflowNodeId]: { ...nodeBefore, outputPath: input.deliverablePath },
+					},
+				}
+			: before;
+	const preEndDigest = workflowHasMutableContent(digestView) ? sampleWorkflowLiveDigest(host, digestView) : undefined;
+	const safeBrief = input.deliverableBrief ? sanitizeDeliverableDecisionBrief(input.deliverableBrief) : undefined;
+	const fx = newEffects();
+	const routed = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const wf = ownWorkflow(ledger, input.workflowId);
+		if (!wf) return "ignore" as const;
+		const ctx = createTransitionCtx(host, ledger, wfHistoryMap, taskHistoryMap, now);
+		const res = applyTaskDeliveredInLock(
+			ctx,
+			wf,
+			{
+				taskId: input.taskId,
+				workflowNodeId: input.workflowNodeId,
+				senderName: input.sender.name,
+				senderLabel: input.senderLabel,
+				deliverableVersion: input.deliverableVersion,
+				summaryLine,
+				summary: input.summary,
+				body: input.body,
+				...(input.deliverablePath ? { deliverablePath: input.deliverablePath } : {}),
+				...(input.explicitVerdict ? { explicitVerdict: input.explicitVerdict } : {}),
+				...(input.selfVerifySummary ? { selfVerifySummary: input.selfVerifySummary } : {}),
+				...(input.risksCount !== undefined ? { risksCount: input.risksCount } : {}),
+				...(safeBrief ? { safeBrief } : {}),
+				...(preEndDigest ? { preEndDigest } : {}),
+				recordPoolRoute: (liveWf, node, senderName) => {
+					const deliveredPool = node.target
+						? resolvePoolInScope(host.team, node.target, liveWf.ownerDepartment)
+						: undefined;
+					if (deliveredPool) {
+						recordWorkflowPoolRoute(liveWf, deliveredPool.name, node.id, senderName);
+					}
+				},
+			},
+			fx,
+		);
+		if (res !== "ignore") markDirty();
+		return res;
+	});
+	if (typeof routed !== "object" || routed.status !== "routed") return { suppressDefaultReceipt: false };
+	const effectOwner = routed.wf.owner;
+	const senderDept = input.sender.department || undefined;
+	const senderInfo = {
+		name: input.sender.name,
+		label: input.senderLabel,
+		...(senderDept ? { department: senderDept } : {}),
+	};
+	const deliveryText = input.summary || input.body;
+	const hasDownstreamDispatch = fx.dispatch.length > 0;
+	const hasDownstreamRun = fx.runs.length > 0;
+	const handoffVizSource = hasDownstreamDispatch
+		? {
+				from: input.sender.name,
+				fromLabel: input.senderLabel,
+				summaryPrefix: `[${routed.wf.id}/${input.workflowNodeId}${routed.verdict ? ` ${routed.verdict.toUpperCase()}` : ""}] `,
+			}
+		: undefined;
+	if (!hasDownstreamDispatch && !hasDownstreamRun) {
+		// Terminal step, 1-node workflow (including pool tasks), or join branch waiting on siblings:
+		// record the member's upward delivery on the timeline BEFORE executeEffects (so any temporary auto-release follows it).
+		emitAgentDeliveryViz(host, routed.wf, input.workflowNodeId, senderInfo, input.taskId, deliveryText, routed.verdict);
+	}
+	host.markWorkflowEffectInFlight?.(input.workflowId, effectOwner, true);
+	void executeEffects(host, hooks, input.workflowId, fx, handoffVizSource ? { vizSource: handoffVizSource } : {})
+		.then((res) => {
+			if (hasDownstreamDispatch && res.dispatchedCount === 0 && !hasDownstreamRun) {
+				emitAgentDeliveryViz(host, routed.wf, input.workflowNodeId, senderInfo, input.taskId, deliveryText, routed.verdict);
+			}
+		})
+		.catch((error) => {
+			appendCrashLog({
+				source: "workflow-advance",
+				cwd: host.cwd,
+				summary: `workflow advance error for ${input.workflowId}: ${(error as Error).message}`,
+				error,
+			});
+		})
+		.finally(() => {
+			host.markWorkflowEffectInFlight?.(input.workflowId, effectOwner, false);
+		});
+	return { suppressDefaultReceipt: true };
+}
+
+/**
+ * Called by `execution.ts` when a workflow step turn ends with an error or without calling `deliver`:
+ * blocks the node cleanly so the workflow returns `[WF BLOCKED]` instead of hanging silently.
+ */
+export function onWorkflowTaskFailedForHost(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	input: {
+		taskId: string;
+		workflowId: string;
+		workflowNodeId: string;
+		reason: string;
+		fallbackText?: string;
+		reportPath?: string;
+		senderName?: string;
+	},
+): boolean {
+	const wf = ownWorkflow(readWorkflowLedger(host.paths), input.workflowId);
+	const node = wf ? ownNode(wf, input.workflowNodeId) : undefined;
+	if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.taskId !== input.taskId) {
+		return false;
+	}
+	const fx = newEffects();
+	const blocked = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const liveWf = ownWorkflow(ledger, input.workflowId);
+		if (!liveWf) return undefined;
+		const res = applyTaskFailedInLock(liveWf, input, fx, Date.now());
+		if (!res) return undefined;
+		markDirty();
+		return res;
+	});
+	if (!blocked) return false;
+	emitAgentFailureViz(host, blocked.wf, input.workflowNodeId, blocked.senderName, input.taskId, input.reason);
+	void executeEffects(host, hooks, input.workflowId, fx).catch((error) => {
+		appendCrashLog({
+			source: "workflow-failed",
+			cwd: host.cwd,
+			summary: `workflow failure handling error for ${input.workflowId}: ${(error as Error).message}`,
+			error,
+		});
+	});
+	return true;
+}
+
+/**
+ * Called by `settlement.ts` when a direct/legacy task closes (`done` | `cancelled`), and by
+ * `submission.ts` when a direct task is delivered (`done`): propagates cancellation to any running
+ * workflow node bound to `taskId`, and wakes workflows referencing `taskId` as an upstream edge.
+ * Because edge tokens are resolved once, calling it again on the later `finish_task` is idempotent.
+ */
+export function onWorkflowTaskSettledForHost(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	taskId: string,
+	outcome: "done" | "cancelled",
+): void {
+	const ledger = readWorkflowLedger(host.paths);
+	const affected = Object.values(ledger.workflows)
+		.filter(
+			(wf) =>
+				wf.status === "running" &&
+				(Object.values(wf.nodes).some((n) => n.taskId === taskId) ||
+					wf.edges.some((e) => e.from === taskId && !ownNode(wf, e.from))),
+		)
+		.map((wf) => wf.id);
+	if (affected.length === 0) return;
+	const wfHistoryMap = buildWfHistoryMap(host);
+	const taskHistoryMap = buildTaskHistoryMap(host);
+	const now = Date.now();
+	const taskHist = taskHistoryMap.get(taskId);
+	const pending: Array<{ id: string; fx: Effects }> = [];
+	for (const id of affected) {
+		const fx = newEffects();
+		const changed = mutateWorkflowLedger(host.paths, (next, markDirty) => {
+			const wf = ownWorkflow(next, id);
+			if (!wf || wf.status !== "running") return false;
+			const ctx = createTransitionCtx(host, next, wfHistoryMap, taskHistoryMap, now);
+			const dirty = applyTaskSettledInLock(ctx, wf, taskId, outcome, taskHist, fx);
+			if (dirty) markDirty();
+			return dirty;
+		});
+		if (changed) pending.push({ id, fx });
+	}
+	if (pending.length === 0) return;
+	void (async () => {
+		for (const p of pending) await executeEffects(host, hooks, p.id, p.fx);
+	})().catch((error) => {
+		appendCrashLog({
+			source: "workflow-settle",
+			cwd: host.cwd,
+			summary: `workflow post-settle error for ${taskId}: ${(error as Error).message}`,
+			error,
+		});
+	});
+}

@@ -1,0 +1,1424 @@
+/**
+ * Pure synchronous state-machine transitions for the unified v3 workflow engine.
+ *
+ * Lock-free I/O boundary: this module MUST NEVER import `RuntimeHost`, `node:fs`,
+ * `node:child_process`, worktree/git helpers, or perform async I/O. Every transition takes
+ * plain workflow records plus pure pre-sampled lookups/callbacks and collects `Effects`
+ * data synchronously so lock-held state transitions (`mutateWorkflowLedger`) can never run
+ * git or disk I/O.
+ */
+
+import type { DeliverableDecisionBrief, DeliverableVerdict } from "../deliverable.js";
+import {
+	edgeMatchesOutcome,
+	effectiveEdgeMax,
+	isTerminalNodeState,
+	isVerdictNode,
+	isWorkflowQuiescent,
+	loopBody,
+	nodeRequiresExplicitVerdict,
+	recordWorkflowContentRevision,
+	workflowHasMutableContent,
+	type CompiledComponent,
+	type GraphEdge,
+	type GraphEdgeState,
+	type GraphEdgeToken,
+	type GraphNodeRecord,
+	type GraphPendingLoopEntry,
+	type GraphPendingLoopReentry,
+	type GraphRoundArchive,
+	type GraphRoundNodeSummary,
+	type GraphWorkflowHistoryRecord,
+	type GraphWorkflowLedger,
+	type GraphWorkflowRecord,
+} from "../graph-model.js";
+import { clipText, redactCommandSecrets } from "../report.js";
+
+const MAX_UPSTREAM_SUMMARY_CHARS = 400;
+const MAX_WORKFLOW_NAME_CHARS = 48;
+
+export interface SiblingFailureNotice {
+	nodeId: string;
+	member: string;
+	taskId?: string;
+	fromNodeId: string;
+	fromLabel: string;
+	targetNodeId: string;
+	summary: string;
+	exhausted?: boolean;
+}
+
+/** Side effects collected under the ledger lock and executed after it is released. */
+export interface Effects {
+	dispatch: Array<{ nodeId: string; feedback?: string }>;
+	runs: Array<{ nodeId: string; triggerSender?: string }>;
+	abortRuns: string[];
+	cancelTasks: Array<{ nodeId: string; taskId: string }>;
+	blocked: Array<{ nodeId: string; reason: string }>;
+	siblingNotices: SiblingFailureNotice[];
+}
+
+export const newEffects = (): Effects => ({
+	dispatch: [],
+	runs: [],
+	abortRuns: [],
+	cancelTasks: [],
+	blocked: [],
+	siblingNotices: [],
+});
+
+export interface ExternalLiveTaskView {
+	state: string;
+	reportedDone?: boolean;
+	deliverableVerdict?: string;
+}
+
+export interface ExternalHistTaskView {
+	outcome: string;
+	deliverableVerdict?: string;
+}
+
+export interface ExternalSourceView {
+	liveWf?: GraphWorkflowRecord;
+	histWf?: GraphWorkflowHistoryRecord;
+	liveTask?: ExternalLiveTaskView;
+	histTask?: ExternalHistTaskView;
+}
+
+/** Pure synchronous lookup context for in-lock state transitions (zero Host/FS/git I/O). */
+export interface TransitionCtx {
+	now: number;
+	lookupExternal: (sourceId: string) => ExternalSourceView;
+	codenameOf: (memberName: string) => string;
+}
+
+export interface PendingExternalCheckCtx {
+	liveLedger: () => GraphWorkflowLedger;
+	hasLiveTask: (sourceId: string) => boolean;
+	hasHistWf: (sourceId: string) => boolean;
+	hasHistTask: (sourceId: string) => boolean;
+}
+
+export interface PreSampledWorktreeStatus {
+	taskId: string;
+	/** Non-department worktree whose directory exists on disk. */
+	isLiveNonDept: boolean;
+	/** Non-department, non-scratch, non-snapshot worktree whose directory exists on disk. */
+	isLivePipelineCandidate: boolean;
+}
+
+export type QuiescenceSettlementDecision =
+	| {
+			kind: "blocked";
+			snapshot: GraphWorkflowRecord;
+			blockedNode: GraphNodeRecord;
+			reason: string;
+	  }
+	| {
+			kind: "cancelled";
+			snapshot: GraphWorkflowRecord;
+			reason: string;
+	  }
+	| {
+			kind: "awaiting_settlement";
+			snapshot: GraphWorkflowRecord;
+	  }
+	| {
+			kind: "completed";
+			snapshot: GraphWorkflowRecord;
+	  };
+
+export const ownRecordValue = <T>(record: Record<string, T>, key: string): T | undefined =>
+	Object.hasOwn(record, key) ? record[key] : undefined;
+
+export const ownWorkflowEntry = (
+	ledger: Pick<GraphWorkflowLedger, "workflows">,
+	wfId: string,
+): GraphWorkflowRecord | undefined => (Object.hasOwn(ledger.workflows, wfId) ? ledger.workflows[wfId] : undefined);
+
+export const ownNodeEntry = (
+	wf: Pick<GraphWorkflowRecord, "nodes">,
+	nodeId: string,
+): GraphNodeRecord | undefined => (Object.hasOwn(wf.nodes, nodeId) ? wf.nodes[nodeId] : undefined);
+
+export const ownEdgeStateOf = (wf: GraphWorkflowRecord, edgeId: string): GraphEdgeState | undefined =>
+	ownRecordValue(wf.edgeStates, edgeId);
+
+export function edgeState(wf: GraphWorkflowRecord, e: GraphEdge): GraphEdgeState {
+	let st = ownEdgeStateOf(wf, e.id);
+	if (!st) {
+		st = { token: "none", runs: 0 };
+		wf.edgeStates[e.id] = st;
+	}
+	return st;
+}
+
+export function summarizeRoundNodes(wf: GraphWorkflowRecord): GraphRoundNodeSummary[] {
+	return wf.nodeOrder
+		.map((id) => ownNodeEntry(wf, id))
+		.filter((n): n is GraphNodeRecord => Boolean(n))
+		.map((n) => ({
+			id: n.id,
+			kind: n.kind,
+			state: n.state,
+			...(n.assignedMember ? { assignedMember: n.assignedMember } : {}),
+			...(n.taskId ? { taskId: n.taskId } : {}),
+			...(n.historyTaskIds?.length ? { historyTaskIds: n.historyTaskIds } : {}),
+			...(n.verdict ? { verdict: n.verdict } : {}),
+			activations: n.activations,
+			...(n.outputSummary ? { outputSummary: n.outputSummary } : {}),
+			...(n.outputPath ? { outputPath: n.outputPath } : {}),
+			...(typeof n.risksCount === "number" && n.risksCount > 0 ? { risksCount: n.risksCount } : {}),
+			...(n.deliverableBrief ? { deliverableBrief: n.deliverableBrief } : {}),
+		}));
+}
+
+export function makeFreshWorkflowRecord(
+	wfId: string,
+	component: CompiledComponent,
+	meta: {
+		name?: string;
+		owner: string;
+		ownerDepartment: string;
+		parentWfId?: string;
+		isSingleShortcut?: boolean;
+		now: number;
+	},
+): GraphWorkflowRecord {
+	const edgeStates = Object.create(null) as Record<string, GraphEdgeState>;
+	for (const e of component.edges) edgeStates[e.id] = { token: "none", runs: 0 };
+	return {
+		version: 3,
+		id: wfId,
+		...(meta.name ? { name: meta.name } : {}),
+		owner: meta.owner,
+		ownerDepartment: meta.ownerDepartment,
+		...(meta.parentWfId ? { parentWfId: meta.parentWfId } : {}),
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		entryNodes: [...component.entryNodes],
+		outputNodes: [...component.outputNodes],
+		...(meta.isSingleShortcut ? { isSingleShortcut: true } : {}),
+		status: "running",
+		nodes: component.nodes,
+		nodeOrder: component.nodeOrder,
+		edges: component.edges,
+		edgeStates,
+		edgeSeq: component.edgeSeq,
+		activitySeq: 0,
+		createdAt: meta.now,
+		roundStartedAt: meta.now,
+		updatedAt: meta.now,
+	};
+}
+
+// ---------------------------------------------------------------------------
+// External edge evaluation (pure)
+// ---------------------------------------------------------------------------
+
+export function verdictMatches(when: string, verdict: string | undefined): boolean {
+	if (when === "always") return true;
+	if (when === "pass") return verdict !== "fail";
+	if (when === "fail") return verdict === "fail";
+	return false;
+}
+
+export function evaluateExternalRefNode(
+	e: GraphEdge,
+	refNode: { state?: string; verdict?: string } | undefined,
+): GraphEdgeToken {
+	if (!refNode) return "skipped";
+	if (
+		refNode.state === "waiting" ||
+		refNode.state === "running" ||
+		refNode.state === "skipped" ||
+		refNode.state === "cancelled"
+	) {
+		return "skipped";
+	}
+	const verdict =
+		refNode.state === "blocked" || refNode.state === "failed" || refNode.verdict === "fail" ? "fail" : "pass";
+	return verdictMatches(e.when, verdict) ? "fired" : "skipped";
+}
+
+export function evaluateExternalEdge(ctx: TransitionCtx, e: GraphEdge): GraphEdgeToken {
+	const ext = ctx.lookupExternal(e.from);
+	if (ext.liveWf) {
+		if (ext.liveWf.status === "running") return "none";
+		if (ext.liveWf.status === "cancelled") return "skipped";
+		if (e.ref) return evaluateExternalRefNode(e, ownNodeEntry(ext.liveWf, e.ref));
+		const singleNode =
+			ext.liveWf.nodeOrder.length === 1 ? ownNodeEntry(ext.liveWf, ext.liveWf.nodeOrder[0]!) : undefined;
+		const verdict = ext.liveWf.status === "blocked" || singleNode?.verdict === "fail" ? "fail" : "pass";
+		return verdictMatches(e.when, verdict) ? "fired" : "skipped";
+	}
+	if (ext.histWf) {
+		if (ext.histWf.status !== "completed") return "skipped";
+		if (e.ref) return evaluateExternalRefNode(e, ext.histWf.nodeSummary.find((n) => n.id === e.ref));
+		const singleFailed =
+			ext.histWf.nodeCount === 1 &&
+			ext.histWf.nodeSummary.length === 1 &&
+			ext.histWf.nodeSummary[0]?.verdict === "fail";
+		return verdictMatches(e.when, singleFailed ? "fail" : "pass") ? "fired" : "skipped";
+	}
+	if (ext.liveTask) {
+		if (ext.liveTask.state === "pending_review" && ext.liveTask.reportedDone === true) {
+			return verdictMatches(e.when, ext.liveTask.deliverableVerdict) ? "fired" : "skipped";
+		}
+		return "none";
+	}
+	if (ext.histTask) {
+		if (ext.histTask.outcome !== "done") return "skipped";
+		return verdictMatches(e.when, ext.histTask.deliverableVerdict) ? "fired" : "skipped";
+	}
+	return "skipped";
+}
+
+export function hasPendingExternalPure(wf: GraphWorkflowRecord, ctx: PendingExternalCheckCtx): boolean {
+	return wf.edges.some((e) => {
+		if (ownNodeEntry(wf, e.from)) return false;
+		if ((ownEdgeStateOf(wf, e.id)?.token ?? "none") !== "none") return false;
+		const extWf = ownWorkflowEntry(ctx.liveLedger(), e.from);
+		if (extWf && extWf.status === "running") return true;
+		if (ctx.hasLiveTask(e.from)) return true;
+		// Terminal sources (a non-running live workflow row, or a task/workflow already archived to history) still leave a
+		// `token: "none"` edge when the settle wake was lost (crash/throw). `evaluateExternalEdge` can progress them, so the
+		// workflow must stay reported active until reconciliation actually resolves the edge instead of stranding it inactive.
+		if (extWf) return true;
+		if (ctx.hasHistWf(e.from)) return true;
+		return ctx.hasHistTask(e.from);
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Token routing & loop re-entry (synchronous, inside the ledger lock)
+// ---------------------------------------------------------------------------
+
+export function clearRoundOutcome(node: GraphNodeRecord): void {
+	delete node.verdict;
+	delete node.blockReason;
+	delete node.blockedLoopEdges;
+	delete node.selfVerifySummary;
+	delete node.risksCount;
+	delete node.artifactDigest;
+	delete node.artifactRev;
+	delete node.startArtifactDigest;
+	delete node.artifactStaleOnComplete;
+}
+
+export function activateNode(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
+	fx: Effects,
+	feedback?: string,
+	triggerSender?: string,
+): boolean {
+	if (node.taskId) {
+		node.historyTaskIds = [...(node.historyTaskIds ?? []), node.taskId];
+		delete node.taskId;
+		delete node.assignedMember;
+	}
+	node.activations += 1;
+	node.updatedAt = ctx.now;
+	wf.activitySeq += 1;
+	clearRoundOutcome(node);
+
+	if (node.kind === "run") {
+		node.state = "running";
+		fx.runs.push({ nodeId: node.id, ...(triggerSender ? { triggerSender } : {}) });
+		return true;
+	}
+	node.state = "running";
+	fx.dispatch.push({ nodeId: node.id, ...(feedback ? { feedback } : {}) });
+	return true;
+}
+
+export function buildForwardAdjacency(wf: GraphWorkflowRecord): {
+	fwd: Map<string, string[]>;
+	rev: Map<string, string[]>;
+} {
+	const fwd = new Map<string, string[]>();
+	const rev = new Map<string, string[]>();
+	for (const e of wf.edges) {
+		if (e.back) continue;
+		const fList = fwd.get(e.from);
+		if (fList) fList.push(e.to);
+		else fwd.set(e.from, [e.to]);
+		const rList = rev.get(e.to);
+		if (rList) rList.push(e.from);
+		else rev.set(e.to, [e.from]);
+	}
+	return { fwd, rev };
+}
+
+export function reachableFrom(adj: ReadonlyMap<string, readonly string[]>, seeds: Iterable<string>): Set<string> {
+	const set = new Set(seeds);
+	const queue = [...set];
+	while (queue.length > 0) {
+		const cur = queue.shift()!;
+		for (const next of adj.get(cur) ?? []) {
+			if (set.has(next)) continue;
+			set.add(next);
+			queue.push(next);
+		}
+	}
+	return set;
+}
+
+/**
+ * Compute the loop body, strictly enclosing outer-loop exclusions, and reset scope for re-entering
+ * `targetNodeId` via one or more triggering back-edges `backs` (all having `b.to === targetNodeId`).
+ *
+ * Only strictly enclosing outer loops (`e.to !== targetNodeId`) are added to `outerOwned`: sibling
+ * back-edges sharing the same header (`e.to === targetNodeId`) belong to the SAME header cycle and
+ * must never be treated as enclosing outer loops.
+ */
+export function computeLoopResetScope(
+	wf: GraphWorkflowRecord,
+	targetNodeId: string,
+	backs: readonly GraphEdge[],
+	fwd: ReadonlyMap<string, readonly string[]>,
+): {
+	body: Set<string>;
+	currentClosure: Set<string>;
+	outerOwned: Set<string>;
+	resetSet: Set<string>;
+} {
+	const body = new Set<string>([targetNodeId]);
+	for (const b of backs) {
+		for (const id of loopBody(wf, targetNodeId, b.from)) body.add(id);
+	}
+	const currentClosure = reachableFrom(fwd, body);
+	const backIdSet = new Set(backs.map((b) => b.id));
+	// Nodes owned by a strictly enclosing (outer) loop: re-entering a nested inner loop must not reset
+	// outer-loop progress that is still in flight or already finished for this outer iteration.
+	const outerOwned = new Set<string>();
+	for (const e of wf.edges) {
+		if (
+			!e.back ||
+			backIdSet.has(e.id) ||
+			e.to === targetNodeId ||
+			!ownNodeEntry(wf, e.from) ||
+			!ownNodeEntry(wf, e.to)
+		) {
+			continue;
+		}
+		const outerClosure = reachableFrom(fwd, loopBody(wf, e.to, e.from));
+		if (!outerClosure.has(targetNodeId) || !currentClosure.has(e.from)) continue;
+		for (const id of outerClosure) {
+			if (!body.has(id)) outerOwned.add(id);
+		}
+	}
+	// Nodes the new round can reach again: the forward path body plus any parallel side branches or
+	// downstream chains reachable from it (excluding strictly enclosing-loop nodes).
+	const resetSet = new Set(body);
+	for (const id of currentClosure) {
+		if (resetSet.has(id) || outerOwned.has(id)) continue;
+		resetSet.add(id);
+	}
+	return { body, currentClosure, outerOwned, resetSet };
+}
+
+/**
+ * Find parallel sibling nodes inside `resetSet` relative to the triggering source node(s) `fromNodeIds`:
+ * nodes that are strictly incomparable in the forward DAG (neither ancestor nor descendant of any trigger).
+ * Upstream inner-loop nodes (e.g. `x` when outer `v -> a` rejects) remain ancestors of `v` and are excluded
+ * so outer rejection still cancels them immediately.
+ */
+export function findParallelSiblingsInResetSet(
+	wf: GraphWorkflowRecord,
+	targetNodeId: string,
+	fromNodeIds: readonly string[],
+	resetSet: ReadonlySet<string>,
+	fwd: ReadonlyMap<string, readonly string[]>,
+	rev: ReadonlyMap<string, readonly string[]>,
+): { running: GraphNodeRecord[]; halted: GraphNodeRecord[] } {
+	const related = new Set<string>([targetNodeId]);
+	for (const srcId of fromNodeIds) {
+		for (const id of reachableFrom(fwd, [srcId])) related.add(id);
+		for (const id of reachableFrom(rev, [srcId])) related.add(id);
+	}
+	// Only parallel siblings that can themselves trigger a back-edge into `targetNodeId` (directly or via
+	// their forward chain) are drained for merged feedback; plain side-branches without any back-edge to
+	// `targetNodeId` (e.g. `x -> z` beside `x -> y -> x`) are cancelled immediately on loop re-entry.
+	const peerBackSources = wf.edges
+		.filter((e) => e.back && e.to === targetNodeId && ownNodeEntry(wf, e.from))
+		.map((e) => e.from);
+	const feedsTargetLoop = reachableFrom(rev, peerBackSources);
+	const running: GraphNodeRecord[] = [];
+	const halted: GraphNodeRecord[] = [];
+	for (const id of wf.nodeOrder) {
+		if (!resetSet.has(id) || related.has(id) || !feedsTargetLoop.has(id)) continue;
+		const n = ownNodeEntry(wf, id);
+		if (!n) continue;
+		if (n.state === "running") running.push(n);
+		else if (n.state === "blocked" || n.state === "cancelled") halted.push(n);
+	}
+	return { running, halted };
+}
+
+/**
+ * Nodes whose forward activation is frozen while a deferred loop re-entry waits for parallel siblings
+ * to finish (prevents launching brand-new downstream stages on stale code that is already queued for rework).
+ */
+export function computePendingReentryFrozenNodes(
+	wf: GraphWorkflowRecord,
+	fwd: ReadonlyMap<string, readonly string[]>,
+): Set<string> {
+	const frozen = new Set<string>();
+	if (!wf.pendingLoopReentries) return frozen;
+	const edgeById = new Map(wf.edges.map((e) => [e.id, e]));
+	for (const [targetId, pending] of Object.entries(wf.pendingLoopReentries)) {
+		if (!Object.hasOwn(wf.pendingLoopReentries, targetId) || !pending) continue;
+		const backs = pending.entries
+			.map((entry) => edgeById.get(entry.edgeId))
+			.filter((e): e is GraphEdge => Boolean(e && e.back && e.to === targetId));
+		if (backs.length === 0) continue;
+		const { resetSet } = computeLoopResetScope(wf, targetId, backs, fwd);
+		for (const id of resetSet) {
+			if (id !== targetId) frozen.add(id);
+		}
+	}
+	return frozen;
+}
+
+export function formatLoopFeedbackBlock(wfId: string, back: GraphEdge, st: GraphEdgeState, detail: string): string {
+	const effMax = effectiveEdgeMax(back, st);
+	const bound = effMax !== undefined ? `${st.runs}/${effMax}` : `#${st.runs}`;
+	const header = `[workflow ${wfId} · loop ${back.from} → ${back.to} ${bound}]`;
+	const clean = redactCommandSecrets(detail).trim();
+	return clean ? `${header}\n${clean}` : header;
+}
+
+function nodeDisplayLabel(codenameOf: (memberName: string) => string, node: GraphNodeRecord): string {
+	if (node.kind === "run") return "run gate";
+	const who = node.assignedMember ?? node.target;
+	return who ? codenameOf(who) : node.id;
+}
+
+/**
+ * Re-enter the cycle closed by one or more triggering back-edges `backs` (all targeting `targetNodeId`).
+ *
+ * Preserves `runs` counters on `backs` and on any edge incident to `targetNodeId` (such as an outer loop bound
+ * like `audit -> fix (fail, max=2)`), while resetting strictly nested inner-loop counters so inner loops
+ * start fresh on each outer iteration, and clearing stale `fired` tokens on all non-triggering edges leaving
+ * `resetSet` so prior-round back-edges never linger as `✓ fired`.
+ */
+export function reenterLoop(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	targetNodeId: string,
+	backs: readonly GraphEdge[],
+	fx: Effects,
+	feedback: string,
+	triggerSender?: string,
+): void {
+	if (backs.length === 0) return;
+	const { fwd } = buildForwardAdjacency(wf);
+	const { body, resetSet } = computeLoopResetScope(wf, targetNodeId, backs, fwd);
+	const backIdSet = new Set(backs.map((b) => b.id));
+	// Adjacency restricted to the loop body and excluding the header `targetNodeId`: an edge whose return path stays
+	// inside this region belongs to a cycle strictly inside the current loop.
+	const innerAdj = new Map<string, string[]>();
+	// Full internal adjacency, used to detect edges that also lie on a cycle closed through the header.
+	const graphAdj = new Map<string, string[]>();
+	for (const e of wf.edges) {
+		const all = graphAdj.get(e.from) ?? [];
+		all.push(e.to);
+		graphAdj.set(e.from, all);
+		if (e.from === targetNodeId || e.to === targetNodeId) continue;
+		if (!body.has(e.from) || !body.has(e.to)) continue;
+		const list = innerAdj.get(e.from) ?? [];
+		list.push(e.to);
+		innerAdj.set(e.from, list);
+	}
+	const reachable = (
+		adj: Map<string, string[]>,
+		from: string,
+		to: string,
+		blocked?: ReadonlySet<string>,
+	): boolean => {
+		if (from === to) return true;
+		const seen = new Set<string>([from]);
+		const queue = [from];
+		while (queue.length > 0) {
+			const cur = queue.shift()!;
+			for (const next of adj.get(cur) ?? []) {
+				if (blocked?.has(next)) continue;
+				if (next === to) return true;
+				if (!seen.has(next)) {
+					seen.add(next);
+					queue.push(next);
+				}
+			}
+		}
+		return false;
+	};
+	// True when `e` also lies on a cycle closed through the header `targetNodeId`: an overlapping loop that shares
+	// this edge with the re-entered outer cycle (e.g. `y -> z` on both `h -> x -> y -> z -> h` and
+	// `y -> z -> w -> y`). Such a shared edge must keep its `runs` counter because its bound spans the outer
+	// loop too; resetting it on outer re-entry would let the outer cycle run without bound. Conservative: it
+	// requires both a path from `e.to` back to the header avoiding `e.from` and a path from the header to
+	// `e.from` avoiding `e.to` (a cycle through the header needs internally vertex-disjoint such paths).
+	const liesOnHeaderCycle = (e: GraphEdge): boolean => {
+		if (!reachable(graphAdj, e.to, targetNodeId, new Set([e.from]))) return false;
+		return reachable(graphAdj, targetNodeId, e.from, new Set([e.to]));
+	};
+	for (const id of resetSet) {
+		const n = ownNodeEntry(wf, id);
+		if (!n || id === targetNodeId) continue;
+		if (n.state === "running" && n.kind === "run") {
+			fx.abortRuns.push(id);
+		}
+		if (n.kind === "agent" && n.taskId) {
+			if (n.state === "running") fx.cancelTasks.push({ nodeId: n.id, taskId: n.taskId });
+			n.historyTaskIds = [...(n.historyTaskIds ?? []), n.taskId];
+			delete n.taskId;
+			delete n.assignedMember;
+		}
+		n.state = "waiting";
+		clearRoundOutcome(n);
+		delete n.enteredVia;
+		delete n.enteredViaEdges;
+		n.updatedAt = ctx.now;
+	}
+	if (wf.pendingLoopReentries) {
+		for (const pendingTarget of Object.keys(wf.pendingLoopReentries)) {
+			if (pendingTarget !== targetNodeId && resetSet.has(pendingTarget)) {
+				delete wf.pendingLoopReentries[pendingTarget];
+			}
+		}
+		if (Object.keys(wf.pendingLoopReentries).length === 0) delete wf.pendingLoopReentries;
+	}
+	for (const e of wf.edges) {
+		if (backIdSet.has(e.id)) continue;
+		const st = edgeState(wf, e);
+		// Reset tokens on ALL non-triggering edges (forward AND prior-round back-edges) leaving `resetSet`
+		// so stale `✓ fired` indicators never linger into later rounds (outer/shared-header `runs` stay intact).
+		if (resetSet.has(e.from)) {
+			st.token = "none";
+		}
+		// Reset run counters ONLY on strictly inner cycles: the edge must remain on a cycle inside the body
+		// with `targetNodeId` removed (so outer-loop bound edges, even when not adjacent to `targetNodeId`, keep their
+		// count), and must not also lie on a cycle through the header (overlapping loops sharing the edge).
+		if (
+			body.has(e.from) &&
+			body.has(e.to) &&
+			e.from !== targetNodeId &&
+			e.to !== targetNodeId &&
+			reachable(innerAdj, e.to, e.from) &&
+			!liesOnHeaderCycle(e)
+		) {
+			st.runs = 0;
+			delete st.extraMax;
+		}
+	}
+	const target = ownNodeEntry(wf, targetNodeId);
+	if (!target) return;
+	if (target.state === "running" && target.kind === "run") {
+		fx.abortRuns.push(target.id);
+	}
+	if (target.state === "running" && target.kind === "agent" && target.taskId) {
+		fx.cancelTasks.push({ nodeId: target.id, taskId: target.taskId });
+	}
+	target.state = "waiting";
+	target.enteredVia = backs[backs.length - 1]!.id;
+	if (backs.length > 1) target.enteredViaEdges = backs.map((b) => b.id);
+	else delete target.enteredViaEdges;
+	activateNode(ctx, wf, target, fx, feedback, triggerSender);
+}
+
+/**
+ * Flush any deferred loop re-entry whose parallel siblings have finished cleanly:
+ * - If all queued entries remain within budget, increments `runs` and fires `reenterLoop` ONCE with merged
+ *   feedback (and `enteredViaEdges` piping every failed sibling's deliverable).
+ * - If any queued entry exhausted its `max` budget, blocks the exhausted node(s) cleanly with a combined
+ *   reason summarizing all sibling failures (without charging phantom runs to non-exhausted siblings).
+ */
+export function flushPendingLoopReentries(ctx: TransitionCtx, wf: GraphWorkflowRecord, fx: Effects): boolean {
+	if (!wf.pendingLoopReentries) return false;
+	const { fwd, rev } = buildForwardAdjacency(wf);
+	const edgeById = new Map(wf.edges.map((e) => [e.id, e]));
+	let dirty = false;
+
+	for (const targetId of Object.keys(wf.pendingLoopReentries)) {
+		const pendingMap = wf.pendingLoopReentries;
+		const pending = pendingMap ? ownRecordValue(pendingMap, targetId) : undefined;
+		if (!pendingMap || !pending) continue;
+		const validEntries: Array<{ entry: GraphPendingLoopEntry; edge: GraphEdge }> = [];
+		for (const entry of pending.entries) {
+			const edge = edgeById.get(entry.edgeId);
+			if (edge && edge.back && edge.to === targetId && ownNodeEntry(wf, entry.fromNodeId)) {
+				validEntries.push({ entry, edge });
+			}
+		}
+		if (validEntries.length === 0) {
+			delete pendingMap[targetId];
+			if (Object.keys(pendingMap).length === 0) delete wf.pendingLoopReentries;
+			dirty = true;
+			continue;
+		}
+		const backs = validEntries.map((v) => v.edge);
+		const { resetSet } = computeLoopResetScope(wf, targetId, backs, fwd);
+		const siblings = findParallelSiblingsInResetSet(
+			wf,
+			targetId,
+			validEntries.map((v) => v.entry.fromNodeId),
+			resetSet,
+			fwd,
+			rev,
+		);
+		if (siblings.running.length > 0) continue;
+		// If an unrelated parallel sibling crashed or was explicitly cancelled, preserve its halted state so
+		// `settleQuiescence` surfaces the failure/cancellation instead of wiping it via a loop reset.
+		if (siblings.halted.length > 0) continue;
+
+		delete pendingMap[targetId];
+		if (Object.keys(pendingMap).length === 0) delete wf.pendingLoopReentries;
+
+		const exhaustedItems: Array<{ entry: GraphPendingLoopEntry; edge: GraphEdge; runs: number; effMax: number }> = [];
+		for (const item of validEntries) {
+			const st = edgeState(wf, item.edge);
+			const effMax = effectiveEdgeMax(item.edge, st);
+			if (item.entry.exhausted === true || (effMax !== undefined && st.runs >= effMax)) {
+				exhaustedItems.push({
+					...item,
+					runs: st.runs,
+					effMax: effMax ?? st.runs,
+				});
+			}
+		}
+
+		if (exhaustedItems.length > 0) {
+			const first = exhaustedItems[0]!;
+			const extraExhausted =
+				exhaustedItems.length > 1
+					? ` (+ ${exhaustedItems
+							.slice(1)
+							.map((x) => `${x.edge.from} -> ${x.edge.to} (${x.runs}/${x.effMax})`)
+							.join(", ")})`
+					: "";
+			const detailParts = validEntries
+				.map((v) => {
+					const text = redactCommandSecrets(v.entry.feedback).trim();
+					return text ? `[${v.entry.fromNodeId}] ${text}` : undefined;
+				})
+				.filter((s): s is string => Boolean(s));
+			const combinedReason =
+				detailParts.length > 0
+					? `loop limit reached on ${first.edge.from} -> ${first.edge.to} (${first.runs}/${first.effMax})${extraExhausted}: ${detailParts.join(" | ")}`
+					: first.entry.exhaustedReason ??
+						`loop limit reached on ${first.edge.from} -> ${first.edge.to} (${first.runs}/${first.effMax})${extraExhausted}`;
+			for (const ex of exhaustedItems) {
+				const src = ownNodeEntry(wf, ex.entry.fromNodeId);
+				if (!src) continue;
+				src.state = "blocked";
+				src.blockReason = combinedReason;
+				src.blockedLoopEdges = [ex.edge.id];
+				src.updatedAt = ctx.now;
+			}
+			fx.blocked.push({ nodeId: first.entry.fromNodeId, reason: combinedReason });
+			dirty = true;
+			continue;
+		}
+
+		const blocks: string[] = [];
+		let triggerSender: string | undefined;
+		for (const item of validEntries) {
+			const st = edgeState(wf, item.edge);
+			st.runs += 1;
+			st.token = "fired";
+			blocks.push(formatLoopFeedbackBlock(wf.id, item.edge, st, item.entry.feedback));
+			if (item.entry.triggerSender) triggerSender = item.entry.triggerSender;
+		}
+		reenterLoop(ctx, wf, targetId, backs, fx, blocks.join("\n\n"), triggerSender);
+		dirty = true;
+	}
+	return dirty;
+}
+
+/**
+ * Route a completed node's outgoing edges based on its recorded outcome (`verdict`).
+ *
+ * Checks `max=N` budget on ANY matched edge (whether forward or back-edge!), so `audit -> fix (fail, max=2)`
+ * stops cleanly after 2 failed fix rounds without launching a wasted 3rd fix.
+ * When a back-edge fires while parallel sibling nodes in the loop reset scope are still running, defers
+ * re-entry until those siblings finish, sends them a live non-disruptive notice of what already failed,
+ * and merges all collected sibling failure reports into a single re-entry of `back.to`.
+ */
+export function routeCompletion(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
+	fx: Effects,
+	failReason?: string,
+): void {
+	const outs = wf.edges.filter((e) => e.from === node.id);
+	const matched = outs.filter((e) => edgeMatchesOutcome(e, node));
+
+	const back = matched.find((e) => e.back);
+	if (back) {
+		const st = edgeState(wf, back);
+		const effMax = effectiveEdgeMax(back, st);
+		const isExhausted = effMax !== undefined && st.runs >= effMax;
+		const detail = redactCommandSecrets(failReason ?? node.outputSummary ?? "").trim();
+		const exhaustedReason = isExhausted
+			? `loop limit reached on ${back.from} -> ${back.to} (${st.runs}/${effMax})${detail ? `: ${detail}` : ""}`
+			: undefined;
+
+		const { fwd, rev } = buildForwardAdjacency(wf);
+		const existingPending = wf.pendingLoopReentries ? ownRecordValue(wf.pendingLoopReentries, back.to) : undefined;
+		const edgeById = new Map(wf.edges.map((e) => [e.id, e]));
+		const combinedBacks: GraphEdge[] = [];
+		const combinedFromIds: string[] = [];
+		if (existingPending) {
+			for (const pe of existingPending.entries) {
+				const prevEdge = edgeById.get(pe.edgeId);
+				if (prevEdge && prevEdge.back && prevEdge.to === back.to && !combinedBacks.some((b) => b.id === prevEdge.id)) {
+					combinedBacks.push(prevEdge);
+					combinedFromIds.push(pe.fromNodeId);
+				}
+			}
+		}
+		if (!combinedBacks.some((b) => b.id === back.id)) {
+			combinedBacks.push(back);
+			combinedFromIds.push(node.id);
+		}
+		const { resetSet } = computeLoopResetScope(wf, back.to, combinedBacks, fwd);
+		const siblings = findParallelSiblingsInResetSet(wf, back.to, combinedFromIds, resetSet, fwd, rev);
+
+		const triggerSender = node.kind === "agent" ? node.assignedMember : undefined;
+		if (siblings.running.length > 0 || existingPending) {
+			const entry: GraphPendingLoopEntry = {
+				edgeId: back.id,
+				fromNodeId: node.id,
+				feedback: detail,
+				...(triggerSender ? { triggerSender } : {}),
+				...(isExhausted ? { exhausted: true, exhaustedReason } : {}),
+				at: ctx.now,
+			};
+			if (!wf.pendingLoopReentries) {
+				wf.pendingLoopReentries = Object.create(null) as Record<string, GraphPendingLoopReentry>;
+			}
+			const bucket = ownRecordValue(wf.pendingLoopReentries, back.to);
+			if (bucket) {
+				const idx = bucket.entries.findIndex((e) => e.edgeId === back.id);
+				if (idx >= 0) bucket.entries[idx] = entry;
+				else bucket.entries.push(entry);
+			} else {
+				wf.pendingLoopReentries[back.to] = {
+					targetNodeId: back.to,
+					entries: [entry],
+					sinceAt: ctx.now,
+				};
+			}
+			if (siblings.running.length > 0) {
+				const fromLabel = nodeDisplayLabel(ctx.codenameOf, node);
+				for (const sib of siblings.running) {
+					if (sib.kind !== "agent" || !sib.assignedMember) continue;
+					fx.siblingNotices.push({
+						nodeId: sib.id,
+						member: sib.assignedMember,
+						...(sib.taskId ? { taskId: sib.taskId } : {}),
+						fromNodeId: node.id,
+						fromLabel,
+						targetNodeId: back.to,
+						summary: detail || `${node.id} returned fail`,
+						...(isExhausted ? { exhausted: true } : {}),
+					});
+				}
+			}
+			return;
+		}
+
+		if (isExhausted) {
+			const reason = exhaustedReason!;
+			node.state = "blocked";
+			node.blockReason = reason;
+			node.blockedLoopEdges = [back.id];
+			fx.blocked.push({ nodeId: node.id, reason });
+			return;
+		}
+
+		st.runs += 1;
+		st.token = "fired";
+		const feedback = formatLoopFeedbackBlock(wf.id, back, st, detail);
+		reenterLoop(ctx, wf, back.to, [back], fx, feedback, triggerSender);
+		return;
+	}
+
+	// Check cycle budget on EVERY matched forward edge that carries `max=N` (e.g. `audit -> fix (fail, max=2)`).
+	const exhausted: Array<{ edge: GraphEdge; runs: number; effMax: number }> = [];
+	for (const e of matched) {
+		const st = edgeState(wf, e);
+		const effMax = effectiveEdgeMax(e, st);
+		if (effMax === undefined) continue;
+		if (st.runs >= effMax) {
+			exhausted.push({ edge: e, runs: st.runs, effMax });
+		}
+	}
+	if (exhausted.length > 0) {
+		const first = exhausted[0]!;
+		const extraEdges =
+			exhausted.length > 1
+				? ` (+ ${exhausted.slice(1).map((x) => `${x.edge.from} -> ${x.edge.to} (${x.runs}/${x.effMax})`).join(", ")})`
+				: "";
+		const reason = `loop limit reached on ${first.edge.from} -> ${first.edge.to} (${first.runs}/${first.effMax})${extraEdges}${failReason ? `: ${failReason}` : ""}`;
+		node.state = "blocked";
+		node.blockReason = reason;
+		node.blockedLoopEdges = exhausted.map((x) => x.edge.id);
+		fx.blocked.push({ nodeId: node.id, reason });
+		return;
+	}
+
+	const isStandaloneReadOnlyEval =
+		wf.nodeOrder.length === 1 && outs.length === 0 && node.kind === "agent" && node.readOnly === true && !wf.worktreeId;
+	// A writable agent node with explicit pass/fail edges routes by verdict just like a verdict node
+	// (`nodeRequiresExplicitVerdict`), so an unhandled fail verdict must block instead of settling.
+	const isVerdictGate =
+		isVerdictNode(node) || (node.kind === "agent" && outs.some((e) => e.when === "pass" || e.when === "fail"));
+	if (matched.length === 0 && isVerdictGate && node.verdict === "fail" && !isStandaloneReadOnlyEval) {
+		const reason = failReason ?? `"${node.id}" returned fail and no outgoing edge handles fail`;
+		node.state = "blocked";
+		node.blockReason = reason;
+		fx.blocked.push({ nodeId: node.id, reason });
+		return;
+	}
+
+	for (const e of outs) {
+		const st = edgeState(wf, e);
+		if (e.back) {
+			// Node completed without taking this back-edge (e.g. passed on a later round): clear any stale
+			// `fired` token from an earlier round while preserving its historical `runs` counter.
+			st.token = "none";
+			continue;
+		}
+		if (matched.includes(e)) {
+			st.token = "fired";
+			st.runs += 1;
+		} else {
+			st.token = "skipped";
+		}
+	}
+}
+
+export function skipOutgoing(wf: GraphWorkflowRecord, nodeId: string): void {
+	for (const e of wf.edges) {
+		if (e.from !== nodeId || e.back) continue;
+		const st = edgeState(wf, e);
+		if (st.token === "none") st.token = "skipped";
+	}
+}
+
+/** Advance joins to a fixed point: resolve external edges, activate entry nodes, skip all-null joins, activate satisfied joins. */
+export function advanceInLock(ctx: TransitionCtx, wf: GraphWorkflowRecord, fx: Effects, activateEntries = false): boolean {
+	let dirty = false;
+	if (activateEntries) {
+		for (const id of wf.entryNodes) {
+			const node = ownNodeEntry(wf, id);
+			if (!node || node.state !== "waiting") continue;
+			if (activateNode(ctx, wf, node, fx)) dirty = true;
+		}
+	}
+	let changed = true;
+	while (changed) {
+		changed = false;
+		if (flushPendingLoopReentries(ctx, wf, fx)) {
+			changed = true;
+			dirty = true;
+		}
+		const { fwd } = buildForwardAdjacency(wf);
+		const frozenByPending = computePendingReentryFrozenNodes(wf, fwd);
+		for (const e of wf.edges) {
+			if (ownNodeEntry(wf, e.from)) continue;
+			const st = edgeState(wf, e);
+			if (st.token !== "none") continue;
+			const token = evaluateExternalEdge(ctx, e);
+			if (token === "none") continue;
+			st.token = token;
+			if (token === "fired") st.runs += 1;
+			changed = true;
+			dirty = true;
+		}
+		for (const id of wf.nodeOrder) {
+			const node = ownNodeEntry(wf, id);
+			if (!node || node.state !== "waiting") continue;
+			if (frozenByPending.has(id)) continue;
+			const fwdIn = wf.edges.filter((e) => e.to === id && !e.back);
+			if (fwdIn.length === 0) continue;
+			const tokens = fwdIn.map((e) => edgeState(wf, e).token);
+			if (tokens.some((t) => t === "none")) continue;
+			if (tokens.every((t) => t === "skipped")) {
+				node.state = "skipped";
+				node.updatedAt = ctx.now;
+				skipOutgoing(wf, id);
+				changed = true;
+				dirty = true;
+				continue;
+			}
+			delete node.enteredVia;
+			delete node.enteredViaEdges;
+			if (activateNode(ctx, wf, node, fx)) {
+				changed = true;
+				dirty = true;
+			}
+		}
+	}
+	if (dirty) wf.updatedAt = ctx.now;
+	return dirty;
+}
+
+// ---------------------------------------------------------------------------
+// Pure in-lock lifecycle transitions (quiescence, delivery, run, failure, settle, rework, cancel)
+// ---------------------------------------------------------------------------
+
+/** Pure quiescence settlement state transition using pre-sampled worktree and external-edge status. */
+export function settleQuiescenceInLock(
+	wf: GraphWorkflowRecord,
+	options: {
+		now: number;
+		hasPendingExternal: boolean;
+		freshBlocked: ReadonlyArray<{ nodeId: string; reason: string }>;
+		lookupWorktree: (id: string) => PreSampledWorktreeStatus | undefined;
+		isNonReadOnlyManager: (node: GraphNodeRecord) => boolean;
+	},
+): QuiescenceSettlementDecision | undefined {
+	if (wf.status !== "running") return undefined;
+	if (!isWorkflowQuiescent(wf) || options.hasPendingExternal) {
+		return undefined;
+	}
+
+	const nodes = Object.values(wf.nodes);
+	const blockedNode = nodes.find((n) => n.state === "blocked");
+	if (blockedNode) {
+		wf.status = "blocked";
+		wf.notifiedSeq = wf.activitySeq;
+		wf.updatedAt = options.now;
+		const reason =
+			options.freshBlocked.find((b) => b.nodeId === blockedNode.id)?.reason ??
+			blockedNode.blockReason ??
+			"workflow blocked";
+		return {
+			kind: "blocked",
+			snapshot: structuredClone(wf),
+			blockedNode: structuredClone(blockedNode),
+			reason,
+		};
+	}
+
+	// A node task was cancelled (e.g. cascade cancellation) and nothing is running or blocked: settle the whole workflow as cancelled instead of treating it as a clean completion.
+	const cancelledNodes = nodes.filter((n) => n.state === "cancelled");
+	if (cancelledNodes.length > 0) {
+		wf.status = "cancelled";
+		delete wf.pendingLoopReentries;
+		wf.notifiedSeq = wf.activitySeq;
+		wf.updatedAt = options.now;
+		const reason = cancelledNodes
+			.map((n) => `node "${n.id}": ${n.blockReason ?? "task was cancelled"}`)
+			.join("; ");
+		return { kind: "cancelled", snapshot: structuredClone(wf), reason };
+	}
+
+	// Reached clean completion! Check whether this pipeline holds an active git worktree.
+	let wt = wf.worktreeId ? options.lookupWorktree(wf.worktreeId) : undefined;
+	// Defensive invariant: if any step task of this workflow unexpectedly holds a live non-department worktree
+	// on disk while `wf.worktreeId` is unset, NEVER auto-archive as `completed` and strand an orphan worktree.
+	if (!wt && !wf.worktreeId) {
+		const stepIds = new Set<string>();
+		for (const n of nodes) {
+			if (n.taskId) stepIds.add(n.taskId);
+			if (n.historyTaskIds) {
+				for (const hid of n.historyTaskIds) stepIds.add(hid);
+			}
+		}
+		for (const stepId of stepIds) {
+			const candidate = options.lookupWorktree(stepId);
+			if (!candidate || !candidate.isLivePipelineCandidate) continue;
+			wt = candidate;
+			wf.worktreeId = candidate.taskId;
+			break;
+		}
+	}
+	const hasLiveWt = Boolean(wt && wt.isLiveNonDept);
+	// A running workflow cannot legitimately have its live worktree record cleaned up from under it; if its
+	// pipeline worktree record or directory is missing, stop at awaiting_settlement instead of treating the
+	// vanished worktree as "no worktree" and archiving the pipeline as completed.
+	const ownsPipelineWorktree = Boolean(wf.worktreeId);
+	// Non-read-only manager steps run on their standing `dept-*` branch (or non-Git workspace) rather than a
+	// pipeline worktree (`wf.worktreeId` is unset). Hold them in `awaiting_settlement` so the superior can
+	// accept, request rework round #2 via `create_wf({ wfId })`, or cancel via `finish_wf` before archiving
+	// or auto-dissolving a temporary department.
+	const hasExecutedNonReadOnlyManager = nodes.some(
+		(n) => n.state !== "skipped" && options.isNonReadOnlyManager(n),
+	);
+	if (hasLiveWt || ownsPipelineWorktree || hasExecutedNonReadOnlyManager) {
+		wf.status = "awaiting_settlement";
+		wf.notifiedSeq = wf.activitySeq;
+		wf.updatedAt = options.now;
+		wf.enteredSettlementAt = wf.updatedAt;
+		return { kind: "awaiting_settlement", snapshot: structuredClone(wf) };
+	}
+
+	// Pure read-only (or no-worktree) pipeline: auto-complete and archive immediately (0 finish_wf calls!).
+	wf.status = "completed";
+	wf.notifiedSeq = wf.activitySeq;
+	wf.updatedAt = options.now;
+	return { kind: "completed", snapshot: structuredClone(wf) };
+}
+
+export function applyRunOutcomeInLock(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	nodeId: string,
+	activation: number,
+	apply: (node: GraphNodeRecord, wf: GraphWorkflowRecord, now: number) => string | undefined,
+	fx: Effects,
+): { id: string; owner: string; ok: boolean; detail: string | undefined } | undefined {
+	const node = ownNodeEntry(wf, nodeId);
+	if (!node || wf.status !== "running" || node.state !== "running" || node.activations !== activation) {
+		return undefined;
+	}
+	const failReason = apply(node, wf, ctx.now);
+	const ok = node.verdict === "pass";
+	const detail = ok ? node.outputSummary : failReason || node.outputSummary;
+	node.updatedAt = ctx.now;
+	routeCompletion(ctx, wf, node, fx, failReason);
+	advanceInLock(ctx, wf, fx);
+	return { id: wf.id, owner: wf.owner, ok, detail };
+}
+
+export interface TaskDeliveredTransitionInput {
+	taskId: string;
+	workflowNodeId: string;
+	senderName: string;
+	senderLabel: string;
+	deliverableVersion: number;
+	summaryLine: string;
+	summary: string;
+	body: string;
+	deliverablePath?: string;
+	explicitVerdict?: DeliverableVerdict;
+	selfVerifySummary?: string;
+	risksCount?: number;
+	safeBrief?: DeliverableDecisionBrief;
+	preEndDigest?: string;
+	recordPoolRoute?: (wf: GraphWorkflowRecord, node: GraphNodeRecord, senderName: string) => void;
+}
+
+export type TaskDeliveredTransitionResult =
+	| "ignore"
+	| "refreshed"
+	| {
+			status: "routed";
+			wf: { id: string; owner: string; ownerDepartment: string };
+			verdict?: "pass" | "fail";
+	  };
+
+export function applyTaskDeliveredInLock(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	input: TaskDeliveredTransitionInput,
+	fx: Effects,
+): TaskDeliveredTransitionResult {
+	const node = ownNodeEntry(wf, input.workflowNodeId);
+	if (
+		!node ||
+		wf.status !== "running" ||
+		node.historyTaskIds?.includes(input.taskId) ||
+		(node.taskId !== undefined && node.taskId !== input.taskId)
+	) {
+		return "ignore";
+	}
+	node.taskId ??= input.taskId;
+	node.assignedMember = input.senderName;
+	input.recordPoolRoute?.(wf, node, input.senderName);
+	node.outputSummary = input.summaryLine;
+	if (input.deliverablePath) node.outputPath = input.deliverablePath;
+	const cleanSelfVerify = input.selfVerifySummary?.trim()
+		? clipText(redactCommandSecrets(input.selfVerifySummary.trim()), 160, "…")
+		: undefined;
+	if (cleanSelfVerify) node.selfVerifySummary = cleanSelfVerify;
+	else delete node.selfVerifySummary;
+	if (typeof input.risksCount === "number" && Number.isFinite(input.risksCount) && input.risksCount > 0) {
+		node.risksCount = Math.floor(input.risksCount);
+	} else {
+		delete node.risksCount;
+	}
+	if (input.safeBrief) node.deliverableBrief = input.safeBrief;
+	else delete node.deliverableBrief;
+	node.evaluatedVersion = input.deliverableVersion;
+	node.updatedAt = ctx.now;
+	if (!node.readOnly && !wf.contributors.includes(input.senderName)) {
+		wf.contributors.push(input.senderName);
+	}
+	if (workflowHasMutableContent(wf)) {
+		const endDigest = input.preEndDigest;
+		if (node.readOnly) {
+			const startDigest = node.startArtifactDigest;
+			if (startDigest && endDigest && startDigest !== endDigest) {
+				node.artifactStaleOnComplete = true;
+				delete node.artifactDigest;
+				delete node.artifactRev;
+			} else if (endDigest) {
+				const rev = recordWorkflowContentRevision(wf, endDigest, ctx.now);
+				node.artifactDigest = endDigest;
+				if (rev !== undefined) node.artifactRev = rev;
+				delete node.artifactStaleOnComplete;
+			} else {
+				delete node.artifactDigest;
+				delete node.artifactRev;
+				delete node.artifactStaleOnComplete;
+			}
+			delete node.startArtifactDigest;
+		} else {
+			if (endDigest) {
+				const rev = recordWorkflowContentRevision(wf, endDigest, ctx.now);
+				node.artifactDigest = endDigest;
+				if (rev !== undefined) node.artifactRev = rev;
+			} else {
+				delete node.artifactDigest;
+				delete node.artifactRev;
+			}
+			delete node.artifactStaleOnComplete;
+			delete node.startArtifactDigest;
+		}
+	}
+	if (node.state !== "running") return "refreshed";
+	let failReason: string | undefined;
+	const needsVerdict = nodeRequiresExplicitVerdict(wf, node);
+	if (needsVerdict) {
+		if (input.explicitVerdict === undefined) {
+			const reason = `Node "${node.id}" drives conditional/gate workflow routing and completed without an explicit deliver({ verdict: "pass" | "fail" }).`;
+			node.state = "blocked";
+			node.blockReason = reason;
+			fx.blocked.push({ nodeId: node.id, reason });
+			advanceInLock(ctx, wf, fx);
+			return {
+				status: "routed",
+				wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
+				verdict: node.verdict,
+			};
+		}
+		const passed = input.explicitVerdict === "pass";
+		node.verdict = input.explicitVerdict;
+		node.state = passed ? "passed" : "failed";
+		if (!passed) {
+			failReason = `Evaluation by ${input.senderLabel} returned fail: ${clipText(redactCommandSecrets(input.summary || input.body), 420, "…")}`;
+		}
+	} else {
+		if (input.explicitVerdict) {
+			node.verdict = input.explicitVerdict;
+			node.state = node.readOnly ? (input.explicitVerdict === "pass" ? "passed" : "failed") : "done";
+		} else {
+			node.state = "done";
+		}
+	}
+	routeCompletion(ctx, wf, node, fx, failReason);
+	advanceInLock(ctx, wf, fx);
+	return {
+		status: "routed",
+		wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
+		verdict: node.verdict,
+	};
+}
+
+export function applyTaskFailedInLock(
+	wf: GraphWorkflowRecord,
+	input: {
+		taskId: string;
+		workflowNodeId: string;
+		reason: string;
+		fallbackText?: string;
+		reportPath?: string;
+		senderName?: string;
+	},
+	fx: Effects,
+	now: number,
+): { wf: { id: string; owner: string; ownerDepartment: string }; senderName?: string } | undefined {
+	const cur = ownNodeEntry(wf, input.workflowNodeId);
+	if (!cur || wf.status !== "running" || cur.state !== "running" || cur.taskId !== input.taskId) {
+		return undefined;
+	}
+	if (input.senderName) cur.assignedMember = input.senderName;
+	if (input.fallbackText) cur.outputSummary = clipText(redactCommandSecrets(input.fallbackText), MAX_UPSTREAM_SUMMARY_CHARS, "…");
+	if (input.reportPath) cur.outputPath = input.reportPath;
+	cur.state = "blocked";
+	cur.blockReason = input.reason;
+	cur.updatedAt = now;
+	fx.blocked.push({ nodeId: cur.id, reason: input.reason });
+	return {
+		wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
+		senderName: input.senderName ?? cur.assignedMember,
+	};
+}
+
+export interface SettledTaskHistoryView {
+	target?: string;
+	targetLabel?: string;
+	summary?: string;
+	deliverablePath?: string;
+	reportPath?: string;
+	deliverableVersion?: number;
+	deliverableVerdict?: DeliverableVerdict;
+}
+
+export function applyTaskSettledInLock(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	taskId: string,
+	outcome: "done" | "cancelled",
+	hist: SettledTaskHistoryView | undefined,
+	fx: Effects,
+): boolean {
+	if (wf.status !== "running") return false;
+	let dirty = false;
+	for (const node of Object.values(wf.nodes)) {
+		if (node.taskId !== taskId) continue;
+		if (outcome === "cancelled" && !isTerminalNodeState(node.state)) {
+			node.state = "cancelled";
+			node.blockReason = `Cancelled: task ${taskId} was cancelled`;
+			node.updatedAt = ctx.now;
+			skipOutgoing(wf, node.id);
+			dirty = true;
+		} else if (outcome === "done" && node.state === "running") {
+			if (hist) {
+				if (hist.target && !node.assignedMember) node.assignedMember = hist.target;
+				if (hist.summary && !node.outputSummary) {
+					node.outputSummary = clipText(redactCommandSecrets(hist.summary), MAX_UPSTREAM_SUMMARY_CHARS, "…");
+				}
+				if ((hist.deliverablePath || hist.reportPath) && !node.outputPath) {
+					node.outputPath = hist.deliverablePath || hist.reportPath;
+				}
+				if (hist.deliverableVersion !== undefined && node.evaluatedVersion === undefined) {
+					node.evaluatedVersion = hist.deliverableVersion;
+				}
+				if (hist.deliverableVerdict && node.verdict === undefined) {
+					node.verdict = hist.deliverableVerdict;
+				}
+				if (!node.readOnly && hist.target && !wf.contributors.includes(hist.target)) {
+					wf.contributors.push(hist.target);
+				}
+			}
+			// Step settled without a separate deliver RPC: fail closed on verdict nodes instead of silently assuming pass.
+			const needsVerdict = nodeRequiresExplicitVerdict(wf, node);
+			if (needsVerdict && node.verdict === undefined) {
+				const reason = `Node "${node.id}" drives conditional/gate workflow routing and settled without an explicit deliver({ verdict: "pass" | "fail" }).`;
+				node.state = "blocked";
+				node.blockReason = reason;
+				node.updatedAt = ctx.now;
+				fx.blocked.push({ nodeId: node.id, reason });
+				dirty = true;
+				continue;
+			}
+			let failReason: string | undefined;
+			if (needsVerdict && node.verdict) {
+				const passed = node.verdict === "pass";
+				node.state = passed ? "passed" : "failed";
+				if (!passed) {
+					const who = hist?.targetLabel || node.assignedMember || node.target || node.id;
+					failReason = `Evaluation by ${who} returned fail: ${clipText(redactCommandSecrets(hist?.summary || node.outputSummary || "failed"), 420, "…")}`;
+				}
+			} else if (node.verdict) {
+				node.state = node.readOnly ? (node.verdict === "fail" ? "failed" : "passed") : "done";
+			} else {
+				node.state = "done";
+			}
+			node.updatedAt = ctx.now;
+			routeCompletion(ctx, wf, node, fx, failReason);
+			dirty = true;
+		}
+	}
+	if (advanceInLock(ctx, wf, fx)) dirty = true;
+	return dirty;
+}
+
+export function applyReworkRoundInLock(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	component: CompiledComponent,
+	options: { name?: string; compIsSingle: boolean },
+	fx: Effects,
+): { ok: true; round: number } | { ok: false; message: string } {
+	if (wf.status !== "awaiting_settlement" && wf.status !== "blocked") {
+		return { ok: false, message: `Workflow "${wf.id}" changed state concurrently; refresh with get_wf.` };
+	}
+	const roundArchive: GraphRoundArchive = {
+		round: wf.round,
+		startedAt: wf.roundStartedAt,
+		endedAt: ctx.now,
+		status: wf.status,
+		nodeSummary: summarizeRoundNodes(wf),
+	};
+	wf.roundsHistory = [...(wf.roundsHistory ?? []), roundArchive];
+	wf.round += 1;
+	wf.reworkCount = wf.round - 1;
+	if (options.name) wf.name = clipText(redactCommandSecrets(options.name), MAX_WORKFLOW_NAME_CHARS, "…");
+	wf.nodes = component.nodes;
+	wf.nodeOrder = component.nodeOrder;
+	wf.edges = component.edges;
+	const edgeStates = Object.create(null) as Record<string, GraphEdgeState>;
+	for (const edge of component.edges) edgeStates[edge.id] = { token: "none", runs: 0 };
+	wf.edgeStates = edgeStates;
+	delete wf.pendingLoopReentries;
+	wf.edgeSeq = component.edgeSeq;
+	wf.entryNodes = [...component.entryNodes];
+	wf.outputNodes = [...component.outputNodes];
+	wf.isSingleShortcut = options.compIsSingle;
+	wf.status = "running";
+	delete wf.enteredSettlementAt;
+	wf.roundStartedAt = ctx.now;
+	wf.updatedAt = ctx.now;
+	advanceInLock(ctx, wf, fx, true);
+	return { ok: true, round: wf.round };
+}
+
+export function applyCancelWorkflowInLock(
+	wf: GraphWorkflowRecord,
+	reason: string,
+	isTaskLive: (taskId: string) => boolean,
+	now: number,
+): { snapshot: GraphWorkflowRecord; tasksToCancel: string[]; runsToAbort: string[] } {
+	const tasksToCancel: string[] = [];
+	const runsToAbort: string[] = [];
+	for (const n of Object.values(wf.nodes)) {
+		if (n.kind === "run" && n.state === "running") runsToAbort.push(n.id);
+		// A loop re-entry that could not cancel its in-flight task moved the old task id into historyTaskIds;
+		// cancellation must still find any live task there instead of archiving the workflow and dropping its worktree.
+		for (const tid of [n.taskId, ...(n.historyTaskIds ?? [])]) {
+			if (!tid || tasksToCancel.includes(tid)) continue;
+			if (isTaskLive(tid)) tasksToCancel.push(tid);
+		}
+		if (!isTerminalNodeState(n.state)) {
+			n.state = "cancelled";
+			n.blockReason = reason;
+			n.updatedAt = now;
+		}
+	}
+	wf.status = "cancelled";
+	delete wf.pendingLoopReentries;
+	wf.updatedAt = now;
+	return { snapshot: structuredClone(wf), tasksToCancel, runsToAbort };
+}
+
+export function revertCancelWorkflowInLock(
+	live: GraphWorkflowRecord,
+	preCancelSnapshot: GraphWorkflowRecord,
+	cancelledTaskIds: ReadonlySet<string>,
+): void {
+	live.status = preCancelSnapshot.status;
+	live.updatedAt = preCancelSnapshot.updatedAt;
+	for (const [nid, prev] of Object.entries(preCancelSnapshot.nodes)) {
+		const cur = live.nodes[nid];
+		if (!cur) continue;
+		// Tasks that really were cancelled keep their terminal binding; every other node returns to its pre-cancel state.
+		if (cur.taskId && cancelledTaskIds.has(cur.taskId)) continue;
+		if (!isTerminalNodeState(prev.state)) {
+			cur.state = prev.state;
+			if (prev.blockReason !== undefined) cur.blockReason = prev.blockReason;
+			else delete cur.blockReason;
+			cur.updatedAt = prev.updatedAt;
+		}
+	}
+}

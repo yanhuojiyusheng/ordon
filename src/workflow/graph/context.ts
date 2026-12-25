@@ -1,0 +1,1359 @@
+/**
+ * Host-side workflow context helpers, definition cloning/merging, scope & target resolution,
+ * execution-policy guards, pipeline worktree targeting, card/graph rendering, and notification
+ * routing shared across `src/workflow/graph/*`.
+ */
+
+import { existsSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
+import { memberWorktreesDir } from "../../project/paths.js";
+import {
+	authorizeShellCommand,
+	deriveExecutionPolicy,
+	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
+} from "../../rack/worktree-guard.js";
+import {
+	authorize,
+	checkBossDirectCommandGate,
+	checkBossDirectPoolGate,
+	locate,
+	verifyActorGeneration,
+} from "../../team/authz.js";
+import {
+	actingSuperiorOfDepartment,
+	activeManagerOfDepartment,
+	ancestorManagersOf,
+	resolveDepartmentManagerTarget,
+} from "../../team/department.js";
+import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../../team/pool.js";
+import { findMember } from "../../team/team.js";
+import type { Role, Team } from "../../team/types.js";
+import type { AcceptanceCheckResult } from "../acceptance.js";
+import { computeIntegrationDrift } from "../acceptance-runner.js";
+import {
+	computeWorkflowContentDigest,
+	evaluateNodeContentFreshness,
+	formatContentRev,
+	isWorkflowQuiescent,
+	isWriteNode,
+	lookupWorkflowContentRev,
+	nodeRequiresExplicitVerdict,
+	validateNodeId,
+	workflowHasMutableContent,
+	type GraphNodeInput,
+	type GraphNodeRecord,
+	type GraphWorkflowHistoryRecord,
+	type GraphWorkflowLedger,
+	type GraphWorkflowRecord,
+} from "../graph-model.js";
+import { renderWorkflowGraph } from "../graph-render.js";
+import {
+	mutateWorkflowLedger,
+	ownNode,
+	ownWorkflow,
+	readWorkflowHistoryMap,
+	readWorkflowLedger,
+} from "../graph-store.js";
+import { isReadOnlyCommand } from "../readonly.js";
+import { clipText, readRegularFileSync, redactCommandSecrets } from "../report.js";
+import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
+import { readTaskHistoryMap, type TaskHistoryRecord } from "../task-history.js";
+import type { NotificationGuard } from "../wait-barrier.js";
+import { computeActorReadScope } from "../wf-read-model.js";
+import { serializeArchivedWorkflowDefinition, serializeLiveWorkflowDefinition } from "../wf-snapshot.js";
+import {
+	formatDeliverWorktreeDiffDetailed,
+	isDepartmentWorktree,
+	worktreePath,
+} from "../worktree.js";
+import {
+	hasPendingExternalPure,
+	ownEdgeStateOf,
+	type TransitionCtx,
+} from "./transitions.js";
+import {
+	MAX_UPSTREAM_FULL_CHARS,
+	MAX_UPSTREAM_SUMMARY_CHARS,
+	type WorkflowEngineHooks,
+} from "./types.js";
+
+const PRIOR_ROUND_MAX_CHARS = 600;
+const PRIOR_ROUND_MAX_RISKS = 3;
+
+export function formatRelativeProjectPath(projectRoot: string, filePath: string | undefined): string | undefined {
+	if (!filePath?.trim()) return undefined;
+	const rel = relative(projectRoot, filePath);
+	return rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel : filePath;
+}
+
+/**
+ * Render a bounded, M13-redacted `[PRIOR ROUND #N]` summary from `wf.roundsHistory.at(-1)` for entry
+ * agent nodes starting round N+1 (skipped for `independent: true` clean-room nodes and intra-round loop
+ * re-entries, which already receive `[LOOP FEEDBACK]`).
+ */
+export function buildPriorRoundBlock(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
+): string | undefined {
+	if (wf.round <= 1 || !wf.roundsHistory?.length) return undefined;
+	if (node.independent === true) return undefined;
+	if (node.activations > 1) return undefined;
+	if (!wf.entryNodes.includes(node.id)) return undefined;
+
+	const prev = wf.roundsHistory[wf.roundsHistory.length - 1];
+	if (!prev || prev.nodeSummary.length === 0) return undefined;
+
+	const lines: string[] = [`[PRIOR ROUND #${prev.round} · ${prev.status}]`];
+	const riskEntries: Array<{ nodeId: string; priority: number; risk: string }> = [];
+
+	for (const ns of prev.nodeSummary) {
+		const who = ns.assignedMember
+			? `${host.codenameOf(ns.assignedMember)}`
+			: ns.kind === "run"
+				? "run"
+				: ns.kind;
+		const statusTag = ns.verdict ?? ns.state;
+		const rawSummary = ns.deliverableBrief?.summary ?? ns.outputSummary ?? "";
+		const cleanSummary = rawSummary ? clipText(redactCommandSecrets(rawSummary.replace(/\s+/g, " ").trim()), 110, "…") : "";
+		const relPath = formatRelativeProjectPath(host.paths.projectRoot, ns.outputPath);
+		const pathTag = relPath ? ` (${redactCommandSecrets(relPath)})` : "";
+		const detail = cleanSummary ? `: ${cleanSummary}` : "";
+		lines.push(`- ${ns.id} (${who} · ${statusTag})${detail}${pathTag}`);
+		const priority = ns.verdict === "fail" || ns.state === "blocked" || ns.state === "failed" ? 0 : 1;
+		for (const risk of ns.deliverableBrief?.risks ?? []) {
+			const cleanRisk = redactCommandSecrets(risk.replace(/\s+/g, " ").trim());
+			if (cleanRisk) riskEntries.push({ nodeId: ns.id, priority, risk: cleanRisk });
+		}
+	}
+
+	if (riskEntries.length > 0) {
+		riskEntries.sort((a, b) => a.priority - b.priority);
+		const chosen = riskEntries.slice(0, PRIOR_ROUND_MAX_RISKS);
+		lines.push("  risks:");
+		for (const item of chosen) {
+			lines.push(`  • [${item.nodeId}] ${clipText(item.risk, 100, "…")}`);
+		}
+		if (riskEntries.length > chosen.length) {
+			lines.push(`  • … +${riskEntries.length - chosen.length} more risk(s)`);
+		}
+	}
+
+	const rendered = lines.join("\n");
+	return rendered.length <= PRIOR_ROUND_MAX_CHARS
+		? rendered
+		: clipText(rendered, PRIOR_ROUND_MAX_CHARS, "…");
+}
+
+export function cloneLiveWorkflowDefinitionNodes(existing: GraphWorkflowRecord): {
+	nodes: Record<string, GraphNodeInput>;
+	edges?: string[];
+	output?: string[];
+	name?: string;
+} {
+	const { definition } = serializeLiveWorkflowDefinition(existing);
+	const nodes: Record<string, GraphNodeInput> = Object.create(null);
+	for (const [nid, defNode] of Object.entries(definition.nodes)) {
+		const origNode = ownNode(existing, nid);
+		nodes[nid] = {
+			...(defNode.target !== undefined ? { target: defNode.target } : {}),
+			...(defNode.goal !== undefined ? { goal: defNode.goal } : {}),
+			...(defNode.run !== undefined ? { run: [...defNode.run] } : {}),
+			...(origNode?.integration !== undefined ? { integration: origNode.integration } : {}),
+			...(defNode.title !== undefined ? { title: defNode.title } : {}),
+			...(defNode.context !== undefined ? { context: defNode.context } : {}),
+			...(defNode.files !== undefined ? { files: [...defNode.files] } : {}),
+			...(defNode.writeScope !== undefined ? { writeScope: [...defNode.writeScope] } : {}),
+			...(defNode.readOnly !== undefined ? { readOnly: defNode.readOnly } : {}),
+			...(defNode.isolate !== undefined ? { isolate: defNode.isolate } : {}),
+			...(origNode?.contextMode !== undefined ? { contextMode: origNode.contextMode } : {}),
+			...(defNode.independent !== undefined ? { independent: defNode.independent } : {}),
+			// `pipe` is an agent-only field: run nodes carry `pipe: "none"` in the record, and re-injecting it here would make
+			// untouched run nodes fail compileNode ("only accepts run and integration") on any graph edit or clone.
+			...(defNode.run === undefined && origNode?.pipe && origNode.pipe !== "summary" ? { pipe: origNode.pipe } : {}),
+			...(defNode.refs !== undefined ? { refs: [...defNode.refs] } : {}),
+		};
+	}
+	const output = Array.isArray(definition.output)
+		? definition.output
+		: definition.output
+			? [definition.output]
+			: undefined;
+	return {
+		nodes,
+		...(definition.edges?.length ? { edges: definition.edges } : {}),
+		...(output?.length ? { output } : {}),
+		...(definition.name ? { name: definition.name } : {}),
+	};
+}
+
+/**
+ * Field-level partial patch of named nodes over a cloned workflow topology:
+ * unmentioned nodes keep their full definitions, and mentioned nodes inherit any omitted fields.
+ */
+export function mergePartialWorkflowNodes(
+	baseNodes: Record<string, GraphNodeInput>,
+	patchNodes: Record<string, GraphNodeInput>,
+): Record<string, GraphNodeInput> {
+	const merged: Record<string, GraphNodeInput> = Object.create(null);
+	for (const [nid, base] of Object.entries(baseNodes)) {
+		merged[nid] = {
+			...base,
+			...(base.files ? { files: [...base.files] } : {}),
+			...(base.writeScope ? { writeScope: [...base.writeScope] } : {}),
+			...(Array.isArray(base.run) ? { run: [...base.run] } : {}),
+		};
+	}
+	for (const [nid, patch] of Object.entries(patchNodes)) {
+		const base = merged[nid];
+		if (!base) {
+			merged[nid] = { ...patch };
+			continue;
+		}
+		if (patch.run !== undefined) {
+			const nextIntegration = patch.integration ?? base.integration;
+			merged[nid] = {
+				run: Array.isArray(patch.run) ? [...patch.run] : patch.run,
+				...(nextIntegration !== undefined ? { integration: nextIntegration } : {}),
+			};
+			continue;
+		}
+		if (base.run !== undefined && patch.target !== undefined) {
+			merged[nid] = { ...patch };
+			continue;
+		}
+		const next: GraphNodeInput = { ...base };
+		if (patch.target !== undefined) next.target = patch.target;
+		if (patch.goal !== undefined) next.goal = patch.goal;
+		if (patch.title !== undefined) {
+			if (patch.title.trim()) next.title = patch.title.trim();
+			else delete next.title;
+		}
+		if (patch.context !== undefined) {
+			if (patch.context.trim()) next.context = patch.context.trim();
+			else delete next.context;
+		}
+		if (patch.files !== undefined) next.files = [...patch.files];
+		if (patch.writeScope !== undefined) next.writeScope = [...patch.writeScope];
+		if (patch.refs !== undefined) next.refs = [...patch.refs];
+		if (patch.readOnly !== undefined) next.readOnly = patch.readOnly;
+		if (patch.isolate !== undefined) next.isolate = patch.isolate;
+		if (patch.contextMode !== undefined) next.contextMode = patch.contextMode;
+		if (patch.independent !== undefined) next.independent = patch.independent;
+		if (patch.pipe !== undefined) next.pipe = patch.pipe;
+		if (patch.integration !== undefined) next.integration = patch.integration;
+		merged[nid] = next;
+	}
+	return merged;
+}
+
+export function cloneArchivedWorkflowDefinitionNodes(hist: GraphWorkflowHistoryRecord):
+	| {
+			ok: true;
+			nodes: Record<string, GraphNodeInput>;
+			edges?: string[];
+			output?: string[];
+			name?: string;
+			entryNodes: string[];
+	  }
+	| { ok: false; message: string } {
+	if (!hist.topology) {
+		return {
+			ok: false,
+			message: `Archived workflow "${hist.id}" predates topology snapshots and cannot be cloned via fromWfId.`,
+		};
+	}
+	const snap = serializeArchivedWorkflowDefinition(hist);
+	const nodes: Record<string, GraphNodeInput> = Object.create(null);
+	for (const [nid, defNode] of Object.entries(snap.definition.nodes)) {
+		const origNode = Object.hasOwn(hist.topology.nodes, nid) ? hist.topology.nodes[nid] : undefined;
+		nodes[nid] = {
+			...(defNode.target !== undefined ? { target: defNode.target } : {}),
+			...(defNode.goal !== undefined ? { goal: defNode.goal } : {}),
+			...(defNode.run !== undefined ? { run: [...defNode.run] } : {}),
+			...(origNode?.integration !== undefined ? { integration: origNode.integration } : {}),
+			...(defNode.title !== undefined ? { title: defNode.title } : {}),
+			...(defNode.files !== undefined ? { files: [...defNode.files] } : {}),
+			...(defNode.writeScope !== undefined ? { writeScope: [...defNode.writeScope] } : {}),
+			...(defNode.readOnly !== undefined ? { readOnly: defNode.readOnly } : {}),
+			...(defNode.isolate !== undefined ? { isolate: defNode.isolate } : {}),
+			...(origNode?.contextMode !== undefined ? { contextMode: origNode.contextMode } : {}),
+			...(defNode.independent !== undefined ? { independent: defNode.independent } : {}),
+			// `pipe` is an agent-only field: run nodes carry `pipe: "none"` in the record, and re-injecting it here would make
+			// untouched run nodes fail compileNode ("only accepts run and integration") on any graph edit or clone.
+			...(defNode.run === undefined && origNode?.pipe && origNode.pipe !== "summary" ? { pipe: origNode.pipe } : {}),
+			...(defNode.refs !== undefined ? { refs: [...defNode.refs] } : {}),
+		};
+	}
+	const output = Array.isArray(snap.definition.output)
+		? snap.definition.output
+		: snap.definition.output
+			? [snap.definition.output]
+			: undefined;
+	return {
+		ok: true,
+		nodes,
+		...(snap.definition.edges?.length ? { edges: snap.definition.edges } : {}),
+		...(output?.length ? { output } : {}),
+		...(snap.definition.name ? { name: snap.definition.name } : {}),
+		entryNodes: [...hist.topology.entryNodes],
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Scope, authorization & external upstream lookups
+// ---------------------------------------------------------------------------
+
+/** Refusal reason when a session-bound workflow request comes from a stale generation (`undefined` = allowed / no session). */
+export function staleWorkflowActor(host: RuntimeHost, actor: string, actorGeneration?: number): string | undefined {
+	if (actorGeneration === undefined) return undefined;
+	const verdict = verifyActorGeneration(host.reload(), actor, actorGeneration);
+	return verdict.ok ? undefined : (verdict.reason ?? "Refused: the member session belongs to a previous generation");
+}
+
+export function resolveActorScope(
+	team: Team,
+	actor: string,
+): { ok: true; owner: string; ownerDepartment: string } | { ok: false; message: string } {
+	if (actor === "boss") return { ok: true, owner: "boss", ownerDepartment: "" };
+	const loc = locate(team, actor);
+	if (!loc) return { ok: false, message: `Refused: actor "${actor}" is not on the team roster.` };
+	const verdict = authorize(team, { from: actor, action: "workflow", department: loc.department ?? "" });
+	if (!verdict.ok) return { ok: false, message: verdict.reason ?? "workflow action refused" };
+	return { ok: true, owner: loc.name, ownerDepartment: loc.department ?? "" };
+}
+
+export function resolveTargetInScope(
+	team: Team,
+	actor: string,
+	ownerDepartment: string,
+	rawTarget: string,
+	overrideManager = false,
+): { ok: true; canonical: string; readOnlyRole: boolean; role: string } | { ok: false; message: string } {
+	const trimmed = rawTarget.trim();
+	if (!trimmed) return { ok: false, message: "Workflow node target must be non-empty." };
+	const pool = resolvePoolInScope(team, trimmed, ownerDepartment);
+	const deptTarget = resolveDepartmentManagerTarget(team, trimmed);
+	const member = locate(team, trimmed);
+	const prefix = stripPoolPrefix(trimmed);
+	// Member ids/codenames and pool names share one target namespace (same fail-closed rule as createTask): a legacy
+	// roster holding both must refuse a bare target at workflow creation instead of writing a workflow whose dispatch fails.
+	if (pool && member && !prefix.explicitPrefix) {
+		return {
+			ok: false,
+			message: `Refused: workflow target "${trimmed}" matches both member ${member.codename}(${member.name}) and pool "${pool.name}"; use "pool:${pool.name}" to target the pool or rename one of them.`,
+		};
+	}
+	if (pool) {
+		if (actor === "boss") {
+			const gateReason = checkBossDirectPoolGate(team, pool, "create_wf", overrideManager);
+			if (gateReason) return { ok: false, message: gateReason };
+		}
+		return {
+			ok: true,
+			// Keep an explicit `pool:` prefix so dispatch resolves the pool rather than re-hitting the ambiguous bare name.
+			canonical: prefix.explicitPrefix ? `pool:${pool.name}` : pool.name,
+			readOnlyRole: pool.role === "reviewer" || pool.role === "explorer",
+			role: pool.role,
+		};
+	}
+	if (deptTarget) {
+		if (
+			!deptTarget.explicitPrefix &&
+			member &&
+			(!deptTarget.ok || deptTarget.manager.name !== member.name)
+		) {
+			return {
+				ok: false,
+				message: `Refused: workflow target "${trimmed}" matches both member ${member.codename}(${member.name}) and department "${deptTarget.department}"; use "${member.name}" for the member or "dept:${deptTarget.department}" to route to the department's manager.`,
+			};
+		}
+		if (!deptTarget.ok) {
+			return { ok: false, message: deptTarget.reason };
+		}
+		const mgr = deptTarget.manager;
+		const auth = authorize(team, { from: actor, action: "create_task", target: mgr.name });
+		if (!auth.ok) return { ok: false, message: auth.reason ?? `Cannot target department "${deptTarget.department}" from ${actor}.` };
+		if (actor === "boss") {
+			const gateReason = checkBossDirectCommandGate(team, mgr.name, "create_wf", overrideManager);
+			if (gateReason) return { ok: false, message: gateReason };
+		}
+		return {
+			ok: true,
+			canonical: mgr.name,
+			readOnlyRole: false,
+			role: mgr.role,
+		};
+	}
+	if (!member) {
+		const known = Object.keys(team.members).join(", ") || "(none)";
+		return {
+			ok: false,
+			message: `Workflow target "${trimmed}" not found (team: ${known}).`,
+		};
+	}
+	const auth = authorize(team, { from: actor, action: "create_task", target: member.name });
+	if (!auth.ok) return { ok: false, message: auth.reason ?? `Cannot target "${trimmed}" from ${actor}.` };
+	if (actor === "boss") {
+		const gateReason = checkBossDirectCommandGate(team, member.name, "create_wf", overrideManager);
+		if (gateReason) return { ok: false, message: gateReason };
+	}
+	return {
+		ok: true,
+		canonical: member.name,
+		readOnlyRole: member.role === "reviewer" || member.role === "explorer",
+		role: member.role,
+	};
+}
+
+export function canonicalizeNodes(
+	team: Team,
+	actor: string,
+	ownerDepartment: string,
+	nodes: Record<string, GraphNodeInput>,
+	overrideManager = false,
+): { ok: true; nodes: Record<string, GraphNodeInput>; readOnlyTargets: Set<string> } | { ok: false; message: string } {
+	const out: Record<string, GraphNodeInput> = Object.create(null);
+	const readOnlyTargets = new Set<string>();
+	for (const [rawId, def] of Object.entries(nodes)) {
+		let id: string;
+		try {
+			id = validateNodeId(rawId);
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
+		}
+		const cloned = { ...def };
+		if (cloned.target) {
+			const resolved = resolveTargetInScope(team, actor, ownerDepartment, cloned.target, overrideManager);
+			if (!resolved.ok) return { ok: false, message: `Node "${id}": ${resolved.message}` };
+			cloned.target = resolved.canonical;
+			if (resolved.readOnlyRole) readOnlyTargets.add(resolved.canonical);
+		}
+		out[id] = cloned;
+	}
+	return { ok: true, nodes: out, readOnlyTargets };
+}
+
+export function buildWfHistoryMap(host: RuntimeHost): ReadonlyMap<string, GraphWorkflowHistoryRecord> {
+	return readWorkflowHistoryMap(host.paths);
+}
+
+export function buildTaskHistoryMap(host: RuntimeHost): ReadonlyMap<string, TaskHistoryRecord> {
+	try {
+		// Full history: external upstream edges, refs and late step-settlement lookups must resolve task ids older than the
+		// bounded display window (`readTaskHistory` keeps only the newest 200 rows).
+		return readTaskHistoryMap(host.paths, true);
+	} catch {
+		// Unreadable history degrades like before instead of aborting workflow creation/wake-up; a genuinely missing
+		// source stays unresolved rather than being resolved from a truncated window.
+		return readTaskHistoryMap(host.paths, false);
+	}
+}
+
+export function lookupExternalSourceFromLedger(
+	host: RuntimeHost,
+	liveLedger: GraphWorkflowLedger,
+	sourceId: string,
+	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
+	taskHistoryMap: ReadonlyMap<string, TaskHistoryRecord>,
+): {
+	liveWf?: GraphWorkflowRecord;
+	histWf?: GraphWorkflowHistoryRecord;
+	liveTask?: AssignedTaskRecord;
+	histTask?: TaskHistoryRecord;
+} {
+	const liveWf = ownWorkflow(liveLedger, sourceId);
+	if (liveWf) return { liveWf };
+	const histWf = wfHistoryMap.get(sourceId);
+	if (histWf) return { histWf };
+	const liveTask = host.assignedTasks.get(sourceId);
+	if (liveTask) return { liveTask };
+	const histTask = taskHistoryMap.get(sourceId);
+	return histTask ? { histTask } : {};
+}
+
+export function lookupExternalSource(
+	host: RuntimeHost,
+	sourceId: string,
+	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
+	taskHistoryMap: ReadonlyMap<string, TaskHistoryRecord>,
+): {
+	liveWf?: GraphWorkflowRecord;
+	histWf?: GraphWorkflowHistoryRecord;
+	liveTask?: AssignedTaskRecord;
+	histTask?: TaskHistoryRecord;
+} {
+	return lookupExternalSourceFromLedger(host, readWorkflowLedger(host.paths), sourceId, wfHistoryMap, taskHistoryMap);
+}
+
+/**
+ * Build a pure `TransitionCtx` bound to the already-loaded `liveLedger` inside `mutateWorkflowLedger`
+ * and pre-sampled history maps so in-lock transitions perform ZERO disk or git I/O.
+ */
+export function createTransitionCtx(
+	host: RuntimeHost,
+	liveLedger: GraphWorkflowLedger,
+	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
+	taskHistoryMap: ReadonlyMap<string, TaskHistoryRecord>,
+	now: number,
+): TransitionCtx {
+	return {
+		now,
+		codenameOf: (memberName) => host.codenameOf(memberName),
+		lookupExternal: (sourceId) =>
+			lookupExternalSourceFromLedger(host, liveLedger, sourceId, wfHistoryMap, taskHistoryMap),
+	};
+}
+
+export function hasPendingExternal(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	snapshots?: {
+		liveLedger?: GraphWorkflowLedger;
+		wfHist?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
+		taskHist?: ReadonlyMap<string, TaskHistoryRecord>;
+	},
+): boolean {
+	let liveLedger = snapshots?.liveLedger;
+	let wfHist = snapshots?.wfHist;
+	let taskHist = snapshots?.taskHist;
+	return hasPendingExternalPure(wf, {
+		liveLedger: () => {
+			liveLedger ??= readWorkflowLedger(host.paths);
+			return liveLedger;
+		},
+		hasLiveTask: (sourceId) => host.pending.has(sourceId) || host.assignedTasks.has(sourceId),
+		hasHistWf: (sourceId) => {
+			wfHist ??= buildWfHistoryMap(host);
+			return wfHist.has(sourceId);
+		},
+		hasHistTask: (sourceId) => {
+			taskHist ??= buildTaskHistoryMap(host);
+			return taskHist.has(sourceId);
+		},
+	});
+}
+
+/** True when every live workflow node is read-only (run gates or read-only agents); undefined when empty. */
+export function liveWorkflowIsReadOnly(wf: Pick<GraphWorkflowRecord, "nodeOrder" | "nodes">): boolean | undefined {
+	if (wf.nodeOrder.length === 0) return undefined;
+	return !wf.nodeOrder.some((id) => isWriteNode(wf.nodes[id]));
+}
+
+/**
+ * Read-only verdict for an archived workflow: the archived topology records each node's readOnly/run kind.
+ * Legacy archives without topology only reveal run-only pipelines; anything else is unknown and keeps the old `always` default.
+ */
+export function archivedWorkflowIsReadOnly(hist: GraphWorkflowHistoryRecord): boolean | undefined {
+	if (hist.topology) {
+		const nodes = Object.values(hist.topology.nodes);
+		if (nodes.length > 0) return !nodes.some((node) => !node.readOnly && !(node.run && node.run.length > 0));
+	}
+	if (hist.nodeSummary.length > 0 && hist.nodeSummary.every((node) => node.kind === "run")) return true;
+	return undefined;
+}
+
+/** Read-only verdict from the real task record/history markers (never from worktree presence). */
+export function taskIsReadOnly(
+	rec: {
+		readOnly?: boolean;
+		run?: { readOnly?: boolean };
+		independent?: boolean;
+		reviewOf?: string;
+		targetRole?: Role;
+	},
+	liveRole?: Role,
+): boolean {
+	if (rec.readOnly === true || rec.run?.readOnly === true) return true;
+	if (rec.independent === true || rec.reviewOf !== undefined) return true;
+	const role = rec.targetRole ?? liveRole;
+	return role === "reviewer" || role === "explorer";
+}
+
+export function externalWfResolver(
+	host: RuntimeHost,
+	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
+	taskHistoryMap: ReadonlyMap<string, TaskHistoryRecord>,
+) {
+	return (sourceId: string): { readOnly?: boolean } | undefined => {
+		const ext = lookupExternalSource(host, sourceId, wfHistoryMap, taskHistoryMap);
+		if (ext.liveWf) return { readOnly: liveWorkflowIsReadOnly(ext.liveWf) === true };
+		if (ext.histWf) return { readOnly: archivedWorkflowIsReadOnly(ext.histWf) === true };
+		if (ext.liveTask) return { readOnly: taskIsReadOnly(ext.liveTask, host.team.members[ext.liveTask.target]?.role) };
+		if (ext.histTask) return { readOnly: taskIsReadOnly(ext.histTask) };
+		return undefined;
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Content digest & audit notes (outside the lock)
+// ---------------------------------------------------------------------------
+
+export function sampleWorkflowLiveDigest(host: RuntimeHost, wf: GraphWorkflowRecord): string | undefined {
+	if (wf.worktreeId) {
+		const wt = host.worktreeOf(wf.worktreeId);
+		if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return undefined;
+		return computeWorkflowContentDigest(wf, { worktreePath: wt.path });
+	}
+	if (!workflowHasMutableContent(wf)) return undefined;
+	return computeWorkflowContentDigest(wf, {
+		projectRoot: host.paths.projectRoot,
+		membersRoot: host.paths.members,
+	});
+}
+
+export function buildStaleSettlementAuditNote(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+): string | undefined {
+	if (!workflowHasMutableContent(wf)) return undefined;
+	const liveDigest = sampleWorkflowLiveDigest(host, wf);
+	const currentRev =
+		lookupWorkflowContentRev(wf, liveDigest) ??
+		wf.contentRevisions?.[wf.contentRevisions.length - 1]?.rev;
+	const currentLabel = formatContentRev(currentRev);
+	const staleChecks: string[] = [];
+	const staleEvals: string[] = [];
+	for (const id of wf.nodeOrder) {
+		const n = ownNode(wf, id);
+		if (!n || n.state === "skipped" || n.state === "waiting" || n.state === "cancelled") continue;
+		if (n.kind === "run" && n.gateResults?.length) {
+			const freshness = evaluateNodeContentFreshness(wf, n, liveDigest);
+			if (freshness === "stale") {
+				const revLabel = formatContentRev(n.artifactRev);
+				staleChecks.push(revLabel ? `${n.id} @${revLabel}` : n.id);
+			}
+			continue;
+		}
+		if (n.kind === "agent" && n.readOnly && (n.verdict !== undefined || nodeRequiresExplicitVerdict(wf, n))) {
+			const freshness = evaluateNodeContentFreshness(wf, n, liveDigest);
+			if (freshness === "stale") {
+				const revLabel = formatContentRev(n.artifactRev);
+				staleEvals.push(revLabel ? `${n.id} @${revLabel}` : n.id);
+			}
+		}
+	}
+	if (staleChecks.length === 0 && staleEvals.length === 0) return undefined;
+	const parts: string[] = [];
+	if (staleChecks.length > 0) parts.push(`stale check (${staleChecks.join(", ")})`);
+	if (staleEvals.length > 0) parts.push(`stale evaluation (${staleEvals.join(", ")})`);
+	const atPart = currentLabel ? ` at ${currentLabel}` : "";
+	return `Note: landed${atPart} with ${parts.join(" and ")}`;
+}
+
+// ---------------------------------------------------------------------------
+// Prompt context building & run-node execution guards (outside the lock)
+// ---------------------------------------------------------------------------
+
+export function resolveAbsPath(host: RuntimeHost, rawPath: string | undefined): string | undefined {
+	if (!rawPath?.trim()) return undefined;
+	return isAbsolute(rawPath) ? rawPath : resolve(host.paths.projectRoot, rawPath);
+}
+
+export function buildUpstreamPipeBlock(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
+	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
+	taskHistoryMap: ReadonlyMap<string, TaskHistoryRecord>,
+): string | undefined {
+	const incoming = wf.edges.filter(
+		(e) =>
+			e.to === node.id &&
+			ownEdgeStateOf(wf, e.id)?.token === "fired" &&
+			(!e.back || e.id === node.enteredVia || Boolean(node.enteredViaEdges?.includes(e.id))),
+	);
+	const entries: string[] = [];
+	const seen = new Set<string>();
+	for (const edge of incoming) {
+		const mode = edge.pipe ?? node.pipe;
+		if (mode === "none") continue;
+		const key = `${edge.from}#${edge.ref ?? ""}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+
+		const up = ownNode(wf, edge.from);
+		let label = edge.from;
+		let verdictText = "";
+		let summaryText = "";
+		let absPath: string | undefined;
+		if (up) {
+			const who = up.assignedMember ? host.codenameOf(up.assignedMember) : up.target;
+			label = `${up.id} (${up.kind}${who ? ` · ${who}` : ""}${up.taskId ? ` · ${up.taskId}` : ""})`;
+			if (up.verdict) verdictText = ` · verdict=${up.verdict}`;
+			summaryText = up.outputSummary?.trim() ?? "";
+			absPath = resolveAbsPath(host, up.outputPath);
+		} else {
+			const ext = lookupExternalSource(host, edge.from, wfHistoryMap, taskHistoryMap);
+			if (ext.liveWf) {
+				const refNode = edge.ref ? ownNode(ext.liveWf, edge.ref) : undefined;
+				if (refNode) {
+					const who = refNode.assignedMember ? host.codenameOf(refNode.assignedMember) : refNode.target;
+					label = `${ext.liveWf.id}/${refNode.id}${who ? ` (${who})` : ""}`;
+					if (refNode.verdict) verdictText = ` · verdict=${refNode.verdict}`;
+					summaryText = refNode.deliverableBrief?.summary ?? refNode.outputSummary ?? "";
+					absPath = resolveAbsPath(host, refNode.outputPath);
+				} else {
+					label = `${ext.liveWf.id}${ext.liveWf.name ? ` (${ext.liveWf.name})` : ""}`;
+					const lastOut = ext.liveWf.outputNodes
+						.map((nid) => ownNode(ext.liveWf!, nid))
+						.find((n) => n?.outputSummary || n?.outputPath);
+					summaryText = lastOut?.outputSummary ?? "";
+					absPath = resolveAbsPath(host, lastOut?.outputPath);
+				}
+			} else if (ext.histWf) {
+				const refNode = edge.ref ? ext.histWf.nodeSummary.find((n) => n.id === edge.ref) : undefined;
+				if (refNode) {
+					const who = refNode.assignedMember ? host.codenameOf(refNode.assignedMember) : undefined;
+					label = `${ext.histWf.id}/${refNode.id}${who ? ` (${who})` : ""}`;
+					if (refNode.verdict) verdictText = ` · verdict=${refNode.verdict}`;
+					summaryText = refNode.deliverableBrief?.summary ?? refNode.outputSummary ?? "";
+					absPath = resolveAbsPath(host, refNode.outputPath);
+				} else {
+					label = `${ext.histWf.id}${ext.histWf.name ? ` (${ext.histWf.name})` : ""}`;
+					const lastOut = ext.histWf.nodeSummary.slice().reverse().find((n) => n.outputSummary || n.outputPath);
+					summaryText = lastOut?.outputSummary ?? "";
+					absPath = resolveAbsPath(host, lastOut?.outputPath);
+				}
+			} else if (ext.liveTask) {
+				label = `${ext.liveTask.taskId} (${host.codenameOf(ext.liveTask.target)})`;
+				if (ext.liveTask.deliverableVerdict) verdictText = ` · verdict=${ext.liveTask.deliverableVerdict}`;
+				summaryText = ext.liveTask.lastReportText?.trim() ?? "";
+				absPath = resolveAbsPath(host, ext.liveTask.deliverablePath ?? ext.liveTask.reportPath);
+			} else if (ext.histTask) {
+				label = `${ext.histTask.taskId} (${ext.histTask.targetLabel})`;
+				summaryText = ext.histTask.summary?.trim() ?? "";
+				absPath = resolveAbsPath(host, ext.histTask.deliverablePath ?? ext.histTask.reportPath);
+			}
+		}
+		const refTag = edge.ref ? ` · ref #${edge.ref}` : "";
+		const loopTag = edge.back ? " · loop feedback" : "";
+		const lines = [`- ${label}${verdictText}${refTag}${loopTag}`];
+		if (mode === "full" && absPath) {
+			const text = readRegularFileSync(absPath);
+			const raw = text === undefined ? undefined : redactCommandSecrets(text.trim());
+			if (raw) lines.push(`  output:\n${clipText(raw, MAX_UPSTREAM_FULL_CHARS, "\n… [truncated]")}`);
+			else if (summaryText) lines.push(`  summary: ${clipText(redactCommandSecrets(summaryText), MAX_UPSTREAM_SUMMARY_CHARS, "…")}`);
+		} else if (summaryText) {
+			lines.push(`  summary: ${clipText(redactCommandSecrets(summaryText), MAX_UPSTREAM_SUMMARY_CHARS, "…")}`);
+		}
+		if (absPath) lines.push(`  deliverable: ${absPath}`);
+		entries.push(lines.join("\n"));
+	}
+	return entries.length ? `[UPSTREAM]\n${entries.join("\n")}` : undefined;
+}
+
+export function buildWorkflowWorktreeSubjectBlock(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	files: string[],
+): string | undefined {
+	if (!wf.worktreeId) return undefined;
+	const wt = host.worktreeOf(wf.worktreeId);
+	if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return undefined;
+	const lines = [`[WORKFLOW WORKTREE] ${wf.id}${wf.contributors.length ? ` · writers: ${wf.contributors.join(", ")}` : ""}`];
+	lines.push(`Worktree: ${wt.path} (branch: ${wt.branch}, base: ${wt.base})`);
+	const diff = formatDeliverWorktreeDiffDetailed(wt);
+	if (diff?.text) lines.push(clipText(redactCommandSecrets(diff.text), 2_400, "\n… [diff truncated]"));
+	// Attach latest write node's deliverable as read-only reference if present.
+	const lastWrite = [...wf.nodeOrder]
+		.reverse()
+		.map((id) => ownNode(wf, id))
+		.find((n) => n && isWriteNode(n) && n.outputPath);
+	const deliv = resolveAbsPath(host, lastWrite?.outputPath);
+	if (deliv) {
+		lines.push(`Latest write deliverable: ${deliv}`);
+		if (!files.includes(deliv)) files.push(deliv);
+	}
+	return lines.join("\n");
+}
+
+export function buildDownstreamGateBlock(
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
+): string | undefined {
+	if (node.kind !== "agent") return undefined;
+	const gates: GraphNodeRecord[] = [];
+	const seenGates = new Set<string>();
+	const queue: string[] = [node.id];
+
+	while (queue.length > 0) {
+		const curId = queue.shift()!;
+		const isOrigin = curId === node.id;
+		for (const e of wf.edges) {
+			if (e.back || e.from !== curId) continue;
+			if (!isOrigin && e.when === "fail") continue;
+			const target = ownNode(wf, e.to);
+			if (!target || target.kind !== "run" || !target.run?.length) continue;
+			if (!seenGates.has(target.id)) {
+				seenGates.add(target.id);
+				gates.push(target);
+				queue.push(target.id);
+			}
+		}
+	}
+	if (gates.length === 0) return undefined;
+
+	const lines: string[] = [
+		"[DOWNSTREAM GATE]",
+		"Forbidden to run yourself (executed automatically after deliver()):",
+	];
+	for (const gate of gates) {
+		const cmds = (gate.run ?? [])
+			.map((cmd) => `\`${redactCommandSecrets(cmd).replace(/\s+/g, " ").trim()}\``)
+			.join(", ");
+		lines.push(`- ${gate.id}: ${cmds}`);
+	}
+	return lines.join("\n");
+}
+
+export function workflowOwnerOwnWorktreesDir(host: RuntimeHost, owner: string): string | undefined {
+	if (owner === "boss") return undefined;
+	try {
+		const member = findMember(host.reload(), owner);
+		if (!member) return undefined;
+		return memberWorktreesDir(host.paths, member.name, member.generation, member.sessionFile);
+	} catch {
+		return undefined;
+	}
+}
+
+export function workflowRunGuardBaseCwd(
+	host: RuntimeHost,
+	wfId: string,
+	ownerDepartment: string,
+	existing?: GraphWorkflowRecord,
+): string {
+	if (existing) {
+		const target = resolveWorkflowRunTarget(host, existing);
+		if (target.isolated || target.cwd !== host.cwd) return target.cwd;
+	}
+	if (ownerDepartment) {
+		const deptWt = host.departmentWorktreeOf(ownerDepartment);
+		if (deptWt && existsSync(deptWt.path)) return deptWt.path;
+	}
+	return worktreePath(host.cwd, wfId, host.paths.teamName);
+}
+
+export function firstBlockedNonBossRunCommand(
+	host: RuntimeHost,
+	owner: string,
+	wfId: string,
+	baseCwd: string,
+	commands: readonly string[],
+): { command: string; reason: string; isCrossWorktree: boolean } | undefined {
+	if (owner === "boss") return undefined;
+	const ownerMember = host.team.members[owner];
+	const ownWorktreesDir = workflowOwnerOwnWorktreesDir(host, owner);
+	const policy = deriveExecutionPolicy({
+		actor: {
+			kind: "member",
+			name: owner,
+			role: ownerMember?.role ?? "worker",
+			...(ownerMember?.generation !== undefined ? { generation: ownerMember.generation } : {}),
+		},
+		cwd: baseCwd,
+		repoRoot: host.cwd,
+		hasWorktreeLock: true,
+		boundWorktreeId: wfId,
+		workflowRunGate: true,
+		...(ownWorktreesDir ? { ownWorktreesDir } : {}),
+		openTasks: [...host.assignedTasks.values()],
+		enableReadonlySandbox: false,
+	});
+	for (const command of commands) {
+		const auth = authorizeShellCommand(policy, command, { applyEnvPrefix: false });
+		if (!auth.allow) {
+			return {
+				command,
+				reason: auth.reason,
+				isCrossWorktree: auth.reason === WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
+			};
+		}
+	}
+	return undefined;
+}
+
+export function validateNonBossRunNodes(
+	host: RuntimeHost,
+	owner: string,
+	ownerDepartment: string,
+	wfId: string,
+	nodes: Record<string, GraphNodeRecord>,
+	existing?: GraphWorkflowRecord,
+): { ok: true } | { ok: false; message: string } {
+	if (owner === "boss") return { ok: true };
+	const baseCwd = workflowRunGuardBaseCwd(host, wfId, ownerDepartment, existing);
+	for (const node of Object.values(nodes)) {
+		if (node.kind !== "run" || !node.run?.length) continue;
+		const bad = firstBlockedNonBossRunCommand(host, owner, wfId, baseCwd, node.run);
+		if (bad) {
+			return {
+				ok: false,
+				message: bad.isCrossWorktree
+					? `Refused: run node "${node.id}" attempts a cross-worktree write (main repository root or another worktree) from a non-boss workflow: ${clipText(redactCommandSecrets(bad.command), 120, "…")}`
+					: `Refused: run node "${node.id}" blocked by execution policy: ${bad.reason}`,
+			};
+		}
+	}
+	return { ok: true };
+}
+
+export function nodeUsesPipelineWorktree(host: RuntimeHost, node: GraphNodeRecord): boolean {
+	if (node.kind !== "agent" || node.readOnly || node.isolate === false) return false;
+	const targetMember = findMember(host.team, node.target ?? "");
+	return targetMember?.role !== "manager";
+}
+
+export function nodeIsNonReadOnlyManager(host: RuntimeHost, node: GraphNodeRecord | undefined): boolean {
+	if (!node || node.kind !== "agent" || node.readOnly) return false;
+	const targetMember = findMember(host.team, node.assignedMember ?? node.target ?? "");
+	return targetMember?.role === "manager";
+}
+
+export function runNodeIsReadOnly(node: GraphNodeRecord, baseCwd: string): boolean {
+	if (node.kind !== "run" || !node.run?.length) return false;
+	return node.run.every((command) => isReadOnlyCommand(command, baseCwd));
+}
+
+export function workflowHasMutatingRun(host: RuntimeHost, wf: GraphWorkflowRecord): boolean {
+	const baseCwd = resolveWorkflowRunTarget(host, wf).cwd;
+	return wf.nodeOrder.some((id) => {
+		const node = ownNode(wf, id);
+		if (!node || node.kind !== "run" || !node.run?.length) return false;
+		return !runNodeIsReadOnly(node, baseCwd);
+	});
+}
+
+/**
+ * Whether a workflow runs inside its own pipeline worktree (`wf.worktreeId === wf.id`):
+ * - any write agent step that dispatches into the shared pipeline worktree, or
+ * - a non-boss workflow with a run node that is not purely read-only (its writes must stay in the
+ *   workflow worktree instead of the department main-branch worktree).
+ * Pure read-only pipelines and boss run-only pipelines keep their legacy directory semantics (no worktree).
+ */
+export function workflowNeedsPipelineWorktree(host: RuntimeHost, wf: GraphWorkflowRecord): boolean {
+	const hasWriteAgent = wf.nodeOrder.some((id) => {
+		const node = ownNode(wf, id);
+		return Boolean(node && nodeUsesPipelineWorktree(host, node));
+	});
+	if (hasWriteAgent) return true;
+	if (wf.owner === "boss") return false;
+	return workflowHasMutatingRun(host, wf);
+}
+
+export type EnsureWorkflowWorktreeResult =
+	| { ok: true; wf: GraphWorkflowRecord; nonGit?: boolean; message?: string; warning?: string }
+	| { ok: false; message: string };
+
+/** Allocate (idempotently) the shared pipeline worktree and persist `wf.worktreeId`; non-git repos are reported, not thrown. */
+export function ensureWorkflowPipelineWorktree(host: RuntimeHost, wf: GraphWorkflowRecord): EnsureWorkflowWorktreeResult {
+	const existing = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : undefined;
+	if (existing && !isDepartmentWorktree(existing) && existsSync(existing.path)) {
+		return { ok: true, wf };
+	}
+	const ensured = host.ensureWorkflowWorktree(wf.id, {
+		owner: wf.owner,
+		ownerDepartment: wf.ownerDepartment,
+		assigner: wf.owner,
+	});
+	if (!ensured.ok) {
+		if (ensured.message.includes("not inside a git repository")) {
+			return { ok: true, wf, nonGit: true, message: ensured.message };
+		}
+		return { ok: false, message: ensured.message };
+	}
+	let next = wf;
+	if (wf.worktreeId !== wf.id) {
+		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const live = ownWorkflow(ledger, wf.id);
+			if (live && live.worktreeId !== wf.id) {
+				live.worktreeId = wf.id;
+				live.updatedAt = Date.now();
+				markDirty();
+			}
+		});
+		next = ownWorkflow(readWorkflowLedger(host.paths), wf.id) ?? { ...wf, worktreeId: wf.id };
+	}
+	return { ok: true, wf: next, ...(ensured.warning ? { warning: ensured.warning } : {}) };
+}
+
+export function resolveWorkflowRunTarget(host: RuntimeHost, wf: GraphWorkflowRecord): {
+	cwd: string;
+	targetDir: string;
+	baseBranch?: string;
+	isolated: boolean;
+} {
+	if (wf.worktreeId) {
+		const wt = host.worktreeOf(wf.worktreeId);
+		if (wt && !isDepartmentWorktree(wt) && existsSync(wt.path)) {
+			let targetDir = host.cwd;
+			const deptName = host.resolveWorktreeDepartment(wt);
+			const deptWt = deptName ? host.departmentWorktreeOf(deptName) : undefined;
+			if (deptWt && existsSync(deptWt.path)) targetDir = deptWt.path;
+			return {
+				cwd: wt.path,
+				targetDir,
+				...(wt.base ? { baseBranch: wt.base } : {}),
+				isolated: true,
+			};
+		}
+	}
+	if (wf.ownerDepartment) {
+		const deptWt = host.departmentWorktreeOf(wf.ownerDepartment);
+		if (deptWt && existsSync(deptWt.path)) {
+			return { cwd: deptWt.path, targetDir: deptWt.path, isolated: false };
+		}
+	}
+	return { cwd: host.cwd, targetDir: host.cwd, isolated: false };
+}
+
+// ---------------------------------------------------------------------------
+// Cards & Rendering
+// ---------------------------------------------------------------------------
+
+function describeForRender(host: RuntimeHost): (node: GraphNodeRecord) => string | undefined {
+	return (node) => {
+		if (node.assignedMember && node.assignedMember !== node.target) {
+			return `→ ${host.codenameOf(node.assignedMember)}`;
+		}
+		return undefined;
+	};
+}
+
+export function renderGraph(host: RuntimeHost, wf: GraphWorkflowRecord, compactSingle = false): string {
+	let liveDigest: string | null | undefined;
+	if (wf.worktreeId || wf.contentRevisions?.length) {
+		const sampled = sampleWorkflowLiveDigest(host, wf);
+		liveDigest = sampled ?? (wf.worktreeId ? null : undefined);
+	}
+	return renderWorkflowGraph(wf, {
+		describe: describeForRender(host),
+		compactSingle,
+		...(liveDigest !== undefined ? { liveDigest } : {}),
+	});
+}
+
+export function formatGateSummary(results: readonly AcceptanceCheckResult[]): string {
+	return results
+		.map((r) => `${r.ok ? "✓" : "✗"} ${clipText(redactCommandSecrets(r.command), 56, "…")} (${(r.durationMs / 1000).toFixed(1)}s)`)
+		.join(" · ");
+}
+
+export function formatWorktreeSummaryLine(host: RuntimeHost, wf: GraphWorkflowRecord): string | undefined {
+	if (!wf.worktreeId) return undefined;
+	const wt = host.worktreeOf(wf.worktreeId);
+	if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return undefined;
+	const diff = formatDeliverWorktreeDiffDetailed(wt);
+	const parts: string[] = [`Worktree: ${wt.path} (${wt.branch})`];
+	if (diff?.stat) {
+		parts.push(`Diff: ${diff.stat.files} file(s) +${diff.stat.added}/-${diff.stat.deleted}`);
+	}
+	const targetInfo = resolveWorkflowRunTarget(host, wf);
+	const drift = computeIntegrationDrift({
+		worktreePath: wt.path,
+		targetDir: targetInfo.targetDir,
+		...(targetInfo.baseBranch ? { baseBranch: targetInfo.baseBranch } : {}),
+		...(diff?.touchedFiles ? { taskFiles: diff.touchedFiles } : {}),
+	});
+	if (drift.overlappingFiles.length > 0) {
+		parts.push(`Drift: OVERLAP (${drift.overlappingFiles.slice(0, 4).join(", ")})`);
+	} else if (drift.aheadCommits > 0 || drift.diverged) {
+		parts.push(`Drift: ${drift.summary}`);
+	} else {
+		parts.push("Drift: none");
+	}
+	return parts.join(" · ");
+}
+
+export function formatCompletedOrSettlementCard(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	awaitingSettlement: boolean,
+): string {
+	const isSimpleSingle = wf.isSingleShortcut === true && wf.nodeOrder.length === 1 && wf.round === 1;
+	const heading = awaitingSettlement ? "[WF DONE]" : "[WF COMPLETED]";
+	const roundTag = wf.round > 1 ? ` · round #${wf.round}` : "";
+	const singleNode = wf.nodeOrder.length === 1 ? ownNode(wf, wf.nodeOrder[0]!) : undefined;
+	const verdictTag = !awaitingSettlement && singleNode?.verdict === "fail" ? " · verdict: fail" : "";
+	const title = `${heading} ${wf.id}${wf.name ? ` · ${wf.name}` : ""}${roundTag}${verdictTag}`;
+	const lines: string[] = [title];
+	if (!isSimpleSingle) {
+		lines.push(renderGraph(host, wf));
+	}
+	if (wf.contributors.length > 0) {
+		const who = wf.contributors.map((m) => `${host.codenameOf(m)}(${m})`).join(", ");
+		lines.push(`Writers: ${who}`);
+	}
+	const wtLine = formatWorktreeSummaryLine(host, wf);
+	if (wtLine) lines.push(wtLine);
+
+	const outputNodes = wf.outputNodes
+		.map((id) => ownNode(wf, id))
+		.filter((n): n is GraphNodeRecord => Boolean(n && n.state !== "skipped" && n.state !== "waiting"));
+	const shownNodes =
+		outputNodes.length > 0
+			? outputNodes
+			: wf.nodeOrder
+					.map((id) => ownNode(wf, id))
+					.filter((n): n is GraphNodeRecord => Boolean(n && (n.outputSummary || n.outputPath)));
+
+	for (const n of shownNodes.slice(0, 6)) {
+		const who = n.assignedMember ? `${host.codenameOf(n.assignedMember)}` : (n.target ?? "");
+		const relPath = n.outputPath
+			? ` · ${isAbsolute(n.outputPath) ? relative(host.paths.projectRoot, n.outputPath) : n.outputPath}`
+			: "";
+		const summary =
+			n.kind === "run" && n.gateResults?.length
+				? formatGateSummary(n.gateResults)
+				: clipText(redactCommandSecrets(n.outputSummary ?? ""), 240, "…");
+		const prefix = isSimpleSingle ? (who ? `${who}: ` : "") : `- ${n.id}${who ? ` (${who})` : ""}: `;
+		lines.push(`${prefix}${summary || "(done)"}${relPath}`);
+	}
+
+	if (awaitingSettlement) {
+		const settleCall = wf.worktreeId
+			? `finish_wf({ wfId: "${wf.id}", merge: true })`
+			: `finish_wf({ wfId: "${wf.id}" })`;
+		lines.push(
+			`[next] ${settleCall} | create_wf({ wfId: "${wf.id}", ... }) | finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`,
+		);
+	} else {
+		lines.push("(auto-completed; no finish_wf needed)");
+	}
+	return lines.join("\n");
+}
+
+export function formatCancelledCard(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	reason: string,
+): string {
+	const roundTag = wf.round > 1 ? ` · round #${wf.round}` : "";
+	const isSimpleSingle = wf.isSingleShortcut === true && wf.nodeOrder.length === 1 && wf.round === 1;
+	const lines = [`[WF CANCELLED] ${wf.id}${wf.name ? ` · ${wf.name}` : ""}${roundTag}`];
+	if (!isSimpleSingle) lines.push(renderGraph(host, wf));
+	if (wf.contributors.length > 0) {
+		lines.push(`Writers: ${wf.contributors.map((m) => `${host.codenameOf(m)}(${m})`).join(", ")}`);
+	}
+	lines.push(`Reason: ${clipText(redactCommandSecrets(reason), 500, "…")}`);
+	lines.push("[next] create_wf(...) (archived; omit wfId to start a new workflow)");
+	return lines.join("\n");
+}
+
+export function formatBlockedCard(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
+	reason: string,
+): string {
+	const roundTag = wf.round > 1 ? ` · round #${wf.round}` : "";
+	const lines = [`[WF BLOCKED] ${wf.id}${wf.name ? ` · ${wf.name}` : ""}${roundTag} · node "${node.id}" (${node.kind})`];
+	if (wf.contributors.length > 0) {
+		lines.push(`Writers: ${wf.contributors.map((m) => `${host.codenameOf(m)}(${m})`).join(", ")}`);
+	}
+	const wtLine = formatWorktreeSummaryLine(host, wf);
+	if (wtLine) lines.push(wtLine);
+	lines.push(`Reason: ${clipText(redactCommandSecrets(reason), 500, "…")}`);
+	if (node.gateResults?.length) {
+		lines.push(`Run: ${formatGateSummary(node.gateResults)}`);
+		const failed = node.gateResults.find((r) => !r.ok);
+		if (failed?.errorSnippet) lines.push(`Error: ${clipText(redactCommandSecrets(failed.errorSnippet), 320, "…")}`);
+	}
+	const isLoopBlocked = Boolean(node.blockedLoopEdges?.length) || /^loop limit reached on\b/i.test(reason);
+	lines.push(
+		isLoopBlocked
+			? `[next] update_wf({ wfId: "${wf.id}", extendCycles: 2 }) | create_wf({ wfId: "${wf.id}", ... }) | finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`
+			: `[next] create_wf({ wfId: "${wf.id}", ... }) | finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`,
+	);
+	return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Ownership, notification routing, participants & waiter predicates
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolve the effective ledger actor for workflow dispatch/cancel operations when no explicit caller
+ * is provided (async step advancement, stranded dispatch cleanup, notification routing).
+ *
+ * Preserves `wf.owner` when valid; falls back to the department's sitting manager, then its Option A
+ * acting superior, then `"boss"` so a fired or demoted former owner never crashes `create-task` or
+ * fails `authorize()`.
+ */
+export function resolveWorkflowEffectiveActor(
+	team: Team,
+	wf: Pick<GraphWorkflowRecord, "owner" | "ownerDepartment">,
+): string {
+	if (wf.owner === "boss") return "boss";
+	const ownerDept = (wf.ownerDepartment ?? "").trim();
+	if (ownerDept) {
+		const sitting = activeManagerOfDepartment(team, ownerDept);
+		if (sitting) return sitting;
+		const acting = actingSuperiorOfDepartment(team, ownerDept);
+		if (acting) return acting;
+	}
+	return team.members[wf.owner] ? wf.owner : "boss";
+}
+
+export function resolveWorkflowNotificationRecipient(
+	host: RuntimeHost,
+	wf: Pick<GraphWorkflowRecord, "owner" | "ownerDepartment">,
+): string {
+	const route = resolveWorkflowEffectiveActor(host.team, wf);
+	if (route === "boss" || !host.team.members[route]) return "boss";
+	if (!host.stoppingMembers.has(route)) return route;
+	// The effective owner is in the middle of a stop/fire: hand the notice to the nearest on-duty
+	// ancestor manager (Option A acting superior) instead of routing into the stopping member's inbox.
+	const member = host.team.members[route];
+	if (member) {
+		for (const ancestor of ancestorManagersOf(host.team, member)) {
+			const candidate = ancestor.manager;
+			if (candidate && candidate.name !== route && !host.stoppingMembers.has(candidate.name)) {
+				return candidate.name;
+			}
+		}
+	}
+	return "boss";
+}
+
+export function workflowNotificationGuard(wf: GraphWorkflowRecord): NotificationGuard {
+	const category =
+		wf.status === "awaiting_settlement"
+			? "workflow_ready"
+			: wf.status === "blocked"
+				? "workflow_blocked"
+				: "workflow_terminal";
+	return {
+		category,
+		taskId: wf.id,
+		workflowId: wf.id,
+		workflowRound: wf.round,
+		workflowActivitySeq: wf.activitySeq,
+		emittedAt: Date.now(),
+	};
+}
+
+export function notifyWorkflowOwner(
+	host: RuntimeHost,
+	hooks: Pick<WorkflowEngineHooks, "announceToBoss" | "deliverReceipt">,
+	wf: GraphWorkflowRecord,
+	text: string,
+	options: { urgent: boolean; eventType: "delivery" | "blocker" },
+): void {
+	const guard = workflowNotificationGuard(wf);
+	if (wf.owner === "boss") {
+		hooks.announceToBoss(text, options.urgent, {
+			taskId: wf.id,
+			settlesTask: true,
+			deferrable: !options.urgent,
+			eventType: options.eventType,
+			guard,
+		});
+		return;
+	}
+	const route = resolveWorkflowNotificationRecipient(host, wf);
+	if (route === "boss") {
+		hooks.announceToBoss(text, options.urgent, {
+			taskId: wf.id,
+			settlesTask: true,
+			deferrable: !options.urgent,
+			eventType: options.eventType,
+			guard,
+		});
+		return;
+	}
+	hooks.deliverReceipt(route, text, {
+		taskId: wf.id,
+		department: wf.ownerDepartment || undefined,
+		urgent: options.urgent,
+		settlesTask: true,
+		deferrable: !options.urgent,
+		eventType: options.eventType,
+		guard,
+	});
+}
+
+export function workflowParticipantMembers(host: RuntimeHost, wf: GraphWorkflowRecord): string[] {
+	const team = host.reload();
+	const names = new Set<string>();
+	const add = (candidate: string | undefined): void => {
+		if (!candidate || candidate === "boss") return;
+		if (team.members[candidate]) names.add(candidate);
+	};
+	for (const c of wf.contributors) add(c);
+	for (const n of Object.values(wf.nodes)) {
+		add(n.assignedMember);
+		if (n.kind === "agent") add(n.target);
+	}
+	return [...names];
+}
+
+export function workflowParticipantPools(host: RuntimeHost, wf: GraphWorkflowRecord): string[] {
+	const team = host.reload();
+	const pools = new Set<string>();
+	for (const n of Object.values(wf.nodes)) {
+		const nodePool = n.kind === "agent" && n.target ? poolBy(team, n.target) : undefined;
+		if (nodePool) pools.add(nodePool.name);
+		if (n.assignedMember) {
+			const memberPool = team.members[n.assignedMember]?.pool;
+			if (memberPool && poolBy(team, memberPool)) pools.add(memberPool);
+		}
+	}
+	return [...pools];
+}
+
+export function clearAutoReleasePendingForWorkflow(host: RuntimeHost, wf: GraphWorkflowRecord): void {
+	for (const memberName of workflowParticipantMembers(host, wf)) {
+		host.clearAutoReleasePending(memberName);
+	}
+}
+
+export function evictStaleWorkflowNotifications(host: RuntimeHost, wf: GraphWorkflowRecord): void {
+	const ids = new Set<string>([wf.id]);
+	for (const n of Object.values(wf.nodes)) {
+		if (n.taskId) ids.add(n.taskId);
+		for (const hid of n.historyTaskIds ?? []) ids.add(hid);
+	}
+	for (const round of wf.roundsHistory ?? []) {
+		for (const ns of round.nodeSummary) {
+			if (ns.taskId) ids.add(ns.taskId);
+			for (const hid of ns.historyTaskIds ?? []) ids.add(hid);
+		}
+	}
+	for (const id of ids) {
+		host.evictStaleNotificationsForTask(id);
+	}
+}
+
+function workflowOwnedByWaiter(host: RuntimeHost, owner: string, wf: GraphWorkflowRecord): boolean {
+	if (owner === "boss") {
+		if (wf.owner === "boss") return true;
+		return Boolean(wf.ownerDepartment && resolveWorkflowNotificationRecipient(host, wf) === "boss");
+	}
+	const team = host.reload();
+	const scope = computeActorReadScope(team, owner, team.members[owner]?.role);
+	return scope.canOwnWorkflow(wf);
+}
+
+/** Return active (`status === "running"`) workflow ids currently owned by `owner` (including replaced/acting-vacant managers). */
+export function activeWorkflowIdsForOwnerForHost(host: RuntimeHost, owner: string): string[] {
+	const ledger = readWorkflowLedger(host.paths);
+	const ids: string[] = [];
+	for (const wf of Object.values(ledger.workflows)) {
+		if (wf.status !== "running" || !workflowOwnedByWaiter(host, owner, wf)) continue;
+		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) ids.push(wf.id);
+	}
+	return ids;
+}
+
+/** Whether `owner` (including replaced/acting-vacant managers) has any workflow currently executing (`status === "running"`). */
+export function hasActiveWorkflowForOwnerForHost(host: RuntimeHost, owner: string, wfId?: string): boolean {
+	const ledger = readWorkflowLedger(host.paths);
+	for (const wf of Object.values(ledger.workflows)) {
+		if (wf.status !== "running" || !workflowOwnedByWaiter(host, owner, wf)) continue;
+		if (wfId && wf.id !== wfId) continue;
+		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) return true;
+	}
+	return false;
+}
