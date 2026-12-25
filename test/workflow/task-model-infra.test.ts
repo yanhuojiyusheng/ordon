@@ -491,36 +491,57 @@ it("task-model/rpc-shape-idempotency: strips PlanEvent.updatedAt and replays com
 	).toBe(false);
 	expect(isShapeReplayableMemberRpc({ kind: "talk", requestId: "t-1", generation: 1, target: "w1", text: "ping" })).toBe(false);
 	expect(isShapeReplayableMemberRpc({ kind: "board", requestId: "b-r", generation: 1 })).toBe(false);
+	expect(isShapeReplayableMemberRpc({ kind: "board", requestId: "b-p", generation: 1, prepend: "append-item" })).toBe(false);
 	expect(isShapeReplayableMemberRpc({ kind: "board", requestId: "b-w", generation: 1, content: "hello" })).toBe(true);
 	expect(isShapeReplayableMemberRpc({ kind: "create_wf", requestId: "wf-p", generation: 1, target: "w1", goal: "g", preview: true } as unknown as MemberRpcPayload)).toBe(false);
-	expect(isShapeReplayableMemberRpc({ kind: "create_wf", requestId: "wf-1", generation: 1, target: "w1", goal: "g" } as unknown as MemberRpcPayload)).toBe(true);
+	// Factory create_wf (no wfId), relative extendCycles, and worktree create/sync must NOT replay by shape.
+	expect(isShapeReplayableMemberRpc({ kind: "create_wf", requestId: "wf-1", generation: 1, target: "w1", goal: "g" } as unknown as MemberRpcPayload)).toBe(false);
+	expect(isShapeReplayableMemberRpc({ kind: "create_wf", requestId: "wf-2", generation: 1, wfId: "wf-abc", target: "w1", goal: "g" } as unknown as MemberRpcPayload)).toBe(true);
+	expect(isShapeReplayableMemberRpc({ kind: "update_wf", requestId: "u-1", generation: 1, wfId: "wf-abc", extendCycles: 1 } as unknown as MemberRpcPayload)).toBe(false);
+	expect(isShapeReplayableMemberRpc({ kind: "update_wf", requestId: "u-2", generation: 1, wfId: "wf-abc", goal: "new goal" } as unknown as MemberRpcPayload)).toBe(true);
+	expect(isShapeReplayableMemberRpc({ kind: "worktree", requestId: "wt-1", generation: 1, action: "create" } as unknown as MemberRpcPayload)).toBe(false);
+	expect(isShapeReplayableMemberRpc({ kind: "worktree", requestId: "wt-2", generation: 1, action: "sync" } as unknown as MemberRpcPayload)).toBe(false);
+	expect(isShapeReplayableMemberRpc({ kind: "worktree", requestId: "wt-3", generation: 1, action: "init" } as unknown as MemberRpcPayload)).toBe(true);
 
-	// 2) Live runtime short-TTL replay prevents duplicate mutations across fresh requestIds, never replays errors, and expires after TTL
+	// 2) Live runtime short-TTL replay prevents duplicate idempotent overwrites, allows relative repeats (prepend),
+	// invalidates on intervening mutations (A -> B -> A), never replays errors, and expires after TTL
 	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-shape-ttl-"));
 	let runtime: TestRuntime | undefined;
 	try {
 		buildSampleTeam(dir);
 		runtime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "rpc-shape-ttl", deliverToBoss: () => {} }));
-		const boardPrepend = { kind: "board", generation: 1, prepend: "line-once" } as const;
-		const first = await runtime.handleMemberRpc("m_fix", { ...boardPrepend, requestId: "b-1" });
+
+		// Relative `board({ prepend })` is NOT swallowed when called twice within TTL.
+		const boardPrepend = { kind: "board", generation: 1, prepend: "line-twice" } as const;
+		expect((await runtime.handleMemberRpc("m_fix", { ...boardPrepend, requestId: "bp-1" })).ok).toBe(true);
+		expect((await runtime.handleMemberRpc("m_fix", { ...boardPrepend, requestId: "bp-2" })).ok).toBe(true);
+		const prependRead = await runtime.handleMemberRpc("m_fix", { kind: "board", requestId: "bp-read", generation: 1 });
+		expect(prependRead.text.split("line-twice").length - 1).toBe(2);
+
+		// Idempotent full overwrite `board({ content })` replays within TTL when no intervening write happened.
+		const boardWriteA = { kind: "board", generation: 1, content: "state-A" } as const;
+		const first = await runtime.handleMemberRpc("m_fix", { ...boardWriteA, requestId: "b-1" });
 		expect(first.ok, first.text).toBe(true);
-		// Retry with a fresh requestId within TTL replays the committed reply without prepending a second time
-		const replay = await runtime.handleMemberRpc("m_fix", { ...boardPrepend, requestId: "b-2" });
+		const replay = await runtime.handleMemberRpc("m_fix", { ...boardWriteA, requestId: "b-2" });
 		expect(replay.ok).toBe(true);
 		expect(replay.text).toBe(first.text);
-		const boardRead = await runtime.handleMemberRpc("m_fix", { kind: "board", requestId: "b-read-1", generation: 1 });
-		expect(boardRead.ok, boardRead.text).toBe(true);
-		expect(boardRead.text.split("line-once").length - 1, `retry must not duplicate prepend: ${boardRead.text}`).toBe(1);
+
+		// Intervening mutation B clears A's shape cache so A -> B -> A executes A fresh!
+		const boardWriteB = { kind: "board", generation: 1, content: "state-B" } as const;
+		expect((await runtime.handleMemberRpc("m_fix", { ...boardWriteB, requestId: "b-3" })).ok).toBe(true);
+		const backToA = await runtime.handleMemberRpc("m_fix", { ...boardWriteA, requestId: "b-4" });
+		expect(backToA.ok, backToA.text).toBe(true);
+		const readA = await runtime.handleMemberRpc("m_fix", { kind: "board", requestId: "b-read-A", generation: 1 });
+		expect(readA.text).toContain("state-A");
+		expect(readA.text).not.toContain("state-B");
 
 		// Expire the shape cache entry and verify a genuinely later call executes normally
 		const shapeCache = (runtime as unknown as { memberRpcShapeReplies: Map<string, { reply: unknown; completedAt: number }> }).memberRpcShapeReplies;
 		for (const entry of shapeCache.values()) {
 			entry.completedAt -= MEMBER_RPC_SHAPE_REPLAY_TTL_MS + 1_000;
 		}
-		const afterTtl = await runtime.handleMemberRpc("m_fix", { ...boardPrepend, requestId: "b-3" });
+		const afterTtl = await runtime.handleMemberRpc("m_fix", { ...boardWriteA, requestId: "b-5" });
 		expect(afterTtl.ok, afterTtl.text).toBe(true);
-		const boardRead2 = await runtime.handleMemberRpc("m_fix", { kind: "board", requestId: "b-read-2", generation: 1 });
-		expect(boardRead2.text.split("line-once").length - 1, `after TTL a new call runs normally: ${boardRead2.text}`).toBe(2);
 
 		// Failed RPCs (ok: false) must never be cached for shape replay
 		const badBoard = { kind: "board", generation: 1, oldText: "not-present-yet", newText: "replaced" } as const;

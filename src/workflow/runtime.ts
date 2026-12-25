@@ -209,31 +209,60 @@ export const MEMBER_RPC_SHAPE_REPLAY_TTL_MS = 15_000;
  * Whether a completed `ok: true` member RPC may be safely replayed by shape within `MEMBER_RPC_SHAPE_REPLAY_TTL_MS`
  * when retried under a new `requestId`.
  *
- * Read-only queries (`board` read, `worktree` list/show/snapshot, `pool` list, `create_wf` preview), repeatable
- * conversations (`talk`, `note`), relative increments (`plan({ advance })`), `bg_task`, and `deliver` (which has its
- * own disk-verified pointer replay in `findCommittedDeliverReply`) are excluded so fresh reads and legitimate repeats
- * are never swallowed.
+ * Excluded so fresh reads, factory creations, and relative increments are never swallowed:
+ * - read-only queries (`board` read, `worktree` list/show/snapshot, `pool` list, `create_wf` preview);
+ * - factory/non-idempotent writes (new `create_wf` without `wfId`, `worktree` `create` and `sync`);
+ * - relative increments (`update_wf` with `extendCycles`, `board` with `prepend`, `plan` with `advance`);
+ * - repeatable conversations (`talk`, `note`), `bg_task`, and `deliver` (which has its own disk-verified pointer replay).
  */
 export function isShapeReplayableMemberRpc(request: MemberRpcPayload): boolean {
+	switch (request.kind) {
+		case "delegate":
+		case "finish_wf":
+		case "dept":
+			return true;
+		case "create_wf":
+			return request.preview !== true && typeof request.wfId === "string" && request.wfId.trim().length > 0;
+		case "update_wf":
+			return request.extendCycles === undefined;
+		case "pool":
+			return request.action !== "list";
+		case "worktree":
+			return (
+				request.action === "init" ||
+				request.action === "merge" ||
+				request.action === "drop" ||
+				request.action === "prune"
+			);
+		case "board":
+			return request.prepend === undefined && (request.content !== undefined || request.oldText !== undefined);
+		case "plan":
+			return Array.isArray(request.steps);
+		case "talk":
+		case "note":
+		case "deliver":
+		case "bg_task":
+			return false;
+	}
+}
+
+/** Whether a member RPC mutates state and therefore invalidates prior cached shape replies for that member/generation (prevents A → B → A over-replay). */
+function isMutatingMemberRpc(request: MemberRpcPayload): boolean {
 	switch (request.kind) {
 		case "delegate":
 		case "update_wf":
 		case "finish_wf":
 		case "dept":
+		case "plan":
+		case "deliver":
+		case "note":
 			return true;
 		case "create_wf":
 			return request.preview !== true;
 		case "pool":
 			return request.action !== "list";
 		case "worktree":
-			return (
-				request.action === "init" ||
-				request.action === "create" ||
-				request.action === "merge" ||
-				request.action === "sync" ||
-				request.action === "drop" ||
-				request.action === "prune"
-			);
+			return request.action !== "list" && request.action !== "show" && request.action !== "snapshot";
 		case "board":
 			return (
 				request.content !== undefined ||
@@ -241,12 +270,9 @@ export function isShapeReplayableMemberRpc(request: MemberRpcPayload): boolean {
 				request.oldText !== undefined ||
 				request.newText !== undefined
 			);
-		case "plan":
-			return Array.isArray(request.steps);
-		case "talk":
-		case "note":
-		case "deliver":
 		case "bg_task":
+			return request.action === "start" || request.action === "cancel" || request.action === undefined;
+		case "talk":
 			return false;
 	}
 }
@@ -2402,6 +2428,9 @@ export class StewardRuntime {
 				return replayed;
 			}
 		}
+		if (isMutatingMemberRpc(request)) {
+			this.clearMemberRpcShapeRepliesFor(member, generation);
+		}
 		const pending = this.executeMemberRpc(actor, request);
 		this.memberRpcInFlight.set(shape, pending);
 		try {
@@ -2500,6 +2529,13 @@ export class StewardRuntime {
 			return undefined;
 		}
 		return entry.reply;
+	}
+
+	private clearMemberRpcShapeRepliesFor(member: string, generation: number): void {
+		const prefix = `${member}#${generation}\u0000`;
+		for (const key of [...this.memberRpcShapeReplies.keys()]) {
+			if (key.startsWith(prefix)) this.memberRpcShapeReplies.delete(key);
+		}
 	}
 
 	private rememberMemberRpcShapeReply(shape: string, reply: MemberRpcReply, now = Date.now()): void {
