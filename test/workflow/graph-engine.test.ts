@@ -2364,4 +2364,74 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect(readWorkflowHistory(h.paths).find((r) => r.id === downRemoved.wfId!)?.nodeSummary[0]?.state).toBe("skipped");
 		expect((await h.rt.finishWf("boss", { wfId: up2Id, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("settles quiescent workflows stranded in running status during startup/resume recovery", async () => {
+		const h = makeHarness("steward-resume-quiescent-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Cai", role: "reviewer" },
+		]);
+
+		// 1. Read-only workflow stranded in "running" after final node became "done" (simulates crash between Tx 1 and Tx 2).
+		const ro = await h.rt.createWf("boss", {
+			name: "Stranded read-only",
+			nodes: { audit: { target: "r1", goal: "Audit module", readOnly: true } },
+		});
+		expect(ro.ok, ro.message).toBe(true);
+		const roId = ro.wfId!;
+		await h.waitForMemberRunning("r1");
+		mutateWorkflowLedger(h.paths, (ledger, markDirty) => {
+			const wf = ledger.workflows[roId]!;
+			wf.nodes.audit!.state = "done";
+			wf.nodes.audit!.outputSummary = "Audit completed before crash";
+			wf.updatedAt = Date.now();
+			markDirty();
+		});
+
+		// 2. Write-worktree workflow stranded in "running" after final write node became "done".
+		const wr = await h.rt.createWf("boss", {
+			name: "Stranded write pipeline",
+			nodes: { impl: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] } },
+		});
+		expect(wr.ok, wr.message).toBe(true);
+		const wrId = wr.wfId!;
+		await h.waitForMemberRunning("w1");
+		mutateWorkflowLedger(h.paths, (ledger, markDirty) => {
+			const wf = ledger.workflows[wrId]!;
+			wf.nodes.impl!.state = "done";
+			wf.nodes.impl!.outputSummary = "Implementation finished before crash";
+			wf.updatedAt = Date.now();
+			markDirty();
+		});
+
+		// 3. Blocked workflow stranded in "running" after a node entered "blocked".
+		const bl = await h.rt.createWf("boss", {
+			name: "Stranded blocked pipeline",
+			nodes: { check: { target: "r1", goal: "Check invariant", readOnly: true } },
+		});
+		expect(bl.ok, bl.message).toBe(true);
+		const blId = bl.wfId!;
+		mutateWorkflowLedger(h.paths, (ledger, markDirty) => {
+			const wf = ledger.workflows[blId]!;
+			wf.nodes.check!.state = "blocked";
+			wf.nodes.check!.blockReason = "Simulated block before Tx 2";
+			wf.updatedAt = Date.now();
+			markDirty();
+		});
+
+		h.rt.resumeTasks();
+
+		await waitFor(
+			() =>
+				!readWorkflowLedger(h.paths).workflows[roId] &&
+				readWorkflowLedger(h.paths).workflows[wrId]?.status === "awaiting_settlement" &&
+				readWorkflowLedger(h.paths).workflows[blId]?.status === "blocked",
+			10_000,
+			"all three stranded quiescent workflows settled on resume",
+		);
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === roId)?.status).toBe("completed");
+		expect(h.rt.worktreeOf(wrId), "write workflow worktree stays intact for finish_wf").toBeTruthy();
+		expect(h.bossReceipts.some((n) => n.includes(blId) && n.includes("Simulated block before Tx 2"))).toBe(true);
+		expect((await h.rt.finishWf("boss", { wfId: wrId, outcome: "cancelled" })).ok).toBe(true);
+		expect((await h.rt.finishWf("boss", { wfId: blId, outcome: "cancelled" })).ok).toBe(true);
+	});
 });

@@ -3571,7 +3571,7 @@ function reconcileRunningWorkflowEdgesForHost(host: RuntimeHost, hooks: Workflow
 	});
 }
 
-/** Relaunch `run` nodes that were executing when the process restarted, reconcile terminal-but-unarchived rows, resolve running agent nodes whose task vanished, and re-evaluate external edges. */
+/** Relaunch `run` nodes that were executing when the process restarted, reconcile terminal-but-unarchived rows, resolve running agent nodes whose task vanished, re-evaluate external edges, and settle any workflow left quiescent in `running` after a crash or busy lock between Tx 1 and Tx 2. */
 export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks): void {
 	host.reloadAssignedTasks();
 	const ledger = readWorkflowLedger(host.paths);
@@ -3594,44 +3594,39 @@ export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: Work
 				}
 			}
 		}
-		if (runFailures.length > 0) {
-			try {
-				const settled = settleQuiescence(host, wf.id, runFailures, {});
-				const finalizeResumeNotification = async () => {
-					if (settled.triggerWfId) {
-						await triggerDownstreamWorkflows(host, hooks, settled.triggerWfId);
-					}
-					if (settled.pendingNotification) {
-						notifyWorkflowOwner(
-							host,
-							hooks,
-							settled.pendingNotification.snapshot,
-							settled.pendingNotification.card,
-							{
-								urgent: settled.pendingNotification.urgent,
-								eventType: settled.pendingNotification.eventType,
-							},
-						);
-					}
-				};
-				if (settled.triggerWfId || settled.pendingNotification) {
-					void finalizeResumeNotification().catch((error) => {
-						appendCrashLog({
-							source: "workflow-resume-run-block",
-							cwd: host.cwd,
-							summary: `downstream trigger after resumed run block failed for ${wf.id}: ${(error as Error).message}`,
-							error,
-						});
-					});
-				}
-			} catch (error) {
-				host.onWarning(
-					`workflow ${wf.id} quiescence settlement after resumed run block skipped: ${error instanceof Error ? error.message : String(error)}`,
-				);
-			}
-		}
 		reconcileGhostAgentNodesForHost(host, hooks, wf);
 		reconcileRunningWorkflowEdgesForHost(host, hooks, wf.id);
+		try {
+			const liveWf = ownWorkflow(readWorkflowLedger(host.paths), wf.id);
+			if (
+				liveWf &&
+				liveWf.status === "running" &&
+				(runFailures.length > 0 || (isWorkflowQuiescent(liveWf) && !hasPendingExternal(host, liveWf)))
+			) {
+				const resumeFx = newEffects();
+				resumeFx.blocked.push(...runFailures);
+				host.markWorkflowEffectInFlight?.(wf.id, liveWf.owner, true);
+				void executeEffects(host, hooks, wf.id, resumeFx)
+					.catch((error) => {
+						host.onWarning(
+							`workflow ${wf.id} quiescence settlement on startup skipped: ${error instanceof Error ? error.message : String(error)}`,
+						);
+						appendCrashLog({
+							source: "workflow-resume-quiescence",
+							cwd: host.cwd,
+							summary: `workflow startup quiescence settlement failed for ${wf.id}: ${(error as Error).message}`,
+							error,
+						});
+					})
+					.finally(() => {
+						host.markWorkflowEffectInFlight?.(wf.id, liveWf.owner, false);
+					});
+			}
+		} catch (error) {
+			host.onWarning(
+				`workflow ${wf.id} quiescence recovery check skipped (kept for a later resume): ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
 }
 
