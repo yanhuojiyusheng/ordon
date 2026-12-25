@@ -2196,7 +2196,9 @@ async function dispatchAgent(
 			...(assignedWorktreeId && !node.readOnly ? { worktreeId: assignedWorktreeId, isolate: true } : node.isolate !== undefined ? { isolate: node.isolate } : {}),
 			...(node.contextMode ? { contextMode: node.contextMode } : {}),
 			...(node.independent ? { independent: true } : {}),
-			...(wf.parentWfId ? { parentTaskId: wf.parentWfId } : {}),
+			...(wf.parentWfId && (effectiveActor === wf.owner || effectiveActor === "boss")
+				? { parentTaskId: wf.parentWfId }
+				: {}),
 			workflowId: wf.id,
 			workflowNodeId: node.id,
 			workflowNodeKind: node.readOnly ? "eval" : "work",
@@ -3388,22 +3390,32 @@ export function onWorkflowTaskSettledForHost(
 	});
 }
 
-/** Return active (`status === "running"`) workflow ids currently owned by `owner`. */
+function workflowOwnedByWaiter(host: RuntimeHost, owner: string, wf: GraphWorkflowRecord): boolean {
+	if (owner === "boss") {
+		if (wf.owner === "boss") return true;
+		return Boolean(wf.ownerDepartment && resolveWorkflowNotificationRecipient(host, wf) === "boss");
+	}
+	const team = host.reload();
+	const scope = computeActorReadScope(team, owner, team.members[owner]?.role);
+	return scope.canOwnWorkflow(wf);
+}
+
+/** Return active (`status === "running"`) workflow ids currently owned by `owner` (including replaced/acting-vacant managers). */
 export function activeWorkflowIdsForOwnerForHost(host: RuntimeHost, owner: string): string[] {
 	const ledger = readWorkflowLedger(host.paths);
 	const ids: string[] = [];
 	for (const wf of Object.values(ledger.workflows)) {
-		if (wf.status !== "running" || wf.owner !== owner) continue;
+		if (wf.status !== "running" || !workflowOwnedByWaiter(host, owner, wf)) continue;
 		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) ids.push(wf.id);
 	}
 	return ids;
 }
 
-/** Whether `owner` has any workflow currently executing (`status === "running"`). */
+/** Whether `owner` (including replaced/acting-vacant managers) has any workflow currently executing (`status === "running"`). */
 export function hasActiveWorkflowForOwnerForHost(host: RuntimeHost, owner: string, wfId?: string): boolean {
 	const ledger = readWorkflowLedger(host.paths);
 	for (const wf of Object.values(ledger.workflows)) {
-		if (wf.status !== "running" || wf.owner !== owner) continue;
+		if (wf.status !== "running" || !workflowOwnedByWaiter(host, owner, wf)) continue;
 		if (wfId && wf.id !== wfId) continue;
 		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) return true;
 	}
@@ -4782,6 +4794,20 @@ export async function createWfForHost(
 			return { ok: false, message: `Refused: ${(error as Error).message}` };
 		}
 	}
+	// When no explicit parentWfId was passed, infer the unambiguous single active/queued task of `actor`
+	// (matching `resolveTaskLineageForHost`) so parent->child workflow lineage survives even when child
+	// workflows are in `{ run }` gates or `awaiting_settlement` with no live `tasks.json` rows.
+	let effectiveParentWfId = explicitParentWfId;
+	if (!effectiveParentWfId) {
+		const ownTasks = [...host.assignedTasks.values()].filter(
+			(rec) => rec.target === actor && (rec.state === "active" || rec.state === "queued"),
+		);
+		const activeOwn = ownTasks.filter((rec) => rec.state === "active");
+		const ownPool = activeOwn.length > 0 ? activeOwn : ownTasks;
+		if (ownPool.length === 1) {
+			effectiveParentWfId = ownPool[0]!.taskId;
+		}
+	}
 
 	const componentWfIds = components.map(() => makeWorkflowId());
 	for (let i = 0; i < components.length; i += 1) {
@@ -4846,7 +4872,7 @@ export async function createWfForHost(
 			...(compName ? { name: compName } : {}),
 			owner: scope.owner,
 			ownerDepartment: scope.ownerDepartment,
-			...(explicitParentWfId ? { parentWfId: explicitParentWfId } : {}),
+			...(effectiveParentWfId ? { parentWfId: effectiveParentWfId } : {}),
 			isSingleShortcut: compIsSingle,
 			now,
 		});
@@ -6688,13 +6714,75 @@ async function updateSingleWfForHost(
 	};
 }
 
+/** Collect open child workflows (`running` | `awaiting_settlement` | `blocked`) in bottom-up order for cascade cancellation. */
+function collectDescendantOpenWorkflowIds(
+	host: RuntimeHost,
+	seedIds: ReadonlySet<string>,
+	isBossRoot: boolean,
+): string[] {
+	const allOpen = Object.values(readWorkflowLedger(host.paths).workflows).filter(
+		(w) => w.status === "running" || w.status === "awaiting_settlement" || w.status === "blocked",
+	);
+	const soleBossRoot =
+		isBossRoot && [...host.assignedTasks.values()].filter((r) => r.target === "boss").length <= 1;
+	const liveTasksByWf = new Map<string, AssignedTaskRecord[]>();
+	for (const rec of host.assignedTasks.values()) {
+		if (!rec.workflowId) continue;
+		const bucket = liveTasksByWf.get(rec.workflowId) ?? [];
+		bucket.push(rec);
+		liveTasksByWf.set(rec.workflowId, bucket);
+	}
+	const frontier = new Set<string>(seedIds);
+	const discovered: string[] = [];
+	const seen = new Set<string>(seedIds);
+	const markDiscovered = (cand: GraphWorkflowRecord): void => {
+		seen.add(cand.id);
+		discovered.push(cand.id);
+		frontier.add(cand.id);
+		for (const n of Object.values(cand.nodes)) {
+			if (n.taskId) frontier.add(n.taskId);
+			for (const hid of n.historyTaskIds ?? []) frontier.add(hid);
+		}
+	};
+	const propagate = (): void => {
+		let progressed = true;
+		while (progressed) {
+			progressed = false;
+			for (const cand of allOpen) {
+				if (seen.has(cand.id)) continue;
+				const linkedByParentWf = Boolean(cand.parentWfId && frontier.has(cand.parentWfId));
+				const linkedByLiveTask = (liveTasksByWf.get(cand.id) ?? []).some(
+					(rec) =>
+						(rec.parentTaskId !== undefined && frontier.has(rec.parentTaskId)) ||
+						(rec.rootTaskId !== undefined && frontier.has(rec.rootTaskId)),
+				);
+				if (!linkedByParentWf && !linkedByLiveTask) continue;
+				markDiscovered(cand);
+				progressed = true;
+			}
+		}
+	};
+	propagate();
+	if (soleBossRoot) {
+		// Also capture legacy/unlinked workflows when cancelling the sole open Boss root,
+		// propagating each unlinked workflow's descendants so children still cancel before parents.
+		for (const cand of allOpen) {
+			if (seen.has(cand.id)) continue;
+			markDiscovered(cand);
+			propagate();
+		}
+	}
+	// Cancel deepest descendants before their parents so parent cancellation sees settled children.
+	return discovered.reverse();
+}
+
 /** Unified `finish_wf`: settle/merge returned write workflows, cancel running/blocked workflows, or close Boss root. */
 export async function finishWfForHost(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
 	actor: string,
 	params: BossFinishWfParams | MemberFinishWfParams,
-	options?: { actorGeneration?: number },
+	options?: { actorGeneration?: number; cascade?: boolean },
 ): Promise<FinishWfResult> {
 	const team = host.reload();
 	const scope = resolveActorScope(team, actor);
@@ -6812,7 +6900,7 @@ export async function finishWfForHost(
 
 		if (wf) {
 			const actorReadScope = computeActorReadScope(liveTeam, actor, actor === "boss" ? "boss" : findMember(liveTeam, actor)?.role);
-			if (!actorReadScope.canOwnWorkflow(wf)) {
+			if (!options?.cascade && !actorReadScope.canOwnWorkflow(wf)) {
 				results.push({
 					wfId: entry.wfId,
 					ok: false,
@@ -6870,6 +6958,37 @@ export async function finishWfForHost(
 
 			if (entryOutcome === "cancelled") {
 				const reason = entry.summary ?? "Cancelled by owner";
+				// Cascade-cancel any open descendant `wf-*` workflows (including those running `{ run }` gates or
+				// waiting in `awaiting_settlement` without an active `tasks.json` row) before cancelling this parent.
+				const parentSeeds = new Set<string>([entry.wfId]);
+				for (const n of Object.values(wf.nodes)) {
+					if (n.taskId) parentSeeds.add(n.taskId);
+					for (const hid of n.historyTaskIds ?? []) parentSeeds.add(hid);
+				}
+				const childWfIds = collectDescendantOpenWorkflowIds(host, parentSeeds, false);
+				const childCancelFailures: string[] = [];
+				for (const childId of childWfIds) {
+					if (!ownWorkflow(readWorkflowLedger(host.paths), childId)) continue;
+					const childRes = await finishWfForHost(
+						host,
+						hooks,
+						actor,
+						{ wfId: childId, outcome: "cancelled", summary: `Parent workflow ${entry.wfId} cancelled: ${reason}` },
+						{ ...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}), cascade: true },
+					);
+					if (!childRes.ok) {
+						childCancelFailures.push(`${childId}: ${childRes.message}`);
+					}
+				}
+				if (childCancelFailures.length > 0) {
+					results.push({
+						wfId: entry.wfId,
+						ok: false,
+						outcome: "cancelled",
+						message: `Cancel refused for ${entry.wfId}: could not cancel ${childCancelFailures.length} child workflow(s) (${childCancelFailures.join("; ")}); the parent workflow is kept.`,
+					});
+					continue;
+				}
 				const tasksToCancel: string[] = [];
 				const runsToAbort: string[] = [];
 				const preCancelSnapshot = wf;
@@ -7202,6 +7321,33 @@ export async function finishWfForHost(
 					message: `Refused: cannot close boss root workflow "${entry.wfId}" while ${openWfs.length} workflow(s) remain open: ${list}. Settle or cancel them first.`,
 				});
 				continue;
+			}
+			if (openWfs.length > 0 && entryOutcome === "cancelled") {
+				// Cascade-cancel all open workflows (including those with active `{ run }` gates or in `awaiting_settlement`
+				// that have no live `tasks.json` row) before closing the Boss root task.
+				const rootCancelReason = entry.summary ?? `Boss root workflow ${entry.wfId} cancelled`;
+				const cascadeFailures: string[] = [];
+				const childIds = collectDescendantOpenWorkflowIds(host, new Set([entry.wfId]), true);
+				for (const childId of childIds) {
+					if (!ownWorkflow(readWorkflowLedger(host.paths), childId)) continue;
+					const childRes = await finishWfForHost(
+						host,
+						hooks,
+						actor,
+						{ wfId: childId, outcome: "cancelled", summary: rootCancelReason },
+						{ ...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}), cascade: true },
+					);
+					if (!childRes.ok) cascadeFailures.push(`${childId}: ${childRes.message}`);
+				}
+				if (cascadeFailures.length > 0) {
+					results.push({
+						wfId: entry.wfId,
+						ok: false,
+						outcome: "cancelled",
+						message: `Cancel incomplete for boss root workflow "${entry.wfId}": could not cancel ${cascadeFailures.length} open workflow(s) (${cascadeFailures.join("; ")}).`,
+					});
+					continue;
+				}
 			}
 			const fin = await hooks.finishTask(actor, entry.wfId, entryOutcome, {
 				...(entry.summary ? { summary: entry.summary } : {}),

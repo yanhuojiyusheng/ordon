@@ -819,6 +819,63 @@ export function isDelegatedDiskTask(
 	return typeof record.assignerDepartment === "string" && actingVacantDepts.has(record.assignerDepartment.trim());
 }
 
+/** Read running `bg_task` IDs owned by `ownerName` directly from `<stewardRoot>/bg-tasks.json` (strip-types safe, non-blocking). */
+export function readDiskRunningBgTaskIds(
+	stewardRoot: string,
+	ownerName: string,
+	generation?: number,
+): Set<string> {
+	const out = new Set<string>();
+	const text = readRegularFileSync(join(stewardRoot, "bg-tasks.json"));
+	if (text === undefined) return out;
+	try {
+		const raw = JSON.parse(text) as { tasks?: unknown };
+		if (!Array.isArray(raw?.tasks)) return out;
+		for (const item of raw.tasks) {
+			if (!item || typeof item !== "object") continue;
+			const rec = item as { id?: unknown; status?: unknown; owner?: unknown; ownerGeneration?: unknown };
+			if (rec.status !== "running") continue;
+			if (typeof rec.id !== "string" || !rec.id.trim()) continue;
+			if (rec.owner !== ownerName) continue;
+			if (
+				generation !== undefined &&
+				typeof rec.ownerGeneration === "number" &&
+				rec.ownerGeneration !== generation
+			) {
+				continue;
+			}
+			out.add(rec.id.trim());
+		}
+	} catch {
+		// Unreadable or partially written bg-tasks.json degrades cleanly to empty set.
+	}
+	return out;
+}
+
+/** Count currently running `bg_task` records from `<stewardRoot>/bg-tasks.json` (optionally filtered to `visibleOwners`). */
+export function countDiskRunningBgTasks(
+	stewardRoot: string,
+	visibleOwners?: ReadonlySet<string>,
+): number {
+	const text = readRegularFileSync(join(stewardRoot, "bg-tasks.json"));
+	if (text === undefined) return 0;
+	try {
+		const raw = JSON.parse(text) as { tasks?: unknown };
+		if (!Array.isArray(raw?.tasks)) return 0;
+		let count = 0;
+		for (const item of raw.tasks) {
+			if (!item || typeof item !== "object") continue;
+			const rec = item as { status?: unknown; owner?: unknown };
+			if (rec.status !== "running") continue;
+			if (visibleOwners && (typeof rec.owner !== "string" || !visibleOwners.has(rec.owner))) continue;
+			count += 1;
+		}
+		return count;
+	} catch {
+		return 0;
+	}
+}
+
 /** Read v3 `workflows.json` directly from disk for member-side `get_wf` and `checkMemberWait` (best-effort, fail-safe). */
 export function readDiskWorkflows(stewardRoot: string): Record<string, GraphWorkflowRecord> {
 	const file = join(stewardRoot, "workflows.json");

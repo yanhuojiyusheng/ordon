@@ -1324,6 +1324,7 @@ export default function (pi: ExtensionAPI) {
 				barrier?: boolean;
 				idleTimeoutMs?: number;
 				tasks?: string[];
+				bgTasks?: string[];
 				timer?: ReturnType<typeof setTimeout>;
 				stallTimer?: ReturnType<typeof setInterval>;
 		  }
@@ -2346,6 +2347,7 @@ export default function (pi: ExtensionAPI) {
 					barrier: Boolean(outcome?.armed),
 					...(request.idleTimeoutMs !== undefined ? { idleTimeoutMs: request.idleTimeoutMs } : {}),
 					...(request.tasks?.length ? { tasks: request.tasks } : {}),
+					...(request.bgTasks?.length ? { bgTasks: request.bgTasks } : {}),
 				};
 				viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 				// bossState does not switch to "waiting" early inside a tool execution (the turn is not settled yet, and an early switch is easily mistaken for an orphan idle-wait),
@@ -2359,6 +2361,7 @@ export default function (pi: ExtensionAPI) {
 				deadline: performance.now() + request.seconds * 1000,
 				...(request.idleTimeoutMs !== undefined ? { idleTimeoutMs: request.idleTimeoutMs } : {}),
 				...(request.tasks?.length ? { tasks: request.tasks } : {}),
+				...(request.bgTasks?.length ? { bgTasks: request.bgTasks } : {}),
 			};
 			viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 			return undefined;
@@ -2742,7 +2745,10 @@ export default function (pi: ExtensionAPI) {
 			);
 		}, Math.max(0, wait.deadline - performance.now()));
 		wait.timer.unref();
-		if (wait.idleTimeoutMs !== undefined && !wait.stallTimer) {
+		// Only poll member-task stalls when the wait is not scoped exclusively to `bg_task` IDs (passing `tasks: undefined`
+		// to `findIdleStalledTargets` would otherwise scan all unrelated member tasks and prematurely wake a bg-only wait).
+		const bgOnlyWait = Boolean(wait.bgTasks?.length && !wait.tasks?.length);
+		if (wait.idleTimeoutMs !== undefined && !wait.stallTimer && !bgOnlyWait) {
 			const idleMs = wait.idleTimeoutMs;
 			const pollMs = Math.min(5_000, Math.max(500, Math.floor(idleMs / 4)));
 			wait.stallTimer = setInterval(() => {
@@ -2787,6 +2793,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_tree", (event, ctx) => {
 		lastBossAssistantOutcome = undefined;
 		cancelBossWait();
+		runtime?.releaseWaitBarrier("boss", "interrupted", true);
 		clearBossWakingGuard();
 		live.clear(sessionKey(ctx));
 		bossPlanReminder.reset();

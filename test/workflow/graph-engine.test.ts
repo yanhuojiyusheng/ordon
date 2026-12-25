@@ -2537,4 +2537,186 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		await waitFor(() => !readWorkflowLedger(h.paths).workflows[roWfId], 10_000, "read-only manager workflow auto-completes");
 		expect(readWorkflowHistory(h.paths).find((r) => r.id === roWfId)?.status).toBe("completed");
 	});
+
+	it("blocks manager deliver() while a department sub-workflow remains open in workflows.json and unblocks once settled", async () => {
+		const h = makeHarness("steward-mgr-open-subwf-", [
+			{ name: "m1", codename: "Mina", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
+		]);
+
+		const bossWf = await h.rt.createWf("boss", { target: "m1", goal: "Deliver eng milestone" });
+		expect(bossWf.ok, bossWf.message).toBe(true);
+		const bossWfId = bossWf.wfId!;
+		await h.waitForMemberRunning("m1");
+		const mgrTaskId = readWorkflowLedger(h.paths).workflows[bossWfId]!.nodes.step!.taskId!;
+
+		// Manager spins up a write sub-workflow inside eng; worker finishes so the sub-workflow sits in awaiting_settlement
+		// (no live worker task in tasks.json, only an open row in workflows.json).
+		const subWf = await h.rt.createWf("m1", {
+			name: "Sub edit",
+			nodes: { impl: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] } },
+		});
+		expect(subWf.ok, subWf.message).toBe(true);
+		const subWfId = subWf.wfId!;
+		await h.waitForMemberRunning("w1");
+		const subTaskId = readWorkflowLedger(h.paths).workflows[subWfId]!.nodes.impl!.taskId!;
+		writeFileSync(join(h.rt.worktreeOf(subWfId)!.path, "a.ts"), "export const a = 2;\n", "utf8");
+		expect(h.deliverAs("w1", subTaskId, "Updated a.ts").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[subWfId]?.status === "awaiting_settlement",
+			10_000,
+			"sub workflow reaches awaiting_settlement",
+		);
+
+		// Manager deliver() must be refused while subWfId is still open in workflows.json!
+		const blocked = h.deliverAs("m1", mgrTaskId, "Trying to deliver with unsettled sub-workflow");
+		expect(blocked.ok).toBe(false);
+		expect(blocked.text).toContain(subWfId);
+		expect(blocked.text).toContain("awaiting_settlement");
+
+		// After Manager settles subWfId, deliver() succeeds.
+		expect((await h.rt.finishWf("m1", { wfId: subWfId, merge: true })).ok).toBe(true);
+		const ok = h.deliverAs("m1", mgrTaskId, "Eng milestone ready");
+		expect(ok.ok, ok.text).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[bossWfId]?.status === "awaiting_settlement",
+			10_000,
+			"boss workflow settles after manager delivers",
+		);
+		expect((await h.rt.finishWf("boss", { wfId: bossWfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("cascade-cancels open child workflows (including awaiting_settlement and running { run } gates) when cancelling parent wf or Boss root", async () => {
+		const h = makeHarness("steward-cascade-cancel-", [
+			{ name: "m1", codename: "Mina", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
+			{ name: "w2", codename: "Bo", role: "worker", department: "eng" },
+			{ name: "dw1", codename: "Dan", role: "worker" },
+		]);
+
+		// Case 1: Parent manager workflow cancelled -> cascades to child workflow in awaiting_settlement AND child in running `{ run }` gate.
+		const parentWf = await h.rt.createWf("boss", { target: "m1", goal: "Parent milestone" });
+		expect(parentWf.ok, parentWf.message).toBe(true);
+		const parentWfId = parentWf.wfId!;
+		await h.waitForMemberRunning("m1");
+
+		// Child A: write workflow settled to awaiting_settlement (zero active tasks in tasks.json).
+		const childA = await h.rt.createWf("m1", {
+			name: "Child A awaiting settlement",
+			nodes: { impl: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] } },
+		});
+		expect(childA.ok, childA.message).toBe(true);
+		const childAId = childA.wfId!;
+		await h.waitForMemberRunning("w1");
+		const childATask = readWorkflowLedger(h.paths).workflows[childAId]!.nodes.impl!.taskId!;
+		writeFileSync(join(h.rt.worktreeOf(childAId)!.path, "a.ts"), "export const a = 10;\n", "utf8");
+		expect(h.deliverAs("w1", childATask, "Child A done").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[childAId]?.status === "awaiting_settlement",
+			10_000,
+			"childA awaiting_settlement",
+		);
+
+		// Child B: workflow currently running a `{ run }` gate (zero active tasks in tasks.json).
+		const childB = await h.rt.createWf("m1", {
+			name: "Child B gate",
+			nodes: {
+				impl: { target: "w2", goal: "Edit b.ts", writeScope: ["b.ts"] },
+				gate: { run: ['node -e "setTimeout(() => console.log(\'done\'), 30000)"'] },
+			},
+			edges: ["impl -> gate"],
+		});
+		expect(childB.ok, childB.message).toBe(true);
+		const childBId = childB.wfId!;
+		await h.waitForMemberRunning("w2");
+		const childBTask = readWorkflowLedger(h.paths).workflows[childBId]!.nodes.impl!.taskId!;
+		writeFileSync(join(h.rt.worktreeOf(childBId)!.path, "b.ts"), "export const b = 20;\n", "utf8");
+		expect(h.deliverAs("w2", childBTask, "Child B edited").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[childBId]?.nodes.gate?.state === "running",
+			10_000,
+			"childB gate running",
+		);
+
+		const cancelParent = await h.rt.finishWf("boss", { wfId: parentWfId, outcome: "cancelled", summary: "Pivot" });
+		expect(cancelParent.ok, cancelParent.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[parentWfId]).toBeUndefined();
+		expect(readWorkflowLedger(h.paths).workflows[childAId]).toBeUndefined();
+		expect(readWorkflowLedger(h.paths).workflows[childBId]).toBeUndefined();
+		expect(h.rt.worktreeOf(childAId)).toBeUndefined();
+		expect(h.rt.worktreeOf(childBId)).toBeUndefined();
+		const hist = readWorkflowHistory(h.paths);
+		expect(hist.find((r) => r.id === childAId)?.status).toBe("cancelled");
+		expect(hist.find((r) => r.id === childBId)?.status).toBe("cancelled");
+
+		// Case 2: Cancelling Boss root task cascades to an open awaiting_settlement workflow with no active tasks.json row.
+		const bossRoot = await h.rt.createWf("boss", { target: "boss", goal: "Root objective" });
+		expect(bossRoot.ok, bossRoot.message).toBe(true);
+		const rootId = bossRoot.wfId!;
+		const subUnderRoot = await h.rt.createWf("boss", {
+			name: "Sub under boss root",
+			nodes: { impl: { target: "dw1", goal: "Edit a.ts", writeScope: ["a.ts"] } },
+		});
+		expect(subUnderRoot.ok, subUnderRoot.message).toBe(true);
+		const subUnderRootId = subUnderRoot.wfId!;
+		await h.waitForMemberRunning("dw1");
+		const subRootTask = readWorkflowLedger(h.paths).workflows[subUnderRootId]!.nodes.impl!.taskId!;
+		writeFileSync(join(h.rt.worktreeOf(subUnderRootId)!.path, "a.ts"), "export const a = 99;\n", "utf8");
+		expect(h.deliverAs("dw1", subRootTask, "Edited for boss root").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[subUnderRootId]?.status === "awaiting_settlement",
+			10_000,
+			"subUnderRoot awaiting_settlement",
+		);
+
+		const cancelRoot = await h.rt.finishWf("boss", { wfId: rootId, outcome: "cancelled", summary: "Abort root" });
+		expect(cancelRoot.ok, cancelRoot.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[subUnderRootId]).toBeUndefined();
+		expect(h.rt.worktreeOf(subUnderRootId)).toBeUndefined();
+	});
+
+	it("hasActiveWorkflowForOwner and activeWorkflowIdsForOwner recognize replacement managers via canOwnWorkflow", async () => {
+		const h = makeHarness("steward-owner-handoff-", [
+			{ name: "m1", codename: "Mina", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
+		]);
+
+		const wf = await h.rt.createWf("m1", {
+			name: "Eng work",
+			nodes: { impl: { target: "w1", goal: "Inspect a.ts", readOnly: true } },
+		});
+		expect(wf.ok, wf.message).toBe(true);
+		const wfId = wf.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		expect(h.rt.hasActiveWorkflowForOwner("m1")).toBe(true);
+		expect(h.rt.activeWorkflowIdsForOwner("m1")).toContain(wfId);
+
+		// Replace m1 with a new manager m2 in eng: m2 must inherit wait/active-workflow ownership for wfId.
+		const team = h.rt.reload();
+		delete team.members.m1;
+		const dept = team.departments.find((d) => d.name === "eng")!;
+		dept.members = dept.members.filter((n) => n !== "m1");
+		dept.manager = "";
+		hireMembers(team, h.paths, [{ name: "m2", codename: "Milo", role: "manager", department: "eng" }]);
+		saveTeam(h.paths, team);
+		h.rt.reload();
+
+		expect(h.rt.hasActiveWorkflowForOwner("m2")).toBe(true);
+		expect(h.rt.activeWorkflowIdsForOwner("m2")).toContain(wfId);
+
+		// If eng becomes vacant, Boss acts on eng's behalf and recognizes wfId as an active wait target.
+		const team2 = h.rt.reload();
+		delete team2.members.m2;
+		const dept2 = team2.departments.find((d) => d.name === "eng")!;
+		dept2.members = dept2.members.filter((n) => n !== "m2");
+		dept2.manager = "";
+		saveTeam(h.paths, team2);
+		h.rt.reload();
+
+		expect(h.rt.hasActiveWorkflowForOwner("boss")).toBe(true);
+		expect(h.rt.activeWorkflowIdsForOwner("boss")).toContain(wfId);
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
 });

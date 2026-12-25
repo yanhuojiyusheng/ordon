@@ -1896,3 +1896,142 @@ it("/reload preserves Boss foreground wait timer and barrier without waking Boss
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("Boss bg-only wait with idleTimeoutMs ignores unrelated idle member tasks, and session_tree releases the Boss wait barrier", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const { default: install } = __load4;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-bg-wait-tree-")));
+	const started: Array<InstanceType<typeof StewardRuntime>> = [];
+	const origStart = StewardRuntime.prototype.start;
+	const origStopAndWait = StewardRuntime.prototype.stopAndWait;
+	StewardRuntime.prototype.start = function patchedStart() {
+		started.push(this);
+		this.pool.setMemberDir = async () => {};
+		this.pool.runTask = () => new Promise(() => {});
+		this.pool.resumeWait = () => new Promise(() => {});
+		this.pool.abort = async () => {};
+		this.pool.shutdownAndWait = async () => {};
+		return origStart.call(this);
+	};
+	StewardRuntime.prototype.stopAndWait = async function patchedStopAndWait() {
+		this.stop();
+	};
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Wen", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+
+		const handlers = new Map<string, Handler>();
+		const commands = new Map<string, { handler: Handler }>();
+		const tools = new Map<string, { execute: Handler }>();
+		const sentUser: string[] = [];
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: (name: string, def: { handler: Handler }) => {
+				commands.set(name, def);
+			},
+			registerTool: (def: { name: string; execute: Handler }) => {
+				tools.set(def.name, def);
+			},
+			appendEntry: () => {},
+			sendUserMessage: (text: string) => {
+				sentUser.push(text);
+			},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+
+		const ctx = {
+			cwd: dir,
+			hasUI: false,
+			isIdle: () => true,
+			hasPendingMessages: () => false,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-bg-wait-tree",
+				getEntries: () => [],
+				getBranch: () => [],
+				getSessionFile: () => join(dir, "boss.jsonl"),
+			},
+		};
+
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+		await commands.get("steward")?.handler("attach", ctx);
+		const rt = started[0]!;
+
+		// Start a running bg_task and also dispatch an unrelated worker task whose stall scan returns a stall if polled.
+		const bg = rt.runBgTask("boss", { action: "start", command: "node -e 'setTimeout(() => {}, 30000)'" });
+		expect(bg.ok, bg.text).toBe(true);
+		const bgId = bg.task!.id;
+		const unrelated = await rt.talk("w1", "unrelated long work", false, "boss");
+		await new Promise((r) => setTimeout(r, 20));
+
+		// Simulate findIdleStalledTargets reporting the unrelated member task if anyone polls with tasks=undefined.
+		const origFindStalled = rt.findIdleStalledTargets.bind(rt);
+		let stallPolls = 0;
+		rt.findIdleStalledTargets = (owner, options) => {
+			stallPolls += 1;
+			if (!options.tasks) {
+				return {
+					targets: [
+						{
+							member: "w1",
+							codename: "Wen",
+							taskId: unrelated.taskId,
+							silentMs: options.idleTimeoutMs + 1000,
+							lastOperation: "idle",
+							processAlive: true,
+							requestOpen: false,
+							compacting: false,
+						},
+					],
+					text: "w1 stalled",
+				};
+			}
+			return origFindStalled(owner, options);
+		};
+
+		// Boss waits ONLY on [bgId] with an aggressive idleTimeoutMs: stallTimer must NOT arm or wake on w1.
+		await tools.get("wait")!.execute(
+			"call-wait-bg",
+			{ targets: [bgId], idleTimeoutMs: 1_000, seconds: 60 },
+			undefined,
+			undefined,
+			ctx,
+		);
+		await hookOf(handlers, "agent_settled")({}, ctx);
+		expect(rt.bossState).toBe("waiting");
+		expect(rt.hasWaitBarrier("boss")).toBe(true);
+
+		await new Promise((r) => setTimeout(r, 650));
+		expect(stallPolls, "bg-only wait must not poll member-task stalls with tasks=undefined").toBe(0);
+		expect(sentUser, "bg-only wait must not wake prematurely due to unrelated member task").toEqual([]);
+
+		// Switching branches via /tree (`session_tree`) must cancel wait AND release the Boss wait barrier.
+		await hookOf(handlers, "session_tree")({}, ctx);
+		expect(rt.hasWaitBarrier("boss")).toBe(false);
+		rt.bgTasks.cancel("boss", bgId, "test cleanup");
+	} finally {
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// ignore
+			}
+		}
+		StewardRuntime.prototype.start = origStart;
+		StewardRuntime.prototype.stopAndWait = origStopAndWait;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

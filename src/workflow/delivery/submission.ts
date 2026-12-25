@@ -37,6 +37,7 @@ import {
 } from "../deliverable.js";
 import { nodeRequiresExplicitVerdict } from "../graph-model.js";
 import { ownWorkflow, readWorkflowLedger } from "../graph-store.js";
+import { computeActorReadScope } from "../wf-read-model.js";
 import type { TaskDependency } from "../task-deps.js";
 import type { NotificationGuard, QueuedFollowUp } from "../followup-batch.js";
 import {
@@ -648,6 +649,29 @@ export function deliverReportForHost(
 										: `${formattedScope.slice(0, 6).join(", ")} (+${formattedScope.length - 6} more)`;
 								deliverableRefusal = {
 									text: `Refused: task ${doneTaskId} restricts repository edits to writeScope (${previewScope}), but your isolated worktree modified file(s) outside writeScope: ${previewFiles}. Revert those out-of-scope edits before calling deliver, or call report({ kind: "blocker", ... }) to ask your superior to expand writeScope via update_wf.`,
+								};
+								return { registered: false };
+							}
+						}
+						// A sitting manager must settle or cancel open workflows in its own department before delivering its
+						// non-read-only delegated mission (preventing premature upward handoff while subordinate pipelines
+						// still have running `{ run }` gates, awaiting_settlement worktrees, or blocked steps).
+						if (sender.role === "manager" && !rec.readOnly) {
+							const mgrScope = computeActorReadScope(host.team, sender.name, "manager");
+							const openSubWorkflows = Object.values(readWorkflowLedger(host.paths).workflows).filter(
+								(wf) =>
+									wf.id !== rec.workflowId &&
+									(wf.status === "running" || wf.status === "awaiting_settlement" || wf.status === "blocked") &&
+									mgrScope.canOwnWorkflow(wf),
+							);
+							if (openSubWorkflows.length > 0) {
+								const preview = openSubWorkflows
+									.slice(0, 5)
+									.map((wf) => `${wf.id}(${wf.status})`)
+									.join(", ");
+								const extra = openSubWorkflows.length > 5 ? ` (+${openSubWorkflows.length - 5} more)` : "";
+								deliverableRefusal = {
+									text: `Refused: cannot deliver task ${doneTaskId} while ${openSubWorkflows.length} department workflow(s) remain open: ${preview}${extra}. Wait for running workflows and settle (finish_wf) or cancel them first.`,
 								};
 								return { registered: false };
 							}

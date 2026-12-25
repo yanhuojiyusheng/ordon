@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFi
 import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { draftToolGate } from "../../src/extension/steward.ts";
+import { countDiskRunningBgTasks, readDiskRunningBgTaskIds } from "../../src/rack/member-tasks.ts";
 import { checkMemberWait } from "../../src/rack/rack-protocol.ts";
 import { reportFile, stewardPaths } from "../../src/project/paths.ts";
 import { createDepartment } from "../../src/team/department.ts";
@@ -1687,4 +1688,43 @@ it("unsettled department manager bg_task passes through read-only bwrap sandbox 
 		const st = rt.bgTasks.status("lead", started.task.id);
 		expect(st.task?.status).toBe("passed");
 	}
+});
+
+it("readDiskRunningBgTaskIds and countDiskRunningBgTasks read live running bg_tasks directly from bg-tasks.json", () => {
+	const dir = freshGitRepo("bg-disk-reader");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+
+	// Missing file degrades cleanly.
+	expect([...readDiskRunningBgTaskIds(paths.root, "lead", 1)]).toEqual([]);
+	expect(countDiskRunningBgTasks(paths.root)).toBe(0);
+
+	// Corrupt JSON degrades cleanly.
+	writeFileSync(join(paths.root, "bg-tasks.json"), "{broken", "utf8");
+	expect([...readDiskRunningBgTaskIds(paths.root, "lead", 1)]).toEqual([]);
+	expect(countDiskRunningBgTasks(paths.root)).toBe(0);
+
+	// Mix of running, finished, other owner, and stale generation entries.
+	writeFileSync(
+		join(paths.root, "bg-tasks.json"),
+		JSON.stringify({
+			version: 1,
+			nextSeq: 5,
+			tasks: [
+				{ id: "bg-1", owner: "lead", ownerGeneration: 2, status: "running" },
+				{ id: "bg-2", owner: "lead", ownerGeneration: 1, status: "running" },
+				{ id: "bg-3", owner: "lead", ownerGeneration: 2, status: "passed" },
+				{ id: "bg-4", owner: "boss", status: "running" },
+				{ id: "bg-5", owner: "qa-lead", ownerGeneration: 1, status: "running" },
+			],
+		}),
+		"utf8",
+	);
+
+	expect([...readDiskRunningBgTaskIds(paths.root, "lead", 2)]).toEqual(["bg-1"]);
+	expect([...readDiskRunningBgTaskIds(paths.root, "lead")]).toEqual(["bg-1", "bg-2"]);
+	expect([...readDiskRunningBgTaskIds(paths.root, "boss")]).toEqual(["bg-4"]);
+	expect(countDiskRunningBgTasks(paths.root)).toBe(4);
+	expect(countDiskRunningBgTasks(paths.root, new Set(["lead", "boss"]))).toBe(3);
+	expect(countDiskRunningBgTasks(paths.root, new Set(["qa-lead"]))).toBe(1);
 });
