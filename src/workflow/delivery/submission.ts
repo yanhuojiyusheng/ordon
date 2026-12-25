@@ -406,7 +406,11 @@ export function deliverReportForHost(
 		const wtLookupId = routeTask?.worktreeId ?? doneTaskId;
 		const preDelivery = !isExplorerDone ? resolveTaskDeliveryWorktree(host, wtLookupId, sender.name) : undefined;
 		const preIsolatedWt = !isExplorerDone ? host.worktreeOf(wtLookupId) : undefined;
-		const hasPreIsolatedWt = Boolean(preIsolatedWt && !isDepartmentWorktree(preIsolatedWt));
+		// Only inspect local worktree diffs when the isolated checkout directory actually exists on disk;
+		// a vanished worktree directory is handled fail-closed downstream by `settleQuiescence`, `launchRun`, and `finish_wf`.
+		const hasPreIsolatedWt = Boolean(
+			preIsolatedWt && !isDepartmentWorktree(preIsolatedWt) && existsSync(preIsolatedWt.path),
+		);
 		// Best-effort git diff + net stat computed strictly outside `withStateLock`, reused for both the receipt preview and cached ledger stat.
 		const preDeliverDiff = hasPreIsolatedWt ? formatDeliverWorktreeDiffDetailed(preIsolatedWt!) : undefined;
 		// For shared pipeline worktrees, validate `writeScope` incrementally against `worktreeStartCommit` so sequential
