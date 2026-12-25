@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as __loadTeam from "../../src/team/team.ts";
 import * as __loadDialog from "../../src/tui/dialog.ts";
-import { sanitizeCellText } from "../../src/tui/view/canvas.ts";
+import { Canvas, sanitizeCellText } from "../../src/tui/view/canvas.ts";
 import * as __loadCommands from "../../src/extension/commands.ts";
 import type { CommandDeps } from "../extension/helpers/make-command-deps.ts";
 
@@ -248,4 +248,32 @@ it("TUI/notify-control: /steward switch notice with a forged codename carries no
 	expect(TUI_CONTROL.test(text), `the notify body must carry no C0/C1 (newlines excluded): ${JSON.stringify(text)}`).toBe(false);
 	expect(text.includes("evil"), "the printable part of the codename is kept").toBeTruthy();
 	expect(text.split("\n").length > 1, "the roster block keeps its newlines").toBeTruthy();
+});
+
+it("TUI/canvas: ASCII fast path preserves wide-glyph overlap clearing, clipping, ellipsis, and control stripping", () => {
+	const c = new Canvas(10, 3);
+	// Write a 2-column CJK glyph then overwrite its continuation cell via the ASCII fast path.
+	c.drawText(0, 0, "你好世界", undefined, 10);
+	expect(c.getChar(0, 0)).toBe("你");
+	expect(c.getChar(1, 0)).toBe("");
+	c.drawText(1, 0, "X", undefined, 1);
+	expect(c.getChar(0, 0), "overwriting continuation cell clears leading wide glyph").toBe(" ");
+	expect(c.getChar(1, 0)).toBe("X");
+	expect(visibleWidth(c.toLines()[0] ?? "")).toBe(10);
+
+	// Ellipsis clipping on ASCII fast path (unicode and ascii mode) + clip rect enforcement.
+	const w1 = c.drawText(0, 1, "abcdefghijkl", undefined, 6, true, false);
+	expect(w1).toBe(6);
+	expect(c.toLines()[1]?.slice(0, 6)).toBe("abcde…");
+	const w2 = c.drawText(0, 1, "abcdefghijkl", undefined, 6, true, true);
+	expect(w2).toBe(6);
+	expect(c.toLines()[1]?.slice(0, 6)).toBe("abcde.");
+
+	// Control characters and ANSI sequences bypass the ASCII fast path and are stripped safely.
+	c.drawText(0, 2, `ok\x1b[31m!\x07\nZ`, undefined, 10);
+	const row2 = c.toLines()[2] ?? "";
+	expect(row2.includes("\x1b")).toBe(false);
+	expect(row2.includes("\x07")).toBe(false);
+	expect(row2.startsWith("ok!")).toBe(true);
+	expect(visibleWidth(row2)).toBe(10);
 });

@@ -37,8 +37,18 @@ const BOX_CHARS: Record<BorderStyle, BoxChars> = {
 	ascii: { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|" },
 };
 
+/** True when every code unit is printable ASCII (`0x20..0x7e`): guaranteed clean, single-grapheme, and 1 column wide. */
+function isPrintableAscii(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code < 0x20 || code > 0x7e) return false;
+	}
+	return true;
+}
+
 /** Strip all control characters and terminal escapes so foreign output cannot inject into the terminal. */
 export function sanitizeCellText(text: string): string {
+	if (isPrintableAscii(text)) return text;
 	return replaceControlCharacters(stripTerminalSequences(text));
 }
 
@@ -182,22 +192,28 @@ export class Canvas {
 		}
 	}
 
-	/** Write a single glyph (1, 2 or more columns; wide glyphs own a continuation cell per extra column). Returns the number of columns consumed. */
-	setCell(x: number, y: number, glyph: string, style?: CellStyle): number {
-		if (!this.inClip(x, y)) return 0;
-		const clean = sanitizeCellText(glyph);
-		if (!clean) return 0;
-		const w = visibleWidth(clean);
-		if (w <= 0) return 0;
-		if (w > 1 && x + w > this.clipX1) {
+	/**
+	 * Write an already-sanitized glyph of precomputed display width `w >= 1` at an in-clip coordinate `(x, y)`.
+	 * Shared by `setCell`, `drawText`, `fillRect`, `drawHLine`, and `drawVLine` so each cell is sanitized and measured at most once.
+	 */
+	private writeCellUnchecked(x: number, y: number, clean: string, w: number, style: CellStyle | undefined): number {
+		const idx = y * this.width + x;
+		if (w === 1) {
+			if (this.chars[idx] === "" || (x + 1 < this.width && this.chars[idx + 1] === "")) {
+				this.clearOverlap(x, y);
+			}
+			this.chars[idx] = clean;
+			this.styles[idx] = style;
+			return 1;
+		}
+		if (x + w > this.clipX1) {
 			// A wide glyph does not fit at the right edge: blank it so the width is not broken and the clip rect is not exceeded.
 			this.clearOverlap(x, y);
-			this.chars[this.index(x, y)] = " ";
-			this.styles[this.index(x, y)] = style;
+			this.chars[idx] = " ";
+			this.styles[idx] = style;
 			return 0;
 		}
 		for (let col = x; col < x + w; col++) this.clearOverlap(col, y);
-		const idx = this.index(x, y);
 		this.chars[idx] = clean;
 		this.styles[idx] = style;
 		for (let col = 1; col < w; col++) {
@@ -205,6 +221,22 @@ export class Canvas {
 			this.styles[idx + col] = style;
 		}
 		return w;
+	}
+
+	/** Write a single glyph (1, 2 or more columns; wide glyphs own a continuation cell per extra column). Returns the number of columns consumed. */
+	setCell(x: number, y: number, glyph: string, style?: CellStyle): number {
+		if (!this.inClip(x, y)) return 0;
+		if (glyph.length === 1) {
+			const code = glyph.charCodeAt(0);
+			if (code >= 0x20 && code <= 0x7e) {
+				return this.writeCellUnchecked(x, y, glyph, 1, style);
+			}
+		}
+		const clean = sanitizeCellText(glyph);
+		if (!clean) return 0;
+		const w = visibleWidth(clean);
+		if (w <= 0) return 0;
+		return this.writeCellUnchecked(x, y, clean, w, style);
 	}
 
 	/**
@@ -221,10 +253,31 @@ export class Canvas {
 		ascii = false,
 	): number {
 		if (y < this.clipY0 || y >= this.clipY1 || maxWidth <= 0) return 0;
-		const clean = sanitizeCellText(text).replace(/\r?\n/g, " ");
 		const limit = Math.min(maxWidth, this.width - Math.max(0, x));
 		if (limit <= 0) return 0;
 
+		const ell = ascii ? "." : "…";
+		if (isPrintableAscii(text)) {
+			const totalW = text.length;
+			const needEllipsis = ellipsis && totalW > limit && limit >= 2;
+			const budget = needEllipsis ? limit - 1 : limit;
+			const count = Math.min(totalW, budget);
+			for (let i = 0; i < count; i++) {
+				const col = x + i;
+				if (col >= this.clipX0 && col < this.clipX1) {
+					this.writeCellUnchecked(col, y, text[i]!, 1, style);
+				}
+			}
+			const col = x + count;
+			let written = count;
+			if (needEllipsis && col >= this.clipX0 && col < this.clipX1) {
+				this.writeCellUnchecked(col, y, ell, 1, style);
+				written += 1;
+			}
+			return written;
+		}
+
+		const clean = sanitizeCellText(text).replace(/\r?\n/g, " ");
 		const segments: Array<{ seg: string; w: number }> = [];
 		let totalW = 0;
 		for (const { segment } of graphemes.segment(clean)) {
@@ -234,7 +287,6 @@ export class Canvas {
 			totalW += w;
 		}
 
-		const ell = ascii ? "." : "…";
 		const needEllipsis = ellipsis && totalW > limit && limit >= 2;
 		const budget = needEllipsis ? limit - 1 : limit;
 
@@ -243,13 +295,13 @@ export class Canvas {
 		for (const { seg, w } of segments) {
 			if (written + w > budget) break;
 			if (col >= this.clipX0 && col + w <= this.clipX1) {
-				this.setCell(col, y, seg, style);
+				this.writeCellUnchecked(col, y, seg, w, style);
 			}
 			col += w;
 			written += w;
 		}
 		if (needEllipsis && col >= this.clipX0 && col < this.clipX1) {
-			this.setCell(col, y, ell, style);
+			this.writeCellUnchecked(col, y, ell, 1, style);
 			written += 1;
 		}
 		return written;
@@ -261,9 +313,14 @@ export class Canvas {
 		const y0 = Math.max(this.clipY0, Math.floor(y));
 		const x1 = Math.min(this.clipX1, Math.floor(x + w));
 		const y1 = Math.min(this.clipY1, Math.floor(y + h));
+		if (x0 >= x1 || y0 >= y1) return;
+		const clean = sanitizeCellText(ch);
+		if (!clean) return;
+		const cw = isPrintableAscii(clean) ? clean.length : visibleWidth(clean);
+		if (cw <= 0) return;
 		for (let row = y0; row < y1; row++) {
 			for (let col = x0; col < x1; col++) {
-				this.setCell(col, row, ch, style);
+				this.writeCellUnchecked(col, row, clean, cw, style);
 			}
 		}
 	}
@@ -272,8 +329,13 @@ export class Canvas {
 		if (y < this.clipY0 || y >= this.clipY1 || len <= 0) return;
 		const x0 = Math.max(this.clipX0, Math.floor(x));
 		const x1 = Math.min(this.clipX1, Math.floor(x + len));
+		if (x0 >= x1) return;
+		const clean = sanitizeCellText(ch);
+		if (!clean) return;
+		const cw = isPrintableAscii(clean) ? clean.length : visibleWidth(clean);
+		if (cw <= 0) return;
 		for (let col = x0; col < x1; col++) {
-			this.setCell(col, y, ch, style);
+			this.writeCellUnchecked(col, y, clean, cw, style);
 		}
 	}
 
@@ -281,8 +343,13 @@ export class Canvas {
 		if (x < this.clipX0 || x >= this.clipX1 || len <= 0) return;
 		const y0 = Math.max(this.clipY0, Math.floor(y));
 		const y1 = Math.min(this.clipY1, Math.floor(y + len));
+		if (y0 >= y1) return;
+		const clean = sanitizeCellText(ch);
+		if (!clean) return;
+		const cw = isPrintableAscii(clean) ? clean.length : visibleWidth(clean);
+		if (cw <= 0) return;
 		for (let row = y0; row < y1; row++) {
-			this.setCell(x, row, ch, style);
+			this.writeCellUnchecked(x, row, clean, cw, style);
 		}
 	}
 
