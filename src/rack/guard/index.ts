@@ -10,6 +10,7 @@ export {
 	READONLY_ROLE_BASH_BLOCK_REASON,
 	MANAGER_ROOT_BASH_BLOCK_REASON,
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
+	WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON,
 	WORKTREE_DELIVERED_FROZEN_BLOCK_REASON,
 	formatDeliveredFrozenBlockReason,
 	WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON,
@@ -39,6 +40,7 @@ export {
 	containsWorktreeNodeModulesSymlinkCommand,
 	isPureSleepCommand,
 	containsRawGitWorktreeMutateCommand,
+	containsSharedGitCommonDirMutateCommand,
 } from "./git-mutate-guard.ts";
 
 export {

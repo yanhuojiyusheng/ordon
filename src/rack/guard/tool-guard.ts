@@ -5,6 +5,7 @@ import { containsCrossWorktreeWriteCommand } from "./cross-worktree-guard.ts";
 import {
 	containsGitStashCommand,
 	containsRawGitWorktreeMutateCommand,
+	containsSharedGitCommonDirMutateCommand,
 	containsWorktreeDepInstallCommand,
 	containsWorktreeNodeModulesSymlinkCommand,
 	isPureSleepCommand,
@@ -38,6 +39,7 @@ import {
 	WORKTREE_OUTSIDE_WRITE_BLOCK_REASON,
 	WORKTREE_PURE_SLEEP_BLOCK_REASON,
 	WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON,
+	WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON,
 	WORKTREE_STASH_BLOCK_REASON,
 	formatDeliveredFrozenBlockReason,
 	formatWriteScopeBlockReason,
@@ -67,6 +69,14 @@ export function checkWorktreeToolCall(
 		taskWorktreeId?: string;
 		worktreePath?: string;
 		ownWorktreesDir?: string;
+		/**
+		 * True ONLY when the caller has verified that Linux `bwrap` (`worktreeSandboxCommand`) will wrap this `bash`
+		 * command with `--ro-bind / / --bind <ownWorktree>`, delegating foreign-path file-write isolation to the kernel
+		 * mount namespace (`EROFS`). In that mode the static guard focuses on shared `.git/commondir` ref/config/worktree
+		 * mutations, `git stash`, dependency installs, and `node_modules` symlinks, skipping the heavy heuristic
+		 * `containsCrossWorktreeWriteCommand` pass (which stays active on non-bwrap degraded platforms).
+		 */
+		kernelWorktreeSandbox?: boolean;
 	} = {},
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
@@ -161,8 +171,14 @@ export function checkWorktreeToolCall(
 	}
 	const targetsWorktree = isolated || (options.isolated !== false && STEWARD_WORKTREE_PATH.test(command));
 	if (!targetsWorktree) return undefined;
-	if (isolated && containsCrossWorktreeWriteCommand(command, cwd, options.repoRoot, 0, options.ownWorktreesDir)) {
-		return { block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON };
+	if (isolated) {
+		if (options.kernelWorktreeSandbox) {
+			if (containsSharedGitCommonDirMutateCommand(command, cwd, options.repoRoot)) {
+				return { block: true, reason: WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON };
+			}
+		} else if (containsCrossWorktreeWriteCommand(command, cwd, options.repoRoot, 0, options.ownWorktreesDir)) {
+			return { block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON };
+		}
 	}
 	if (containsGitStashCommand(command, 0, cwd)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
 	if (containsWorktreeDepInstallCommand(command, 0, cwd)) return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };

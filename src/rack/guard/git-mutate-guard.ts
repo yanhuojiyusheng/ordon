@@ -533,16 +533,114 @@ export function isPureSleepCommand(command: string, depth = 0): boolean {
 	return sawSleep;
 }
 
-/**
- * Check whether a shell command invokes a mutating `git worktree` subcommand (`add`/`remove`/`move`/`prune`/`lock`/`unlock`/`repair`)
- * against the current project repository (even in non-isolated single-writer sessions), so members always create and drop
- * experimental scratch worktrees strictly inside their own member folder via the `worktree` tool.
- */
-export function containsRawGitWorktreeMutateCommand(
+const SHARED_GIT_COMMONDIR_ALWAYS_MUTATE_SUBCOMMANDS = new Set([
+	"update-ref",
+	"gc",
+	"repack",
+	"prune",
+	"prune-packed",
+	"pack-refs",
+	"maintenance",
+	"filter-branch",
+	"replace",
+]);
+
+const SHARED_GIT_COMMONDIR_CONDITIONAL_SUBCOMMANDS = new Set([
+	"worktree",
+	"branch",
+	"tag",
+	"symbolic-ref",
+	"remote",
+	"config",
+	"reflog",
+]);
+
+function gitConfigArgsMutate(args: readonly string[]): { mutates: boolean; globalOrSystem: boolean } {
+	let globalOrSystem = false;
+	let hasReadAction = false;
+	let hasWriteAction = false;
+	let afterDoubleDash = false;
+	const positionals: string[] = [];
+	const valueFlags = new Set(["--type", "--default", "--file", "-f", "--blob", "--comment", "--value"]);
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		if (!arg) continue;
+		if (!afterDoubleDash && arg === "--") {
+			afterDoubleDash = true;
+			continue;
+		}
+		if (!afterDoubleDash && arg.startsWith("-") && arg !== "-") {
+			if (arg === "--global" || arg === "--system") globalOrSystem = true;
+			if (
+				arg === "--get" ||
+				arg === "--get-all" ||
+				arg === "--get-regexp" ||
+				arg === "--get-urlmatch" ||
+				arg === "--list" ||
+				arg === "-l"
+			) {
+				hasReadAction = true;
+				continue;
+			}
+			if (
+				arg === "-e" ||
+				arg === "--edit" ||
+				arg === "--add" ||
+				arg === "--unset" ||
+				arg === "--unset-all" ||
+				arg === "--replace-all" ||
+				arg === "--rename-section" ||
+				arg === "--remove-section" ||
+				arg === "--fixed-value"
+			) {
+				hasWriteAction = true;
+				continue;
+			}
+			if (!arg.startsWith("--") && arg.slice(1).includes("e")) hasWriteAction = true;
+			if (valueFlags.has(arg)) i += 1;
+			continue;
+		}
+		positionals.push(arg);
+	}
+	const verb = positionals[0]?.toLowerCase();
+	if (verb === "get" || verb === "list") {
+		return { mutates: hasWriteAction, globalOrSystem };
+	}
+	if (verb === "set" || verb === "unset" || verb === "edit" || verb === "rename-section" || verb === "remove-section") {
+		return { mutates: true, globalOrSystem };
+	}
+	if (hasWriteAction) return { mutates: true, globalOrSystem };
+	if (hasReadAction) return { mutates: false, globalOrSystem };
+	// Plain `git config <key>` reads; `git config <key> <value>` writes.
+	return { mutates: positionals.length >= 2, globalOrSystem };
+}
+
+function gitSubcommandMutatesSharedCommonDir(
+	sub: string | undefined,
+	subArgs: string[],
+): { mutates: boolean; scopeAgnostic?: boolean } {
+	if (!sub) return { mutates: false };
+	const lower = sub.toLowerCase();
+	if (SHARED_GIT_COMMONDIR_ALWAYS_MUTATE_SUBCOMMANDS.has(lower)) {
+		return { mutates: true };
+	}
+	if (!SHARED_GIT_COMMONDIR_CONDITIONAL_SUBCOMMANDS.has(lower)) {
+		return { mutates: false };
+	}
+	if (lower === "config") {
+		const check = gitConfigArgsMutate(subArgs);
+		return { mutates: check.mutates, scopeAgnostic: check.globalOrSystem };
+	}
+	return { mutates: !isReadOnlyGitAction(lower, subArgs) };
+}
+
+function scanProjectGitMutations(
 	command: string,
 	baseCwd: string,
-	repoRoot?: string,
-	depth = 0,
+	repoRoot: string | undefined,
+	depth: number,
+	matchesMutation: (sub: string | undefined, subArgs: string[]) => { mutates: boolean; scopeAgnostic?: boolean },
+	expandedHeadMatches: (words: readonly string[]) => boolean,
 ): boolean {
 	if (!command || depth > 4) return false;
 	const projectRoots = [repoRoot ? canonicalExistingPath(repoRoot) : undefined, findNearestGitRoot(baseCwd)]
@@ -585,7 +683,7 @@ export function containsRawGitWorktreeMutateCommand(
 				): boolean => {
 					const targetCwd = innerCwd ?? effectiveCwd;
 					const targetEnv = mergePrefixEnv(segmentEnv, innerEnv);
-					return detectsRawWorktreeMutation(
+					return detectsGitMutation(
 						innerCmd,
 						innerRest,
 						targetEnv,
@@ -618,7 +716,7 @@ export function containsRawGitWorktreeMutateCommand(
 			overlay,
 		);
 	}
-	function detectsRawWorktreeMutation(
+	function detectsGitMutation(
 		cmd: string,
 		rest: string[],
 		env: Map<string, string> | undefined,
@@ -632,11 +730,7 @@ export function containsRawGitWorktreeMutateCommand(
 	): boolean {
 		if (headExpanded) {
 			const words = [cmd, ...rest];
-			const wtIdx = words.findIndex((word) => word.toLowerCase() === "worktree");
-			if (wtIdx >= 0) {
-				const wtArgs = words.slice(wtIdx + 1);
-				if (!isReadOnlyGitAction("worktree", wtArgs) && isInProjectRepo(cwd ?? baseCwd)) return true;
-			}
+			if (expandedHeadMatches(words) && isInProjectRepo(cwd ?? baseCwd)) return true;
 			if (cmd !== "git" && cmd !== "git.exe") return false;
 		}
 		if (cmd !== "git" && cmd !== "git.exe") return false;
@@ -686,9 +780,7 @@ export function containsRawGitWorktreeMutateCommand(
 		const sub = rest[subIdx];
 		const subArgs = rest.slice(subIdx + 1);
 		const targetsProject = targetDirs.some((dir) => isInProjectRepo(dir));
-		// A subcommand folded from an expansion cannot be trusted as a builtin: it could resolve to a worktree mutation alias.
 		if (subIdx < rest.length && raw?.[subIdx]?.expanded === true) return targetsProject;
-		// Resolve git aliases (`-c alias.x=...`, persisted config, `--config-env`, chained aliases) before the direct `worktree` check.
 		if (sub && !GIT_BUILTIN_SUBCOMMANDS.has(sub) && !sub.includes("/") && hops < ALIAS_MAX_HOPS) {
 			const overrides = gitConfigOverrides(rest, env, raw, inherited);
 			const alias = gitAliasLookup(sub, gitAliasScope(rest, subIdx, cwd ?? baseCwd), overrides, env, overlay);
@@ -701,18 +793,16 @@ export function containsRawGitWorktreeMutateCommand(
 						unresolvedAliases: overrides.unresolvedAliases,
 						configUnknown: overrides.configUnknown,
 					};
-					// `!command` aliases run through the shell and can invoke git recursively.
 					if (value.startsWith("!")) {
 						const payload = [value.slice(1).trim(), ...subArgs].filter(Boolean).join(" ");
 						return scanRawShell(payload, scanDepth + 1, gitCwd, nested, env, hops + 1, overlay);
 					}
-					// A plain alias value that carries a `#`/`;` token never runs: git refuses the expansion.
 					if (stripGitConfigComment(value) !== value) return false;
 					const expanded = tokenizeSegment(value)[0] ?? [];
 					const words = expanded.map((word) => word.text);
 					const head = words[0];
 					if (!head) return false;
-					return detectsRawWorktreeMutation(
+					return detectsGitMutation(
 						"git",
 						[...rest.slice(0, subIdx), head, ...words.slice(1), ...subArgs],
 						env,
@@ -727,8 +817,72 @@ export function containsRawGitWorktreeMutateCommand(
 				}
 			}
 		}
-		if (sub?.toLowerCase() !== "worktree" || isReadOnlyGitAction(sub, subArgs)) return false;
-		return targetsProject;
+		const verdict = matchesMutation(sub, subArgs);
+		if (!verdict.mutates) return false;
+		return verdict.scopeAgnostic ? true : targetsProject;
 	}
 	return scanRawShell(command, depth, baseCwd);
+}
+
+/**
+ * Check whether a shell command invokes a mutating `git worktree` subcommand (`add`/`remove`/`move`/`prune`/`lock`/`unlock`/`repair`)
+ * against the current project repository (even in non-isolated single-writer sessions), so members always create and drop
+ * experimental scratch worktrees strictly inside their own member folder via the `worktree` tool.
+ */
+export function containsRawGitWorktreeMutateCommand(
+	command: string,
+	baseCwd: string,
+	repoRoot?: string,
+	depth = 0,
+): boolean {
+	return scanProjectGitMutations(
+		command,
+		baseCwd,
+		repoRoot,
+		depth,
+		(sub, subArgs) => ({
+			mutates: sub?.toLowerCase() === "worktree" && !isReadOnlyGitAction(sub, subArgs),
+		}),
+		(words) => {
+			const wtIdx = words.findIndex((word) => word.toLowerCase() === "worktree");
+			return wtIdx >= 0 && !isReadOnlyGitAction("worktree", words.slice(wtIdx + 1));
+		},
+	);
+}
+
+/**
+ * Focused static guard for shared `.git/commondir` ref/config/worktree/maintenance mutations
+ * (`git branch -d/-D/-f/-m`, `git tag`, `git update-ref`, `git symbolic-ref`, `git worktree`, `git remote`,
+ * `git config` writes, `git gc/repack/prune`, `git reflog expire/delete`).
+ *
+ * Used when Linux `bwrap` (`worktreeSandboxCommand`) already enforces kernel-level `EROFS` isolation for
+ * foreign-path file writes, letting isolated bash execution skip the heavy static cross-worktree heuristics
+ * while still refusing shared repository metadata mutations with a clear, actionable message.
+ */
+export function containsSharedGitCommonDirMutateCommand(
+	command: string,
+	baseCwd: string,
+	repoRoot?: string,
+	depth = 0,
+): boolean {
+	return scanProjectGitMutations(
+		command,
+		baseCwd,
+		repoRoot,
+		depth,
+		gitSubcommandMutatesSharedCommonDir,
+		(words) => {
+			for (let i = 0; i < words.length; i++) {
+				const lower = words[i]!.toLowerCase();
+				if (
+					SHARED_GIT_COMMONDIR_ALWAYS_MUTATE_SUBCOMMANDS.has(lower) ||
+					(SHARED_GIT_COMMONDIR_CONDITIONAL_SUBCOMMANDS.has(lower) &&
+						gitSubcommandMutatesSharedCommonDir(lower, words.slice(i + 1)).mutates)
+				) {
+					return true;
+				}
+			}
+			return false;
+		},
+	);
 }

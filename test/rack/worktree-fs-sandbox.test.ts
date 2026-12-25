@@ -7,7 +7,12 @@ import { stewardPaths } from "../../src/project/paths.ts";
 import {
 	authorizeExecutionToolCall,
 	authorizeShellCommand,
+	containsSharedGitCommonDirMutateCommand,
 	deriveExecutionPolicy,
+	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
+	WORKTREE_DEP_INSTALL_BLOCK_REASON,
+	WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON,
+	WORKTREE_STASH_BLOCK_REASON,
 } from "../../src/rack/worktree-guard.ts";
 import { AcceptanceRunner } from "../../src/workflow/acceptance-runner.ts";
 import {
@@ -280,6 +285,148 @@ describe("Linux bwrap writable worktree sandbox", () => {
 			expect(spoofedArgv).not.toContain(realWt1GitDir);
 		} finally {
 			writeFileSync(join(wt1, ".git"), origDotGit, "utf8");
+		}
+	});
+
+	it("delegates foreign-path bash write isolation to active Linux bwrap while statically guarding shared .git/commondir mutations", () => {
+		const base = mkdtempSync(join(tmpdir(), "steward-wt-kernel-split-"));
+		tmpDirs.push(base);
+		const repo = join(base, "repo");
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, "src", "a.ts"), "export const a = 1;\n", "utf8");
+		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+		execFileSync("git", ["add", "-A"], { cwd: repo });
+		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+		const paths = stewardPaths(repo);
+		const wt = join(paths.root, "worktrees", "wf-split");
+		mkdirSync(join(paths.root, "worktrees"), { recursive: true });
+		execFileSync("git", ["worktree", "add", "-q", "-b", "steward/wf-split", wt], { cwd: repo });
+
+		// 1) Shared `.git/commondir` mutating commands stay statically blocked
+		const blockedCommonDirCmds = [
+			"git update-ref refs/heads/main HEAD",
+			"git branch -D main",
+			"git branch -f main HEAD",
+			"git branch new-shared-branch",
+			"git tag v1.0.0",
+			"git tag -d v1.0.0",
+			"git symbolic-ref HEAD refs/heads/main",
+			"git worktree remove ../other",
+			"git worktree prune",
+			"git remote add evil https://example.com/repo.git",
+			"git config core.autocrlf false",
+			"git config --global user.name Evil",
+			"git config set user.name Evil",
+			"git gc --prune=now",
+			"git reflog expire --expire=now --all",
+			"git -c alias.kill='branch -D' kill main",
+		];
+		for (const cmd of blockedCommonDirCmds) {
+			expect(
+				containsSharedGitCommonDirMutateCommand(cmd, wt, repo),
+				`must block shared .git/commondir mutation: ${cmd}`,
+			).toBe(true);
+		}
+
+		// 2) Read-only git commands, local worktree git actions, and throwaway `/tmp` git repos stay allowed
+		const allowedGitCmds = [
+			"git status",
+			"git diff HEAD",
+			"git log -n 5",
+			"git branch -a",
+			"git branch --show-current",
+			"git tag -l",
+			"git worktree list",
+			"git symbolic-ref --short HEAD",
+			"git remote -v",
+			"git config --get user.name",
+			"git config user.name",
+			"git config --list",
+			"git reflog show -n 5",
+			"git add src/a.ts",
+			"git -C /tmp/throwaway-test-repo init && git -C /tmp/throwaway-test-repo config user.name Test && git -C /tmp/throwaway-test-repo branch -m main",
+		];
+		for (const cmd of allowedGitCmds) {
+			expect(
+				containsSharedGitCommonDirMutateCommand(cmd, wt, repo),
+				`must allow non-commondir git command: ${cmd}`,
+			).toBe(false);
+		}
+
+		// 3) Degraded non-bwrap policy (`sandboxAvailable: () => false`) keeps static cross-worktree blocking active
+		const degradedPolicy = deriveExecutionPolicy({
+			actor: { kind: "member", name: "w1", role: "worker", generation: 1 },
+			cwd: wt,
+			repoRoot: repo,
+			hasWorktreeLock: true,
+			boundWorktreeId: "wf-split",
+			openTasks: [{ taskId: "t-1", target: "w1", worktreeId: "wf-split", state: "active", generation: 1 }],
+			enableWorktreeSandbox: true,
+			sandboxAvailable: () => false,
+		});
+		const degradedForeign = authorizeShellCommand(degradedPolicy, `printf "pwn" > "${repo}/src/a.ts"`, {
+			applyEnvPrefix: false,
+		});
+		expect(degradedForeign).toEqual({ allow: false, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+
+		// 4) Active Linux bwrap policy delegates foreign-path bash isolation to kernel `--ro-bind / /` while
+		// still statically blocking shared `.git/commondir`, `git stash`, and dependency installs.
+		if (process.platform !== "linux" || !worktreeSandboxCommand("true", wt, { projectRoot: repo, useTmpOverlay: false })) {
+			return;
+		}
+		const kernelPolicy = deriveExecutionPolicy({
+			actor: { kind: "member", name: "w1", role: "worker", generation: 1 },
+			cwd: wt,
+			repoRoot: repo,
+			hasWorktreeLock: true,
+			boundWorktreeId: "wf-split",
+			openTasks: [{ taskId: "t-1", target: "w1", worktreeId: "wf-split", state: "active", generation: 1 }],
+			enableWorktreeSandbox: true,
+			sandboxAvailable: () => true,
+		});
+
+		expect(authorizeShellCommand(kernelPolicy, "git update-ref refs/heads/main HEAD", { applyEnvPrefix: false })).toEqual({
+			allow: false,
+			reason: WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON,
+		});
+		expect(authorizeShellCommand(kernelPolicy, "git branch -D main", { applyEnvPrefix: false })).toEqual({
+			allow: false,
+			reason: WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON,
+		});
+		expect(authorizeShellCommand(kernelPolicy, "git stash", { applyEnvPrefix: false })).toEqual({
+			allow: false,
+			reason: WORKTREE_STASH_BLOCK_REASON,
+		});
+		expect(authorizeShellCommand(kernelPolicy, "pnpm install", { applyEnvPrefix: false })).toEqual({
+			allow: false,
+			reason: WORKTREE_DEP_INSTALL_BLOCK_REASON,
+		});
+
+		// Tool-call chokepoint enforces the exact same shared commondir refusal + kernel wrapping.
+		expect(
+			authorizeExecutionToolCall(kernelPolicy, { toolName: "bash", input: { command: "git worktree prune" } }),
+		).toEqual({
+			block: true,
+			reason: WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON,
+		});
+
+		// Foreign-path write is delegated to kernel bwrap (wrapped with `--ro-bind / / --bind <wt>`) instead of static heuristic refusal.
+		const foreignCmd = `printf "pwn" > "${realpathSync(repo)}/src/a.ts"`;
+		const kernelForeignAuth = authorizeShellCommand(kernelPolicy, foreignCmd, { applyEnvPrefix: false });
+		expect(kernelForeignAuth.allow).toBe(true);
+		if (kernelForeignAuth.allow) {
+			expect(kernelForeignAuth.sandboxArgv).toBeDefined();
+			expect(kernelForeignAuth.sandboxArgv).toContain("--ro-bind");
+			if (sandboxAvailable(wt)) {
+				const run = spawnSync(kernelForeignAuth.sandboxArgv![0]!, kernelForeignAuth.sandboxArgv!.slice(1), {
+					encoding: "utf8",
+				});
+				expect(run.status, "kernel bwrap mount namespace must reject foreign repo write with EROFS").not.toBe(0);
+				expect(readFileSync(join(repo, "src", "a.ts"), "utf8")).toBe("export const a = 1;\n");
+			}
 		}
 	});
 });

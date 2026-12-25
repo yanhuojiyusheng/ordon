@@ -13,9 +13,9 @@ import type { WriteScopeEntry } from "../../workflow/brief.ts";
 import {
 	isReadOnlyCommand,
 	rewriteReadOnlyBashToolCall,
-	rewriteWorktreeSandboxBashToolCall,
 	sandboxAvailable,
 	sandboxCommand,
+	shellJoin,
 	worktreeSandboxCommand,
 } from "../../workflow/readonly.ts";
 import {
@@ -40,6 +40,7 @@ import {
 	PWSH_NON_INTERACTIVE_ENV_PREFIX,
 	READONLY_ROLE_BASH_BLOCK_REASON,
 	READONLY_TASK_BASH_BLOCK_REASON,
+	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 } from "./reasons.ts";
 
 export interface ExecutionTaskSnapshot {
@@ -292,6 +293,27 @@ export function authorizeExecutionToolCall(
 ): ToolCallAuthResult {
 	if (policy.actor.kind === "boss") return undefined;
 
+	const toolArgs = record.input ?? record.args;
+	const rawBashCommand =
+		record.toolName === "bash" && typeof toolArgs?.command === "string" ? toolArgs.command : undefined;
+	const cacheKey = policy.actor.kind === "member" ? policy.actor.name : "boss";
+	const checkSandbox = policy.sandboxAvailable ?? sandboxAvailable;
+	const projectRoot = policy.repoRoot ?? resolveWorktreeMainRoot(policy.cwd) ?? findNearestGitRoot(policy.cwd) ?? policy.cwd;
+	// Pre-build the Linux `bwrap` worktree sandbox argv once when active: guarantees zero-TOCTOU kernel
+	// enforcement so `checkWorktreeToolCall` can delegate foreign-path file isolation to the kernel mount
+	// namespace while keeping focused static checks for shared `.git/commondir`, `git stash`, and dep installs.
+	const worktreeSandboxArgv =
+		policy.mode === "worktree_isolated" &&
+		policy.enableWorktreeSandbox &&
+		rawBashCommand?.trim() &&
+		checkSandbox(policy.cwd)
+			? worktreeSandboxCommand(rawBashCommand, policy.cwd, {
+					projectRoot,
+					...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
+					cacheKey,
+				})
+			: undefined;
+
 	const blocked = checkWorktreeToolCall(
 		record,
 		policy.cwd,
@@ -306,6 +328,7 @@ export function authorizeExecutionToolCall(
 					...(policy.taskWorktreeId ? { taskWorktreeId: policy.taskWorktreeId } : {}),
 					worktreePath: policy.cwd,
 					...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
+					...(worktreeSandboxArgv ? { kernelWorktreeSandbox: true } : {}),
 				}
 			: {
 					role: policy.actor.role,
@@ -320,7 +343,6 @@ export function authorizeExecutionToolCall(
 	if (blocked) return blocked;
 
 	if (record.toolName === "bash" || record.toolName === "powershell") {
-		const cacheKey = policy.actor.kind === "member" ? policy.actor.name : "boss";
 		const isReadOnlySurface = policy.readOnlyTask || policy.readOnlyRole || policy.deliveredFrozen;
 		const defaultTimeoutSeconds = isReadOnlySurface
 			? DEFAULT_READONLY_BASH_TIMEOUT_SECONDS
@@ -359,14 +381,8 @@ export function authorizeExecutionToolCall(
 				...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
 				cacheKey,
 			});
-		} else if (policy.mode === "worktree_isolated" && policy.enableWorktreeSandbox && record.toolName === "bash") {
-			rewriteWorktreeSandboxBashToolCall(record, policy.cwd, {
-				enabled: true,
-				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
-				...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
-				...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
-				cacheKey,
-			});
+		} else if (worktreeSandboxArgv && toolArgs) {
+			toolArgs.command = shellJoin(worktreeSandboxArgv);
 		}
 		rewriteWorktreeBashEnv(record, policy.cwd, {
 			isolated: policy.isolated,
@@ -393,6 +409,21 @@ export function authorizeShellCommand(
 		toolName: "bash",
 		input: { command },
 	};
+	const cacheKey = policy.actor.kind === "member" ? policy.actor.name : "boss";
+	const checkSandbox = policy.sandboxAvailable ?? sandboxAvailable;
+	const projectRoot = policy.repoRoot ?? resolveWorktreeMainRoot(policy.cwd) ?? findNearestGitRoot(policy.cwd) ?? policy.cwd;
+	const prebuiltWorktreeSandboxArgv =
+		policy.mode === "worktree_isolated" &&
+		policy.enableWorktreeSandbox &&
+		command.trim() &&
+		checkSandbox(policy.cwd)
+			? worktreeSandboxCommand(command, policy.cwd, {
+					projectRoot,
+					...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
+					cacheKey,
+				})
+			: undefined;
+	const canKernelWorktreeSandbox = Boolean(prebuiltWorktreeSandboxArgv);
 	const blocked = checkWorktreeToolCall(guardRecord, policy.cwd, {
 		isolated: policy.isolated,
 		role: policy.actor.role,
@@ -402,13 +433,11 @@ export function authorizeShellCommand(
 		deliveredFrozen: policy.deliveredFrozen,
 		...(policy.taskWorktreeId ? { taskWorktreeId: policy.taskWorktreeId } : {}),
 		worktreePath: policy.cwd,
+		...(canKernelWorktreeSandbox ? { kernelWorktreeSandbox: true } : {}),
 	});
 	if (blocked) {
 		return { allow: false, reason: blocked.reason };
 	}
-	const cacheKey = policy.actor.kind === "member" ? policy.actor.name : "boss";
-	const checkSandbox = policy.sandboxAvailable ?? sandboxAvailable;
-	const projectRoot = policy.repoRoot ?? resolveWorktreeMainRoot(policy.cwd) ?? findNearestGitRoot(policy.cwd) ?? policy.cwd;
 	if (policy.readOnlyTask || policy.readOnlyRole) {
 		const blockReason = policy.readOnlyTask
 			? READONLY_TASK_BASH_BLOCK_REASON
@@ -434,11 +463,17 @@ export function authorizeShellCommand(
 	const nextCmd = typeof guardRecord.input.command === "string" ? guardRecord.input.command : command;
 	let sandboxArgv: string[] | undefined;
 	if (policy.mode === "worktree_isolated" && policy.enableWorktreeSandbox && checkSandbox(policy.cwd)) {
-		sandboxArgv = worktreeSandboxCommand(nextCmd, policy.cwd, {
-			projectRoot,
-			...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
-			cacheKey,
-		});
+		sandboxArgv =
+			nextCmd === command && prebuiltWorktreeSandboxArgv
+				? prebuiltWorktreeSandboxArgv
+				: worktreeSandboxCommand(nextCmd, policy.cwd, {
+						projectRoot,
+						...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
+						cacheKey,
+					});
+		if (canKernelWorktreeSandbox && !sandboxArgv) {
+			return { allow: false, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON };
+		}
 	} else if (policy.mode === "readonly_sandbox" && policy.enableReadonlySandbox && checkSandbox(policy.cwd)) {
 		sandboxArgv = sandboxCommand(nextCmd, policy.cwd, {
 			projectRoot,

@@ -47,6 +47,10 @@ export const WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON =
 	"Inside an isolated worktree, mutating shell/git commands must not target the main repository root or another worktree (including department worktrees under `.pi/steward/.../departments/*/worktree`). " +
 	"Only read-only inspection (e.g. `git -C <other> log/diff/status/show`, `rg`, `cat`) is allowed across worktrees; make all changes inside your own current worktree and let your superior merge via the `worktree` tool.";
 
+export const WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON =
+	"Inside an isolated worktree, git commands that mutate shared repository-wide `.git/commondir` state (such as `git branch -d/-D/-f/-m`, `git tag`, `git update-ref`, `git symbolic-ref`, `git worktree add/remove/prune`, `git remote`, `git config` writes, or `git gc/repack/prune`) are blocked because parallel worktrees share one repository commondir. " +
+	"Read-only inspection (`git status`/`diff`/`log`/`branch -a`/`tag -l`/`worktree list`/`config --get`) and local edits inside your own worktree remain allowed.";
+
 export const WORKTREE_DELIVERED_FROZEN_BLOCK_REASON =
 	"This isolated worktree is frozen after your delivery so downstream reviewers/steps see an immutable tree: writing files or running mutating git/shell commands (such as `git merge`/`reset`/`checkout`/`commit`) is blocked. " +
 	"Read-only inspection remains allowed; wait for a new assignment or workflow settlement (`finish_wf` / `create_wf`).";
