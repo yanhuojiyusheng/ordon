@@ -1261,18 +1261,32 @@ function sanitizeSandboxCacheKey(raw: string | undefined): string {
 }
 
 /**
- * Safely resolves (and creates if absent) `<projectRoot>/.pi/steward/tmp/cache/<cacheKey>` for cross-command
- * per-member build/test caches inside Linux `bwrap` sandboxes (Go, Cargo, mypy, ruff, uv, pip, Gradle, npm, XDG).
+ * Safely resolves (and creates if absent) `<projectRoot>/.pi/steward/sandbox-cache/<cacheKey>` for
+ * cross-command per-member build/test caches inside Linux `bwrap` sandboxes (Go, Cargo, mypy, ruff,
+ * uv, pip, Gradle, npm, XDG).
  *
- * Fail-closed: walks `cache/<cacheKey>` one segment at a time under the verified `resolveSafeStewardTmpDir`
- * directory and refuses any symbolic link or non-directory.
+ * Stored OUTSIDE `.pi/steward/tmp/` so shared scratch mounts (`stewardTmpMount`) never grant one
+ * member write access to another member's or Boss's cache (e.g. `gradle/init.d/*`). Each sandbox
+ * bind-mounts ONLY its own `<cacheKey>` leaf directory.
+ *
+ * Fail-closed: walks `.pi`, `steward`, `sandbox-cache`, `<cacheKey>` one segment at a time and
+ * refuses any symbolic link or non-directory.
  */
 export function resolveSafeStewardCacheDir(projectRoot: string, cacheKey?: string): string | undefined {
-	const safeTmp = resolveSafeStewardTmpDir(projectRoot);
-	if (!safeTmp) return undefined;
+	const raw = projectRoot.trim();
+	if (!raw) return undefined;
+	let rootReal: string;
+	try {
+		const rootAbs = resolve(raw);
+		if (!statSync(rootAbs).isDirectory()) return undefined;
+		rootReal = realpathSync(rootAbs);
+	} catch {
+		return undefined;
+	}
+	if (rootReal === "/") return undefined;
 	const safeKey = sanitizeSandboxCacheKey(cacheKey);
-	let cur = safeTmp;
-	for (const seg of ["cache", safeKey] as const) {
+	let cur = rootReal;
+	for (const seg of [".pi", "steward", "sandbox-cache", safeKey] as const) {
 		const next = join(cur, seg);
 		try {
 			const st = lstatSync(next);
@@ -1306,9 +1320,10 @@ export function resolveSafeStewardCacheDir(projectRoot: string, cacheKey?: strin
 
 /**
  * Build language-agnostic `--setenv` cache redirects for Linux `bwrap` sandboxes:
- * - prefers the persistent per-member `<projectRoot>/.pi/steward/tmp/cache/<member>` directory (when mounted writable)
- *   so Go/uv/mypy/ruff/pip/Gradle/npm caches survive across bash calls without polluting the repo or `$HOME`;
- * - falls back to `/tmp/.steward-cache` when `/tmp` is tmpfs-mounted and no persistent steward tmp mount exists;
+ * - prefers the isolated per-member `<projectRoot>/.pi/steward/sandbox-cache/<member>` directory (bind-mounted
+ *   individually per member) so Go/uv/mypy/ruff/pip/Gradle/npm caches survive across bash calls without
+ *   polluting the repo, `$HOME`, or sibling members' caches;
+ * - falls back to `/tmp/.steward-cache` when `/tmp` is tmpfs-mounted and no per-member cache mount exists;
  * - sets `CARGO_TARGET_DIR` in read-only sandboxes so `cargo check`/`cargo test`/`cargo clippy` do not hit `EROFS`.
  */
 function buildSandboxCacheEnv(
@@ -1511,10 +1526,15 @@ export function sandboxCommand(
 				});
 	const tmpMounts = target === "/" ? [] : stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
 	const stewardTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
-	const cacheDir =
-		stewardTmpDir && options?.projectRoot
+	const rawCacheDir =
+		target !== "/" && options?.projectRoot
 			? resolveSafeStewardCacheDir(options.projectRoot, options.cacheKey)
 			: undefined;
+	const cacheMounts =
+		rawCacheDir && !(mountTmpfs && !reboundProjectRoot && isCoveredByTmpfs(rawCacheDir))
+			? ["--bind", rawCacheDir, rawCacheDir]
+			: [];
+	const cacheDir = cacheMounts.length >= 2 ? rawCacheDir : undefined;
 	const cacheEnv =
 		target === "/"
 			? []
@@ -1537,14 +1557,16 @@ export function sandboxCommand(
   // Explicit --chdir: without it bwrap puts the cwd somewhere odd (measured: it lands in $HOME),
   // and "run the command inside the project directory" is the premise of research.
   // `/tmp` gets its own writable tmpfs: compilers, heredocs, and read-only tools (`sort`, `git diff`) need writable
-  // temp space without touching the repo. When `target` lives in a subdirectory under `/tmp`, `--tmpfs /tmp` is still
-  // mounted and followed immediately by `--ro-bind` of the project/cwd subdir so `/tmp` stays writable while the cwd
-  // stays visible and read-only. Only when `target` is literally `/tmp` (or TMPDIR root) is `--tmpfs /tmp` omitted.
-		...(mountTmpfs ? ["--tmpfs", "/tmp"] : []),
+  // temp space without touching the repo. Also pin `TMPDIR=/tmp` so a host `TMPDIR=/tmp/<subdir>` never points at a
+  // missing subdirectory inside the fresh tmpfs. When `target` lives in a subdirectory under `/tmp`, `--tmpfs /tmp` is
+  // still mounted and followed immediately by `--ro-bind` of the project/cwd subdir so `/tmp` stays writable while the
+  // cwd stays visible and read-only. Only when `target` is literally `/tmp` (or TMPDIR root) is `--tmpfs /tmp` omitted.
+		...(mountTmpfs ? ["--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp"] : []),
 		...rebindMounts,
 		...credMasks,
 		...nmMounts,
 		...tmpMounts,
+		...cacheMounts,
 		...(stewardTmpDir ? ["--setenv", "STEWARD_TMP_DIR", stewardTmpDir] : []),
 		...cacheEnv,
 		"--chdir", target,
@@ -1841,10 +1863,14 @@ export function worktreeSandboxCommand(
 	});
 	const tmpMounts = stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
 	const stewardTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
-	const cacheDir =
-		stewardTmpDir && options?.projectRoot
-			? resolveSafeStewardCacheDir(options.projectRoot, options.cacheKey)
-			: undefined;
+	const rawCacheDir = options?.projectRoot
+		? resolveSafeStewardCacheDir(options.projectRoot, options.cacheKey)
+		: undefined;
+	const cacheMounts =
+		rawCacheDir && !(mountTmpfs && !reboundProjectRoot && isCoveredByTmpfs(rawCacheDir))
+			? ["--bind", rawCacheDir, rawCacheDir]
+			: [];
+	const cacheDir = cacheMounts.length >= 2 ? rawCacheDir : undefined;
 	const credMasks = hostCredentialMaskMounts({
 		...(options?.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
 		...(options?.agentDir !== undefined ? { agentDir: options.agentDir } : {}),
@@ -1875,13 +1901,14 @@ export function worktreeSandboxCommand(
 		"--proc", "/proc",
 		"--unshare-pid",
 		"--unshare-ipc",
-		...(mountTmpfs ? ["--tmpfs", "/tmp"] : []),
+		...(mountTmpfs ? ["--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp"] : []),
 		...rebindMounts,
 		...credMasks,
 		"--bind", realOwn, realOwn,
 		...extraBinds,
 		...nmMounts,
 		...tmpMounts,
+		...cacheMounts,
 		...(stewardTmpDir ? ["--setenv", "STEWARD_TMP_DIR", stewardTmpDir] : []),
 		...cacheEnv,
 		"--chdir", realOwn,

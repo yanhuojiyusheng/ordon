@@ -276,24 +276,27 @@ it("bwrap hardening: adds --unshare-pid/--unshare-ipc, masks host credentials, a
 	}
 });
 
-it("sandboxCommand & worktreeSandboxCommand wire persistent per-member language-agnostic cache dirs fail-closed", () => {
+it("sandboxCommand & worktreeSandboxCommand wire isolated per-member sandbox-cache dirs outside .pi/steward/tmp and pin TMPDIR=/tmp", () => {
 	const repo = mkdtempSync(join(tmpdir(), "steward-bwrap-cache-"));
 	const wt = join(repo, "wt");
 	mkdirSync(wt, { recursive: true });
 	try {
 		const cacheDir = resolveSafeStewardCacheDir(repo, "worker-1");
 		const realRepo = realpathSync(repo);
-		expect(cacheDir).toBe(join(realRepo, ".pi", "steward", "tmp", "cache", "worker-1"));
+		const cacheRoot = join(realRepo, ".pi", "steward", "sandbox-cache");
+		expect(cacheDir).toBe(join(cacheRoot, "worker-1"));
 		expect(existsSync(cacheDir!)).toBe(true);
+		// Must NOT live under globally writable `.pi/steward/tmp/`.
+		expect(cacheDir!.includes("/.pi/steward/tmp/")).toBe(false);
 
-		// Path traversal characters in cacheKey are sanitized so cache never escapes `.pi/steward/tmp/cache/`.
+		// Path traversal characters in cacheKey are sanitized so cache never escapes `.pi/steward/sandbox-cache/`.
 		const escaped = resolveSafeStewardCacheDir(repo, "../../escape/name");
-		expect(escaped?.startsWith(join(realRepo, ".pi", "steward", "tmp", "cache") + "/")).toBe(true);
+		expect(escaped?.startsWith(`${cacheRoot}/`)).toBe(true);
 
 		// Symlinked cache entry fails closed.
 		const outside = mkdtempSync(join(tmpdir(), "steward-bwrap-cache-out-"));
 		try {
-			symlinkSync(outside, join(realRepo, ".pi", "steward", "tmp", "cache", "poisoned"));
+			symlinkSync(outside, join(cacheRoot, "poisoned"));
 			expect(resolveSafeStewardCacheDir(repo, "poisoned")).toBeUndefined();
 		} finally {
 			rmSync(outside, { recursive: true, force: true });
@@ -305,11 +308,17 @@ it("sandboxCommand & worktreeSandboxCommand wire persistent per-member language-
 			}
 			return undefined;
 		};
+		const hasBind = (argv: string[], dir: string): boolean =>
+			argv.some((v, i) => v === "--bind" && argv[i + 1] === dir && argv[i + 2] === dir);
 
 		if (process.platform === "linux") {
 			const roArgv = sandboxCommand("true", wt, { projectRoot: repo, cacheKey: "reviewer-a" });
 			if (roArgv) {
-				const base = join(realRepo, ".pi", "steward", "tmp", "cache", "reviewer-a");
+				const base = join(cacheRoot, "reviewer-a");
+				expect(hasBind(roArgv, base)).toBe(true);
+				expect(hasBind(roArgv, cacheRoot)).toBe(false);
+				expect(hasBind(roArgv, join(cacheRoot, "boss"))).toBe(false);
+				expect(envVal(roArgv, "TMPDIR")).toBe("/tmp");
 				expect(envVal(roArgv, "XDG_CACHE_HOME")).toBe(`${base}/xdg`);
 				expect(envVal(roArgv, "GOCACHE")).toBe(`${base}/go-build`);
 				expect(envVal(roArgv, "CARGO_TARGET_DIR")).toBe(`${base}/cargo-target`);
@@ -323,7 +332,11 @@ it("sandboxCommand & worktreeSandboxCommand wire persistent per-member language-
 
 			const wtArgv = worktreeSandboxCommand("true", wt, { projectRoot: repo, cacheKey: "worker-b" });
 			if (wtArgv) {
-				const base = join(realRepo, ".pi", "steward", "tmp", "cache", "worker-b");
+				const base = join(cacheRoot, "worker-b");
+				expect(hasBind(wtArgv, base)).toBe(true);
+				expect(hasBind(wtArgv, cacheRoot)).toBe(false);
+				expect(hasBind(wtArgv, join(cacheRoot, "reviewer-a"))).toBe(false);
+				expect(envVal(wtArgv, "TMPDIR")).toBe("/tmp");
 				expect(envVal(wtArgv, "XDG_CACHE_HOME")).toBe(`${base}/xdg`);
 				expect(envVal(wtArgv, "GOCACHE")).toBe(`${base}/go-build`);
 				expect(envVal(wtArgv, "UV_CACHE_DIR")).toBe(`${base}/uv`);
@@ -333,19 +346,37 @@ it("sandboxCommand & worktreeSandboxCommand wire persistent per-member language-
 				expect(envVal(wtArgv, "CARGO_TARGET_DIR")).toBeUndefined();
 			}
 
-			// Live bwrap persistence check: writes to $GOCACHE survive across consecutive worktree sandbox calls.
+			// Live bwrap isolation & TMPDIR check: member A persists its own cache, gets EROFS writing member B's cache,
+			// and succeeds even when host TMPDIR points at a non-existent `/tmp/<subdir>` shadowed by `--tmpfs /tmp`.
 			if (sandboxAvailable(wt)) {
-				const writeArgv = worktreeSandboxCommand('mkdir -p "$GOCACHE" && echo cached-go > "$GOCACHE/stamp"', wt, {
+				const siblingCache = resolveSafeStewardCacheDir(repo, "boss")!;
+				const writeArgv = worktreeSandboxCommand('mkdir -p "$GOCACHE" && echo cached-go > "$GOCACHE/stamp" && mktemp "$TMPDIR/steward-tmp-XXXXXX"', wt, {
 					projectRoot: repo,
 					cacheKey: "worker-persist",
 				})!;
-				execFileSync(writeArgv[0]!, writeArgv.slice(1), { stdio: "pipe" });
+				execFileSync(writeArgv[0]!, writeArgv.slice(1), {
+					stdio: "pipe",
+					env: { ...process.env, TMPDIR: "/tmp/nonexistent-host-tmpdir-sub" },
+				});
 				const readArgv = worktreeSandboxCommand('cat "$GOCACHE/stamp"', wt, {
 					projectRoot: repo,
 					cacheKey: "worker-persist",
 				})!;
 				const out = execFileSync(readArgv[0]!, readArgv.slice(1), { encoding: "utf8" }).trim();
 				expect(out).toBe("cached-go");
+
+				const poisonArgv = sandboxCommand(`echo pwn > "${siblingCache}/poison.txt"`, wt, {
+					projectRoot: repo,
+					cacheKey: "worker-persist",
+				})!;
+				let poisonFailed = false;
+				try {
+					execFileSync(poisonArgv[0]!, poisonArgv.slice(1), { stdio: "pipe" });
+				} catch {
+					poisonFailed = true;
+				}
+				expect(poisonFailed, "member must not write into sibling/boss sandbox-cache").toBe(true);
+				expect(existsSync(join(siblingCache, "poison.txt"))).toBe(false);
 			}
 		}
 	} finally {

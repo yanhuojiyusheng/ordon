@@ -1077,18 +1077,34 @@ export interface MemberRpcReply {
 /** Default member→host RPC timeout (120s): exceeds clone-hire distillation (105s) and batch `finish_wf({ merge: true })` so valid slow RPCs do not spuriously time out and trigger retries. */
 export const MEMBER_RPC_TIMEOUT_MS = 120_000;
 
+const PERSISTED_REDACTION_SKIP_KEYS = new Set([
+	"type",
+	"role",
+	"id",
+	"callId",
+	"toolCallId",
+	"name",
+	"toolName",
+	"mimeType",
+	"thinkingSignature",
+	"signature",
+	"encrypted_content",
+]);
+
 /**
- * Redact secrets inside a `toolResult` session message before `SessionManager` persists it to `session.jsonl` (M13).
+ * Redact secrets inside persisted session messages (`toolResult`, `assistant` including `toolCall.arguments`,
+ * and `user`) before `SessionManager` writes them to `session.jsonl` (M13).
  *
- * Non-`toolResult` messages and clean `toolResult` messages are returned by reference with zero extra allocations;
- * binary `image` payload blocks (`{ type: "image", data }`) are skipped untouched so screenshots are never corrupted.
+ * Clean messages and unsupported roles are returned by exact reference with zero extra allocations;
+ * binary `image` blocks (`{ type: "image", data }`) and opaque protocol metadata (`thinkingSignature`,
+ * `signature`, `encrypted_content`, `id`, `toolCallId`, ...) are preserved untouched.
  */
 export function redactSessionMessageForPersistence<T>(message: T, redact: (text: string) => string): T {
 	if (!message || typeof message !== "object") return message;
 	const msg = message as Record<string, unknown>;
-	if (msg.role !== "toolResult") return message;
+	if (msg.role !== "toolResult" && msg.role !== "assistant" && msg.role !== "user") return message;
 	const redactNode = (val: unknown, depth: number): { value: unknown; changed: boolean } => {
-		if (depth > 6) return { value: val, changed: false };
+		if (depth > 8) return { value: val, changed: false };
 		if (typeof val === "string") {
 			const next = redact(val);
 			return { value: next, changed: next !== val };
@@ -1108,6 +1124,10 @@ export function redactSessionMessageForPersistence<T>(message: T, redact: (text:
 			let objChanged = false;
 			const out: Record<string, unknown> = {};
 			for (const [k, v] of Object.entries(rec)) {
+				if (PERSISTED_REDACTION_SKIP_KEYS.has(k)) {
+					out[k] = v;
+					continue;
+				}
 				const res = redactNode(v, depth + 1);
 				if (res.changed) objChanged = true;
 				out[k] = res.value;

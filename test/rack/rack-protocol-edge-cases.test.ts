@@ -453,7 +453,7 @@ describe("rack-manager-worker-tier-isolation", () => {
 });
 
 describe("session-tool-result-persistence-redaction", () => {
-	it("redacts secrets in toolResult messages across content, details, structuredContent, and errorMessage while keeping clean messages and image blocks intact", () => {
+	it("redacts secrets across toolResult, assistant (including toolCall.arguments), and user messages while preserving clean messages, image blocks, and opaque thinking signatures", () => {
 		const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
 		const ya29 = "ya29.a0AfH6SMBx1234567890_abcdef-xyz";
 		const age = "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
@@ -477,10 +477,47 @@ describe("session-tool-result-persistence-redaction", () => {
 		expect(redacted.structuredContent.nested.secret).toBe("token=[REDACTED]");
 		expect(redacted.errorMessage).toBe("failed with [REDACTED]");
 
-		// Clean toolResult and non-toolResult messages return by exact reference (no redundant cloning)
+		// Assistant messages: redact toolCall.arguments, text, and thinking, while preserving thinkingSignature / toolCall id untouched.
+		const assistantWithSecrets = {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: `using token ${ya29}`, thinkingSignature: jwt },
+				{ type: "text", text: `Running with ${age}` },
+				{
+					type: "toolCall",
+					id: "call_123",
+					name: "bash",
+					arguments: { command: `curl -H "Authorization: Bearer ${jwt}" https://example.test`, env: { KEY: ya29 } },
+				},
+			],
+		};
+		const redactedAssistant = redactSessionMessageForPersistence(assistantWithSecrets, redactCommandSecrets);
+		expect(redactedAssistant).not.toBe(assistantWithSecrets);
+		expect(redactedAssistant.content[0]?.thinking).toBe("using token [REDACTED]");
+		expect(redactedAssistant.content[0]?.thinkingSignature).toBe(jwt);
+		expect(redactedAssistant.content[1]?.text).toBe("Running with [REDACTED]");
+		const toolCall = redactedAssistant.content[2] as {
+			id: string;
+			name: string;
+			arguments: { command: string; env: { KEY: string } };
+		};
+		expect(toolCall.id).toBe("call_123");
+		expect(toolCall.name).toBe("bash");
+		expect(toolCall.arguments.command).toBe('curl -H "Authorization: [REDACTED]" https://example.test');
+		expect(toolCall.arguments.env.KEY).toBe("[REDACTED]");
+
+		// User messages: redact inline secrets in both string and content-block forms.
+		const userWithSecret = { role: "user", content: [{ type: "text", text: `Please check token=${ya29}` }] };
+		const redactedUser = redactSessionMessageForPersistence(userWithSecret, redactCommandSecrets);
+		expect(redactedUser).not.toBe(userWithSecret);
+		expect(redactedUser.content[0]?.text).toBe("Please check token=[REDACTED]");
+
+		// Clean messages across all roles return by exact reference (zero redundant cloning).
 		const cleanToolResult = { role: "toolResult", content: [{ type: "text", text: "all tests passed" }] };
+		const cleanAssistant = { role: "assistant", content: [{ type: "text", text: "Done." }] };
+		const cleanUser = { role: "user", content: "Run tests" };
 		expect(redactSessionMessageForPersistence(cleanToolResult, redactCommandSecrets)).toBe(cleanToolResult);
-		const assistantMsg = { role: "assistant", content: [{ type: "text", text: `echo ${ya29}` }] };
-		expect(redactSessionMessageForPersistence(assistantMsg, redactCommandSecrets)).toBe(assistantMsg);
+		expect(redactSessionMessageForPersistence(cleanAssistant, redactCommandSecrets)).toBe(cleanAssistant);
+		expect(redactSessionMessageForPersistence(cleanUser, redactCommandSecrets)).toBe(cleanUser);
 	});
 });
