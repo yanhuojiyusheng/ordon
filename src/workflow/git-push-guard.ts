@@ -35,6 +35,7 @@ import {
 	COREPACK_OPTS_WITH_VALUE,
 	commandBasename as rawCommandBasename,
 	extractLauncherShellPayload,
+	extractShellPayloadCandidates,
 	EXPLICIT_COMMAND_LAUNCHERS,
 	firstPositionalIndex,
 	isExplicitCommandLauncher,
@@ -47,6 +48,7 @@ import {
 	PACKAGE_MANAGER_NAMES,
 	PASSIVE_HEADS,
 	POSIX_SHELL_BINARIES,
+	redirectTokenSpanAt,
 	SED_COMMAND_NAMES,
 	scriptPayloadMayBeDynamic,
 	parsePosixShellArgs,
@@ -807,6 +809,13 @@ function gitTokensRunPush(
 		if (token.includes(UNQUOTED_VAR_MARK)) return true;
 		const hasQuotedVar = token.includes(QUOTED_VAR_MARK);
 		const cleanToken = hasQuotedVar ? stripVarMarks(token) : token;
+		if (!hasQuotedVar) {
+			const redirSpan = redirectTokenSpanAt(tokens, i, { normalizeToken: stripVarMarks });
+			if (redirSpan > 0) {
+				i += redirSpan;
+				continue;
+			}
+		}
 		if (cleanToken === "--") {
 			i += 1;
 			break;
@@ -1067,10 +1076,11 @@ function scanExplicitLauncher(
 		const word = rest[i]!;
 		if (!word) continue;
 		if (word === ":::" || word === "::::") break;
-		if (/\s/.test(word)) {
-			if (acceptsShellPayload && commandContainsGitPush(word, depth + 1, gitEnv, aliasState)) return true;
-			continue;
+		if (acceptsShellPayload) {
+			const payloads = extractShellPayloadCandidates(word);
+			if (payloads.some((payload) => commandContainsGitPush(payload, depth + 1, gitEnv, aliasState))) return true;
 		}
+		if (/\s/.test(word)) continue;
 		if (!isPotentialInnerHead(word)) continue;
 		const allowNested = isExplicitCommandLauncher(word, rest.slice(i + 1));
 		if (tokensRunGitPush(rest.slice(i), false, depth + 1, allowNested, gitEnv, aliasState)) return true;
@@ -1103,6 +1113,11 @@ function tokensRunGitPush(
 			}
 			if (SHELL_KEYWORDS.has(token)) {
 				i += 1;
+				continue;
+			}
+			const redirSpan = redirectTokenSpanAt(tokens, i, { normalizeToken: stripVarMarks });
+			if (redirSpan > 0) {
+				i += redirSpan;
 				continue;
 			}
 			break;

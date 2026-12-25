@@ -18,6 +18,12 @@ export const GIT_REDIRECT_ENV_KEYS = [
 	"GIT_CONFIG_COUNT",
 ] as const;
 
+/**
+ * Mandatory host-side `git` flags that neutralize repository/worktree hook and fsmonitor code
+ * execution (`core.fsmonitor`, `core.hooksPath`) whenever Steward inspects or commits a member worktree.
+ */
+export const SAFE_HOST_GIT_CONFIG_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] as const;
+
 export function sanitizedGitEnv(base: NodeJS.ProcessEnv = process.env, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...base };
 	for (const key of GIT_REDIRECT_ENV_KEYS) delete env[key];

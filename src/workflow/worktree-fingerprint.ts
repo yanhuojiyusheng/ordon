@@ -11,8 +11,9 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
-import { sanitizedGitEnv } from "../project/git-env.ts";
+import { SAFE_HOST_GIT_CONFIG_ARGS, sanitizedGitEnv } from "../project/git-env.ts";
 import { markManagedTempDir } from "../project/tmp-owner.ts";
+import { verifyLinkedWorktreeGitIntegrity } from "./worktree-git-state.ts";
 
 const GIT_EXEC_TIMEOUT_MS = 10_000;
 const FINGERPRINT_HASH_CHUNK_BYTES = 64 * 1024;
@@ -58,8 +59,9 @@ export function isPathWithinRoot(root: string, candidate: string): boolean {
 }
 
 function runGitText(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): string | undefined {
+	if (!verifyLinkedWorktreeGitIntegrity(cwd).ok) return undefined;
 	try {
-		return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
+		return execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "-c", "core.quotePath=false", ...args], {
 			cwd,
 			encoding: "utf8",
 			timeout: GIT_EXEC_TIMEOUT_MS,

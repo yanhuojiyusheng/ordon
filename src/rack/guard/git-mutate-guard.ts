@@ -9,6 +9,7 @@ import {
 	parseShellArgs,
 	PNPM_BOOL_OPTS,
 	PNPM_OPTS_WITH_VALUE,
+	redirectTokenSpanAt,
 	SHELL_BINARIES,
 	YARN_BOOL_OPTS,
 	YARN_OPTS_WITH_VALUE,
@@ -744,6 +745,13 @@ function scanProjectGitMutations(
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
 			if (!arg) continue;
+			const redirSpan = redirectTokenSpanAt(rest, i, {
+				...(raw ? { isRedirectOperator: (idx) => raw[idx]?.redirectOperator === true } : {}),
+			});
+			if (redirSpan > 0) {
+				i += redirSpan - 1;
+				continue;
+			}
 			if (arg === "--") {
 				subIdx = i + 1;
 				break;
@@ -778,7 +786,17 @@ function scanProjectGitMutations(
 		}
 		targetDirs.push(gitCwd);
 		const sub = rest[subIdx];
-		const subArgs = rest.slice(subIdx + 1);
+		const subArgs: string[] = [];
+		for (let i = subIdx + 1; i < rest.length; i++) {
+			const redirSpan = redirectTokenSpanAt(rest, i, {
+				...(raw ? { isRedirectOperator: (idx) => raw[idx]?.redirectOperator === true } : {}),
+			});
+			if (redirSpan > 0) {
+				i += redirSpan - 1;
+				continue;
+			}
+			subArgs.push(rest[i]!);
+		}
 		const targetsProject = targetDirs.some((dir) => isInProjectRepo(dir));
 		if (subIdx < rest.length && raw?.[subIdx]?.expanded === true) return targetsProject;
 		if (sub && !GIT_BUILTIN_SUBCOMMANDS.has(sub) && !sub.includes("/") && hops < ALIAS_MAX_HOPS) {

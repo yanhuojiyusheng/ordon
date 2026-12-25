@@ -1553,6 +1553,13 @@ function resolveSafeWorktreeGitDir(
 			const backWorktreeReal = realpathSync(dirname(resolve(candidateReal, backRaw)));
 			if (backWorktreeReal !== expectedWorktreeReal) return undefined;
 		}
+		const commonPtrFile = join(candidateReal, "commondir");
+		const commonSt = lstatSync(commonPtrFile);
+		if (commonSt.isSymbolicLink() || !commonSt.isFile()) return undefined;
+		const commonRaw = readFileSync(commonPtrFile, "utf8").trim();
+		if (!commonRaw) return undefined;
+		const commonReal = realpathSync(resolve(candidateReal, commonRaw));
+		if (commonReal !== realpathSync(join(rootReal, ".git"))) return undefined;
 		return candidateReal;
 	} catch {
 		return undefined;

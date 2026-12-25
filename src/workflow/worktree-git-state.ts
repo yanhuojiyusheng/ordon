@@ -8,9 +8,9 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
-import { sanitizedGitEnv } from "../project/git-env.ts";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { SAFE_HOST_GIT_CONFIG_ARGS, sanitizedGitEnv } from "../project/git-env.ts";
 import { STATE_PATHS } from "../project/state-paths.ts";
 import { shellJoin } from "./readonly.ts";
 import { readRegularFileSync } from "./report.ts";
@@ -74,13 +74,224 @@ export function splitNul(text: string): string[] {
 export const GIT_DEFAULT_MAX_BUFFER = 16 * 1024 * 1024;
 export const GIT_DEFAULT_TIMEOUT_MS = 60_000;
 
+const STEWARD_MANAGED_WORKTREE_ROOT_RE =
+	/^(.*)[\\/]\.pi[\\/]steward[\\/](?:teams[\\/][^\\/]+[\\/])?(?:worktrees|members[\\/][^\\/]+[\\/]worktrees)[\\/][^\\/]+$/;
+const WORKTREE_GITDIR_LINE_RE = /^gitdir:\s*(.+?)\s*$/m;
+
+function isPathInsideDir(root: string, candidate: string): boolean {
+	const rel = relative(root, candidate);
+	return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\"));
+}
+
+/**
+ * Verify that a linked worktree's `.git` pointer, reverse `<gitDir>/gitdir` back-pointer, and
+ * `<gitDir>/commondir` pointer have not been tampered with (e.g. redirected to an attacker-controlled
+ * fake gitdir inside the writable worktree before host-side git commands run).
+ *
+ * Main repositories (regular `.git/` directory outside Steward worktree paths) and non-git directories
+ * pass cleanly; any symlinked `.git`, spoofed `.git/` inside a Steward worktree path, or broken
+ * bidirectional `gitdir`/`commondir` pointer fails closed.
+ */
+export function verifyLinkedWorktreeGitIntegrity(
+	dir: string,
+	expectedProjectRoot?: string,
+): { ok: true; gitDir?: string; commonGitDir?: string } | { ok: false; reason: string; reasonZh: string } {
+	let realDir: string;
+	try {
+		const abs = resolve(dir);
+		if (!existsSync(abs)) return { ok: true };
+		realDir = realpathSync(abs);
+	} catch {
+		return { ok: true };
+	}
+
+	const managedMatch = STEWARD_MANAGED_WORKTREE_ROOT_RE.exec(realDir);
+	const inferredRoot = expectedProjectRoot ?? managedMatch?.[1];
+	const isManagedRoot = Boolean(expectedProjectRoot || managedMatch);
+	const dotGit = join(realDir, ".git");
+	let dotGitStat: ReturnType<typeof lstatSync>;
+	try {
+		dotGitStat = lstatSync(dotGit);
+	} catch {
+		return { ok: true };
+	}
+
+	if (dotGitStat.isSymbolicLink()) {
+		return {
+			ok: false,
+			reason: `refused to run git: ${dotGit} is a symlink (possible gitdir tampering)`,
+			reasonZh: `拒绝执行 git：${dotGit} 是符号链接（疑似 gitdir 被篡改）`,
+		};
+	}
+
+	if (dotGitStat.isDirectory()) {
+		if (isManagedRoot && inferredRoot && existsSync(join(inferredRoot, ".git"))) {
+			return {
+				ok: false,
+				reason: `refused to run git: managed worktree ${realDir} has a .git directory instead of a linked-worktree pointer file`,
+				reasonZh: `拒绝执行 git：受管工作树 ${realDir} 中的 .git 是目录而非工作树指针文件`,
+			};
+		}
+		return { ok: true };
+	}
+
+	if (!dotGitStat.isFile()) {
+		return {
+			ok: false,
+			reason: `refused to run git: ${dotGit} is neither a regular file nor directory`,
+			reasonZh: `拒绝执行 git：${dotGit} 既不是普通文件也不是目录`,
+		};
+	}
+
+	let content: string;
+	try {
+		content = readFileSync(dotGit, "utf8");
+	} catch {
+		return {
+			ok: false,
+			reason: `refused to run git: cannot read worktree pointer ${dotGit}`,
+			reasonZh: `拒绝执行 git：无法读取工作树指针 ${dotGit}`,
+		};
+	}
+	const match = WORKTREE_GITDIR_LINE_RE.exec(content);
+	if (!match?.[1]) {
+		return {
+			ok: false,
+			reason: `refused to run git: malformed gitdir pointer in ${dotGit}`,
+			reasonZh: `拒绝执行 git：${dotGit} 中的 gitdir 指针格式无效`,
+		};
+	}
+
+	let gitDirReal: string;
+	try {
+		const candidateAbs = resolve(realDir, match[1]);
+		const st = lstatSync(candidateAbs);
+		if (st.isSymbolicLink() || !st.isDirectory()) {
+			return {
+				ok: false,
+				reason: `refused to run git: worktree gitdir ${candidateAbs} must be a non-symlink directory`,
+				reasonZh: `拒绝执行 git：工作树 gitdir ${candidateAbs} 必须是非符号链接目录`,
+			};
+		}
+		gitDirReal = realpathSync(candidateAbs);
+	} catch {
+		return {
+			ok: false,
+			reason: `refused to run git: worktree gitdir in ${dotGit} cannot be resolved`,
+			reasonZh: `拒绝执行 git：无法解析 ${dotGit} 指向的 worktree gitdir`,
+		};
+	}
+
+	if (isPathInsideDir(realDir, gitDirReal)) {
+		return {
+			ok: false,
+			reason: `refused to run git: worktree gitdir ${gitDirReal} lies inside the worktree itself`,
+			reasonZh: `拒绝执行 git：工作树 gitdir ${gitDirReal} 位于工作树内部（疑似被篡改）`,
+		};
+	}
+
+	const parentDir = dirname(gitDirReal);
+	const expectedCommonGitDir = dirname(parentDir);
+	// Submodule checkouts have `.git` pointing to `.git/modules/<name>` without a `worktrees/<id>` parent or `commondir`;
+	// only validate linked-worktree `gitdir`/`commondir` back-pointers when inside `.../worktrees/<id>` or a managed worktree root.
+	if (basename(parentDir) !== "worktrees") {
+		if (isManagedRoot) {
+			return {
+				ok: false,
+				reason: `refused to run git: managed worktree gitdir ${gitDirReal} is outside .git/worktrees/`,
+				reasonZh: `拒绝执行 git：受管工作树 gitdir ${gitDirReal} 不在 .git/worktrees/ 下`,
+			};
+		}
+		return { ok: true, gitDir: gitDirReal };
+	}
+
+	if (inferredRoot) {
+		try {
+			const rootGitPath = join(realpathSync(resolve(inferredRoot)), ".git");
+			const rootGitSt = lstatSync(rootGitPath);
+			if (!rootGitSt.isSymbolicLink() && rootGitSt.isDirectory()) {
+				const rootGitReal = realpathSync(rootGitPath);
+				if (expectedCommonGitDir !== rootGitReal) {
+					return {
+						ok: false,
+						reason: `refused to run git: worktree gitdir ${gitDirReal} does not belong to repository ${rootGitReal}`,
+						reasonZh: `拒绝执行 git：工作树 gitdir ${gitDirReal} 不属于主仓库 ${rootGitReal}`,
+					};
+				}
+			}
+		} catch {
+			// Best-effort root validation when inferred root has no readable `.git` directory.
+		}
+	}
+
+	try {
+		const backPtrFile = join(gitDirReal, "gitdir");
+		const backSt = lstatSync(backPtrFile);
+		if (backSt.isSymbolicLink() || !backSt.isFile()) {
+			return {
+				ok: false,
+				reason: `refused to run git: worktree back-pointer ${backPtrFile} is invalid`,
+				reasonZh: `拒绝执行 git：工作树反向指针 ${backPtrFile} 无效`,
+			};
+		}
+		const backRaw = readFileSync(backPtrFile, "utf8").trim();
+		if (!backRaw || realpathSync(dirname(resolve(gitDirReal, backRaw))) !== realDir) {
+			return {
+				ok: false,
+				reason: `refused to run git: worktree back-pointer ${backPtrFile} does not point back to ${realDir}`,
+				reasonZh: `拒绝执行 git：工作树反向指针 ${backPtrFile} 未回指 ${realDir}`,
+			};
+		}
+	} catch {
+		return {
+			ok: false,
+			reason: `refused to run git: failed to verify worktree back-pointer under ${gitDirReal}`,
+			reasonZh: `拒绝执行 git：无法校验 ${gitDirReal} 下的工作树反向指针`,
+		};
+	}
+
+	try {
+		const commonPtrFile = join(gitDirReal, "commondir");
+		const commonSt = lstatSync(commonPtrFile);
+		if (commonSt.isSymbolicLink() || !commonSt.isFile()) {
+			return {
+				ok: false,
+				reason: `refused to run git: worktree commondir ${commonPtrFile} is invalid`,
+				reasonZh: `拒绝执行 git：工作树 commondir ${commonPtrFile} 无效`,
+			};
+		}
+		const commonRaw = readFileSync(commonPtrFile, "utf8").trim();
+		const commonReal = commonRaw ? realpathSync(resolve(gitDirReal, commonRaw)) : "";
+		if (!commonReal || commonReal !== expectedCommonGitDir || isPathInsideDir(realDir, commonReal)) {
+			return {
+				ok: false,
+				reason: `refused to run git: worktree commondir ${commonPtrFile} does not resolve to ${expectedCommonGitDir}`,
+				reasonZh: `拒绝执行 git：工作树 commondir ${commonPtrFile} 未指向 ${expectedCommonGitDir}`,
+			};
+		}
+	} catch {
+		return {
+			ok: false,
+			reason: `refused to run git: failed to verify worktree commondir under ${gitDirReal}`,
+			reasonZh: `拒绝执行 git：无法校验 ${gitDirReal} 下的 commondir`,
+		};
+	}
+
+	return { ok: true, gitDir: gitDirReal, commonGitDir: expectedCommonGitDir };
+}
+
 /**
  * Run one git command in an arbitrary directory without invoking a shell.
  * With `allowFail` a non-zero exit returns `ok: false`.
  */
 export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
+	const integrity = verifyLinkedWorktreeGitIntegrity(cwd);
+	if (!integrity.ok) {
+		if (!allowFail) throw new Error(integrity.reason);
+		return { ok: false, stdout: "", stderr: integrity.reason };
+	}
 	try {
-		const stdout = execFileSync("git", args, {
+		const stdout = execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, ...args], {
 			cwd,
 			encoding: "utf8",
 			maxBuffer: GIT_DEFAULT_MAX_BUFFER,

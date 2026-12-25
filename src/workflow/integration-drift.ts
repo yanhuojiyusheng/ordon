@@ -11,17 +11,18 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { sanitizedGitEnv } from "../project/git-env.ts";
+import { SAFE_HOST_GIT_CONFIG_ARGS, sanitizedGitEnv } from "../project/git-env.ts";
 import type { AcceptanceCheckResult, IntegrationDriftReport } from "./acceptance.ts";
 import { matchesWriteScope, normalizeScopePath, writeScopeEntryPath, type WriteScopeEntry } from "./brief.ts";
 import { computeWorktreeContentFingerprint, isPathWithinRoot } from "./worktree-fingerprint.ts";
-import { PROJECT_PATHS } from "./worktree-git-state.ts";
+import { PROJECT_PATHS, verifyLinkedWorktreeGitIntegrity } from "./worktree-git-state.ts";
 
 const GIT_EXEC_TIMEOUT_MS = 10_000;
 
 function runGitText(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): string | undefined {
+	if (!verifyLinkedWorktreeGitIntegrity(cwd).ok) return undefined;
 	try {
-		return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
+		return execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "-c", "core.quotePath=false", ...args], {
 			cwd,
 			encoding: "utf8",
 			timeout: GIT_EXEC_TIMEOUT_MS,
@@ -51,8 +52,9 @@ function gitPathMatchKeys(raw: string): string[] {
 }
 
 function isGitAncestor(cwd: string, ancestorSha: string, descendantSha: string): boolean {
+	if (!verifyLinkedWorktreeGitIntegrity(cwd).ok) return false;
 	try {
-		execFileSync("git", ["merge-base", "--is-ancestor", ancestorSha, descendantSha], {
+		execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "merge-base", "--is-ancestor", ancestorSha, descendantSha], {
 			cwd,
 			timeout: GIT_EXEC_TIMEOUT_MS,
 			stdio: ["ignore", "ignore", "ignore"],

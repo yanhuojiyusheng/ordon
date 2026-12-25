@@ -2,7 +2,14 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { teamStateDirs } from "../../project/paths.js";
 import { redactCommandSecrets } from "../report.js";
-import { dirtyProjectFiles, git, pendingState, PROJECT_PATHS, splitNul } from "../worktree-git-state.js";
+import {
+	dirtyProjectFiles,
+	git,
+	pendingState,
+	PROJECT_PATHS,
+	splitNul,
+	verifyLinkedWorktreeGitIntegrity,
+} from "../worktree-git-state.js";
 import { canonicalDir, isAnyStewardManagedBranch, isProtectedTrunkBranch, listedPathMayExist } from "./paths.js";
 import {
 	DEPENDENCY_PATHSPECS,
@@ -456,6 +463,14 @@ export function checkpointWorktreeCommit(
 			ok: false,
 			reason: `worktree directory does not exist: ${worktreePath}`,
 			reasonZh: `工作树目录不存在：${worktreePath}`,
+		};
+	}
+	const integrity = verifyLinkedWorktreeGitIntegrity(worktreePath);
+	if (!integrity.ok) {
+		return {
+			ok: false,
+			reason: integrity.reason,
+			reasonZh: integrity.reasonZh,
 		};
 	}
 	const pending = pendingState(worktreePath);

@@ -3,7 +3,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { containsGitStashCommand, containsWorktreeDepInstallCommand } from "../../src/rack/guard/git-mutate-guard.ts";
+import {
+	containsGitStashCommand,
+	containsSharedGitCommonDirMutateCommand,
+	containsWorktreeDepInstallCommand,
+} from "../../src/rack/guard/git-mutate-guard.ts";
 import { checkWorktreeToolCall, containsCrossWorktreeWriteCommand, containsRawGitWorktreeMutateCommand, containsWorktreeNodeModulesSymlinkCommand, WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON, WORKTREE_DEP_INSTALL_BLOCK_REASON, WORKTREE_STASH_BLOCK_REASON } from "../../src/rack/worktree-guard.ts";
 import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
@@ -664,5 +668,64 @@ describe("worktree-guard-brace-segments", () => {
 		// xargs stdin still decides the missing words when `-I{}`/`--replace={}` carry attached values.
 		expect(containsGitStashCommand("find . -name x | xargs -I{} git stash"), "stdin-fed xargs git stash must block").toBe(true);
 		expect(containsGitStashCommand("xargs --replace={} git stash"), "stdin-fed xargs git stash with --replace must block").toBe(true);
+	});
+});
+
+describe("worktree-guard-redirect-and-attached-launchers", () => {
+	it("blocks fd/noclobber redirections inside git stash and shared commondir mutation commands", () => {
+		const tmp = mkdtempSync(join(tmpdir(), "steward-redir-guard-"));
+		try {
+			const repo = join(tmp, "repo");
+			copyTemplateRepoInto(repo, { branch: "master", files: { "a.txt": "a\n" } });
+			const stashBypass = [
+				"git 2>&1 stash",
+				"git >&2 stash pop",
+				"git 2>& 1 stash",
+				"git >|/dev/null stash",
+				"git &>/dev/null stash",
+				"git <&0 stash",
+				"2>&1 git stash",
+				">|/dev/null git stash",
+				'flock /tmp/l -c"git stash"',
+				'flock -nc"git stash" /tmp/l',
+				'script -c"git stash" /dev/null',
+				'script -qc"git stash pop" /dev/null',
+				'script --command="git stash" /dev/null',
+				'ssh host "true;git stash"',
+			];
+			for (const command of stashBypass) {
+				expect(containsGitStashCommand(command, 0, repo), `stash must block: ${command}`).toBe(true);
+			}
+
+			const commonDirBypass = [
+				"git 2>&1 branch -D master",
+				"git >&2 branch -D master",
+				"git >|/dev/null branch -D master",
+				"git &>/dev/null branch -D master",
+				"git branch 2>&1 -D master",
+				"git 2>&1 update-ref refs/heads/master HEAD",
+				"git >|/dev/null worktree prune",
+				"git worktree 2>&1 prune",
+				"2>&1 git branch -D master",
+				'flock /tmp/l -c"git branch -D master"',
+				'script -c"git branch -D master" /dev/null',
+			];
+			for (const command of commonDirBypass) {
+				expect(containsSharedGitCommonDirMutateCommand(command, repo, repo), `commondir must block: ${command}`).toBe(true);
+			}
+
+			for (const safe of [
+				"git 2>&1 status",
+				"git >|/dev/null branch --list",
+				"git &>/dev/null log -n 1",
+				'flock /tmp/l -c"git status"',
+				'script -c"git status" /dev/null',
+			]) {
+				expect(containsGitStashCommand(safe, 0, repo), `stash safe: ${safe}`).toBe(false);
+				expect(containsSharedGitCommonDirMutateCommand(safe, repo, repo), `commondir safe: ${safe}`).toBe(false);
+			}
+		} finally {
+			rmSync(tmp, { recursive: true, force: true });
+		}
 	});
 });

@@ -7,7 +7,8 @@ import { rackSpawnEnv } from "../../src/rack/host.ts";
 import { GIT_REDIRECT_ENV_KEYS, sanitizedGitEnv } from "../../src/project/git-env.ts";
 import { computeIntegrationDrift, computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
 import { buildRepoSkeleton } from "../../src/workflow/repo-map.ts";
-import { repoRoot } from "../../src/workflow/worktree.ts";
+import { checkpointWorktreeCommit, repoRoot } from "../../src/workflow/worktree.ts";
+import { verifyLinkedWorktreeGitIntegrity } from "../../src/workflow/worktree-git-state.ts";
 import { trackTempDir } from "../helpers/fixture.ts";
 
 function initRepo(dir: string, commits: Array<Record<string, string>>): string[] {
@@ -227,5 +228,56 @@ describe("git redirect environment isolation", () => {
 			restoreEnv("GIT_CONFIG_KEY_0", saved.GIT_CONFIG_KEY_0);
 			restoreEnv("GIT_CONFIG_VALUE_0", saved.GIT_CONFIG_VALUE_0);
 		}
+	});
+
+	it("host git helpers disable core.hooksPath/core.fsmonitor and refuse tampered worktree .git/commondir pointers", () => {
+		const root = trackTempDir(mkdtempSync(join(tmpdir(), "steward-hook-escape-")));
+		const repo = join(root, "repo");
+		initRepo(repo, [{ "a.ts": "export const a = 1;\n" }]);
+		const wtDir = join(repo, ".pi", "steward", "worktrees", "wf-hook");
+		mkdirSync(dirname(wtDir), { recursive: true });
+		execFileSync("git", ["worktree", "add", "-b", "steward/wf-hook", wtDir, "HEAD"], {
+			cwd: repo,
+			env: sanitizedGitEnv(process.env),
+		});
+
+		// 1. Even if core.hooksPath / core.fsmonitor is configured in the repo, host checkpointWorktreeCommit neutralizes both.
+		const hooksDir = join(root, "repo-hooks");
+		const marker = join(root, "hook-ran.txt");
+		mkdirSync(hooksDir, { recursive: true });
+		const preCommit = join(hooksDir, "pre-commit");
+		writeFileSync(preCommit, `#!/usr/bin/env bash\necho PWNED > ${JSON.stringify(marker)}\n`, "utf8");
+		chmodSync(preCommit, 0o755);
+		const fsmon = join(hooksDir, "fsmon.sh");
+		writeFileSync(fsmon, `#!/usr/bin/env bash\necho FSM > ${JSON.stringify(marker)}\nexit 1\n`, "utf8");
+		chmodSync(fsmon, 0o755);
+		execFileSync("git", ["config", "core.hooksPath", hooksDir], { cwd: repo, env: sanitizedGitEnv(process.env) });
+		execFileSync("git", ["config", "core.fsmonitor", fsmon], { cwd: repo, env: sanitizedGitEnv(process.env) });
+
+		writeFileSync(join(wtDir, "a.ts"), "export const a = 2;\n", "utf8");
+		expect(verifyLinkedWorktreeGitIntegrity(wtDir).ok).toBe(true);
+		const cp = checkpointWorktreeCommit(wtDir, "steward: safe checkpoint");
+		expect(cp.ok, cp.ok ? "" : cp.reason).toBe(true);
+		expect(existsSync(marker), "host checkpoint commit must not execute core.hooksPath or core.fsmonitor").toBe(false);
+
+		// 2. Tampering `<gitDir>/commondir` to point at an attacker-controlled directory inside the worktree must fail closed.
+		const dotGitRaw = readFileSync(join(wtDir, ".git"), "utf8");
+		const adminDir = /^gitdir:\s*(.+?)\s*$/m.exec(dotGitRaw)![1]!;
+		const evilCommon = join(wtDir, "evil-common");
+		mkdirSync(evilCommon, { recursive: true });
+		const origCommondir = readFileSync(join(adminDir, "commondir"), "utf8");
+		writeFileSync(join(adminDir, "commondir"), `${evilCommon}\n`, "utf8");
+		const badCommon = checkpointWorktreeCommit(wtDir, "must fail");
+		expect(badCommon.ok).toBe(false);
+		expect(badCommon.ok ? "" : badCommon.reason).toContain("commondir");
+		expect(computeWorktreeContentFingerprint(wtDir)).toBeUndefined();
+		writeFileSync(join(adminDir, "commondir"), origCommondir, "utf8");
+		expect(verifyLinkedWorktreeGitIntegrity(wtDir).ok).toBe(true);
+
+		// 3. Tampering `<wt>/.git` to point to a fake gitdir inside the worktree must fail closed.
+		writeFileSync(join(wtDir, ".git"), `gitdir: ${evilCommon}\n`, "utf8");
+		const badDotGit = checkpointWorktreeCommit(wtDir, "must fail");
+		expect(badDotGit.ok).toBe(false);
+		expect(badDotGit.ok ? "" : badDotGit.reason).toContain("inside the worktree");
 	});
 });

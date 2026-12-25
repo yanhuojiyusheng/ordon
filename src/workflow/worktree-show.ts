@@ -2,12 +2,12 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
-import { sanitizedGitEnv } from "../project/git-env.ts";
+import { SAFE_HOST_GIT_CONFIG_ARGS, sanitizedGitEnv } from "../project/git-env.ts";
 import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR } from "../project/paths.js";
 import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../rack/rack-protocol.js";
 import { normalizeLiteralPath } from "./brief.js";
 import { clipText, redactCommandSecrets } from "./report.js";
-import { pendingState } from "./worktree-git-state.js";
+import { pendingState, verifyLinkedWorktreeGitIntegrity } from "./worktree-git-state.js";
 import {
 	currentBranch,
 	git,
@@ -56,8 +56,12 @@ function gitBounded(
 	args: string[],
 	options: { timeoutMs?: number; maxBuffer?: number } = {},
 ): GitOutcome {
+	const integrity = verifyLinkedWorktreeGitIntegrity(cwd);
+	if (!integrity.ok) {
+		return { ok: false, stdout: "", stderr: integrity.reason };
+	}
 	try {
-		const stdout = execFileSync("git", args, {
+		const stdout = execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, ...args], {
 			cwd,
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],

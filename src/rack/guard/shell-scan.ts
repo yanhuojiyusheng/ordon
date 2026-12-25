@@ -8,6 +8,7 @@ import {
 	commandBasename,
 	COREPACK_OPTS_WITH_VALUE,
 	extractLauncherShellPayload,
+	extractShellPayloadCandidates,
 	firstPositionalIndex as findFirstPositionalIndex,
 	isExplicitCommandLauncher,
 	isShellPayloadLauncher,
@@ -20,6 +21,7 @@ import {
 	PASSIVE_HEADS,
 	PNPM_BOOL_OPTS,
 	PNPM_OPTS_WITH_VALUE,
+	redirectTokenSpanAt,
 	SHELL_BINARIES,
 	YARN_BOOL_OPTS,
 	YARN_OPTS_WITH_VALUE,
@@ -428,6 +430,14 @@ function commandHeadIndex(
 		// Skip shell keywords (if / then / else / do / !).
 		if (tok === "!" || tok === "if" || tok === "then" || tok === "do" || tok === "else" || tok === "elif") {
 			idx++;
+			continue;
+		}
+		// Skip leading shell redirections (`2>&1 git stash`, `>|/dev/null git branch -D main`).
+		const redirSpan = redirectTokenSpanAt(tokens, idx, {
+			...(raw ? { isRedirectOperator: (k) => raw[k]?.redirectOperator === true } : {}),
+		});
+		if (redirSpan > 0) {
+			idx += redirSpan;
 			continue;
 		}
 		const base = commandBasename(tok);
@@ -1256,10 +1266,11 @@ function scanLauncherWordStartsAt(
 		if (!word) continue;
 		// GNU `parallel ... ::: <inputs...>` places data operands after `:::`; stop scanning command heads there.
 		if (word === ":::" || word === "::::") break;
-		if (/\s/.test(word)) {
-			if (acceptsShellPayload && asShellCommand(word)) return true;
-			continue;
+		if (acceptsShellPayload) {
+			const payloads = extractShellPayloadCandidates(word);
+			if (payloads.some((payload) => asShellCommand(payload))) return true;
 		}
+		if (/\s/.test(word)) continue;
 		if (word.startsWith("-")) continue;
 		const innerHead = commandBasename(word);
 		const innerRest = rest.slice(i + 1);
@@ -1611,11 +1622,12 @@ export const GIT_BUILTIN_SUBCOMMANDS = new Set([
 	"remote-http", "remote-https", "replay", "repo", "shell", "show-index", "stage", "subtree", "unpack-file", "upload-archive",
 ]);
 
-/** Index of the first positional argument, skipping options (and their values, plus an explicit `--` separator). */
+/** Index of the first positional argument, skipping options (and their values, redirections, plus an explicit `--` separator). */
 export function firstPositionalIndex(rest: string[], optsWithValue: ReadonlySet<string>, raw?: readonly ShellWord[]): number {
 	return findFirstPositionalIndex(rest, optsWithValue, {
 		skipEmpty: true,
 		isUnknownSlot: (index) => Boolean(raw?.[index]?.expanded),
+		...(raw ? { isRedirectOperator: (index) => raw[index]?.redirectOperator === true } : {}),
 	});
 }
 

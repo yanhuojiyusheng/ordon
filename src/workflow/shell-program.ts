@@ -191,6 +191,23 @@ export interface ShellPolicyVisitor {
 	onSubstitution?: (substitution: ShellProgramSubstitution, program: ShellProgram) => boolean;
 }
 
+/** True when `&` belongs to a `>&` / `<&` / `&>` redirection (e.g. `2>&1`, `>&2`, `<&0`, `&>/dev/null`), not a command separator. */
+export function isRedirectAmpersand(text: string, index: number): boolean {
+	if (text[index] !== "&") return false;
+	if (index > 0 && (text[index - 1] === ">" || text[index - 1] === "<")) {
+		let backslashes = 0;
+		for (let i = index - 2; i >= 0 && text[i] === "\\"; i--) backslashes += 1;
+		if (backslashes % 2 === 0) return true;
+	}
+	// Bash `&>` / `&>>` / `&>|` stdout+stderr redirect, distinct from `cmd1 && >out` and `cmd1 |& >out`.
+	if (text[index + 1] === ">" && text[index - 1] !== "&" && text[index - 1] !== "|") {
+		let backslashes = 0;
+		for (let i = index - 1; i >= 0 && text[i] === "\\"; i--) backslashes += 1;
+		if (backslashes % 2 === 0) return true;
+	}
+	return false;
+}
+
 /** True when `&` belongs to a `>&` redirection (e.g. `>&2` / `>& file`), not a command separator. */
 export function isUnescapedAmpersandAfterGreaterThan(text: string, index: number): boolean {
 	if (index <= 0 || text[index - 1] !== ">") return false;
@@ -689,10 +706,13 @@ function scanShellCore(input: string, options: CoreShellScanOptions): CoreShellS
 
 		const isSep =
 			mode === "marked"
-				? SHELL_SEGMENT_SEPARATORS.has(ch)
+				? ch === ";" ||
+					ch === "\n" ||
+					(ch === "&" && !isRedirectAmpersand(input, i)) ||
+					(ch === "|" && !isNoclobberRedirectPipe(input, i))
 				: ch === ";" ||
 					ch === "\n" ||
-					(ch === "&" && !isUnescapedAmpersandAfterGreaterThan(input, i)) ||
+					(ch === "&" && !isRedirectAmpersand(input, i)) ||
 					(ch === "|" && !isNoclobberRedirectPipe(input, i)) ||
 					ch === "(" ||
 					ch === ")";
@@ -912,6 +932,16 @@ export function tokenizeShellSegment(segment: string): ShellWord[][] {
 			hasToken = true;
 			continue;
 		}
+		if (ch === "&" && next === ">" && segment[i - 1] !== "&" && segment[i - 1] !== "|") {
+			finishWord();
+			let opEnd = redirectOperatorEnd(segment, i + 1);
+			if (segment[opEnd + 1] === "|") opEnd += 1;
+			const op = segment.slice(i, opEnd + 1);
+			words.push({ text: op, expanded: false, basenameExpanded: false, redirectOperator: true });
+			folded.push({ text: op, expanded: false, basenameExpanded: false, redirectOperator: true });
+			i = opEnd;
+			continue;
+		}
 		if (ch === "<" || ch === ">") {
 			let opEnd = redirectOperatorEnd(segment, i);
 			if (ch === ">" && segment[opEnd + 1] === "|") opEnd += 1;
@@ -1040,8 +1070,17 @@ export function tokenizeMarkedShellSegment(segment: string): string[] {
 			inToken = true;
 			continue;
 		}
+		if (ch === "&" && next === ">" && segment[i - 1] !== "&" && segment[i - 1] !== "|") {
+			flushToken();
+			let opEnd = redirectOperatorEnd(segment, i + 1);
+			if (segment[opEnd + 1] === "|") opEnd += 1;
+			tokens.push(segment.slice(i, opEnd + 1));
+			i = opEnd;
+			continue;
+		}
 		if (ch === "<" || ch === ">") {
-			const opEnd = redirectOperatorEnd(segment, i);
+			let opEnd = redirectOperatorEnd(segment, i);
+			if (ch === ">" && segment[opEnd + 1] === "|") opEnd += 1;
 			const op = segment.slice(i, opEnd + 1);
 			if (inToken && /^\d+$/.test(current)) {
 				tokens.push(current + op);

@@ -1472,3 +1472,44 @@ it("guard blocks direct git-lfs push binaries and dynamic subcommands but not ot
 		expect(containsGitPushCommand(command), `must not block: ${command}`).toBe(false);
 	}
 });
+
+it("guard blocks fd/noclobber redirections inside git commands and attached/spaceless launcher payloads", () => {
+	const blocked = [
+		"git 2>&1 push",
+		"git 2>&1 push origin main",
+		"git >&2 push origin main",
+		"git 2>& 1 push origin main",
+		"git >|/dev/null push origin main",
+		"git &>/dev/null push origin main",
+		"git <&0 push origin main",
+		"2>&1 git push origin main",
+		">|/dev/null git push origin main",
+		"&>/dev/null git push origin main",
+		"git -c alias.p=push 2>&1 p origin main",
+		'script -c"git push" /dev/null',
+		'script -qc"git push origin main" /dev/null',
+		'script --command="git push origin main" /dev/null',
+		'script -c"git-push" /dev/null',
+		'flock /tmp/l -c"git push origin main"',
+		'flock -nc"git push" /tmp/l',
+		'ssh host "true;git-push"',
+		'ssh host "true&&git-push"',
+		'ssh -oProxyCommand="git push origin main" host ls',
+	];
+	for (const command of blocked) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	const safe = [
+		"git 2>&1 status",
+		"git >&2 diff --stat",
+		"git >|/dev/null log -n 1",
+		"git &>/dev/null status",
+		'script -c"git status" /dev/null',
+		'flock /tmp/l -c"git status"',
+		'ssh host "true;git status"',
+		"ssh -i ~/.ssh/id_rsa user@host ls",
+	];
+	for (const command of safe) {
+		expect(containsGitPushCommand(command), `must not block: ${command}`).toBe(false);
+	}
+});

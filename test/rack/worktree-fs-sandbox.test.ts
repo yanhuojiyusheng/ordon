@@ -40,6 +40,7 @@ describe("Linux bwrap writable worktree sandbox", () => {
 		const outsideDir = join(base, "outside");
 		mkdirSync(wt, { recursive: true });
 		mkdirSync(wtGitDir, { recursive: true });
+		writeFileSync(join(wtGitDir, "commondir"), "../..\n", "utf8");
 		mkdirSync(outsideDir, { recursive: true });
 
 		// Refuses "/" fail-closed
@@ -82,6 +83,16 @@ describe("Linux bwrap writable worktree sandbox", () => {
 		});
 		expect(argvWithSymlink).toBeDefined();
 		expect(argvWithSymlink).not.toContain(realpathSync(outsideDir));
+
+		// Rejects tampered `<gitDir>/commondir` pointing outside `<repo>/.git`
+		writeFileSync(join(wtGitDir, "commondir"), `${outsideDir}\n`, "utf8");
+		const argvWithTamperedCommondir = worktreeSandboxCommand("git status", wt, {
+			projectRoot: repo,
+			useTmpOverlay: false,
+			writableGitDir: wtGitDir,
+		});
+		expect(argvWithTamperedCommondir).toBeDefined();
+		expect(argvWithTamperedCommondir).not.toContain(realGitDir);
 	});
 
 	it("integrates with exec-policy chokepoint: wraps isolated worktree bash before env prefixing and degrades cleanly when bwrap is unavailable", () => {

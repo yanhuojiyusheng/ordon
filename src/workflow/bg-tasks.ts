@@ -10,7 +10,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, writeSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
-import { sanitizedGitEnv } from "../project/git-env.ts";
+import { SAFE_HOST_GIT_CONFIG_ARGS, sanitizedGitEnv } from "../project/git-env.ts";
 import { withStateLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import {
@@ -23,7 +23,7 @@ import { writeJsonAtomic } from "../team/team.js";
 import { containsGitPushCommand } from "./git-push-guard.ts";
 import { formatDuration } from "./metrics.js";
 import { clipText, readRegularFileSync, redactCommandSecrets } from "./report.js";
-import { PROJECT_PATHS } from "./worktree-git-state.ts";
+import { PROJECT_PATHS, verifyLinkedWorktreeGitIntegrity } from "./worktree-git-state.ts";
 
 /** Maximum concurrent running `bg_task`s allowed per owner (`boss` or one sitting manager). */
 export const BG_TASK_MAX_CONCURRENT_PER_OWNER = 2;
@@ -208,8 +208,9 @@ function stripAnsi(text: string): string {
 }
 
 function gitQuick(dir: string, args: string[]): { ok: boolean; stdout: string } {
+	if (!verifyLinkedWorktreeGitIntegrity(dir).ok) return { ok: false, stdout: "" };
 	try {
-		const stdout = execFileSync("git", args, {
+		const stdout = execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, ...args], {
 			cwd: dir,
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],

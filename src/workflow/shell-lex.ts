@@ -343,6 +343,37 @@ export function isShellPayloadLauncher(cmd: string, rest: readonly string[]): bo
 	return matchesSubcommandLauncher(SHELL_PAYLOAD_SUBCOMMANDS, head, rest);
 }
 
+const LONG_SHELL_PAYLOAD_OPT_RE = /^(?:--(?:command|cmd|run|exec|shell-command)|(?:-o)?ProxyCommand)=(.+)$/i;
+const SHORT_SHELL_PAYLOAD_OPT_RE = /^-[A-Za-z]*[cx](.+)$/;
+const SHELL_PAYLOAD_META_RE = /[\s;|&`$()<>]/;
+
+/**
+ * Extract candidate shell command payloads carried by one argument word of a `SHELL_PAYLOAD_LAUNCHERS`
+ * invocation (`script`, `flock`, `ssh`, `watch`, `su`, `parallel`, ...).
+ *
+ * Handles:
+ * - attached short-option payloads (`script -c"git push" /dev/null`, `script -qc"git push"`, `flock /tmp/l -c"git stash"`, `cargo watch -x"git push"`),
+ * - attached long-option payloads (`script --command="git push"`, `ssh -oProxyCommand="git push"`),
+ * - raw arguments containing whitespace OR shell metacharacters/separators (`ssh host "true;git-push"`).
+ */
+export function extractShellPayloadCandidates(word: string): string[] {
+	if (!word) return [];
+	const candidates: string[] = [];
+	const longMatch = LONG_SHELL_PAYLOAD_OPT_RE.exec(word);
+	if (longMatch?.[1]) {
+		candidates.push(longMatch[1]);
+	} else if (!word.startsWith("--")) {
+		const shortMatch = SHORT_SHELL_PAYLOAD_OPT_RE.exec(word);
+		if (shortMatch?.[1]) {
+			candidates.push(shortMatch[1]);
+		}
+	}
+	if (SHELL_PAYLOAD_META_RE.test(word) && !candidates.includes(word)) {
+		candidates.push(word);
+	}
+	return candidates;
+}
+
 /** Canonical package manager names recognized by launcher forwarding (`corepack`, `npx`, `dlx`, etc.). */
 export const PACKAGE_MANAGER_NAMES: ReadonlySet<string> = new Set(["pnpm", "pn", "npm", "yarn", "bun"]);
 
@@ -1030,6 +1061,43 @@ function identityWord(word: string): string {
 	return word;
 }
 
+const STANDALONE_REDIRECT_OP_RE = /^(?:&>>?\|?|\d*(?:<<-|>>?\||[<>]+))$/;
+const ATTACHED_REDIRECT_TOKEN_RE = /^(?:&>>?\|?|\d*(?:<<-|>>?\||[<>]+)).+/;
+
+/**
+ * If `tokens[index]` begins a shell redirection (standalone operator + operand, `2>` `&` `1`, or an
+ * attached redirection token like `2>/dev/null`), return how many tokens belong to that redirection;
+ * otherwise return `0`.
+ *
+ * When `options.isRedirectOperator` is provided, only tokens confirmed as unquoted redirection
+ * operators are skipped so quoted operands like `">literal"` stay visible as normal arguments.
+ */
+export function redirectTokenSpanAt(
+	tokens: readonly string[],
+	index: number,
+	options?: {
+		isRedirectOperator?: (index: number) => boolean;
+		normalizeToken?: (token: string) => string;
+	},
+): number {
+	const rawToken = tokens[index];
+	if (!rawToken) return 0;
+	const token = options?.normalizeToken ? options.normalizeToken(rawToken) : rawToken;
+	if (options?.isRedirectOperator) {
+		if (!options.isRedirectOperator(index)) return 0;
+	} else if (!STANDALONE_REDIRECT_OP_RE.test(token) && !ATTACHED_REDIRECT_TOKEN_RE.test(token)) {
+		return 0;
+	}
+	if (STANDALONE_REDIRECT_OP_RE.test(token)) {
+		// `2>` followed by standalone `&` and an fd/target word (`git 2>& 1 push`) spans 3 tokens.
+		if ((token.endsWith(">") || token.endsWith("<")) && tokens[index + 1] === "&") {
+			return index + 2 < tokens.length ? 3 : tokens.length - index;
+		}
+		return index + 1 < tokens.length ? 2 : 1;
+	}
+	return 1;
+}
+
 /** Filter redirection words out of a shell argument list while recording stdin-sourced scripts. */
 export function collectShellArgWords(
 	rest: readonly string[],
@@ -1053,10 +1121,15 @@ export function collectShellArgWords(
 			stdinSource = true;
 			continue;
 		}
-		if (/^\d*[<>]/.test(clean)) {
-			// Input redirections (`<`, `<<<`, `0<`, `<>`, `<<-`) supply stdin; pure output redirections (`2>/dev/null`) do not.
+		if (/^(?:&>>?\|?|\d*[<>])/.test(clean)) {
+			// Input redirections (`<`, `<<<`, `0<`, `<>`, `<<-`) supply stdin; pure output redirections (`2>/dev/null`, `>|/dev/null`, `&>/dev/null`) do not.
 			if (clean.includes("<")) stdinSource = true;
-			redirectTarget = /^\d*(?:[<>]+|<<-)$/.test(clean);
+			if (STANDALONE_REDIRECT_OP_RE.test(clean)) {
+				if ((clean.endsWith(">") || clean.endsWith("<")) && rest[i + 1] === "&") {
+					i += 1;
+				}
+				redirectTarget = true;
+			}
 			continue;
 		}
 		args.push({ word, index: i });
@@ -1287,21 +1360,30 @@ export function parseShellArgs(
 	return parsePosixShellArgs(rest, options);
 }
 
-/** First positional argument index, skipping options and values consumed by `optionsWithValue`; `--` ends option parsing. */
+/** First positional argument index, skipping options, values consumed by `optionsWithValue`, and shell redirections; `--` ends option parsing. */
 export function firstPositionalIndex(
 	rest: readonly string[],
 	optionsWithValue: ReadonlySet<string>,
 	options?: {
 		skipEmpty?: boolean;
 		isUnknownSlot?: (index: number) => boolean;
+		isRedirectOperator?: (index: number) => boolean;
 	},
 ): number {
 	const skipEmpty = options?.skipEmpty === true;
 	const isUnknownSlot = options?.isUnknownSlot;
+	const isRedirectOperator = options?.isRedirectOperator;
 	for (let i = 0; i < rest.length; i++) {
 		const token = rest[i]!;
 		if (!token && skipEmpty) {
 			if (isUnknownSlot?.(i)) return i;
+			continue;
+		}
+		const redirSpan = redirectTokenSpanAt(rest, i, {
+			...(isRedirectOperator ? { isRedirectOperator } : {}),
+		});
+		if (redirSpan > 0) {
+			i += redirSpan - 1;
 			continue;
 		}
 		if (token === "--") return i + 1 < rest.length ? i + 1 : -1;
