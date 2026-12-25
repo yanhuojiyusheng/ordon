@@ -85,6 +85,7 @@ function liveWorkflow(
 		const st = wf.edgeStates[e.id];
 		const effMax = effectiveEdgeMax(e, st);
 		return {
+			id: e.id,
 			from: e.from,
 			to: e.to,
 			when: e.when,
@@ -145,6 +146,7 @@ function liveWorkflow(
 			...(flat(n.outputSummary) ? { outputSummary: flat(n.outputSummary) } : {}),
 			...(flat(n.blockReason) ? { blockReason: flat(n.blockReason) } : {}),
 			...(via ? { enteredVia: via } : {}),
+			...(n.enteredVia ? { enteredViaEdgeId: n.enteredVia } : {}),
 			...(effectiveStartedAt !== undefined && n.state === "running" ? { startedAt: effectiveStartedAt } : {}),
 			...(gateQueued ? { gateQueuePos: gateInfo.position ?? 1, gateQueuedAt: gateInfo.sinceAt } : {}),
 			updatedAt: n.updatedAt,

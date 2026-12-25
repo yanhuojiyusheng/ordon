@@ -149,6 +149,8 @@ describe("buildViewWorkflows", () => {
 		expect(impl.writeScope).toEqual(["src/cache"]);
 		expect(impl.startedAt).toBe(1_700_000_000_010);
 		expect(impl.enteredVia).toBe("review");
+		expect(impl.enteredViaEdgeId).toBe("e3");
+		expect(live.edges.find((e) => e.back)?.id).toBe("e3");
 		expect(impl.goal).not.toContain("ghp_1234567890abcdef");
 		expect(live.nodes.find((n) => n.id === "test")?.label).toBe("$ pnpm unit (+1)");
 		expect(wfProgress(live)).toEqual({ done: 0, total: 3 }); // external node excluded

@@ -359,6 +359,8 @@ export interface ViewWfNode {
 	blockReason?: string;
 	/** Id of the source node whose loop edge triggered the current activation. */
 	enteredVia?: string;
+	/** Exact id of the loop back-edge (`GraphNodeRecord.enteredVia`) that triggered the current activation. */
+	enteredViaEdgeId?: string;
 	/** Epoch ms when the bound in-flight step task or running gate started (live running nodes only). */
 	startedAt?: number;
 	/** 1-based FIFO position when a live `run` gate is waiting in the host GateQueue. */
@@ -372,6 +374,8 @@ export interface ViewWfNode {
 
 /** One workflow edge for the view (`token`/`runs` reflect the live or archived edge counters). */
 export interface ViewWfEdge {
+	/** Stable edge id on live workflows (used to match `ViewWfNode.enteredViaEdgeId` precisely). */
+	id?: string;
 	from: string;
 	to: string;
 	when: "always" | "pass" | "fail";

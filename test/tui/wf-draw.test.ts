@@ -337,4 +337,77 @@ describe("workflow graph drawing", () => {
 		});
 		expect(canvasRun.toLines().map(strip).join("\n")).toContain("02:05");
 	});
+
+	it("animates ONLY the triggering loop back-edge (and never stale left forward edges or other back-edges) on loop re-entry", () => {
+		const wf = sampleWorkflow({
+			nodes: [
+				wfNode("rows", { state: "done", readOnly: true, label: "luca", isEntry: true }),
+				wfNode("cost", { state: "done", readOnly: true, label: "Evan", isEntry: true }),
+				wfNode("fix", {
+					state: "running",
+					label: "Min",
+					activations: 3,
+					startedAt: NOW - 110_000,
+					enteredVia: "verdict",
+					enteredViaEdgeId: "e-verdict-fix",
+				}),
+				wfNode("gate", { kind: "run", state: "waiting", label: "$ pnpm check", activations: 2 }),
+				wfNode("ui", { state: "waiting", readOnly: true, label: "finalcheck", activations: 2 }),
+				wfNode("verdict", { state: "waiting", readOnly: true, label: "finalcheck", activations: 2, isOutput: true }),
+			],
+			edges: [
+				wfEdge("rows", "fix", { id: "e-rows-fix", token: "fired", runs: 1 }),
+				wfEdge("cost", "fix", { id: "e-cost-fix", token: "fired", runs: 1 }),
+				wfEdge("fix", "gate", { id: "e-fix-gate", token: "none", runs: 2 }),
+				wfEdge("gate", "ui", { id: "e-gate-ui", when: "pass", token: "none", runs: 2 }),
+				// Earlier back-edge still marked fired from a previous iteration must NOT animate when verdict triggered this run.
+				wfEdge("gate", "fix", { id: "e-gate-fix", when: "fail", back: true, max: 3, token: "fired", runs: 1 }),
+				wfEdge("ui", "verdict", { id: "e-ui-verdict", token: "none", runs: 2 }),
+				wfEdge("verdict", "fix", { id: "e-verdict-fix", when: "fail", back: true, max: 3, token: "fired", runs: 2 }),
+			],
+		});
+		const layout = layoutWorkflowGraph(wf, "card");
+		const fwdCellKeys = new Set<string>();
+		const gateBackKeys = new Set<string>();
+		const verdictBackKeys = new Set<string>();
+		for (const route of layout.routes) {
+			const edge = wf.edges[route.edge]!;
+			const target =
+				edge.id === "e-verdict-fix"
+					? verdictBackKeys
+					: edge.id === "e-gate-fix"
+						? gateBackKeys
+						: !route.back && edge.to === "fix"
+							? fwdCellKeys
+							: undefined;
+			if (!target) continue;
+			for (const c of routeCells(route)) target.add(`${c.x},${c.y}`);
+		}
+
+		expect(gateBackKeys.size).toBeGreaterThan(0);
+		expect(verdictBackKeys.size).toBeGreaterThan(24);
+		// Sample across a full pulse stride to verify dots ONLY ever land on `verdict -> fix` and never clobber `↺ 2/3`.
+		let sawBackDot = false;
+		for (let step = 0; step < 24; step += 1) {
+			const canvas = new Canvas(layout.width + 2, layout.height + 2);
+			drawWorkflowGraph(canvas, wf, layout, { x: 1, y: 1, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+				palette: createPalette(fakeTheme(), false, "en"),
+				lang: "en",
+				now: NOW + step * 90,
+				motion: true,
+			});
+			const rendered = canvas.toLines().map(strip).join("\n");
+			expect(rendered).toContain("↺ 2/3");
+			for (let y = 0; y < layout.height; y += 1) {
+				for (let x = 0; x < layout.width; x += 1) {
+					if (canvas.getChar(x + 1, y + 1) !== "•") continue;
+					const k = `${x},${y}`;
+					expect(fwdCellKeys.has(k), `stale forward edge must not pulse at ${k}`).toBe(false);
+					expect(verdictBackKeys.has(k), `dot at ${k} must lie on triggering verdict -> fix back-edge`).toBe(true);
+					sawBackDot = true;
+				}
+			}
+		}
+		expect(sawBackDot).toBe(true);
+	});
 });

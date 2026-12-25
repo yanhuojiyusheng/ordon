@@ -6,6 +6,10 @@
 
 - Raised `logs/workflow-history.jsonl` retention to `2,000` workflows (`16 MiB`), added an in-memory `(ino, size, mtimeMs, ctimeMs)` + incremental byte-offset hash map cache for O(1) archived workflow lookups across Host (`readWorkflowHistoryMap` / `lookupWorkflowHistoryById` in `graph-store.ts`, `graph-query.ts`, `graph-engine.ts`, and `worktree-coordinator.ts`) and Rack (`member-tasks.ts`), raised `/steward view` `[5] Workflows` archived display (`WF_HISTORY_LIMIT`) from `30` to `2,000` so all retained archived workflows are visible, and aligned `[4] History` (`createTaskHistoryViewReader`) with the full `500`-entry disk retention window.
 
+### Fixed
+
+- Fixed `/steward view` workflow flow-dot animation on loop re-entries (`wf-draw.ts` / `wf-snapshot.ts`): when a running node was re-entered via a back-edge (`enteredVia`), flow pulses now travel along the triggering back-edge (with spaced pulses on long loop lanes and cleanly passing behind `↺ runs/max` badges) instead of continuing to pulse stale forward edges on the left.
+
 ## [0.8.9] - 2026-12-25
 
 ### Added

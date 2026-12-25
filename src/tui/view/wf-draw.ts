@@ -154,6 +154,28 @@ interface LineCell {
 	pattern: LinePattern;
 }
 
+/** Spacing between flow pulses on long routes (short routes <= stride keep a single pulse). */
+const FLOW_PULSE_STRIDE = 24;
+
+/**
+ * Decide whether an incoming edge should carry the active flow pulse into `target`.
+ * When `target` was re-entered through a loop back-edge (`enteredViaEdgeId` / `enteredVia`), ONLY that
+ * triggering back-edge animates — stale forward edges from activation #1 and other previously fired back-edges
+ * stay quiet so the visual flow matches the real propagation direction.
+ */
+function isFlowEdgeActive(edge: ViewWfEdge, route: WfEdgeRoute, target: ViewWfNode | undefined): boolean {
+	if (!target || target.state !== "running" || target.gateQueuePos !== undefined) return false;
+	if (edge.token !== "fired") return false;
+	const viaEdgeId = target.enteredViaEdgeId;
+	const viaNodeId = target.enteredVia;
+	if (viaEdgeId || viaNodeId) {
+		if (!route.back) return false;
+		if (viaEdgeId && edge.id) return edge.id === viaEdgeId;
+		return viaNodeId !== undefined && edge.from === viaNodeId;
+	}
+	return !route.back;
+}
+
 /** Ordered cells along a route (start → arrow, arrow excluded). */
 export function routeCells(route: WfEdgeRoute): Array<{ x: number; y: number }> {
 	const cells: Array<{ x: number; y: number }> = [];
@@ -351,6 +373,7 @@ export function drawWorkflowGraph(
 				const glyph = edge.when === "pass" ? (ascii ? "v" : "✓") : ascii ? "x" : "✗";
 				canvas.setCell(ox + route.label.x, oy + route.label.y, glyph, style);
 			}
+			let textSpan: { y: number; x0: number; x1: number } | undefined;
 			if (route.loopLabel) {
 				const bound = edge.max !== undefined ? `${edge.runs}/${edge.max}` : `${ascii ? "x" : "×"}${edge.runs}`;
 				const lanePts = route.points.filter((p) => p.y === route.loopLabel!.y);
@@ -359,8 +382,9 @@ export function drawWorkflowGraph(
 				const tight = `${ascii ? "@" : "↺"}${bound}`;
 				const text = full.length <= span ? full : tight.length <= span ? tight : "";
 				if (text) {
-					const lx = ox + route.loopLabel.x - Math.floor(text.length / 2);
-					canvas.drawText(lx, oy + route.loopLabel.y, text, style, text.length, false, ascii);
+					const x0 = route.loopLabel.x - Math.floor(text.length / 2);
+					canvas.drawText(ox + x0, oy + route.loopLabel.y, text, style, text.length, false, ascii);
+					textSpan = { y: route.loopLabel.y, x0, x1: x0 + text.length - 1 };
 				}
 			} else if (!route.back && edge.max !== undefined) {
 				// Forward bounded edges (e.g. `verify -> fix (fail, max=2)` closing an overlapping loop whose back edge
@@ -400,16 +424,25 @@ export function drawWorkflowGraph(
 				const full = ` ${bound} `;
 				const text = full.length <= bestLen ? full : bound.length <= bestLen ? bound : "";
 				if (text) {
-					const lx = ox + bestStart + Math.floor((bestLen - text.length) / 2);
-					canvas.drawText(lx, oy + bestY, text, style, text.length, false, ascii);
+					const x0 = bestStart + Math.floor((bestLen - text.length) / 2);
+					canvas.drawText(ox + x0, oy + bestY, text, style, text.length, false, ascii);
+					textSpan = { y: bestY, x0, x1: x0 + text.length - 1 };
 				}
 			}
 			const target = nodeById.get(edge.to);
-			if (opts.motion && !route.back && edge.token === "fired" && target?.state === "running" && target.gateQueuePos === undefined) {
+			if (opts.motion && isFlowEdgeActive(edge, route, target)) {
 				const cells = routeCells(route);
 				if (cells.length > 1) {
-					const c = cells[Math.floor(opts.now / 90) % cells.length]!;
-					canvas.setCell(ox + c.x, oy + c.y, ascii ? "o" : "•", palette.style("accent", { bold: true }));
+					const dotStyle = palette.style("accent", { bold: true });
+					const dotChar = ascii ? "o" : "•";
+					const tick = Math.floor(opts.now / 90);
+					const step = cells.length > FLOW_PULSE_STRIDE ? FLOW_PULSE_STRIDE : cells.length;
+					for (let idx = tick % step; idx < cells.length; idx += step) {
+						const c = cells[idx]!;
+						// Glide cleanly underneath inline loop/bound badges (`↺ 2/3`, `0/3`) instead of overwriting characters.
+						if (textSpan && c.y === textSpan.y && c.x >= textSpan.x0 && c.x <= textSpan.x1) continue;
+						canvas.setCell(ox + c.x, oy + c.y, dotChar, dotStyle);
+					}
 				}
 			}
 		}
