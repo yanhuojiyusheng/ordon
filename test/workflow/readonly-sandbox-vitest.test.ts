@@ -6,10 +6,12 @@ import { expect, it } from "vitest";
 import { guardReadOnlyTaskBashCall } from "../../src/rack/worktree-guard.js";
 import {
 	ephemeralNodeModulesMounts,
+	hostCredentialMaskMounts,
 	resolveSafeStewardTmpDir,
 	sandboxAvailable,
 	sandboxCommand,
 	stewardTmpMount,
+	worktreeSandboxCommand,
 } from "../../src/workflow/readonly.js";
 
 it("ephemeralNodeModulesMounts: the overlay covers the cwd and the worktree node_modules referenced by the command; without an overlay only existing cache subdirectories are tmpfs-mounted", () => {
@@ -199,5 +201,76 @@ it("read-only bwrap sandbox: .pi/steward/tmp is writable/deletable across calls 
 		expect(readFileSync(join(root, ".pi", "steward", "tmp", "wt-probe.txt"), "utf8")).toBe("wt-ok");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("bwrap hardening: adds --unshare-pid/--unshare-ipc, masks host credentials, and keeps /tmp writable when cwd is under /tmp", () => {
+	const fakeHome = mkdtempSync(join(tmpdir(), "steward-cred-home-"));
+	const fakeAgent = mkdtempSync(join(tmpdir(), "steward-cred-agent-"));
+	const repo = mkdtempSync(join(tmpdir(), "steward-tmp-repo-"));
+	const wt = join(repo, ".pi", "steward", "teams", "default", "worktrees", "wf-1");
+	try {
+		mkdirSync(join(fakeHome, ".ssh"), { recursive: true });
+		mkdirSync(join(fakeHome, ".aws"), { recursive: true });
+		mkdirSync(join(fakeHome, ".pi", "agent"), { recursive: true });
+		writeFileSync(join(fakeHome, ".pi", "agent", "auth.json"), '{"token":"secret"}\n', "utf8");
+		writeFileSync(join(fakeHome, ".npmrc"), "//registry.npmjs.org/:_authToken=npm_secret\n", "utf8");
+		writeFileSync(join(fakeAgent, "auth.json"), '{"apiKey":"secret2"}\n', "utf8");
+		mkdirSync(wt, { recursive: true });
+
+		const masks = hostCredentialMaskMounts({ homeDir: fakeHome, agentDir: fakeAgent });
+		const hasPair = (arr: string[], flag: string, target: string) =>
+			arr.some((v, i) => v === flag && arr[i + 1] === target);
+		const hasRoNull = (arr: string[], target: string) =>
+			arr.some((v, i) => v === "--ro-bind" && arr[i + 1] === "/dev/null" && arr[i + 2] === target);
+
+		expect(hasPair(masks, "--tmpfs", join(fakeHome, ".ssh"))).toBe(true);
+		expect(hasPair(masks, "--tmpfs", join(fakeHome, ".aws"))).toBe(true);
+		// Non-existent dirs like .kube must not be mounted
+		expect(hasPair(masks, "--tmpfs", join(fakeHome, ".kube"))).toBe(false);
+		expect(hasRoNull(masks, join(fakeHome, ".pi", "agent", "auth.json"))).toBe(true);
+		expect(hasRoNull(masks, join(fakeHome, ".npmrc"))).toBe(true);
+		expect(hasRoNull(masks, join(fakeAgent, "auth.json"))).toBe(true);
+
+		// protectDirs prevents masking the user's own target directory if they explicitly run inside it
+		const protectedMasks = hostCredentialMaskMounts({ homeDir: fakeHome, protectDirs: [join(fakeHome, ".ssh")] });
+		expect(hasPair(protectedMasks, "--tmpfs", join(fakeHome, ".ssh"))).toBe(false);
+		expect(hasPair(protectedMasks, "--tmpfs", join(fakeHome, ".aws"))).toBe(true);
+
+		if (process.platform === "linux") {
+			const roArgv = sandboxCommand("true", wt, { projectRoot: repo, homeDir: fakeHome, agentDir: fakeAgent });
+			if (roArgv) {
+				expect(roArgv).toContain("--unshare-pid");
+				expect(roArgv).toContain("--unshare-ipc");
+				const tmpfsIdx = roArgv.findIndex((v, i) => v === "--tmpfs" && roArgv[i + 1] === "/tmp");
+				const realRepo = realpathSync(repo);
+				const roBindRepoIdx = roArgv.findIndex((v, i) => v === "--ro-bind" && roArgv[i + 1] === realRepo && roArgv[i + 2] === realRepo);
+				const stewardTmp = join(realRepo, ".pi", "steward", "tmp");
+				const bindStewardTmpIdx = roArgv.findIndex((v, i) => v === "--bind" && roArgv[i + 1] === stewardTmp && roArgv[i + 2] === stewardTmp);
+				expect(tmpfsIdx).toBeGreaterThan(-1);
+				expect(roBindRepoIdx).toBeGreaterThan(tmpfsIdx);
+				expect(bindStewardTmpIdx).toBeGreaterThan(roBindRepoIdx);
+				expect(hasPair(roArgv, "--tmpfs", join(fakeHome, ".ssh"))).toBe(true);
+				expect(hasRoNull(roArgv, join(fakeHome, ".pi", "agent", "auth.json"))).toBe(true);
+			}
+
+			const wtArgv = worktreeSandboxCommand("true", wt, { projectRoot: repo, homeDir: fakeHome, agentDir: fakeAgent });
+			if (wtArgv) {
+				expect(wtArgv).toContain("--unshare-pid");
+				expect(wtArgv).toContain("--unshare-ipc");
+				const tmpfsIdx = wtArgv.findIndex((v, i) => v === "--tmpfs" && wtArgv[i + 1] === "/tmp");
+				const realWt = realpathSync(wt);
+				const bindWtIdx = wtArgv.findIndex((v, i) => v === "--bind" && wtArgv[i + 1] === realWt && wtArgv[i + 2] === realWt);
+				expect(tmpfsIdx).toBeGreaterThan(-1);
+				expect(bindWtIdx).toBeGreaterThan(tmpfsIdx);
+				expect(wtArgv).toContain("XDG_CACHE_HOME");
+				expect(hasPair(wtArgv, "--tmpfs", join(fakeHome, ".ssh"))).toBe(true);
+				expect(hasRoNull(wtArgv, join(fakeHome, ".pi", "agent", "auth.json"))).toBe(true);
+			}
+		}
+	} finally {
+		rmSync(fakeHome, { recursive: true, force: true });
+		rmSync(fakeAgent, { recursive: true, force: true });
+		rmSync(repo, { recursive: true, force: true });
 	}
 });

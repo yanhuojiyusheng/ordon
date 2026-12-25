@@ -1077,6 +1077,58 @@ export interface MemberRpcReply {
 /** Default member→host RPC timeout (120s): exceeds clone-hire distillation (105s) and batch `finish_wf({ merge: true })` so valid slow RPCs do not spuriously time out and trigger retries. */
 export const MEMBER_RPC_TIMEOUT_MS = 120_000;
 
+/**
+ * Redact secrets inside a `toolResult` session message before `SessionManager` persists it to `session.jsonl` (M13).
+ *
+ * Non-`toolResult` messages and clean `toolResult` messages are returned by reference with zero extra allocations;
+ * binary `image` payload blocks (`{ type: "image", data }`) are skipped untouched so screenshots are never corrupted.
+ */
+export function redactSessionMessageForPersistence<T>(message: T, redact: (text: string) => string): T {
+	if (!message || typeof message !== "object") return message;
+	const msg = message as Record<string, unknown>;
+	if (msg.role !== "toolResult") return message;
+	const redactNode = (val: unknown, depth: number): { value: unknown; changed: boolean } => {
+		if (depth > 6) return { value: val, changed: false };
+		if (typeof val === "string") {
+			const next = redact(val);
+			return { value: next, changed: next !== val };
+		}
+		if (Array.isArray(val)) {
+			let arrChanged = false;
+			const mapped = val.map((item) => {
+				const res = redactNode(item, depth + 1);
+				if (res.changed) arrChanged = true;
+				return res.value;
+			});
+			return { value: arrChanged ? mapped : val, changed: arrChanged };
+		}
+		if (val && typeof val === "object") {
+			const rec = val as Record<string, unknown>;
+			if (rec.type === "image" && typeof rec.data === "string") return { value: val, changed: false };
+			let objChanged = false;
+			const out: Record<string, unknown> = {};
+			for (const [k, v] of Object.entries(rec)) {
+				const res = redactNode(v, depth + 1);
+				if (res.changed) objChanged = true;
+				out[k] = res.value;
+			}
+			return { value: objChanged ? out : val, changed: objChanged };
+		}
+		return { value: val, changed: false };
+	};
+	let changed = false;
+	const out: Record<string, unknown> = { ...msg };
+	for (const key of ["content", "details", "structuredContent", "errorMessage"] as const) {
+		if (!(key in msg)) continue;
+		const res = redactNode(msg[key], 0);
+		if (res.changed) {
+			changed = true;
+			out[key] = res.value;
+		}
+	}
+	return (changed ? out : message) as T;
+}
+
 /** Unified receipt for a member RPC wait timeout: only the local wait entry is dropped while the host may still be running or may already have persisted, so the semantics must be "result unknown".
  * The body carries the original request id (so the model-visible `content` can be correlated with the request too), consistent with `details`.
  */

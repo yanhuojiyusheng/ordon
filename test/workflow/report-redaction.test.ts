@@ -1483,5 +1483,33 @@ describe("report-redaction-json-yaml", () => {
 				expect(redactCommandSecrets(safe), safe).toBe(safe);
 			}
 		});
+
+		it("redacts escaped-quote secret values plus bare JWT, Google ya29., and AGE-SECRET-KEY tokens", () => {
+			// Escaped quotes inside quoted secret values must not terminate matching early and leak the tail
+			expect(redactCommandSecrets('API_KEY="abc\\"def_tail" echo ok')).toBe("API_KEY=[REDACTED] echo ok");
+			expect(redactCommandSecrets('PASSWORD="p\\"q\\\\r_tail" ./run')).toBe("PASSWORD=[REDACTED] ./run");
+			expect(redactCommandSecrets('cli --token="tok\\"en_tail" --region us-east-1')).toBe("cli --token=[REDACTED] --region us-east-1");
+			expect(redactCommandSecrets('cli --password "pw\\"tail" --verbose')).toBe("cli --password=[REDACTED] --verbose");
+			expect(redactCommandSecrets('curl -u "alice:p\\"w_tail" https://api.example.com')).toBe("curl -u [REDACTED] https://api.example.com");
+			expect(redactCommandSecrets('npm config set //registry.npmjs.org/:_authToken "tok\\"tail"')).toBe(
+				"npm config set //registry.npmjs.org/:_authToken [REDACTED]",
+			);
+
+			// Bare JWTs (including base64url signatures ending in `-`), Google OAuth `ya29.`, and Age private keys
+			const jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5-";
+			expect(redactCommandSecrets(`got jwt ${jwt} ok`)).toBe("got jwt [REDACTED] ok");
+
+			const ya29 = "ya29.a0AfH6SMBx1234567890_abcdef-xyz";
+			expect(redactCommandSecrets(`token is ${ya29}.`)).toBe("token is [REDACTED].");
+
+			const ageKey = "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
+			expect(redactCommandSecrets(`export KEY=${ageKey}`)).toBe("export KEY=[REDACTED]");
+			expect(redactCommandSecrets(`raw ${ageKey} done`)).toBe("raw [REDACTED] done");
+
+			// Safe non-secret strings remain intact
+			expect(redactCommandSecrets("version 1.2.3 and foo.bar.baz stay readable")).toBe(
+				"version 1.2.3 and foo.bar.baz stay readable",
+			);
+		});
 	});
 });

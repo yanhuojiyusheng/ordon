@@ -101,8 +101,14 @@ export function clipText(text: string, budget: number, suffix = "…"): string {
 const TIMEOUT_DETAIL_MAX = 240;
 const WORKTREE_PNPM_ENV_PREFIX_RE =
 	/^(?:(?:export PAGER=cat GIT_PAGER=cat MANPAGER=cat GIT_TERMINAL_PROMPT=0 CI=1 DEBIAN_FRONTEND=noninteractive\r?\n|exec <\/dev\/null\r?\n|\$env:PAGER = 'cat'; \$env:GIT_PAGER = 'cat'; \$env:GIT_TERMINAL_PROMPT = '0'; \$env:CI = '1'\r?\n)*)(?:export pnpm_config_verify_deps_before_run=false\r?\n(?:export PATH='(?:[^']|'\\'')*':"\$PATH"\r?\n)?|\$env:pnpm_config_verify_deps_before_run = 'false'\r?\n(?:\$env:PATH = '(?:[^']|'')*;' \+ \$env:PATH\r?\n)?)?/;
-const SECRET_ASSIGN_RE =
-	/(\b(?:\\?["'])?([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PGPASS|PASS|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|ACCOUNT[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID|MYSQL[-_]?PWD)[A-Za-z0-9_.-]*)(?:\\?["'])?\s*(?::[ \t]*=|=)(?!=|>)\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/gi;
+/** Single-line double/single quoted string patterns supporting backslash-escaped quotes (`"(?:\\.|[^"\\\n])*"`). */
+const QUOTED_DOUBLE_VALUE = String.raw`"(?:\\.|[^"\\\n])*"`;
+const QUOTED_SINGLE_VALUE = String.raw`'(?:\\.|[^'\\\n])*'`;
+const QUOTED_VALUE_OR = `${QUOTED_DOUBLE_VALUE}|${QUOTED_SINGLE_VALUE}`;
+const SECRET_ASSIGN_RE = new RegExp(
+	String.raw`(\b(?:\\?["'])?([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PGPASS|PASS|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|ACCOUNT[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID|MYSQL[-_]?PWD)[A-Za-z0-9_.-]*)(?:\\?["'])?\s*(?::[ \t]*=|=)(?!=|>)\s*)(${QUOTED_VALUE_OR}|[^\s;|&]+)`,
+	"gi",
+);
 /** Unquoted JS/TS keywords and literals on the RHS of `=` that are never credentials (`inToken = false`, `token = null`). */
 const CODE_ASSIGN_NON_SECRET_RE =
 	/^(?:true|false|null|undefined|void|this|super|new|await|async|function|class|typeof|keyof|readonly|return|throw|NaN|Infinity|string|number|boolean|unknown|any|never|object|symbol|bigint)[,;)\]}]*$/;
@@ -141,9 +147,13 @@ const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
  * is not hit accidentally; non-sensitive option names such as `--region cn-north-1` do not match the keywords and are kept.
  */
 const FLAG_NAME = "(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID)";
-const FLAG_SECRET_EQ_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]*=[ \\t]*("[^"]*"|'[^']*'|[^\\s;|&]+)`, "gi");
-const FLAG_SECRET_SPACE_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]+("[^"]*"|'[^']*'|(?!-)[^\\s;|&]+)`, "gi");
-const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|(?:sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9]{16,}|gh[po]_[A-Za-z0-9]{10,}|gh[sur]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{16,}|glptt-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,}|dckr_pat_[A-Za-z0-9_-]{16,}|dop_v1_[A-Za-z0-9_-]{16,}|sq0atp-[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]{16,})*|hf_[A-Za-z0-9]{16,}|PMAK-[A-Za-z0-9_-]{16,}|lin_api_[A-Za-z0-9_-]{16,}|snyk_[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{16,}|pypi-[A-Za-z0-9_-]{16,}|shpat_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g;
+const FLAG_SECRET_EQ_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]*=[ \\t]*(${QUOTED_VALUE_OR}|[^\\s;|&]+)`, "gi");
+const FLAG_SECRET_SPACE_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]+(${QUOTED_VALUE_OR}|(?!-)[^\\s;|&]+)`, "gi");
+const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|(?:sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9]{16,}|gh[po]_[A-Za-z0-9]{10,}|gh[sur]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{16,}|glptt-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,}|dckr_pat_[A-Za-z0-9_-]{16,}|dop_v1_[A-Za-z0-9_-]{16,}|sq0atp-[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]{16,})*|hf_[A-Za-z0-9]{16,}|PMAK-[A-Za-z0-9_-]{16,}|lin_api_[A-Za-z0-9_-]{16,}|snyk_[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{16,}|pypi-[A-Za-z0-9_-]{16,}|shpat_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AGE-SECRET-KEY-1[0-9A-Z]{20,})\b/g;
+/** Bare three-part JSON Web Tokens (`eyJ….eyJ….sig`), including base64url signatures ending with `-`. */
+const JWT_TOKEN_RE = /(?<![A-Za-z0-9_.-])eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g;
+/** Bare Google OAuth 2.0 access tokens (`ya29.…`), preserving any trailing sentence punctuation. */
+const GOOGLE_OAUTH_TOKEN_RE = /(?<![A-Za-z0-9_.-])ya29\.[A-Za-z0-9._-]{15,}[A-Za-z0-9_-](?![A-Za-z0-9_-])/g;
 /**
  * Slack incoming webhook URLs (`https://hooks.slack.com/services/T…/B…/…` and workflow webhooks): the path segments
  * are the credential, so only those are masked while the host stays readable.
@@ -191,15 +201,19 @@ const QUOTED_HEADER_CRED_RE =
  * hyphenated credential header names, and the value stops at shell/punctuation delimiters so the words surrounding an
  * inline header survive.
  */
-const INLINE_TOKEN_HEADER_CRED_RE =
-	/((?:^|[^\w-])(?:private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|x-cookie|api-key)\s*["']?\s*:\s*)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
+const INLINE_TOKEN_HEADER_CRED_RE = new RegExp(
+	String.raw`((?:^|[^\w-])(?:private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|x-cookie|api-key)\s*["']?\s*:\s*)(${QUOTED_VALUE_OR}|[^\s"';|&]+)`,
+	"gi",
+);
 /**
  * Inline `Authorization`/`Proxy-Authorization` needs a real scheme: a bare `authorization: required` in prose stays green,
  * while `token`, `Bearer`, `Basic` and `Negotiate` values are masked. Digest/AWS4 params are handled separately below because
  * their value contains quoted, comma- or space-separated fields and must not leave a later `response=`/`Signature=` field behind.
  */
-const INLINE_AUTH_CRED_RE =
-	/((?:^|[^\w-])(?:proxy-)?authorization\s*["']?\s*:\s*(?:Bearer|Basic|Token|Negotiate)\b[ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
+const INLINE_AUTH_CRED_RE = new RegExp(
+	String.raw`((?:^|[^\w-])(?:proxy-)?authorization\s*["']?\s*:\s*(?:Bearer|Basic|Token|Negotiate)\b[ \t]+)(${QUOTED_VALUE_OR}|[^\s"';|&]+)`,
+	"gi",
+);
 /** Digest/AWS4 `Authorization` parameters (comma- or space-separated, with escaped-quote support): mask the whole parameter list, stopping before following prose. */
 const INLINE_DIGEST_AUTH_CRED_RE =
 	/((?:^|[^\w-])(?:proxy-)?authorization\s*["']?\s*:\s*(?:Digest|AWS4-HMAC-SHA256)\b[ \t]+)(?:[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,]+))(?:(?:[ \t]*,[ \t]*|[ \t]+)[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,]+))*/gi;
@@ -244,7 +258,7 @@ const CURL_CLIENT_RE = /(?:^|[\s"'`(/])curl(?=$|\s)/;
  * boolean flags before `-u`/`-U` (`curl -su user:pass`, `curl -sSu user:pass`, `curl -sualice:secret`).
  */
 const CLI_USER_SECRET_RE = new RegExp(
-	String.raw`([ \t]+(?:(?:--proxy-user|--user)(?:[ \t]*=[ \t]*|[ \t]+)|(?:-u|-U|-${CURL_BOOL_SHORT_FLAGS}+[uU])(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)`,
+	String.raw`([ \t]+(?:(?:--proxy-user|--user)(?:[ \t]*=[ \t]*|[ \t]+)|(?:-u|-U|-${CURL_BOOL_SHORT_FLAGS}+[uU])(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))))(?:${QUOTED_SINGLE_VALUE}|${QUOTED_DOUBLE_VALUE}|[^\s"';|&]+)`,
 	"g",
 );
 /**
@@ -253,41 +267,53 @@ const CLI_USER_SECRET_RE = new RegExp(
  * the `curl` anchor before a later `-b 'session=…'`.
  */
 const CURL_COOKIE_RE = new RegExp(
-	String.raw`(\s(?:(?:-b|-${CURL_BOOL_SHORT_FLAGS}+b)(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))|--cookie(?:[ \t]*=[ \t]*|[ \t]+)))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)`,
+	String.raw`(\s(?:(?:-b|-${CURL_BOOL_SHORT_FLAGS}+b)(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))|--cookie(?:[ \t]*=[ \t]*|[ \t]+)))(${QUOTED_VALUE_OR}|[^\s"';|&]+)`,
 	"g",
 );
 /** `sshpass -p<password>` / `sshpass -vp <password>`: scoped to sshpass on the same line, so a bare `-p` flag elsewhere is never touched. */
-const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-[A-Za-z]*p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+const SSHPASS_PASSWORD_RE = new RegExp(String.raw`(\bsshpass\b[^;&|\n]*?[ \t]-[A-Za-z]*p(?:[ \t]+|(?=[^\s=-])))(?:${QUOTED_SINGLE_VALUE}|${QUOTED_DOUBLE_VALUE}|[^\s"';|&]+)`, "g");
 /** `mysql -p<password>` / `mysql -p'<password>'`: scoped to the mysql clients on the same line, so docker's `-p8080` (port) is never touched. */
-const MYSQL_PASSWORD_RE = /(\b(?:mysql|mysqldump|mariadb)[^;&|\n]*?[ \t]-p)(?:'[^'\n]*'|"[^"\n]*"|[^\s"']+)/g;
+const MYSQL_PASSWORD_RE = new RegExp(String.raw`(\b(?:mysql|mysqldump|mariadb)[^;&|\n]*?[ \t]-p)(?:${QUOTED_SINGLE_VALUE}|${QUOTED_DOUBLE_VALUE}|[^\s"']+)`, "g");
 /** `zip -P <password>` / `unzip -qP <password>`: scoped to zip/unzip so `scp -P 22` stays readable. */
-const ZIP_PASSWORD_RE = /(\b(?:zip|unzip)\b[^;&|\n]*?[ \t]-[A-Za-z]*P(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+const ZIP_PASSWORD_RE = new RegExp(String.raw`(\b(?:zip|unzip)\b[^;&|\n]*?[ \t]-[A-Za-z]*P(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=-])))(?:${QUOTED_SINGLE_VALUE}|${QUOTED_DOUBLE_VALUE}|[^\s"';|&]+)`, "g");
 /** `7z a -p<password>` / `7za` / `7zr`: scoped to the 7z clients on the same line. */
-const SEVEN_ZIP_PASSWORD_RE = /(\b(?:7z|7za|7zr)\b[^;&|\n]*?[ \t]-p)(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+const SEVEN_ZIP_PASSWORD_RE = new RegExp(String.raw`(\b(?:7z|7za|7zr)\b[^;&|\n]*?[ \t]-p)(?:${QUOTED_SINGLE_VALUE}|${QUOTED_DOUBLE_VALUE}|[^\s"';|&]+)`, "g");
 /** `ssh-keygen -N <passphrase>` / `-qN<passphrase>`: scoped to ssh-keygen on the same line. */
-const SSH_KEYGEN_PASSPHRASE_RE = /(\bssh-keygen\b[^;&|\n]*?[ \t]-[A-Za-z]*N(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+const SSH_KEYGEN_PASSPHRASE_RE = new RegExp(String.raw`(\bssh-keygen\b[^;&|\n]*?[ \t]-[A-Za-z]*N(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=-])))(?:${QUOTED_SINGLE_VALUE}|${QUOTED_DOUBLE_VALUE}|[^\s"';|&]+)`, "g");
 /** `openssl -passin/-passout pass:<password>`: only inline `pass:` values; `file:`/`env:` sources stay readable. */
-const OPENSSL_PASS_SECRET_RE = /([ \t](?:-passin|-passout)(?:[ \t]*=[ \t]*|[ \t]+)pass:)(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+const OPENSSL_PASS_SECRET_RE = new RegExp(String.raw`([ \t](?:-passin|-passout)(?:[ \t]*=[ \t]*|[ \t]+)pass:)(?:${QUOTED_SINGLE_VALUE}|${QUOTED_DOUBLE_VALUE}|[^\s"';|&]+)`, "g");
 /** `openssl enc -k <passphrase>` / `-k<passphrase>` / clustered `-ek <passphrase>`: scoped to `openssl enc` in the same command segment; `-kfile` stays untouched. */
-const OPENSSL_ENC_K_PASSPHRASE_RE =
-	/(\bopenssl\b[ \t]+enc\b(?:[^;&|\n]*?[ \t](?!-kfile\b))-[edpPvaAz]*k)([ \t]*=[ \t]*|[ \t]+(?!-)|(?=[^\s"';|&=-]))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+const OPENSSL_ENC_K_PASSPHRASE_RE = new RegExp(
+	String.raw`(\bopenssl\b[ \t]+enc\b(?:[^;&|\n]*?[ \t](?!-kfile\b))-[edpPvaAz]*k)([ \t]*=[ \t]*|[ \t]+(?!-)|(?=[^\s"';|&=-]))(?:${QUOTED_SINGLE_VALUE}|${QUOTED_DOUBLE_VALUE}|[^\s"';|&]+)`,
+	"g",
+);
 /** `curl --pass <password>` / `--pass=<password>`: scoped to curl on the same line. */
-const CURL_PASS_SECRET_RE = /(\bcurl\b[^;&|\n]*?[ \t]--pass(?:[ \t]*=[ \t]*|[ \t]+))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+const CURL_PASS_SECRET_RE = new RegExp(String.raw`(\bcurl\b[^;&|\n]*?[ \t]--pass(?:[ \t]*=[ \t]*|[ \t]+))(?:${QUOTED_SINGLE_VALUE}|${QUOTED_DOUBLE_VALUE}|[^\s"';|&]+)`, "g");
 /** `npm config set //registry.npmjs.org/:_authToken <token>` / `:_auth <b64>` (space- or equals-separated auth key). */
-const NPM_AUTH_TOKEN_CONFIG_RE =
-	/(\bnpm\b[^;&|\n]*?\bconfig\b[^;&|\n]*?\bset\b(?:[ \t]+-[^\s]+)*[ \t]+)([^\s"';|&]*(?:(?<![A-Za-z0-9])auth|_?auth[-_]?token|_auth))([ \t]*=[ \t]*|[ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
+const NPM_AUTH_TOKEN_CONFIG_RE = new RegExp(
+	String.raw`(\bnpm\b[^;&|\n]*?\bconfig\b[^;&|\n]*?\bset\b(?:[ \t]+-[^\s]+)*[ \t]+)([^\s"';|&]*(?:(?<![A-Za-z0-9])auth|_?auth[-_]?token|_auth))([ \t]*=[ \t]*|[ \t]+)(${QUOTED_VALUE_OR}|[^\s"';|&]+)`,
+	"gi",
+);
 /** `pulumi config set --secret <key> <value>` (or `--secret=<key> <value>`): mask only the value argument, keeping the key readable. */
-const PULUMI_CONFIG_SECRET_RE =
-	/(\bpulumi\b[^;&|\n]*?\bconfig\b[^;&|\n]*?\bset\b[^;&|\n]*?[ \t]--secret(?:[ \t]*=[ \t]*|[ \t]+))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)([ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
+const PULUMI_CONFIG_SECRET_RE = new RegExp(
+	String.raw`(\bpulumi\b[^;&|\n]*?\bconfig\b[^;&|\n]*?\bset\b[^;&|\n]*?[ \t]--secret(?:[ \t]*=[ \t]*|[ \t]+))(${QUOTED_VALUE_OR}|[^\s"';|&]+)([ \t]+)(${QUOTED_VALUE_OR}|[^\s"';|&]+)`,
+	"g",
+);
 /** Space-separated AWS credential config keys (`aws configure set aws_secret_access_key <v>`, `default.aws_secret_access_key <v>`). */
-const AWS_CREDENTIAL_CONFIG_RE =
-	/((?:^|[\s"'`])((?:[A-Za-z0-9_-]+\.)*aws_(?:secret_access_key|access_key_id|session_token))\b(?:[ \t]*=[ \t]*|[ \t]+(?!-)))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
+const AWS_CREDENTIAL_CONFIG_RE = new RegExp(
+	String.raw`((?:^|[\s"'` + "`" + String.raw`])((?:[A-Za-z0-9_-]+\.)*aws_(?:secret_access_key|access_key_id|session_token))\b(?:[ \t]*=[ \t]*|[ \t]+(?!-)))(${QUOTED_VALUE_OR}|[^\s"';|&]+)`,
+	"gi",
+);
 /** `docker/podman/nerdctl/helm login -p/--password <password>`: scoped to login commands, never `docker run -p`. */
-const CONTAINER_LOGIN_PASSWORD_RE =
-	/(\b(?:(?:docker|podman|nerdctl)\b(?:[ \t]+-[^\s]+)*[ \t]+login\b|helm\b(?:[ \t]+-[^\s]+)*[ \t]+(?:registry[ \t]+)?login\b)[^;&|\n]*?(?:[ \t]--password(?:[ \t]*=[ \t]*|[ \t]+(?!-))|[ \t]-p(?:[ \t]*=[ \t]*|[ \t]+(?!-)|(?=[^\s=-]))))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
+const CONTAINER_LOGIN_PASSWORD_RE = new RegExp(
+	String.raw`(\b(?:(?:docker|podman|nerdctl)\b(?:[ \t]+-[^\s]+)*[ \t]+login\b|helm\b(?:[ \t]+-[^\s]+)*[ \t]+(?:registry[ \t]+)?login\b)[^;&|\n]*?(?:[ \t]--password(?:[ \t]*=[ \t]*|[ \t]+(?!-))|[ \t]-p(?:[ \t]*=[ \t]*|[ \t]+(?!-)|(?=[^\s=-]))))(${QUOTED_VALUE_OR}|[^\s"';|&]+)`,
+	"g",
+);
 /** `htpasswd -b/-B <file> <user> <password>`: only batch modes carry a password argument; `-c/-n` without `-b/-B` stay untouched. */
-const HTPASSWD_BATCH_RE =
-	/(\bhtpasswd\b(?:[ \t]+-[A-Za-z]+)*?[ \t]+-[A-Za-z]*[bB][A-Za-z]*(?:[ \t]+-[A-Za-z]+)*[ \t]+[^\s"';|&]+[ \t]+[^\s"';|&]+)([ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
+const HTPASSWD_BATCH_RE = new RegExp(
+	String.raw`(\bhtpasswd\b(?:[ \t]+-[A-Za-z]+)*?[ \t]+-[A-Za-z]*[bB][A-Za-z]*(?:[ \t]+-[A-Za-z]+)*[ \t]+[^\s"';|&]+[ \t]+[^\s"';|&]+)([ \t]+)(${QUOTED_VALUE_OR}|[^\s"';|&]+)`,
+	"g",
+);
 /** Known redis-cli option tokens that may follow `-a`/`--pass` without being a password (including `--opt=value` spellings). */
 const REDIS_CLI_KNOWN_OPTION = String.raw`(?:-(?:4|6|a|c|d|e|h|i|n|p|r|s|u|v|V|x|X)|--(?:askpass|bigkeys|cacert|cacertdir|cert|client|cluster|command|csv|db|debug|eval|functions|help|hotkeys|info|insecure|interval|json|key|keystats|latency|latency-dist|latency-history|ldb|lru-test|memkeys|no-auth-warning|no-raw|output|pass|pattern|pipe|quoted-input|quoted-output|raw|rdb|repeat|replica|resp2|resp3|scan|slave|sni|stat|threads|tls|uri|url|user|verbose|version))(?:=[^\s"';|&]*)?(?=$|[\s=;|&])`;
 /** `redis-cli -a<password>` / `-a <password>`: scoped to redis-cli so unrelated `-a` flags stay readable; dash-leading passwords are masked unless they are known options. */
@@ -832,6 +858,8 @@ export function redactCommandSecrets(text: string): string {
 		})
 		.replace(BEARER_RE, "$1 [REDACTED]")
 		.replace(KNOWN_TOKEN_RE, "[REDACTED]")
+		.replace(JWT_TOKEN_RE, "[REDACTED]")
+		.replace(GOOGLE_OAUTH_TOKEN_RE, "[REDACTED]")
 		.replace(VAULT_TOKEN_RE, "[REDACTED]")
 		.replace(SLACK_WEBHOOK_URL_RE, (_match: string, prefix: string) => `${prefix}[REDACTED]`)
 		.replace(URL_CRED_RE, (match: string, prefix: string, _scheme: string, _password: string | undefined, token: string | undefined) =>

@@ -1111,38 +1111,208 @@ export function stewardTmpMount(
 	return ["--bind", safeTmp, safeTmp];
 }
 
+const HOST_CREDENTIAL_MASK_DIRS = [
+	".ssh",
+	".aws",
+	".gnupg",
+	".kube",
+	".docker",
+	".config/gh",
+	".config/gcloud",
+	".azure",
+] as const;
+
+const HOST_CREDENTIAL_MASK_FILES = [
+	".pi/agent/auth.json",
+	".npmrc",
+	".netrc",
+	".git-credentials",
+	".pypirc",
+] as const;
+
+function isExactTmpRoot(target: string): boolean {
+	const targets = new Set([resolve(target).replace(/\/+$/, "") || "/", canonicalPath(target).replace(/\/+$/, "") || "/"]);
+	const tmpRoots = new Set(
+		["/tmp", canonicalPath("/tmp"), resolve(tmpdir()), canonicalPath(tmpdir())].map((r) => r.replace(/\/+$/, "") || "/"),
+	);
+	for (const candidate of targets) {
+		if (tmpRoots.has(candidate)) return true;
+	}
+	return false;
+}
+
+function isProtectedFromMask(maskPath: string, protectedPaths: readonly string[]): boolean {
+	const cleanMask = maskPath.replace(/\/+$/, "") || "/";
+	for (const prot of protectedPaths) {
+		const cleanProt = prot.replace(/\/+$/, "") || "/";
+		if (cleanProt === cleanMask || cleanProt.startsWith(`${cleanMask}/`)) return true;
+	}
+	return false;
+}
+
+/**
+ * Generates `--tmpfs` (for directories) and `--ro-bind /dev/null` (for files) mounts that hide host
+ * credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gh`,
+ * `~/.config/gcloud`, `~/.azure`, `~/.pi/agent/auth.json`, `~/.npmrc`, `~/.netrc`, `~/.git-credentials`,
+ * `~/.pypirc`, plus `$PI_CODING_AGENT_DIR/auth.json`) inside Linux `bwrap` sandboxes.
+ */
+export function hostCredentialMaskMounts(options?: {
+	homeDir?: string;
+	agentDir?: string;
+	protectDirs?: readonly string[];
+}): string[] {
+	const home = (options?.homeDir ?? homedir()).trim();
+	const protectedPaths: string[] = [];
+	for (const dir of options?.protectDirs ?? []) {
+		if (!dir) continue;
+		protectedPaths.push(resolve(dir), canonicalPath(dir));
+	}
+	const mounts: string[] = [];
+	const seenDirs = new Set<string>();
+	const seenFiles = new Set<string>();
+
+	const maskDir = (abs: string): void => {
+		if (!abs || abs === "/" || seenDirs.has(abs) || isProtectedFromMask(abs, protectedPaths)) return;
+		try {
+			const st = lstatSync(abs);
+			if (st.isDirectory()) {
+				seenDirs.add(abs);
+				mounts.push("--tmpfs", abs);
+				return;
+			}
+			if (st.isSymbolicLink() && statSync(abs).isDirectory()) {
+				const real = realpathSync(abs);
+				if (real && real !== "/" && !seenDirs.has(real) && !isProtectedFromMask(real, protectedPaths)) {
+					seenDirs.add(real);
+					mounts.push("--tmpfs", real);
+				}
+			}
+		} catch {
+			// Path does not exist or cannot be inspected — nothing to mask.
+		}
+	};
+
+	const maskFile = (abs: string): void => {
+		if (!abs || abs === "/" || seenFiles.has(abs) || isProtectedFromMask(abs, protectedPaths)) return;
+		try {
+			const st = lstatSync(abs);
+			if (st.isFile()) {
+				seenFiles.add(abs);
+				mounts.push("--ro-bind", "/dev/null", abs);
+				return;
+			}
+			if (st.isSymbolicLink() && statSync(abs).isFile()) {
+				const real = realpathSync(abs);
+				if (real && real !== "/" && !seenFiles.has(real) && !isProtectedFromMask(real, protectedPaths)) {
+					seenFiles.add(real);
+					mounts.push("--ro-bind", "/dev/null", real);
+				}
+			}
+		} catch {
+			// Path does not exist or cannot be inspected — nothing to mask.
+		}
+	};
+
+	if (home && home !== "/") {
+		for (const rel of HOST_CREDENTIAL_MASK_DIRS) maskDir(join(home, rel));
+		for (const rel of HOST_CREDENTIAL_MASK_FILES) maskFile(join(home, rel));
+	}
+	const agentDir = (options?.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? "").trim();
+	if (agentDir && agentDir !== "/") {
+		maskFile(join(resolve(agentDir), "auth.json"));
+	}
+	return mounts;
+}
+
+/**
+ * Computes `/tmp` tmpfs + read-only re-bind mounts so `/tmp` remains writable for compilers, shell
+ * heredocs, and caches even when the working directory or project lives in a subdirectory under `/tmp`.
+ * Only when `target` is literally `/tmp` (or `TMPDIR` root) itself is `--tmpfs /tmp` omitted.
+ */
+function buildTmpAndRebindMounts(
+	target: string,
+	projectRoot?: string,
+): { mountTmpfs: boolean; rebindMounts: string[]; reboundProjectRoot: boolean; reboundTarget: boolean } {
+	if (!covered(target)) {
+		return { mountTmpfs: true, rebindMounts: [], reboundProjectRoot: false, reboundTarget: false };
+	}
+	if (isExactTmpRoot(target)) {
+		return { mountTmpfs: false, rebindMounts: [], reboundProjectRoot: false, reboundTarget: false };
+	}
+	const rebindRoots: string[] = [];
+	const addRebind = (candidate: string): boolean => {
+		const clean = candidate.replace(/\/+$/, "") || "/";
+		if (!covered(clean) || isExactTmpRoot(clean)) return false;
+		if (rebindRoots.some((existing) => clean === existing || clean.startsWith(`${existing}/`))) return true;
+		rebindRoots.push(clean);
+		return true;
+	};
+	let reboundProjectRoot = false;
+	if (projectRoot) {
+		const canonRoot = canonicalPath(projectRoot);
+		const absRoot = resolve(projectRoot);
+		if (addRebind(canonRoot)) reboundProjectRoot = true;
+		if (absRoot !== canonRoot && addRebind(absRoot)) reboundProjectRoot = true;
+	}
+	const canonTarget = canonicalPath(target);
+	const absTarget = resolve(target);
+	const r1 = addRebind(canonTarget);
+	const r2 = absTarget !== canonTarget ? addRebind(absTarget) : false;
+	const rebindMounts: string[] = [];
+	for (const root of rebindRoots) {
+		rebindMounts.push("--ro-bind", root, root);
+	}
+	return {
+		mountTmpfs: true,
+		rebindMounts,
+		reboundProjectRoot,
+		reboundTarget: r1 || r2,
+	};
+}
+
 export function sandboxCommand(
 	command: string,
 	cwd?: string,
-	options?: { useTmpOverlay?: boolean; projectRoot?: string },
+	options?: { useTmpOverlay?: boolean; projectRoot?: string; homeDir?: string; agentDir?: string },
 ): string[] | undefined {
 	if (process.platform !== "linux") return undefined;
 	const bwrap = findOnPath("bwrap");
 	if (!bwrap) return undefined;
 	const target = cwd ?? process.cwd();
-	const tmpfsCoversTmp = !covered(target);
+	const { mountTmpfs, rebindMounts, reboundProjectRoot, reboundTarget } = buildTmpAndRebindMounts(target, options?.projectRoot);
 	const nmMounts =
 		target === "/"
 			? []
 			: ephemeralNodeModulesMounts(target, command, {
-					tmpfsCoversTmp,
+					tmpfsCoversTmp: mountTmpfs && !reboundTarget,
 					useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
 				});
-	const tmpMounts = target === "/" ? [] : stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp });
+	const tmpMounts = target === "/" ? [] : stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
 	const stewardTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
+	const credMasks =
+		target === "/"
+			? []
+			: hostCredentialMaskMounts({
+					...(options?.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+					...(options?.agentDir !== undefined ? { agentDir: options.agentDir } : {}),
+					protectDirs: [target, ...(options?.projectRoot ? [options.projectRoot] : [])],
+				});
 	return [
 		bwrap,
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
 		"--proc", "/proc",
+		"--unshare-pid",
+		"--unshare-ipc",
   // Explicit --chdir: without it bwrap puts the cwd somewhere odd (measured: it lands in $HOME),
   // and "run the command inside the project directory" is the premise of research.
-  // `/tmp` gets its own writable tmpfs: some read-only commands still need temp files (`sort` on large input, `git diff`'s
-  // temp objects), but writing into a tmpfs hits no disk and never touches the repo. When the working directory itself lives under /tmp it must not be covered
-  // (`--tmpfs /tmp` would shade the cwd along with it and bwrap would fail outright), so no tmpfs is mounted in that case.
-  // The check must cover `/tmp` itself and the real directory TMPDIR points at (/var/folders/... on macOS),
-  // not just the `/tmp/` prefix: when the cwd happens to be `/tmp` itself the prefix check would cover it.
-		...(tmpfsCoversTmp ? ["--tmpfs", "/tmp"] : []),
+  // `/tmp` gets its own writable tmpfs: compilers, heredocs, and read-only tools (`sort`, `git diff`) need writable
+  // temp space without touching the repo. When `target` lives in a subdirectory under `/tmp`, `--tmpfs /tmp` is still
+  // mounted and followed immediately by `--ro-bind` of the project/cwd subdir so `/tmp` stays writable while the cwd
+  // stays visible and read-only. Only when `target` is literally `/tmp` (or TMPDIR root) is `--tmpfs /tmp` omitted.
+		...(mountTmpfs ? ["--tmpfs", "/tmp"] : []),
+		...rebindMounts,
+		...credMasks,
 		...nmMounts,
 		...tmpMounts,
 		...(stewardTmpDir ? ["--setenv", "STEWARD_TMP_DIR", stewardTmpDir] : []),
@@ -1400,7 +1570,14 @@ function resolveSafeOwnScratchWorktrees(
 export function worktreeSandboxCommand(
 	command: string,
 	ownWorktreeDir: string,
-	options?: { useTmpOverlay?: boolean; projectRoot?: string; writableGitDir?: string; ownWorktreesDir?: string },
+	options?: {
+		useTmpOverlay?: boolean;
+		projectRoot?: string;
+		writableGitDir?: string;
+		ownWorktreesDir?: string;
+		homeDir?: string;
+		agentDir?: string;
+	},
 ): string[] | undefined {
 	if (process.platform !== "linux") return undefined;
 	const bwrap = findOnPath("bwrap");
@@ -1415,12 +1592,17 @@ export function worktreeSandboxCommand(
 	}
 	if (!realOwn || realOwn === "/") return undefined;
 
-	const tmpfsCoversTmp = !covered(realOwn);
+	const { mountTmpfs, rebindMounts, reboundProjectRoot, reboundTarget } = buildTmpAndRebindMounts(realOwn, options?.projectRoot);
 	const nmMounts = ephemeralNodeModulesMounts(realOwn, command, {
-		tmpfsCoversTmp,
+		tmpfsCoversTmp: mountTmpfs && !reboundTarget,
 		useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
 	});
-	const tmpMounts = stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp });
+	const tmpMounts = stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
+	const credMasks = hostCredentialMaskMounts({
+		...(options?.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+		...(options?.agentDir !== undefined ? { agentDir: options.agentDir } : {}),
+		protectDirs: [realOwn, ...(options?.projectRoot ? [options.projectRoot] : [])],
+	});
 	const safeGitDir = options?.writableGitDir
 		? resolveSafeWorktreeGitDir(options.writableGitDir, options.projectRoot)
 		: discoverWorktreeGitDir(realOwn, options?.projectRoot);
@@ -1437,7 +1619,7 @@ export function worktreeSandboxCommand(
 		addBind(scratch.wtDir);
 		addBind(scratch.gitDir);
 	}
-	const cacheEnv = tmpfsCoversTmp
+	const cacheEnv = mountTmpfs
 		? ["--setenv", "XDG_CACHE_HOME", "/tmp/.steward-cache", "--setenv", "npm_config_cache", "/tmp/.steward-npm"]
 		: [];
 
@@ -1446,7 +1628,11 @@ export function worktreeSandboxCommand(
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
 		"--proc", "/proc",
-		...(tmpfsCoversTmp ? ["--tmpfs", "/tmp"] : []),
+		"--unshare-pid",
+		"--unshare-ipc",
+		...(mountTmpfs ? ["--tmpfs", "/tmp"] : []),
+		...rebindMounts,
+		...credMasks,
 		"--bind", realOwn, realOwn,
 		...extraBinds,
 		...nmMounts,

@@ -218,6 +218,7 @@ import {
 	type MemberRpcReply,
 	type RackEvent,
 	normalizeMemberCompaction,
+	redactSessionMessageForPersistence,
 	resolveStewardRoot,
 	serializeBoundedProtocolFrame,
 	sliceInflightAnswers,
@@ -1090,6 +1091,18 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	}
 }
 
+const redactedSessionManagers = new WeakSet<SessionManagerType>();
+
+function installToolResultPersistenceRedaction(manager: SessionManagerType): void {
+	if (redactedSessionManagers.has(manager)) return;
+	redactedSessionManagers.add(manager);
+	const originalAppendMessage = manager.appendMessage.bind(manager);
+	manager.appendMessage = ((message: Parameters<SessionManagerType["appendMessage"]>[0]) =>
+		originalAppendMessage(
+			redactSessionMessageForPersistence(message, redactCommandSecrets),
+		)) as SessionManagerType["appendMessage"];
+}
+
 async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	const name = String(cmd.name ?? "");
 	const cwd = String(cmd.cwd ?? process.cwd());
@@ -1689,6 +1702,7 @@ async function openMemberSession(
 	const manager = previousSession && previousSession.sessionFile === sessionFile
 		? previousSession.sessionManager
 		: sessionFile ? SessionManager.open(sessionFile, sessionDir, cwd) : SessionManager.inMemory(cwd);
+	installToolResultPersistenceRedaction(manager);
 
 	// Cross-role-switch history distillation: start a clean root branch (parentId: null) on the same SessionManager,
 	// dropping all old conversation and execution-tool history while keeping every historical usage/cost entry so billing watermarks stay intact.

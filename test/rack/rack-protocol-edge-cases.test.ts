@@ -5,7 +5,14 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import * as hostModule from "../../src/rack/host.ts";
 import { RackPool, RackProcess } from "../../src/rack/host.ts";
-import { type ClosingTurnSeal, MAX_PROTOCOL_FRAME_CHARS, sealDeliveredTurn, shouldDeferAndSealDoneReport } from "../../src/rack/rack-protocol.ts";
+import {
+	type ClosingTurnSeal,
+	MAX_PROTOCOL_FRAME_CHARS,
+	redactSessionMessageForPersistence,
+	sealDeliveredTurn,
+	shouldDeferAndSealDoneReport,
+} from "../../src/rack/rack-protocol.ts";
+import { redactCommandSecrets } from "../../src/workflow/report.ts";
 import { extractAssistantAction } from "../../src/rack/trace-extract.ts";
 import { trackTempDir } from "../helpers/fixture.ts";
 import { isProcessAlive } from "../helpers/process-tree.ts";
@@ -442,5 +449,38 @@ describe("rack-manager-worker-tier-isolation", () => {
 		} finally {
 			await pool.shutdown();
 		}
+	});
+});
+
+describe("session-tool-result-persistence-redaction", () => {
+	it("redacts secrets in toolResult messages across content, details, structuredContent, and errorMessage while keeping clean messages and image blocks intact", () => {
+		const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+		const ya29 = "ya29.a0AfH6SMBx1234567890_abcdef-xyz";
+		const age = "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
+		const imgData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+		const toolResult = {
+			role: "toolResult",
+			toolName: "bash",
+			content: [
+				{ type: "text", text: `API_KEY="abc\\"def" ${jwt} ${ya29} ${age}` },
+				{ type: "image", mimeType: "image/png", data: imgData },
+			],
+			details: { stderr: `Authorization: Bearer ${jwt}` },
+			structuredContent: { nested: { secret: `token=${ya29}` } },
+			errorMessage: `failed with ${age}`,
+		};
+		const redacted = redactSessionMessageForPersistence(toolResult, redactCommandSecrets);
+		expect(redacted).not.toBe(toolResult);
+		expect(redacted.content[0]?.text).toBe("API_KEY=[REDACTED] [REDACTED] [REDACTED] [REDACTED]");
+		expect(redacted.content[1]).toBe(toolResult.content[1]);
+		expect(redacted.details.stderr).toBe("Authorization: [REDACTED]");
+		expect(redacted.structuredContent.nested.secret).toBe("token=[REDACTED]");
+		expect(redacted.errorMessage).toBe("failed with [REDACTED]");
+
+		// Clean toolResult and non-toolResult messages return by exact reference (no redundant cloning)
+		const cleanToolResult = { role: "toolResult", content: [{ type: "text", text: "all tests passed" }] };
+		expect(redactSessionMessageForPersistence(cleanToolResult, redactCommandSecrets)).toBe(cleanToolResult);
+		const assistantMsg = { role: "assistant", content: [{ type: "text", text: `echo ${ya29}` }] };
+		expect(redactSessionMessageForPersistence(assistantMsg, redactCommandSecrets)).toBe(assistantMsg);
 	});
 });

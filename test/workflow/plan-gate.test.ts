@@ -20,6 +20,7 @@ import {
 	mkdtempSync,
 	mkdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -315,7 +316,10 @@ it("gate: during the draft phase read-only commands pass while write commands st
 			expect(isCoveredByTmpfs(symDir), `a symlink directory pointing at /tmp must be recognised as covered: ${symDir} -> ${tmpTarget}`).toBeTruthy();
 			const argv = sandboxCommand("true", symDir);
 			if (argv) {
-				expect(!argv.includes("--tmpfs"), `when a symlink points at /tmp, bwrap must not mount --tmpfs /tmp: ${argv.join(" ")}`).toBeTruthy();
+				const tmpfsIdx = argv.findIndex((a, i) => a === "--tmpfs" && argv[i + 1] === "/tmp");
+				const realTarget = realpathSync(tmpTarget);
+				const roBindIdx = argv.findIndex((a, i) => a === "--ro-bind" && argv[i + 1] === realTarget && argv[i + 2] === realTarget);
+				expect(tmpfsIdx >= 0 && roBindIdx > tmpfsIdx, `when a symlink points to a /tmp subdir, bwrap must mount --tmpfs /tmp and re-bind the target read-only after it: ${argv.join(" ")}`).toBeTruthy();
 			}
 		}
 		const outsideArgv = sandboxCommand("set -o pipefail && [[ 1 -eq 1 ]]", "/srv/example-project");
@@ -382,14 +386,22 @@ it("gate: every shell call during the draft phase goes into the read-only sandbo
 		expect(!result.ok, `writes must fail inside the sandbox: ${command}`).toBeTruthy();
 		expect(/Read-only file system|read-only/i.test(result.out), `this must be a read-only filesystem error: ${command} → ${result.out}`).toBeTruthy();
 	}
-	// When the cwd is /tmp or TMPDIR itself, --tmpfs /tmp must not be mounted (it would shadow itself).
+	// When the cwd is /tmp or TMPDIR itself, --tmpfs /tmp must not be mounted (it would shadow itself);
+	// when the cwd is a subdirectory under /tmp, --tmpfs /tmp stays mounted so /tmp remains writable while the subdir is re-bound read-only.
+	const hasTmpfsTmp = (argv: string[] | undefined): boolean =>
+		Boolean(argv && argv.some((a, i) => a === "--tmpfs" && argv[i + 1] === "/tmp"));
 	const atRoot = sandboxCommand("ls", "/tmp");
-	expect(atRoot && !atRoot.includes("--tmpfs"), `/tmp itself must not be covered by tmpfs: ${atRoot?.join(" ")}`).toBeTruthy();
-	const nested = sandboxCommand("ls", join(tmpdir(), "steward-nested"));
-	expect(nested && !nested.includes("--tmpfs"), "a cwd under /tmp must not be covered either").toBeTruthy();
+	expect(atRoot && !hasTmpfsTmp(atRoot), `/tmp itself must not be covered by --tmpfs /tmp: ${atRoot?.join(" ")}`).toBeTruthy();
+	const nestedDir = join(tmpdir(), "steward-nested");
+	const nested = sandboxCommand("ls", nestedDir);
+	expect(nested && hasTmpfsTmp(nested), `a cwd under /tmp should keep /tmp writable via --tmpfs /tmp: ${nested?.join(" ")}`).toBeTruthy();
+	expect(
+		nested && nested.some((a, i) => a === "--ro-bind" && nested[i + 1] === nestedDir && nested[i + 2] === nestedDir),
+		`a cwd under /tmp must be re-bound read-only after --tmpfs /tmp: ${nested?.join(" ")}`,
+	).toBeTruthy();
 	// Assemble the arguments only, without executing: confirm a cwd outside the temp directory still mounts tmpfs.
 	const outside = sandboxCommand("ls", "/srv/example-project");
-	expect(outside && outside.slice(0, -4).includes("--tmpfs"), `a cwd outside the temp directory must still get tmpfs: ${outside?.join(" ")}`).toBeTruthy();
+	expect(outside && hasTmpfsTmp(outside.slice(0, -4)), `a cwd outside the temp directory must still get --tmpfs /tmp: ${outside?.join(" ")}`).toBeTruthy();
 	expect(!existsSync(join(dir, "pwned.txt")), "writes inside the sandbox must not reach the real directory").toBeTruthy();
 	expect(!existsSync(join(dir, "out.txt")), "sort -o must not really write a file").toBeTruthy();
 	expect(!existsSync(join(dir, "found.txt")), "find -fls must not really write a file").toBeTruthy();
