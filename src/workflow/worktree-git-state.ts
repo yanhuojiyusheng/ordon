@@ -10,7 +10,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { SAFE_HOST_GIT_CONFIG_ARGS, sanitizedGitEnv } from "../project/git-env.ts";
+import { safeHostGitEnv, sanitizedGitEnv } from "../project/git-env.ts";
 import { STATE_PATHS } from "../project/state-paths.ts";
 import { shellJoin } from "./readonly.ts";
 import { readRegularFileSync } from "./report.ts";
@@ -94,8 +94,10 @@ function isPathInsideDir(root: string, candidate: string): boolean {
  */
 export function verifyLinkedWorktreeGitIntegrity(
 	dir: string,
-	expectedProjectRoot?: string,
+	options?: string | { expectedProjectRoot?: string; requireBackPointer?: boolean },
 ): { ok: true; gitDir?: string; commonGitDir?: string } | { ok: false; reason: string; reasonZh: string } {
+	const expectedProjectRoot = typeof options === "string" ? options : options?.expectedProjectRoot;
+	const requireBackPointer = typeof options === "string" ? true : options?.requireBackPointer !== false;
 	let realDir: string;
 	try {
 		const abs = resolve(dir);
@@ -235,7 +237,23 @@ export function verifyLinkedWorktreeGitIntegrity(
 			};
 		}
 		const backRaw = readFileSync(backPtrFile, "utf8").trim();
-		if (!backRaw || realpathSync(dirname(resolve(gitDirReal, backRaw))) !== realDir) {
+		if (!backRaw) {
+			return {
+				ok: false,
+				reason: `refused to run git: worktree back-pointer ${backPtrFile} is empty`,
+				reasonZh: `拒绝执行 git：工作树反向指针 ${backPtrFile} 为空`,
+			};
+		}
+		const backTargetDir = dirname(resolve(gitDirReal, backRaw));
+		if (existsSync(backTargetDir)) {
+			if (realpathSync(backTargetDir) !== realDir) {
+				return {
+					ok: false,
+					reason: `refused to run git: worktree back-pointer ${backPtrFile} points to a different worktree (${backTargetDir}) instead of ${realDir}`,
+					reasonZh: `拒绝执行 git：工作树反向指针 ${backPtrFile} 指向其他工作树（${backTargetDir}）而非 ${realDir}`,
+				};
+			}
+		} else if (requireBackPointer) {
 			return {
 				ok: false,
 				reason: `refused to run git: worktree back-pointer ${backPtrFile} does not point back to ${realDir}`,
@@ -285,23 +303,27 @@ export function verifyLinkedWorktreeGitIntegrity(
  * With `allowFail` a non-zero exit returns `ok: false`.
  */
 export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
-	const integrity = verifyLinkedWorktreeGitIntegrity(cwd);
+	const integrity = verifyLinkedWorktreeGitIntegrity(cwd, { requireBackPointer: false });
 	if (!integrity.ok) {
 		if (!allowFail) throw new Error(integrity.reason);
 		return { ok: false, stdout: "", stderr: integrity.reason };
 	}
+	const gitEnvExtras = {
+		GIT_EDITOR: "true",
+		GIT_SEQUENCE_EDITOR: "true",
+		GIT_TERMINAL_PROMPT: "0",
+	};
 	try {
-		const stdout = execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, ...args], {
+		// Linked member worktrees always neutralize `core.fsmonitor` and `core.hooksPath` via `GIT_CONFIG_COUNT`
+		// so tampered worktree metadata cannot execute host hooks while keeping `argv[1]` untouched and preserving
+		// main-repository hooks (e.g. `git worktree add` post-checkout validation).
+		const stdout = execFileSync("git", args, {
 			cwd,
 			encoding: "utf8",
 			maxBuffer: GIT_DEFAULT_MAX_BUFFER,
 			timeout: GIT_DEFAULT_TIMEOUT_MS,
 			stdio: ["ignore", "pipe", "pipe"],
-			env: sanitizedGitEnv(process.env, {
-				GIT_EDITOR: "true",
-				GIT_SEQUENCE_EDITOR: "true",
-				GIT_TERMINAL_PROMPT: "0",
-			}),
+			env: integrity.gitDir ? safeHostGitEnv(process.env, gitEnvExtras) : sanitizedGitEnv(process.env, gitEnvExtras),
 		});
 		return { ok: true, stdout: stripFinalNewline(stdout), stderr: "" };
 	} catch (error) {

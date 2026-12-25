@@ -10,7 +10,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, writeSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
-import { SAFE_HOST_GIT_CONFIG_ARGS, sanitizedGitEnv } from "../project/git-env.ts";
+import { safeHostGitEnv, sanitizedGitEnv } from "../project/git-env.ts";
 import { withStateLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import {
@@ -208,15 +208,15 @@ function stripAnsi(text: string): string {
 }
 
 function gitQuick(dir: string, args: string[]): { ok: boolean; stdout: string } {
-	if (!verifyLinkedWorktreeGitIntegrity(dir).ok) return { ok: false, stdout: "" };
+	if (!verifyLinkedWorktreeGitIntegrity(dir, { requireBackPointer: false }).ok) return { ok: false, stdout: "" };
 	try {
-		const stdout = execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, ...args], {
+		const stdout = execFileSync("git", args, {
 			cwd: dir,
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
 			timeout: 2_000,
 			maxBuffer: 256 * 1024,
-			env: sanitizedGitEnv(process.env, {
+			env: safeHostGitEnv(process.env, {
 				GIT_EDITOR: "true",
 				GIT_SEQUENCE_EDITOR: "true",
 				GIT_TERMINAL_PROMPT: "0",

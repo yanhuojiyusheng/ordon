@@ -11,7 +11,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { SAFE_HOST_GIT_CONFIG_ARGS, sanitizedGitEnv } from "../project/git-env.ts";
+import { safeHostGitEnv } from "../project/git-env.ts";
 import type { AcceptanceCheckResult, IntegrationDriftReport } from "./acceptance.ts";
 import { matchesWriteScope, normalizeScopePath, writeScopeEntryPath, type WriteScopeEntry } from "./brief.ts";
 import { computeWorktreeContentFingerprint, isPathWithinRoot } from "./worktree-fingerprint.ts";
@@ -20,15 +20,15 @@ import { PROJECT_PATHS, verifyLinkedWorktreeGitIntegrity } from "./worktree-git-
 const GIT_EXEC_TIMEOUT_MS = 10_000;
 
 function runGitText(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): string | undefined {
-	if (!verifyLinkedWorktreeGitIntegrity(cwd).ok) return undefined;
+	if (!verifyLinkedWorktreeGitIntegrity(cwd, { requireBackPointer: false }).ok) return undefined;
 	try {
-		return execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "-c", "core.quotePath=false", ...args], {
+		return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
 			cwd,
 			encoding: "utf8",
 			timeout: GIT_EXEC_TIMEOUT_MS,
 			maxBuffer,
 			stdio: ["ignore", "pipe", "ignore"],
-			env: sanitizedGitEnv(),
+			env: safeHostGitEnv(),
 		});
 	} catch {
 		return undefined;
@@ -52,13 +52,13 @@ function gitPathMatchKeys(raw: string): string[] {
 }
 
 function isGitAncestor(cwd: string, ancestorSha: string, descendantSha: string): boolean {
-	if (!verifyLinkedWorktreeGitIntegrity(cwd).ok) return false;
+	if (!verifyLinkedWorktreeGitIntegrity(cwd, { requireBackPointer: false }).ok) return false;
 	try {
-		execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "merge-base", "--is-ancestor", ancestorSha, descendantSha], {
+		execFileSync("git", ["merge-base", "--is-ancestor", ancestorSha, descendantSha], {
 			cwd,
 			timeout: GIT_EXEC_TIMEOUT_MS,
 			stdio: ["ignore", "ignore", "ignore"],
-			env: sanitizedGitEnv(),
+			env: safeHostGitEnv(),
 		});
 		return true;
 	} catch {

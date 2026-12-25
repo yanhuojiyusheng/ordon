@@ -19,7 +19,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import { SAFE_HOST_GIT_CONFIG_ARGS, sanitizedGitEnv } from "../project/git-env.ts";
+import { safeHostGitEnv, sanitizedGitEnv } from "../project/git-env.ts";
 import type { StewardPaths } from "../project/paths.js";
 import { markManagedTempDir } from "../project/tmp-owner.ts";
 import { resolveWorktreeBinDirs, rewriteWorktreeBashEnv } from "../rack/guard/path-policy.js";
@@ -75,15 +75,15 @@ const ERROR_SNIPPET_MAX_CHARS = 280;
 const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 
 function runGitText(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): string | undefined {
-	if (!verifyLinkedWorktreeGitIntegrity(cwd).ok) return undefined;
+	if (!verifyLinkedWorktreeGitIntegrity(cwd, { requireBackPointer: false }).ok) return undefined;
 	try {
-		return execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "-c", "core.quotePath=false", ...args], {
+		return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
 			cwd,
 			encoding: "utf8",
 			timeout: GIT_EXEC_TIMEOUT_MS,
 			maxBuffer,
 			stdio: ["ignore", "pipe", "ignore"],
-			env: sanitizedGitEnv(),
+			env: safeHostGitEnv(),
 		});
 	} catch {
 		return undefined;
@@ -107,14 +107,14 @@ export interface WorktreeFingerprintSnapshot {
 }
 
 function runGitBuffer(cwd: string, args: string[], maxBuffer = 16 * 1024 * 1024): Buffer | undefined {
-	if (!verifyLinkedWorktreeGitIntegrity(cwd).ok) return undefined;
+	if (!verifyLinkedWorktreeGitIntegrity(cwd, { requireBackPointer: false }).ok) return undefined;
 	try {
-		return execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "-c", "core.quotePath=false", ...args], {
+		return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
 			cwd,
 			timeout: GIT_EXEC_TIMEOUT_MS,
 			maxBuffer,
 			stdio: ["ignore", "pipe", "ignore"],
-			env: sanitizedGitEnv(),
+			env: safeHostGitEnv(),
 		});
 	} catch {
 		return undefined;
@@ -703,7 +703,7 @@ export async function runIntegrationCandidateChecks(
 	markManagedTempDir(containerDir);
 	const tmpDir = join(containerDir, "wt");
 
-	const gitEnv = sanitizedGitEnv(process.env, {
+	const gitEnv = safeHostGitEnv(process.env, {
 		GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "steward",
 		GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "steward@local",
 		GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "steward",
@@ -712,7 +712,7 @@ export async function runIntegrationCandidateChecks(
 	});
 
 	try {
-		execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "worktree", "add", "--detach", tmpDir, currentBaseSha], {
+		execFileSync("git", ["worktree", "add", "--detach", tmpDir, currentBaseSha], {
 			cwd: options.targetDir,
 			timeout: GIT_EXEC_TIMEOUT_MS * 3,
 			stdio: ["ignore", "pipe", "pipe"],
@@ -743,7 +743,7 @@ export async function runIntegrationCandidateChecks(
 		// Step 1: Trial-merge committed changes on the worker branch (if any).
 		if (!mergeBase || wtHead !== mergeBase) {
 			try {
-				execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "merge", "--no-commit", "--no-ff", wtHead], {
+				execFileSync("git", ["merge", "--no-commit", "--no-ff", wtHead], {
 					cwd: tmpDir,
 					timeout: GIT_EXEC_TIMEOUT_MS * 3,
 					stdio: ["ignore", "pipe", "pipe"],
@@ -765,7 +765,7 @@ export async function runIntegrationCandidateChecks(
 		const uncommittedPatch = runGitBuffer(options.worktreePath, ["diff", "--binary", wtHead, "--", ...PROJECT_PATHS]);
 		if (uncommittedPatch && uncommittedPatch.length > 0) {
 			try {
-				execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "apply", "--3way", "--whitespace=nowarn"], {
+				execFileSync("git", ["apply", "--3way", "--whitespace=nowarn"], {
 					cwd: tmpDir,
 					input: uncommittedPatch,
 					timeout: GIT_EXEC_TIMEOUT_MS * 3,
@@ -903,7 +903,7 @@ export async function runIntegrationCandidateChecks(
 		};
 	} finally {
 		try {
-			execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "worktree", "remove", "--force", tmpDir], {
+			execFileSync("git", ["worktree", "remove", "--force", tmpDir], {
 				cwd: options.targetDir,
 				timeout: GIT_EXEC_TIMEOUT_MS * 2,
 				stdio: ["ignore", "ignore", "ignore"],
@@ -916,7 +916,7 @@ export async function runIntegrationCandidateChecks(
 				// Best effort.
 			}
 			try {
-				execFileSync("git", [...SAFE_HOST_GIT_CONFIG_ARGS, "worktree", "prune"], {
+				execFileSync("git", ["worktree", "prune"], {
 					cwd: options.targetDir,
 					timeout: GIT_EXEC_TIMEOUT_MS,
 					stdio: ["ignore", "ignore", "ignore"],

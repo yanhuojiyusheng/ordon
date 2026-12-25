@@ -19,10 +19,21 @@ export const GIT_REDIRECT_ENV_KEYS = [
 ] as const;
 
 /**
- * Mandatory host-side `git` flags that neutralize repository/worktree hook and fsmonitor code
- * execution (`core.fsmonitor`, `core.hooksPath`) whenever Steward inspects or commits a member worktree.
+ * Sanitized Git environment for host-side `git` operations targeting member worktrees:
+ * strips untrusted inherited `GIT_*` redirect/config vars, then injects `core.fsmonitor=false`
+ * and `core.hooksPath=/dev/null` via `GIT_CONFIG_COUNT` so hook/fsmonitor code execution is
+ * neutralized without shifting `argv[1]` (which keeps subcommand-matching wrappers/probes intact).
  */
-export const SAFE_HOST_GIT_CONFIG_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] as const;
+export function safeHostGitEnv(base: NodeJS.ProcessEnv = process.env, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return sanitizedGitEnv(base, {
+		GIT_CONFIG_COUNT: "2",
+		GIT_CONFIG_KEY_0: "core.fsmonitor",
+		GIT_CONFIG_VALUE_0: "false",
+		GIT_CONFIG_KEY_1: "core.hooksPath",
+		GIT_CONFIG_VALUE_1: "/dev/null",
+		...extra,
+	});
+}
 
 export function sanitizedGitEnv(base: NodeJS.ProcessEnv = process.env, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...base };
