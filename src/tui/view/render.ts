@@ -17,6 +17,7 @@ import {
 	formatTokens,
 	isMessageRelated,
 	messageKindLabel,
+	resolveSelectedRelatedIds,
 } from "./messages.js";
 import { renderSparkline, type ViewPalette } from "./palette.js";
 import { type StewardLanguage, fill, labelPrefix, LIST_SEP, pickLang, TXT, type ViewLabelKey } from "./text.js";
@@ -127,20 +128,21 @@ export function renderViewToCanvas(
 		state.scrollLimits.detailTask = 0;
 	}
 	const allDeptNames = snapshot.departments.map((d) => d.name).filter(Boolean);
+	const selectedRelatedIds = resolveSelectedRelatedIds(state.selectedId, snapshot.departments);
 
 	// Collect the targets that should light up on takeoff and flash on arrival; any arrow target passing the filter does not draw its bubble during takeoff/flight (live view and `r` replay share one animation path) but does after arrival.
 	const glowingIds = new Set<string>();
 	const flashingIds = new Set<string>();
 	const inFlightTargets = new Set<string>();
 	for (const arrow of state.arrows) {
-		if (!passesFilter(arrow.msg, state.filter, state.selectedId)) continue;
+		if (!passesFilter(arrow.msg, state.filter, state.selectedId, selectedRelatedIds)) continue;
 		if (arrow.sourceGlow) glowingIds.add(arrow.msg.from);
 		if (arrow.targetFlash) flashingIds.add(arrow.msg.to);
 		if (arrow.phase === "launch" || arrow.phase === "fly") inFlightTargets.add(arrow.msg.to);
 	}
 	if (state.pendingMessages?.length) {
 		for (const msg of state.pendingMessages) {
-			if (passesFilter(msg, state.filter, state.selectedId)) {
+			if (passesFilter(msg, state.filter, state.selectedId, selectedRelatedIds)) {
 				inFlightTargets.add(msg.to);
 			}
 		}
@@ -166,14 +168,20 @@ export function renderViewToCanvas(
 		drawListMode(canvas, snapshot, layout, palette, state, allDeptNames);
 	} else {
 		drawDepartments(canvas, snapshot, layout, palette, state, allDeptNames, glowingIds, flashingIds);
-		drawMessageArrows(canvas, layout, palette, state.arrows, state.selectedId, (msg) =>
-			passesFilter(msg, state.filter, state.selectedId),
+		drawMessageArrows(
+			canvas,
+			layout,
+			palette,
+			state.arrows,
+			state.selectedId,
+			(msg) => passesFilter(msg, state.filter, state.selectedId, selectedRelatedIds),
+			selectedRelatedIds,
 		);
 	}
-	drawBusLabel(canvas, layout, palette, mainView ? state : undefined);
+	drawBusLabel(canvas, layout, palette, mainView ? state : undefined, selectedRelatedIds);
 
 	if (layout.recallBar) drawRecallBar(canvas, snapshot, layout.recallBar, palette, state.now, state.lang ?? "en");
-	if (layout.timelineRect) drawTimeline(canvas, snapshot, layout.timelineRect, palette, state);
+	if (layout.timelineRect) drawTimeline(canvas, snapshot, layout.timelineRect, palette, state, selectedRelatedIds);
 	drawBottomBar(canvas, snapshot, layout, palette, state);
 
 	if (state.showHelp) drawHelpOverlay(canvas, layout, palette, state.lang ?? "en");
@@ -190,7 +198,12 @@ export function renderViewLines(
 	return renderViewToCanvas(snapshot, layout, palette, state).toLines();
 }
 
-function passesFilter(msg: ViewMessage, filter: ViewFilter, selectedId: string | undefined): boolean {
+function passesFilter(
+	msg: ViewMessage,
+	filter: ViewFilter,
+	selectedId: string | undefined,
+	relatedIds?: ReadonlySet<string>,
+): boolean {
 	if (filter === "no-system") return msg.kind !== "system";
 	if (filter === "work") {
 		return (
@@ -202,7 +215,7 @@ function passesFilter(msg: ViewMessage, filter: ViewFilter, selectedId: string |
 			msg.kind === "escalate"
 		);
 	}
-	if (filter === "selected" && selectedId) return isMessageRelated(msg, selectedId);
+	if (filter === "selected" && selectedId) return isMessageRelated(msg, selectedId, relatedIds);
 	return true;
 }
 
@@ -577,6 +590,7 @@ function drawBusLabel(
 	layout: ViewLayout,
 	palette: ViewPalette,
 	state: RenderState | undefined,
+	selectedRelatedIds?: ReadonlySet<string>,
 ): void {
 	if (layout.busY === undefined || layout.width < 30) return;
 	const y = layout.busY;
@@ -586,7 +600,7 @@ function drawBusLabel(
 	let segs: Array<[string, CellStyle]> = [[pickLang(lang, TXT.message.busLabel), palette.style("dim")]];
 	if (state) {
 		const flying = state.arrows
-			.filter((a) => a.phase !== "afterglow" && passesFilter(a.msg, state.filter, state.selectedId))
+			.filter((a) => a.phase !== "afterglow" && passesFilter(a.msg, state.filter, state.selectedId, selectedRelatedIds))
 			.sort((a, b) => b.msg.ts - a.msg.ts)[0];
 		if (flying) {
 			const vis = palette.messageVisual(flying.msg.kind, flying.msg.ok);
@@ -1144,6 +1158,7 @@ function drawTimeline(
 	rect: Rect,
 	palette: ViewPalette,
 	state: RenderState,
+	selectedRelatedIds?: ReadonlySet<string>,
 ): void {
 	const hChar = palette.ascii ? "-" : "─";
 	const borderStyle = palette.style("borderMuted");
@@ -1156,7 +1171,7 @@ function drawTimeline(
 	const header = fill(lang, TXT.timeline.header, { filter: filterLabel(state.filter, lang), unread: unreadPart });
 	canvas.drawText(2, rect.y, header, palette.style("muted", { bold: true }), Math.max(1, rect.w - 4), true, palette.ascii);
 
-	const filtered = filterMessages(snapshot.messages, state.filter, state.selectedId);
+	const filtered = filterMessages(snapshot.messages, state.filter, state.selectedId, selectedRelatedIds);
 	const rows = Math.max(0, rect.h - 1);
 	if (rows === 0) return;
 

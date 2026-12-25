@@ -2292,6 +2292,74 @@ function emitRunOutcomeViz(
 	});
 }
 
+function resolveWorkflowOwnerVizTarget(
+	host: RuntimeHost,
+	wf: Pick<GraphWorkflowRecord, "owner" | "ownerDepartment">,
+): { to: string; toLabel: string } {
+	const route = resolveWorkflowNotificationRecipient(host, wf);
+	if (route === "boss") return { to: "boss", toLabel: "boss" };
+	const recipient = host.team.members[route];
+	if (recipient) return { to: recipient.name, toLabel: recipient.codename };
+	if (wf.ownerDepartment) return { to: `dept:${wf.ownerDepartment}`, toLabel: `${wf.ownerDepartment} inbox` };
+	return { to: "boss", toLabel: "boss" };
+}
+
+function emitAgentDeliveryViz(
+	host: RuntimeHost,
+	wf: Pick<GraphWorkflowRecord, "id" | "owner" | "ownerDepartment">,
+	nodeId: string,
+	sender: { name: string; label: string; department?: string },
+	taskId: string,
+	summary: string,
+	verdict?: "pass" | "fail",
+): void {
+	const { to, toLabel } = resolveWorkflowOwnerVizTarget(host, wf);
+	const verdictTag = verdict ? ` ${verdict.toUpperCase()}` : "";
+	const cleanSummary = clipText(redactCommandSecrets(summary).replace(/\s+/g, " ").trim(), 120, "…");
+	const formattedSummary = verdictTag
+		? `[${wf.id}/${nodeId}${verdictTag}]${cleanSummary ? ` · ${cleanSummary}` : ""}`
+		: cleanSummary || `[${wf.id}/${nodeId}] delivered`;
+	host.emitViz({
+		kind: "message",
+		from: sender.name,
+		fromLabel: sender.label,
+		to,
+		toLabel,
+		messageKind: "report",
+		...(verdict ? { ok: verdict === "pass" } : {}),
+		taskId,
+		...(sender.department ? { department: sender.department } : {}),
+		summary: formattedSummary,
+	});
+}
+
+function emitAgentFailureViz(
+	host: RuntimeHost,
+	wf: Pick<GraphWorkflowRecord, "id" | "owner" | "ownerDepartment">,
+	nodeId: string,
+	senderName: string | undefined,
+	taskId: string,
+	reason: string,
+): void {
+	const { to, toLabel } = resolveWorkflowOwnerVizTarget(host, wf);
+	const from = senderName && senderName !== "boss" ? senderName : "system";
+	const fromLabel = from === "system" ? "⚙ steward" : host.codenameOf(from);
+	const senderDept = from !== "system" ? host.team.members[from]?.department || undefined : undefined;
+	const cleanReason = clipText(redactCommandSecrets(reason).replace(/\s+/g, " ").trim(), 120, "…");
+	host.emitViz({
+		kind: "message",
+		from,
+		fromLabel,
+		to,
+		toLabel,
+		messageKind: "receipt",
+		ok: false,
+		taskId,
+		...(senderDept ? { department: senderDept } : {}),
+		summary: `[${wf.id}/${nodeId} FAILED]${cleanReason ? ` · ${cleanReason}` : ""}`,
+	});
+}
+
 function launchRun(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
@@ -2995,7 +3063,11 @@ export function onWorkflowTaskDeliveredForHost(
 				node.blockReason = reason;
 				fx.blocked.push({ nodeId: node.id, reason });
 				advanceInLock(ctx, wf, fx);
-				return "routed" as const;
+				return {
+					status: "routed" as const,
+					wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
+					verdict: node.verdict,
+				};
 			}
 			const passed = input.explicitVerdict === "pass";
 			node.verdict = input.explicitVerdict;
@@ -3013,12 +3085,42 @@ export function onWorkflowTaskDeliveredForHost(
 		}
 		routeCompletion(ctx, wf, node, fx, failReason);
 		advanceInLock(ctx, wf, fx);
-		return "routed" as const;
+		return {
+			status: "routed" as const,
+			wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
+			verdict: node.verdict,
+		};
 	});
-	if (routed !== "routed") return { suppressDefaultReceipt: false };
-	const effectOwner = ownWorkflow(readWorkflowLedger(host.paths), input.workflowId)?.owner ?? "boss";
+	if (typeof routed !== "object" || routed.status !== "routed") return { suppressDefaultReceipt: false };
+	const effectOwner = routed.wf.owner;
+	const senderDept = input.sender.department || undefined;
+	const senderInfo = {
+		name: input.sender.name,
+		label: input.senderLabel,
+		...(senderDept ? { department: senderDept } : {}),
+	};
+	const deliveryText = input.summary || input.body;
+	const hasDownstreamDispatch = fx.dispatch.length > 0;
+	const hasDownstreamRun = fx.runs.length > 0;
+	const handoffVizSource = hasDownstreamDispatch
+		? {
+				from: input.sender.name,
+				fromLabel: input.senderLabel,
+				summaryPrefix: `[${routed.wf.id}/${input.workflowNodeId}${routed.verdict ? ` ${routed.verdict.toUpperCase()}` : ""}] `,
+			}
+		: undefined;
+	if (!hasDownstreamDispatch && !hasDownstreamRun) {
+		// Terminal step, 1-node workflow (including pool tasks), or join branch waiting on siblings:
+		// record the member's upward delivery on the timeline BEFORE executeEffects (so any temporary auto-release follows it).
+		emitAgentDeliveryViz(host, routed.wf, input.workflowNodeId, senderInfo, input.taskId, deliveryText, routed.verdict);
+	}
 	host.markWorkflowEffectInFlight?.(input.workflowId, effectOwner, true);
-	void executeEffects(host, hooks, input.workflowId, fx)
+	void executeEffects(host, hooks, input.workflowId, fx, handoffVizSource ? { vizSource: handoffVizSource } : {})
+		.then((res) => {
+			if (hasDownstreamDispatch && res.dispatchedCount === 0 && !hasDownstreamRun) {
+				emitAgentDeliveryViz(host, routed.wf, input.workflowNodeId, senderInfo, input.taskId, deliveryText, routed.verdict);
+			}
+		})
 		.catch((error) => {
 			appendCrashLog({
 				source: "workflow-advance",
@@ -3060,7 +3162,7 @@ export function onWorkflowTaskFailedForHost(
 		const liveWf = ownWorkflow(ledger, input.workflowId);
 		const cur = liveWf ? ownNode(liveWf, input.workflowNodeId) : undefined;
 		if (!liveWf || !cur || liveWf.status !== "running" || cur.state !== "running" || cur.taskId !== input.taskId) {
-			return false;
+			return undefined;
 		}
 		if (input.senderName) cur.assignedMember = input.senderName;
 		if (input.fallbackText) cur.outputSummary = clipText(redactCommandSecrets(input.fallbackText), MAX_UPSTREAM_SUMMARY_CHARS, "…");
@@ -3070,9 +3172,13 @@ export function onWorkflowTaskFailedForHost(
 		cur.updatedAt = Date.now();
 		fx.blocked.push({ nodeId: cur.id, reason: input.reason });
 		markDirty();
-		return true;
+		return {
+			wf: { id: liveWf.id, owner: liveWf.owner, ownerDepartment: liveWf.ownerDepartment },
+			senderName: input.senderName ?? cur.assignedMember,
+		};
 	});
 	if (!blocked) return false;
+	emitAgentFailureViz(host, blocked.wf, input.workflowNodeId, blocked.senderName, input.taskId, input.reason);
 	void executeEffects(host, hooks, input.workflowId, fx).catch((error) => {
 		appendCrashLog({
 			source: "workflow-failed",

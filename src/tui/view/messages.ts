@@ -69,11 +69,25 @@ export function nextFilter(filter: ViewFilter): ViewFilter {
 	}
 }
 
+/** Resolve the set of participant ids associated with the selected subject (`pool:<name>` expands to the pool hub plus all seated members of that pool). */
+export function resolveSelectedRelatedIds(
+	selectedId: string | undefined,
+	departments?: readonly { kind?: "department" | "pool"; name: string; members: readonly { name: string }[] }[],
+): ReadonlySet<string> | undefined {
+	if (!selectedId || !selectedId.startsWith("pool:") || !departments?.length) return undefined;
+	const poolDept = departments.find((d) => d.kind === "pool" && d.name === selectedId);
+	if (!poolDept || poolDept.members.length === 0) return undefined;
+	const ids = new Set<string>([selectedId]);
+	for (const m of poolDept.members) ids.add(m.name);
+	return ids;
+}
+
 /** Select messages by the current filter and the selected subject. */
 export function filterMessages(
 	messages: readonly ViewMessage[],
 	filter: ViewFilter,
 	selectedId?: string,
+	relatedIds?: ReadonlySet<string>,
 ): ViewMessage[] {
 	switch (filter) {
 		case "all":
@@ -92,13 +106,18 @@ export function filterMessages(
 			);
 		case "selected":
 			if (!selectedId) return [...messages];
-			return messages.filter((msg) => msg.from === selectedId || msg.to === selectedId);
+			return messages.filter((msg) => isMessageRelated(msg, selectedId, relatedIds));
 	}
 }
 
-/** Whether a message relates to a given selected subject. */
-export function isMessageRelated(msg: ViewMessage, selectedId: string | undefined): boolean {
+/** Whether a message relates to a given selected subject (or its expanded pool member set). */
+export function isMessageRelated(
+	msg: ViewMessage,
+	selectedId: string | undefined,
+	relatedIds?: ReadonlySet<string>,
+): boolean {
 	if (!selectedId) return true;
+	if (relatedIds) return relatedIds.has(msg.from) || relatedIds.has(msg.to);
 	return msg.from === selectedId || msg.to === selectedId;
 }
 

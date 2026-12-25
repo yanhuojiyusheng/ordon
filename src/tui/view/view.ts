@@ -14,7 +14,7 @@ import { sanitizeCellText } from "./canvas.js";
 import { MessageAnimator } from "./animator.js";
 import type { ViewFeed } from "./feed.js";
 import { computeLayout, type ViewLayout } from "./layout.js";
-import { filterMessages, nextFilter } from "./messages.js";
+import { filterMessages, nextFilter, resolveSelectedRelatedIds } from "./messages.js";
 import { createPalette, type ViewThemeLike } from "./palette.js";
 import { helpOverlayGeometry, planItemsOf, renderViewLines } from "./render.js";
 import { routeMessage } from "./route.js";
@@ -1495,7 +1495,8 @@ export class StewardViewComponent implements Component {
 
 	private filteredMessages(): ViewMessage[] {
 		const all = this.lastSnapshot?.messages ?? this.feed.allMessages();
-		return filterMessages(all, this.feed.prefs.filter, this.feed.prefs.selectedId);
+		const relatedIds = resolveSelectedRelatedIds(this.feed.prefs.selectedId, this.lastSnapshot?.departments);
+		return filterMessages(all, this.feed.prefs.filter, this.feed.prefs.selectedId, relatedIds);
 	}
 }
 

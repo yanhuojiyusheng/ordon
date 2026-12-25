@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Emitted timeline `VizEvent`s for agent workflow-step deliveries (including pool members' 1-node & multi-node `deliver` reports, direct agent-to-agent handoffs via `vizSource`, and step failures) in `graph-engine.ts` instead of dropping them when `suppressDefaultReceipt` short-circuits `submission.ts`, and expanded `/steward view`'s `selected` timeline filter for `pool:<name>` to include seated pool members' upward reports.
 - Permitted `write` / `edit` strictly inside `<projectRoot>/.pi/steward/tmp/**` (symlink-checked via `isReadOnlyTaskAllowedWritePath`) during Boss empty-team read-only bootstrap in `draftToolGate`, aligning Boss scratch-file behavior with `boss.md` and member read-only tasks across all platforms (including macOS and non-`bwrap` environments).
 - Updated the member `deliver` tool's success receipt to report accurate v3 closure behavior by task type (`workflow_step` auto-close & pipeline advance, `explorer` auto-close, `linked_review` auto-close, or standalone `pending_review`) instead of hardcoding v1 `"after which finish_wf closes it"` wording for non-explorer roles.
 - Anchored manager-dispatched `independent: true` blind-acceptance tasks to the manager's own delegated department contract (`parent`) rather than climbing past it to Boss's global root task, aligning runtime behavior with `org-axioms.md` (`goalScope: "parent"`) and preventing false failures on department branches missing sibling departments' work.

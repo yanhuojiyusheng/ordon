@@ -200,6 +200,7 @@ export function drawMessageArrows(
 	arrows: readonly ActiveArrowState[],
 	selectedId: string | undefined,
 	passes: (msg: ViewMessage) => boolean,
+	selectedRelatedIds?: ReadonlySet<string>,
 ): void {
 	if (arrows.length === 0 || layout.mode === "list") return;
 	const pen = new PathPen(canvas, layout, palette.ascii);
@@ -212,7 +213,7 @@ export function drawMessageArrows(
 		const route = routeMessage(layout, arrow.msg.from, arrow.msg.to);
 		if (!route || route.points.length === 0) continue;
 		const vis = palette.messageVisual(arrow.msg.kind, arrow.msg.ok);
-		const related = isMessageRelated(arrow.msg, selectedId);
+		const related = isMessageRelated(arrow.msg, selectedId, selectedRelatedIds);
 		const bright: CellStyle = related ? { ...vis.style, bold: true, dim: false } : vis.dimStyle;
 		const faint: CellStyle = { ...vis.dimStyle, bold: false, dim: true };
 		const ink = strokes(palette, vis.lineChar, vis.vertChar);

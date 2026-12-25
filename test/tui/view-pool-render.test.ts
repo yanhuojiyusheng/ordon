@@ -664,3 +664,65 @@ it("view/pool: clicking or Enter-ing a Pool Hub opens its task & FIFO queue list
 
 	comp.dispose();
 });
+
+it("view/pool: selecting a Pool Hub in 'selected' timeline filter includes its pool members' upward reports", () => {
+	const team = makePoolTeam();
+	const feed = new ViewFeed();
+	feed.setLanguage("zh");
+	feed.pushMessage({
+		from: "boss",
+		fromLabel: "boss",
+		to: "pool:fix-pool",
+		toLabel: "⊞ fix-pool",
+		kind: "assign",
+		taskId: "t-p1",
+		summary: "Fix pool bug",
+		ts: 100_000,
+	});
+	feed.pushMessage({
+		from: "fix1",
+		fromLabel: "Shen",
+		to: "boss",
+		toLabel: "boss",
+		kind: "report",
+		taskId: "t-p1",
+		summary: "Pool member Shen delivered fix",
+		ts: 101_000,
+	});
+	feed.pushMessage({
+		from: "aud1",
+		fromLabel: "Lu",
+		to: "boss",
+		toLabel: "boss",
+		kind: "report",
+		taskId: "t-other",
+		summary: "Unrelated audit pool report",
+		ts: 102_000,
+	});
+	const snap = buildViewSnapshot(makeSource(team), feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 105_000, lang: "zh" });
+	const layout = computeLayout(snap, 120, 32, { page: 0, scrollY: 0, timelineMode: "expanded", lang: "zh" });
+	const palette = createPalette(fakeTheme("dark"), false, "zh");
+	const state: RenderState = {
+		...makeBaseState(),
+		now: 105_000,
+		selectedId: "pool:fix-pool",
+		filter: "selected",
+		timelineMode: "expanded",
+		timelineCursor: 0,
+		arrows: [],
+		lang: "zh",
+	};
+	const screen = renderViewLines(snap, layout, palette, state)
+		.map((l) => stripTerminalSequences(l))
+		.join("\n");
+	const timelineIdx = screen.indexOf("时间线 [仅选中]");
+	expect(timelineIdx).toBeGreaterThanOrEqual(0);
+	const timelineSection = screen.slice(timelineIdx);
+	expect(timelineSection, "pool-selected timeline must include pool dispatch").toContain("Fix pool bug");
+	expect(timelineSection, "pool-selected timeline must include pool member Shen's upward report").toContain(
+		"Pool member Shen delivered fix",
+	);
+	expect(timelineSection, "pool-selected timeline must exclude unrelated pool member Lu's report").not.toContain(
+		"Unrelated audit pool report",
+	);
+});

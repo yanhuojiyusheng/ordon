@@ -22,6 +22,7 @@ export {
 	MESSAGE_SUMMARY_MAX_COLS,
 	messageKindLabel,
 	nextFilter,
+	resolveSelectedRelatedIds,
 	summarizeMessage,
 } from "./messages.js";
 export {

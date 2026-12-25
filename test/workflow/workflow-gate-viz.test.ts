@@ -303,4 +303,118 @@ describe("workflow gate (run node) viz animation and timeline recording", () => 
 		expect(loopGateLaunch, `expected r1 -> system gate launch after fail loop: ${JSON.stringify(msgs)}`).toBeDefined();
 		expect(loopGateLaunch!.summary).toContain(`[${wfId}/gate] $ node -e`);
 	});
+
+	it("records pool member workflow delivery reports on the timeline (before temporary pool auto-release)", async () => {
+		const h = makeGateHarness("wf-pool-deliver-viz-");
+		const team = loadTeam(h.paths);
+		hireMembers(team, h.paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "", temporary: true }]);
+		saveTeam(h.paths, team);
+		h.rt.reload();
+		const createdPool = await h.rt.handlePoolAction("boss", {
+			action: "create",
+			name: "scouts",
+			role: "explorer",
+			temporary: true,
+			members: ["e1"],
+		});
+		expect(createdPool.ok, createdPool.message).toBe(true);
+
+		const created = await h.rt.createWf("boss", { target: "scouts", goal: "Audit auth edge cases" });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+
+		const stepTaskId = await h.waitForStepTask(wfId, "step");
+		h.deliverAs("e1", stepTaskId, "Found 2 auth edge cases in login.ts");
+
+		await waitFor(() => loadTeam(h.paths).members.e1 === undefined, 10_000, "temporary explorer pool auto-dissolved");
+
+		const msgs = h.feed.allMessages();
+		const toPoolIdx = msgs.findIndex((m) => m.from === "boss" && m.to === "pool:scouts" && m.kind === "assign");
+		const poolToMemberIdx = msgs.findIndex((m) => m.from === "pool:scouts" && m.to === "e1" && m.kind === "assign");
+		const reportIdx = msgs.findIndex(
+			(m) =>
+				m.from === "e1" &&
+				m.to === "boss" &&
+				m.kind === "report" &&
+				m.summary.includes("Found 2 auth edge cases in login.ts"),
+		);
+		const releaseIdx = msgs.findIndex(
+			(m) => m.from === "system" && m.kind === "roster" && m.ok === false && m.toLabel === "Echo",
+		);
+		expect(toPoolIdx, `expected boss -> pool:scouts assign: ${JSON.stringify(msgs)}`).toBeGreaterThanOrEqual(0);
+		expect(poolToMemberIdx, `expected pool:scouts -> e1 assign: ${JSON.stringify(msgs)}`).toBeGreaterThan(toPoolIdx);
+		expect(reportIdx, `expected e1 -> boss report on timeline: ${JSON.stringify(msgs)}`).toBeGreaterThan(poolToMemberIdx);
+		expect(releaseIdx, `expected system auto-release after delivery report: ${JSON.stringify(msgs)}`).toBeGreaterThan(reportIdx);
+	});
+
+	it("records agent-to-agent handoff, terminal agent report, and step failure on the timeline", async () => {
+		const h = makeGateHarness("wf-agent-deliver-viz-");
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				work: { target: "w1", goal: "Draft fix" },
+				review: { target: "r1", goal: "Evaluate fix", readOnly: true },
+			},
+			edges: [{ from: "work", to: "review" }],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+
+		const workTaskId = await h.waitForStepTask(wfId, "work");
+		h.deliverAs("w1", workTaskId, "Implemented fix");
+
+		const reviewTaskId = await h.waitForStepTask(wfId, "review");
+		const midMsgs = h.feed.allMessages();
+		const handoff = midMsgs.find((m) => m.from === "w1" && m.to === "r1" && m.kind === "assign" && m.taskId === reviewTaskId);
+		expect(handoff, `expected direct w1 -> r1 handoff on timeline: ${JSON.stringify(midMsgs)}`).toBeDefined();
+		expect(handoff!.summary).toContain(`[${wfId}/work]`);
+		expect(midMsgs.some((m) => m.from === "boss" && m.to === "r1" && m.taskId === reviewTaskId)).toBe(false);
+
+		h.deliverAs("r1", reviewTaskId, "Verified clean", { verdict: "pass" });
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+			10_000,
+			"workflow awaiting_settlement after terminal review",
+		);
+		const endMsgs = h.feed.allMessages();
+		const finalReport = endMsgs.find(
+			(m) => m.from === "r1" && m.to === "boss" && m.kind === "report" && m.taskId === reviewTaskId,
+		);
+		expect(finalReport, `expected terminal r1 -> boss report on timeline: ${JSON.stringify(endMsgs)}`).toBeDefined();
+		expect(finalReport!.ok).toBe(true);
+		expect(finalReport!.summary).toContain(`[${wfId}/review PASS]`);
+
+		// Step failure (e.g. turn error / crash) also surfaces a failed receipt on the timeline.
+		const failing = await h.rt.createWf("boss", { target: "w1", goal: "Fail step", readOnly: true });
+		expect(failing.ok, failing.message).toBe(true);
+		const failWfId = failing.wfId!;
+		const failTaskId = await h.waitForStepTask(failWfId, "step");
+		h.rt.pool.runTask = async () => ({ status: "failed", text: "boom" });
+		const failHost = (
+			h.rt as unknown as {
+				host: {
+					onWorkflowTaskFailed: (input: {
+						taskId: string;
+						workflowId: string;
+						workflowNodeId: string;
+						reason: string;
+						senderName?: string;
+					}) => boolean;
+				};
+			}
+		).host;
+		expect(
+			failHost.onWorkflowTaskFailed({
+				taskId: failTaskId,
+				workflowId: failWfId,
+				workflowNodeId: "step",
+				reason: "Unexpected runtime error",
+				senderName: "w1",
+			}),
+		).toBe(true);
+		const failMsg = h.feed
+			.allMessages()
+			.find((m) => m.from === "w1" && m.to === "boss" && m.kind === "receipt" && m.ok === false && m.taskId === failTaskId);
+		expect(failMsg, "expected failed workflow step receipt on timeline").toBeDefined();
+		expect(failMsg!.summary).toContain(`[${failWfId}/step FAILED]`);
+	});
 });
