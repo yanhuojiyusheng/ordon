@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ActivityRosterEntry } from "./activity.js";
-import { existsSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { basename, join, relative } from "node:path";
 import {
 	loadConfigForHost,
@@ -12,24 +12,16 @@ import {
 	type GlobalConfigNotice,
 } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
-import { type NotPromise, ProjectBusyError, withStateLock } from "../project/lock.js";
-import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, pauseStateFile, memberDeliverableFile, reportFile, STEWARD_LOCK_DIR, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
+import { type NotPromise, withStateLock } from "../project/lock.js";
+import { DEFAULT_TEAM, pauseStateFile, memberDeliverableFile, reportFile, STEWARD_LOCK_DIR, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
 import { runBgTaskForHost, type BgTaskExecHost } from "./bg-task-exec.js";
-import {
-	executeMemberNoteForHost,
-	prependNotesForHost,
-	readNotesForHost,
-	writeNotesForHost,
-	type RuntimeNotesHost,
-} from "./runtime-notes.js";
-import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
+import { resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RackEvent, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
-import { actingSuperiorOfDepartment, activeManagerOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, directReportsOf, isSameOrDirectChildDepartment, membersOf, migrateDirect, parentOf, permanentDirectSpan, vacancies } from "../team/department.js";
-import { locate } from "../team/authz.js";
+import { actingSuperiorOfDepartment, activeManagerOfDepartment, alignDepartments, departmentOf, departmentTreeOrder, directReportsOf, membersOf, migrateDirect, parentOf, permanentDirectSpan, vacancies } from "../team/department.js";
 import type { PoolToolParams } from "../tools/pool-schema.js";
 import type {
 	BossCreateWfParams,
@@ -66,12 +58,9 @@ import { WfChangesTracker } from "./wf-changes.js";
 import { drainPoolQueueForHost, handlePoolActionForHost, markTemporaryPoolAutoReleasePending, sweepTemporaryPoolsForHost, type PoolActionResult, type PoolSchedulerHooks } from "./tasks/pool-scheduler.js";
 import { createTaskForHost, type CreateTaskWorkflowMeta } from "./tasks/create-task.js";
 import type { ApprovalRecord } from "../team/hire.js";
-import { ensureDirs, expireRecalls, bareRecord, fireMembers, loadTeam, readBoard, readDepartmentBoard, saveTeam, saveTeamNow, writeBoard, writeDepartmentBoard, writeJsonAtomic } from "../team/team.js";
+import { ensureDirs, expireRecalls, loadTeam, saveTeam } from "../team/team.js";
 import {
 	DEFAULT_CONFIG,
-	ZERO_COST,
-	ZERO_USAGE,
-	maxUsage,
 	type Member,
 	type MemberCost,
 	type MemberStatus,
@@ -81,14 +70,13 @@ import {
 	type ThinkingLevel,
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
-import { sanitizeCellText } from "../tui/view/canvas.js";
 import {
 	AcceptanceRunner,
 	computeWorktreeContentDigest,
 	computeWorktreeContentFingerprint,
 	observeMemberVerificationForHost,
 } from "./acceptance-runner.js";
-import { type BossFault, sanitizeBossFault } from "./boss-fault.js";
+import type { BossFault } from "./boss-fault.js";
 import {
 	BgTaskManager,
 	extractBgCheckSummary,
@@ -99,16 +87,16 @@ import { formatVerificationBlock, isTrustworthyVerificationCommand } from "./ver
 import { readAllTaskVerifications, readTaskVerification, recordTaskVerification } from "./verification-store.js";
 import { readMemberProfiles } from "./member-profile.js";
 import { incrementOpsCounters, readOpsCounters, type TeamOpsCounters } from "./ops-counters.js";
-import { applyBoardMutation, type BoardMutationInput } from "./board-edit.js";
+import type { BoardMutationInput } from "./board-edit.js";
 import { deriveTaskTitle, resolveTaskGoal, type DismissedFinding, type TaskBrief, type TaskPatchInput, type WriteScopeEntry } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, SteerBatcher, type FollowUpPruneResult, type QueuedFollowUp } from "./followup-batch.js";
-import { buildMemberState, type MemberTaskEntry, type StewardState, type WorkflowBoardEntry } from "./inject.js";
-import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
-import { appendTokenTrace, readTokenTrace, type TokenTraceRecord } from "./token-trace.js";
+import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
+import type { CostReportRow, TaskMetricRecord } from "./metrics.js";
+import type { TokenTraceRecord } from "./token-trace.js";
 import { PlanState } from "./plan-state.js";
-import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
+import type { TaskUsageTracker } from "./task-usage.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
@@ -122,6 +110,16 @@ import {
 	flushStoppedTaskHistoryForHost,
 	stopMemberWorkForHost,
 } from "./roster/recall.js";
+import { fireArchivedMembersForHost } from "./roster/temporary-release.js";
+import {
+	BossDeliveryBuffer,
+	DEFAULT_STALE_OWNER_BUFFER_MS,
+	sweepStaleBossOwnerBuffers,
+} from "./delivery/boss-buffer.js";
+import { fileStatKey, PauseController } from "./pause-controller.js";
+import { UsageAccountant } from "./usage-accounting.js";
+import { WaitStallInspector } from "./wait-stall-inspector.js";
+import { WorkflowBoardService } from "./workflow-board.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
 import { TaskController, stampPlanEpoch } from "./runtime-tasks.js";
@@ -147,7 +145,6 @@ import {
 	type QueuedTask,
 	type ReloadTask,
 	type ReloadWaitState,
-	type ReloadWaitingMember,
 	type ResumeResult,
 	type RuntimeHost,
 	type SendTalkResult,
@@ -155,14 +152,14 @@ import {
 	type TalkResult,
 	type UpdatePlanResult,
 	type UpdateTaskResult,
-	type UsageEvent,
+	type WorkflowBoardReadResult,
+	type WorkflowBoardWriteResult,
 } from "./runtime-types.js";
-import { NOTE_STOPPED, StatusTracker } from "./status.js";
+import { StatusTracker } from "./status.js";
 import { lookupTaskHistoryById, MAX_TASK_HISTORY, readTaskHistory, readTaskHistoryMap, type InFlightTaskRecord, type TaskHistoryRecord } from "./task-history.js";
-import { readRegularFileSync } from "./safe-read-file.js";
-import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
+import { readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
-import { detectWaitStalls, resolveWaitSeconds, WaitBarrierManager, type BarrierEntry, type NotificationGuard, type WaitEventType, type WaitMode, type WaitRequest } from "./wait-barrier.js";
+import { resolveWaitSeconds, WaitBarrierManager, type NotificationGuard, type WaitEventType, type WaitRequest } from "./wait-barrier.js";
 import {
 	headTreeOf,
 	inspectSnapshotDrift,
@@ -197,27 +194,7 @@ export type {
 	UpdateTaskResult,
 } from "./runtime-types.js";
 export type { PendingTask } from "./task-journal.js";
-export { isRuntimeInstanceActive, messageFrom, replyRoute };
-
-/** /** Lightweight metadata signature of a file (inode + mtime + size); writeJsonAtomic swaps in a new inode each time, so cross-process changes are seen instantly. */
-/** Readable one-liner for a failed pause-file write (the lock's `ProjectBusyError` and filesystem errors already carry their own message). */
-function pausePersistMessage(error: unknown): string {
-	const text = error instanceof Error ? error.message.trim() : String(error).trim();
-	return text.length > 0 ? text : "unknown error";
-}
-
-function fileStatKey(path: string): string {
-	try {
-		const stat = statSync(path);
-		return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
-	} catch {
-		return "missing";
-	}
-}
-
-/** /** Expiry threshold for the session-owned Boss buffer files (`boss-buffer.owner-*.json`): 7 days without an update counts as leftover from an abandoned session. */
-export const DEFAULT_STALE_OWNER_BUFFER_MS = 7 * 24 * 60 * 60 * 1000;
-const BOSS_OWNER_BUFFER_RE = /^boss-buffer\.owner-.+\.json$/;
+export { DEFAULT_STALE_OWNER_BUFFER_MS, isRuntimeInstanceActive, messageFrom, replyRoute, sweepStaleBossOwnerBuffers };
 
 /** /** Cap of the completed member RPC reply cache: only enough to cover the redelivery window; overflow evicts in insertion order, never persisted. */
 const MEMBER_RPC_REPLY_CACHE_LIMIT = 200;
@@ -300,85 +277,17 @@ export function memberRpcShapeKey(member: string, generation: number, request: M
 }
 
 /**
- *  * Sweep `boss-buffer.owner-*.json` left behind by long-abandoned sessions:
- *  * - skip this active session's own owner file (`keepSessionId`), the shared `boss-buffer.json`, and non-regular files (directories/symlinks);
- *  * - delete only when both the file's `mtimeMs` and (if readable) the JSON's `updatedAt` exceed `maxAgeMs`, after a second check inside the non-blocking `state` lock;
- *  * - when the lock is busy or the filesystem throws, skip conservatively: normal foreground operation is unaffected.
- */
-export function sweepStaleBossOwnerBuffers(
-	paths: Pick<StewardPaths, "root" | "locks">,
-	options: { keepSessionId?: string; maxAgeMs?: number; now?: number } = {},
-): string[] {
-	if (!existsSync(paths.root)) return [];
-	const maxAgeMs = Math.max(0, options.maxAgeMs ?? DEFAULT_STALE_OWNER_BUFFER_MS);
-	const now = options.now ?? Date.now();
-	const keepFile = options.keepSessionId ? bossBufferOwnerFile(paths, options.keepSessionId) : undefined;
-	let names: string[];
-	try {
-		names = readdirSync(paths.root);
-	} catch {
-		return [];
-	}
-	const isStaleOwnerBuffer = (file: string): boolean => {
-		let st: ReturnType<typeof lstatSync>;
-		try {
-			st = lstatSync(file);
-		} catch {
-			return false;
-		}
-		if (!st.isFile() || st.isSymbolicLink()) return false;
-		if (now - st.mtimeMs < maxAgeMs) return false;
-		try {
-			const text = readRegularFileSync(file);
-			if (text !== undefined) {
-				const parsed = JSON.parse(text) as { updatedAt?: unknown };
-				if (typeof parsed?.updatedAt === "number" && Number.isFinite(parsed.updatedAt) && now - parsed.updatedAt < maxAgeMs) {
-					return false;
-				}
-			}
-		} catch {
-			// // Corrupted and mtime past the threshold: cleanup by mtime is allowed.
-		}
-		return true;
-	};
-	const candidates: string[] = [];
-	for (const name of names) {
-		if (!BOSS_OWNER_BUFFER_RE.test(name)) continue;
-		const file = join(paths.root, name);
-		if (keepFile && file === keepFile) continue;
-		if (isStaleOwnerBuffer(file)) candidates.push(file);
-	}
-	if (candidates.length === 0) return [];
-	const removed: string[] = [];
-	try {
-		withStateLock(
-			paths,
-			() => {
-				for (const file of candidates) {
-					if (!isStaleOwnerBuffer(file)) continue;
-					try {
-						rmSync(file, { force: true });
-						removed.push(file);
-					} catch {
-						// // A single failed deletion is skipped.
-					}
-				}
-			},
-			{ timeoutMs: 0 },
-		);
-	} catch {
-		// // State lock is busy: skip this round and leave it to the next sweep.
-	}
-	return removed;
-}
-
-/**
- *  * Steward's runtime orchestrator: ties config, roster, the rack pool, state tracking and the three domain controllers together.
+ *  * Steward's runtime orchestrator: ties config, roster, the rack pool, state tracking and the domain controllers together.
  *
  *
- *  * - `roster` ([runtime-roster.ts](runtime-roster.ts)): headcount, approvals, pause/recall, departments and handover
+ *  * - `roster` ([runtime-roster.ts](runtime-roster.ts)): headcount, approvals, recall, departments and handover
  *  * - `delivery` ([runtime-delivery.ts](runtime-delivery.ts)): receipt routing, wait barriers, reports and manager delegation
  *  * - `tasks` ([runtime-tasks.ts](runtime-tasks.ts)): task ledger, dispatch, isolated rework, cancellation, finish and the execution pipeline
+ *  * - `pause` ([pause-controller.ts](pause-controller.ts)): team-wide pause/resume lifecycle and `pause.json` coordination
+ *  * - `bossBuffer` ([delivery/boss-buffer.ts](delivery/boss-buffer.ts)): Boss undelivered buffer persistence, replay queue, and flush orchestration
+ *  * - `usage` ([usage-accounting.ts](usage-accounting.ts)): token/cost/session usage watermarks, turn traces, and cost reporting
+ *  * - `waitInspector` ([wait-stall-inspector.ts](wait-stall-inspector.ts)): wait-graph stall/deadlock detection and reload wait-state handoff
+ *  * - `boards` ([workflow-board.ts](workflow-board.ts)): root/department/workflow boards and handover notes
  */
 /** Empty roster placeholder for recovery mode: no members, no departments, nothing the recovery commands could accidentally write back. */
 function recoveryRoster(paths: StewardPaths): Team {
@@ -422,37 +331,18 @@ export class StewardRuntime {
 	private readonly worktrees: WorktreeCoordinator;
 	private readonly planState: PlanState;
 	private readonly waitBarriers = new WaitBarrierManager();
-	private readonly awaitingReplyTargets = new Map<string, Set<string>>();
-	private readonly talkDeliveriesInFlight = new Map<string, number>();
-	private readonly workflowEffectsInFlight = new Map<string, { owner: string; count: number }>();
 	/** /** Completed member RPC replies (`member\u0000requestId` → shape key and reply); a redelivery with the same id is replayed directly. */
 	private readonly memberRpcReplies = new Map<string, { shape: string; reply: MemberRpcReply }>();
 	/** Short-TTL completed `ok: true` replies keyed by canonical shape for idempotent mutating RPCs retried under a fresh `requestId`. */
 	private readonly memberRpcShapeReplies = new Map<string, { reply: MemberRpcReply; completedAt: number }>();
 	/** /** In-flight member RPCs (shape key → first-round promise); a retry with a new id joins this round instead of persisting and delivering again. */
 	private readonly memberRpcInFlight = new Map<string, Promise<MemberRpcReply>>();
-	private readonly wakingWaiters = new Set<string>();
 	private readonly followUpBatcher = new FollowUpBatcher();
 	private readonly steerBatcher = new SteerBatcher();
 	private readonly wfChangesTracker = new WfChangesTracker();
-	private readonly usageTracker = new TaskUsageTracker();
-	/**
-	 *  * Boss follow-ups carried back by reload and not yet delivered.
-	 *
- *
-	 *  * Deliberately **not** sharing the queue with the regular buffer: the regular queue's existing contract is that `flush` merges deliveries, whereas replay
-	 *  * entries must leave the queue right when the session is rebuilt; mixing them would make regular entries delivered one by one, and re-flushed after a failed backfill.
-	 */
-	private replayedBoss: QueuedFollowUp[] = [];
 	private readonly memberSnapshots = new Map<string, SnapshotMemory>();
 	private teamStatKey: string | undefined;
 	private approvalStatKey: string | undefined;
-	/** Stat key of the shared `pause.json` last read, so `reload()` can notice another foreground's pause/resume without re-parsing on every call. */
-	private pauseStatKey: string | undefined;
-	/** Last failed attempt to write the shared pause file: the pause is then only in memory, so the next entry check retries the write via compare-and-write against the failure baseline instead of blindly resurrecting a pause another foreground already resumed. */
-	private pausePersistFailure: string | undefined;
-	/** Baseline snapshot of `(pause.json, pause.json.resumed)` captured when `persistPauseState()` failed; a retry only writes when both still match verbatim under the state lock. */
-	private pausePersistBaseline: { pauseContent: string | undefined; tombstoneContent: string | undefined } | undefined;
 	private defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	private dispatchBatch: Promise<void> | undefined;
 	/** /** Other writers may only start once the writer working directly in the git main directory has finished. */
@@ -465,27 +355,6 @@ export class StewardRuntime {
 	private taskQueues = new Map<string, Promise<void>>();
 	/** /** Gate closed: once clear is confirmed no new dispatch is accepted (M2). */
 	private closing = false;
-	/** /** Whether the team has paused work (pause saves the current state; resume only wakes the members that were working and re-anchors their status blocks, idle members stay idle). */
-	private paused = false;
-	private pausedReason: string | undefined;
-	/** Whether boss itself was paused along with the team (so `/steward resume` wakes boss too). */
-	private bossPaused = false;
-	/** Latest foreground boss abnormal interruption (persisted in `pause.json` when auto-paused, cleared on resume or next boss turn). */
-	private bossFault: BossFault | undefined;
-	private pausedTasks: ReloadTask[] = [];
-	private pausedTalkMembers: string[] = [];
-	// * Owner tag of each talk-only pause entry as loaded from or written to `pause.json`; a name absent here is the legacy untagged form.
-	private pausedTalkOwners = new Map<string, string>();
-	/**
-	 *  * talk members whose wake-up failed and are waiting for the next `resume` to retry (name → member generation at the moment of failure).
-	 *  * A failure must not collapse into "stopped" semantics: the state stays interrupted with the paused wording, and only "this person has not been woken yet" is recorded.
-	 *  * The generation must be the one at the moment of failure; it guards against leftovers of the old name after "same name allowed a new generation".
-	 */
-	private retryMembers = new Map<string, number>();
-	/** /** FIFO serial queue for pause/resume: only one may run at a time, later callers queue behind the previous one until it settles. */
-	private lifecycle: Promise<void> = Promise.resolve();
-	/** Barrier owners whose in-memory barriers were snapshotted for a `/reload` handoff (skip handover-book dump on shutdown). */
-	private reloadPreservedBarrierOwners: Set<string> | undefined;
 	/** /** Timer for the background sweep of idle temp directories (first run 15 seconds after startup, then every 30 minutes). */
 	private tmpSweepTimer: NodeJS.Timeout | undefined;
 	private tmpSweepInterval: NodeJS.Timeout | undefined;
@@ -493,6 +362,11 @@ export class StewardRuntime {
 	private target: string | undefined;
 
 	private readonly options: StewardRuntimeOptions;
+	private readonly usage: UsageAccountant;
+	private readonly boards: WorkflowBoardService;
+	private readonly waitInspector: WaitStallInspector;
+	private readonly bossBuffer: BossDeliveryBuffer;
+	private readonly pause: PauseController;
 	private readonly roster: RosterController;
 	private readonly delivery: DeliveryController;
 	private readonly tasks: TaskController;
@@ -566,12 +440,17 @@ export class StewardRuntime {
 				}
 			},
 			(name, totalActiveMs) => {
-				this.persistMemberActiveMs(name, totalActiveMs);
+				this.usage.persistMemberActiveMs(name, totalActiveMs);
 			},
 			// Roster notices from the status hydrate reach the same user-visible channel as every other runtime warning (once, not per poll).
 			(message) => this.notifyWarning(message),
 		);
 
+		this.usage = this.createUsageAccountant();
+		this.boards = this.createWorkflowBoardService();
+		this.waitInspector = this.createWaitStallInspector();
+		this.bossBuffer = this.createBossDeliveryBuffer();
+		this.pause = this.createPauseController();
 		this.host = this.createHostBridge();
 		this.taskStore = new TaskStore(this.paths, {
 			// // The ledger exists at startup but cannot be read (0 bytes / bad JSON / missing field): warn immediately,
@@ -583,11 +462,181 @@ export class StewardRuntime {
 		this.delivery = new DeliveryController(this.host);
 		this.tasks = new TaskController(this.host);
 		this.tasks.loadAssignedTasks();
-		this.loadPauseState();
-		this.rehydrateUsageFromTokenTrace();
-		this.hydratePersistedBossBuffer();
+		this.pause.loadPauseState();
+		this.usage.rehydrateUsageFromTokenTrace();
+		this.bossBuffer.hydratePersistedBossBuffer();
 		this.pool.onMemberRpc((member, request) => this.handleMemberRpc(member, request));
 		registerRuntimeInstance(this.instanceId);
+	}
+
+	/** Compatibility accessors delegating to collaborators for white-box tests. */
+	private get usageTracker(): TaskUsageTracker {
+		return this.usage.usageTracker;
+	}
+
+	private get paused(): boolean {
+		return this.pause.paused;
+	}
+
+	private set paused(value: boolean) {
+		this.pause.paused = value;
+	}
+
+	private get pausedTasks(): ReloadTask[] {
+		return this.pause.pausedTasks;
+	}
+
+	private set pausedTasks(value: ReloadTask[]) {
+		this.pause.pausedTasks = value;
+	}
+
+	private get pausedTalkMembers(): string[] {
+		return this.pause.pausedTalkMembers;
+	}
+
+	private set pausedTalkMembers(value: string[]) {
+		this.pause.pausedTalkMembers = value;
+	}
+
+	private get retryMembers(): Map<string, number> {
+		return this.pause.retryMembers;
+	}
+
+	private createUsageAccountant(): UsageAccountant {
+		const rt = this;
+		return new UsageAccountant({
+			get paths() { return rt.paths; },
+			get config() { return rt.config; },
+			get team() { return rt.team; },
+			get tracker() { return rt.tracker; },
+			get assignedTasks() { return rt.assignedTasks; },
+			get defaultModel() { return rt.defaultModel; },
+			get closing() { return rt.closing; },
+			reload: () => rt.reload(),
+			markRosterSaved: () => rt.markRosterSaved(),
+			worktreeOf: (taskId) => rt.worktreeOf(taskId),
+			ensureActiveUsageBuckets: (member, generation, snapshot, options) =>
+				rt.tasks.ensureActiveUsageBuckets(member, generation, snapshot, options),
+			resetFooterDelta: (member) => rt.delivery.resetFooterDelta(member),
+			onChange: () => { rt.options.onChange?.(); },
+		});
+	}
+
+	private createWorkflowBoardService(): WorkflowBoardService {
+		const rt = this;
+		return new WorkflowBoardService({
+			get paths() { return rt.paths; },
+			get team() { return rt.team; },
+			get assignedTasks() { return rt.assignedTasks; },
+			reload: () => rt.reload(),
+			reloadAssignedTasks: () => rt.tasks.reloadAssignedTasks(),
+			mutateAssignedTasks: (mutate, options) => rt.tasks.mutateAssignedTasks(mutate, options),
+			codenameOf: (name) => rt.codenameOf(name),
+			syncMemberContext: (member, reanchor) => rt.syncMemberContext(member, reanchor),
+			emitViz: (event) => rt.emitViz(event),
+			onChange: () => { rt.options.onChange?.(); },
+		});
+	}
+
+	private createWaitStallInspector(): WaitStallInspector {
+		const rt = this;
+		return new WaitStallInspector({
+			get paths() { return rt.paths; },
+			get config() { return rt.config; },
+			get team() { return rt.team; },
+			get pool() { return rt.pool; },
+			get tracker() { return rt.tracker; },
+			get bgTasks() { return rt.bgTasks; },
+			get waitBarriers() { return rt.waitBarriers; },
+			get followUpBatcher() { return rt.followUpBatcher; },
+			get steerBatcher() { return rt.steerBatcher; },
+			get pending() { return rt.pending; },
+			get assignedTasks() { return rt.assignedTasks; },
+			get stoppingMembers() { return rt.stoppingMembers; },
+			get bossState() { return rt.bossLiveState; },
+			get stopped() { return rt.stopped; },
+			get closing() { return rt.closing; },
+			get isPaused() { return rt.pause.isPaused; },
+			hasBufferedBossDeliveries: () => rt.bossBuffer.hasBufferedBossDeliveries(),
+			pausedTarget: (name) => rt.pausedTarget(name),
+			pendingApproval: () => rt.pendingApproval(),
+			codenameOf: (name) => rt.codenameOf(name),
+			hasIdleCoalesce: (owner) => rt.delivery.hasIdleCoalesce(owner),
+			deliverBossStallNotice: (payload, receiptsDone) => {
+				rt.delivery.deliverBossDirect(payload, true, receiptsDone ? { receiptsDone } : undefined);
+			},
+			deliverMemberStallNotice: (target, payload, department, receiptsDone) => {
+				rt.delivery.deliverMemberDirect(target, payload, {
+					from: "steward",
+					department,
+					...(receiptsDone ? { receiptsDone } : {}),
+				});
+			},
+			formatActiveProgress: (owner) => rt.formatActiveProgress(owner),
+			formatCapacityFooter: (owner, options) => rt.formatCapacityFooter(owner, options),
+			hasActiveWorkflowForOwner: (owner, workflowId) => rt.hasActiveWorkflowForOwner(owner, workflowId),
+			releaseWaitBarrier: (owner, reason, deliver) => rt.releaseWaitBarrier(owner, reason, deliver),
+		});
+	}
+
+	private createBossDeliveryBuffer(): BossDeliveryBuffer {
+		const rt = this;
+		return new BossDeliveryBuffer({
+			get paths() { return rt.paths; },
+			get options() { return rt.options; },
+			get waitBarriers() { return rt.waitBarriers; },
+			get followUpBatcher() { return rt.followUpBatcher; },
+			get steerBatcher() { return rt.steerBatcher; },
+			isBossBarrierPreservedForReload: () => rt.waitInspector.isBossBarrierPreservedForReload(),
+			cancelBossIdleCoalesce: () => rt.delivery.cancelIdleCoalesce("boss"),
+			announceViaDelivery: (text, urgent, opts) => rt.delivery.announceToBoss(text, urgent, opts),
+			flushFollowUpsViaDelivery: (owner) => rt.delivery.flushFollowUps(owner),
+			flushSteersViaDelivery: (owner) => rt.delivery.flushSteers(owner),
+		});
+	}
+
+	private createPauseController(): PauseController {
+		const rt = this;
+		return new PauseController({
+			get paths() { return rt.paths; },
+			get options() { return rt.options; },
+			get team() { return rt.team; },
+			get pool() { return rt.pool; },
+			get tracker() { return rt.tracker; },
+			get worktrees() { return rt.worktrees; },
+			get waitBarriers() { return rt.waitBarriers; },
+			get followUpBatcher() { return rt.followUpBatcher; },
+			get steerBatcher() { return rt.steerBatcher; },
+			get usageTracker() { return rt.usage.usageTracker; },
+			get bgTasks() { return rt.bgTasks; },
+			get acceptanceRunner() { return rt.acceptanceRunner; },
+			get pending() { return rt.pending; },
+			get assignedTasks() { return rt.assignedTasks; },
+			get taskStore() { return rt.taskStore; },
+			get stopped() { return rt.stopped; },
+			get closing() { return rt.closing; },
+			reload: () => rt.reload(),
+			codenameOf: (name) => rt.codenameOf(name),
+			usageOf: (name) => rt.usageOf(name),
+			isCurrentTask: (task) => rt.isCurrentTask(task),
+			assignedTasksOf: (name) => rt.assignedTasksOf(name),
+			snapshotReloadTasks: () => rt.snapshotReloadTasks(),
+			pausePendingTasks: (taskIds) => rt.tasks.pausePendingTasks(taskIds),
+			resumeTasksCore: (interrupted, waitState) => rt.resumeTasksCore(interrupted, waitState),
+			ensureActiveUsageBuckets: (member, generation, snapshot) =>
+				rt.tasks.ensureActiveUsageBuckets(member, generation, snapshot),
+			drainBossBarrierBuffer: () => rt.bossBuffer.drainBossBarrierBuffer(),
+			restoreBossBuffer: (items) => rt.restoreBossBuffer(items),
+			persistBossBarrierItems: (items) => { rt.bossBuffer.persistItemsToStore(items); },
+			handoverWaitBarrier: (owner, department, options) => rt.delivery.handoverWaitBarrier(owner, department, options),
+			releaseWorktree: (member) => rt.releaseWorktree(member),
+			syncMemberContext: (name, reanchor) => rt.syncMemberContext(name, reanchor),
+			reconcileHomeBinding: (name) => rt.reconcileHomeBinding(name),
+			replayHandovers: () => rt.roster.replayHandovers(),
+			recoverPendingReceipts: () => rt.delivery.recoverPendingReceipts(),
+			retryDeferredTemporaryReleases: () => rt.retryDeferredTemporaryReleases(),
+			emitViz: (event) => rt.emitViz(event),
+		});
 	}
 
 	private createHostBridge(): RuntimeHost {
@@ -638,7 +687,7 @@ export class StewardRuntime {
 			get bossState() { return rt.bossLiveState; },
 			get stopped() { return rt.stopped; },
 			get closing() { return rt.closing; },
-			get isPaused() { return rt.paused; },
+			get isPaused() { return rt.pause.isPaused; },
 
 			reload: () => rt.reload(),
 			save: () => rt.save(),
@@ -950,21 +999,16 @@ export class StewardRuntime {
 					const released = this.releaseWaitBarrier(sender.name, "timeout", true);
 					// A parked copy is already owned by the caller's own sink and will flush; a fallback wake on top of it double-wakes the reader.
 					if (!released.delivered && !released.parked) {
-						const suffix = released.remaining.length ? ` (still in flight: ${released.remaining.join(", ")})` : "";
-						const progress = this.formatActiveProgress(sender.name);
-						const capacityFooter = this.formatCapacityFooter(sender.name, { forceFull: true });
-						const wakeText = progress
-							? `Wait timed out${suffix}; current in-flight progress:\n${progress}\nFollow up as needed or keep going.${capacityFooter}`
-							: `Wait timed out${suffix}; check the current progress and keep going.${capacityFooter}`;
+						const wake = this.waitInspector.formatWaitTimeoutWake(sender.name, released.remaining);
 						this.emitViz({
 							kind: "message",
 							from: "system",
 							to: sender.name,
 							toLabel: sender.codename,
 							messageKind: "system",
-							summary: `Wait timed out${suffix}`,
+							summary: wake.summary,
 						});
-						this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.replyToManager(actor, wakeText));
+						this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.replyToManager(actor, wake.text));
 					}
 				} else if (event.kind === "delegate") {
 					this.trackMemberCallbackPromise("runtime-member-event", member, this.handleDelegate(actor, event));
@@ -977,11 +1021,11 @@ export class StewardRuntime {
 			const active = this.team.members[member];
 			if (!active || (generation !== undefined && generation !== (active.generation ?? 1))) return;
 			if (event.kind === "agent_start") {
-				this.awaitingReplyTargets.delete(member);
-				this.wakingWaiters.delete(member);
+				this.waitInspector.clearAwaitingReply(member);
+				this.waitInspector.clearWakingWaiter(member);
 			}
 			if (event.kind === "request_start") {
-				this.wakingWaiters.delete(member);
+				this.waitInspector.clearWakingWaiter(member);
 				if (this.waitBarriers.has(member)) {
 					this.releaseWaitBarrier(member, "interrupted", true);
 				}
@@ -1011,38 +1055,12 @@ export class StewardRuntime {
 				return;
 			}
 			if (event.kind === "turn_trace") {
-				const st = this.tracker.get(member);
-				const taskId = st?.taskId;
-				const traceModel = event.trace.model;
-				if (!st?.actualModel && traceModel?.provider && (traceModel.requestedId || traceModel.id)) {
-					const actual = `${traceModel.provider}/${traceModel.requestedId ?? traceModel.id}`;
-					const thinking = isThinkingLevel(traceModel.thinkingLevel) ? traceModel.thinkingLevel : undefined;
-					this.tracker.setActualModel(member, {
-						model: actual,
-						...(thinking ? { thinkingLevel: thinking } : {}),
-					});
-				}
-				if (event.trace.compression?.kind && event.trace.compression.kind !== "none") {
-					this.delivery.resetFooterDelta(member);
-				}
-				appendTokenTrace(this.paths, {
-					version: 1,
-					agent: {
-						name: member,
-						codename: active.codename || member,
-						role: active.role,
-						department: active.department ?? "",
-						generation: active.generation ?? 1,
-					},
-					...(taskId ? { taskId } : {}),
-					...event.trace,
-				});
-				this.options.onChange?.();
+				this.usage.recordTurnTrace(member, active, event.trace);
 				return;
 			}
 			if (event.kind === "usage") {
 				try {
-					this.absorbUsage(member, event, generation);
+					this.usage.absorbUsage(member, event, generation);
 					this.tracker.observe(member, event);
 				} catch (error) {
 					appendCrashLog({
@@ -1061,10 +1079,10 @@ export class StewardRuntime {
 			}
 			this.tracker.observe(member, event);
 			if (event.kind === "settled" && typeof event.id !== "string") {
-				this.awaitingReplyTargets.delete(member);
-				this.wakingWaiters.delete(member);
+				this.waitInspector.clearAwaitingReply(member);
+				this.waitInspector.clearWakingWaiter(member);
 			} else if (event.kind === "waiting") {
-				this.wakingWaiters.delete(member);
+				this.waitInspector.clearWakingWaiter(member);
 			}
 			let flushedOnEvent = false;
 			if (
@@ -1256,13 +1274,12 @@ export class StewardRuntime {
 		// // and `flushActiveDurations()` depends on `persistMemberActiveMs()` (it returns early once `closing=true`);
 		// // releasing this instance's non-paused worktreeClaim first also stops the isolated directory from staying locked long after a same-process session switch or shutdown.
 		unregisterRuntimeInstance(this.instanceId);
-		if (!this.paused) this.tasks.releaseOwnWorktreeClaims();
+		if (!this.pause.isPaused) this.tasks.releaseOwnWorktreeClaims();
 		this.roster.preserveFollowUps();
 		// Member-side barriers have no replay channel of their own: persist their buffered receipts into the durable handover book before the gate closes,
 		// otherwise a stop would drop an acceptance notice whose marker the ledger still keeps. It must run BEFORE the parking below: a failed book write
 		// re-enters the item into the batchers, and parking afterwards is the only chance to keep its original text instead of a generic recovery notice.
-		this.delivery.preserveWaitBarriers(this.reloadPreservedBarrierOwners);
-		this.reloadPreservedBarrierOwners = undefined;
+		this.delivery.preserveWaitBarriers(this.waitInspector.takeReloadPreservedBarrierOwners());
 		// Boss undelivered entries have their own durable channel: park them before the batchers are cleared below, so a stop neither loses a receipt
 		// nor leaves the ledger marker dangling. Member leftovers that could not reach the handover book are parked in the deferred file and re-routed once
 		// at the next startup.
@@ -1272,26 +1289,18 @@ export class StewardRuntime {
 			this.delivery.persistLeftoverMemberBuffers();
 		}
 		// A failed buffer write restores the entries into the replay queue, which the quit branch drops: park identical copies for the next startup.
-		if (this.replayedBoss.length > 0) this.delivery.persistBossCopies(this.replayedBoss);
+		const leftoverBoss = this.bossBuffer.peekReplayedBoss();
+		if (leftoverBoss.length > 0) this.delivery.persistBossCopies(leftoverBoss);
 		this.delivery.persistLeftoverMemberBuffers();
 		this.tasks.flushPendingBossMetrics();
 		this.tracker.flushActiveDurations();
 		this.started = false;
 		this.stopped = true;
 		this.closing = true;
-		this.paused = false;
-		this.pausedReason = undefined;
-		this.bossPaused = false;
-		this.bossFault = undefined;
-		this.pausedTasks = [];
-		this.pausedTalkMembers = [];
-		this.pausedTalkOwners.clear();
-		this.retryMembers.clear();
+		this.pause.resetOnStop();
 		this.approvalDialog?.abort();
 		this.waitBarriers.clear();
-		this.awaitingReplyTargets.clear();
-		this.talkDeliveriesInFlight.clear();
-		this.wakingWaiters.clear();
+		this.waitInspector.clear();
 		this.delivery.cancelIdleCoalesce();
 		this.delivery.cancelTailAlertWake();
 		this.delivery.resetFooterDelta();
@@ -1339,19 +1348,19 @@ export class StewardRuntime {
 	}
 
 	get isPaused(): boolean {
-		return this.paused;
+		return this.pause.isPaused;
 	}
 
 	get pauseReason(): string | undefined {
-		return this.pausedReason;
+		return this.pause.pauseReason;
 	}
 
 	get isBossPaused(): boolean {
-		return this.bossPaused;
+		return this.pause.isBossPaused;
 	}
 
 	get currentBossFault(): BossFault | undefined {
-		return this.bossFault;
+		return this.pause.currentBossFault;
 	}
 
 	get bossState(): string {
@@ -1360,780 +1369,27 @@ export class StewardRuntime {
 
 	/** Record or replace the current foreground boss abnormal interruption for UI display. */
 	setBossFault(fault: BossFault | undefined): void {
-		this.bossFault = fault ? sanitizeBossFault(fault) : undefined;
-		this.options.onChange?.();
+		this.pause.setBossFault(fault);
 	}
 
 	/** Clear the foreground boss interruption notice (e.g. when a new boss turn starts or resume finishes). */
 	clearBossFault(): void {
-		if (this.bossFault === undefined) return;
-		this.bossFault = undefined;
-		this.options.onChange?.();
+		this.pause.clearBossFault();
 	}
 
 	/** Whether any member work, retry queue, foreign foreground task, or background command is currently active and needs pausing. */
 	hasActiveWorkToPause(): boolean {
-		if (this.closing || this.stopped) return false;
-		this.reload();
-		this.pruneRetryMembers();
-		if (this.pending.size > 0 || this.retryMembers.size > 0 || this.bgTasks.runningCountAll() > 0) return true;
-		if (this.carriedRetryTasks().length > 0) return true;
-		const working = new Set<string>();
-		for (const name of Object.keys(this.team.members)) {
-			const state = this.tracker.get(name)?.state;
-			if (state === "running" || state === "waiting" || state === "stuck") {
-				working.add(name);
-				if (!this.tracker.isForeignRun(name)) return true;
-			}
-		}
-		return this.foreignRunningMembers(working).length > 0;
+		return this.pause.hasActiveWorkToPause();
 	}
 
-	/**
-	 *  * Let one pause/resume own the lifecycle queue: first take over the previous one's lock, wait for it to settle, run itself, and only then let later callers through.
-	 *
- *
-	 *  * A queue instead of a "reject while busy" guard: `pause → resume → pause → resume` flips the boolean `paused` back and forth
-	 *  * (ABA), so returning early would drop a request; with queueing neither direction gets swallowed.
-	 */
-	private async withLifecycle<T>(run: () => Promise<T>): Promise<T> {
-		const previous = this.lifecycle;
-		let release: () => void = () => {};
-		this.lifecycle = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		await previous;
-		try {
-			return await run();
-		} finally {
-			release();
-		}
+	/** Pause every working member (and optionally boss) while keeping tasks, ledger and worktree state; idle members stay idle. */
+	pauseWork(reason?: string, options?: PauseWorkOptions): Promise<PauseResult> {
+		return this.pause.pauseWork(reason, options);
 	}
 
-	/** /** Pause every working member (and optionally boss) while keeping tasks, ledger and worktree state; idle members stay idle. */
-	async pauseWork(reason?: string, options?: PauseWorkOptions): Promise<PauseResult> {
-		return this.withLifecycle(() => this.pauseWorkInner(reason, options));
-	}
-
-	private async pauseWorkInner(reason?: string, options?: PauseWorkOptions): Promise<PauseResult> {
-		if (this.closing || this.stopped) {
-			return {
-				ok: false,
-				pausedTasks: 0,
-				pausedMembers: [],
-				message: "steward is shut down or shutting down; cannot pause.",
-				messageZh: "steward 已关闭或正在清理，无法暂停。",
-			};
-		}
-		const pauseBoss = options?.pauseBoss === true;
-		const incomingFault = options?.bossFault ? sanitizeBossFault(options.bossFault) : undefined;
-		// * The "already paused" answer must be checked against the file, not against memory: another foreground may have resumed meanwhile
-		// * (its resume removes `pause.json`), and answering "already paused" without writing anything would silently lose this pause request.
-		this.reloadPauseState();
-		// * A pause recorded elsewhere does not excuse skipping our own in-flight work: the full flow below re-pauses it and merges both snapshots.
-		const bgRunning = this.bgTasks.runningCountAll();
-		const localWork =
-			this.pending.size > 0 ||
-			this.retryMembers.size > 0 ||
-			bgRunning > 0 ||
-			Object.keys(this.team.members).some((name) => {
-				const status = this.tracker.get(name);
-				const state = status?.state;
-				return (state === "running" || state === "waiting" || state === "stuck") && !this.tracker.isForeignRun(name);
-			});
-		if (this.paused && !localWork) {
-			let updatedMeta = false;
-			if (pauseBoss && !this.bossPaused) {
-				this.bossPaused = true;
-				updatedMeta = true;
-			}
-			if (incomingFault) {
-				this.bossFault = incomingFault;
-				const trimmed = reason?.trim();
-				if (trimmed) this.pausedReason = redactCommandSecrets(trimmed);
-				updatedMeta = true;
-			}
-			if (updatedMeta && !this.stopped && !this.closing) {
-				this.persistPauseState();
-				this.options.onChange?.();
-			}
-			const members = this.pausedMemberNames();
-			return {
-				ok: true,
-				pausedTasks: this.pausedTasks.length,
-				pausedMembers: members,
-				...(this.bossPaused ? { bossPaused: true } : {}),
-				message: `The team is already paused (${members.length} working member(s) saved, ${this.pausedTasks.length} in-flight task(s); idle members stay idle). Call resume (or /steward resume) to continue.`,
-				messageZh: `团队已处于暂停状态（已保存 ${members.length} 名工作成员、${this.pausedTasks.length} 条在途任务；空闲成员保持 idle）。需要恢复时请调用 resume 或 /steward resume。`,
-			};
-		}
-
-		this.reload();
-		const taskSnapshot = this.snapshotReloadTasks();
-		const taskTargets = new Set<string>();
-		const primaryTaskByMember = new Map<string, string>();
-		const workingMembers = new Set<string>();
-		// // Generation snapshot: collected in the same loop as `workingMembers`, so "who should be paused" and "which generation gets paused" are the same set.
-		// // During the awaits below a member can be fired and re-hired under the same name, so afterwards we must not re-scan the roster to fill gaps (the set would drift).
-		const workingGenerations = new Map<string, number>();
-
-		for (const task of taskSnapshot) {
-			if (!this.team.members[task.target]) continue;
-			taskTargets.add(task.target);
-			workingMembers.add(task.target);
-			if (!workingGenerations.has(task.target)) workingGenerations.set(task.target, task.generation);
-			if (!primaryTaskByMember.has(task.target)) primaryTaskByMember.set(task.target, task.taskId);
-		}
-		for (const name of Object.keys(this.team.members)) {
-			const member = this.team.members[name];
-			if (!member) continue;
-			const state = this.tracker.get(name)?.state;
-			if ((state === "running" || state === "waiting" || state === "stuck") && !this.tracker.isForeignRun(name)) {
-				workingMembers.add(name);
-				if (!workingGenerations.has(name)) workingGenerations.set(name, member.generation ?? 1);
-			}
-		}
-
-		// // The retry snapshot left over from a previous round must not be overwritten wholesale this round: `taskSnapshot` only holds what is currently in flight (`pending`),
-		// // while the tasks awaiting retry are precisely no longer in `pending` (their registration failed or pause emptied them). Compute it once: the merge below and the early return both use it.
-		const carried = this.carriedRetryTasks();
-		// // Work that lives in *another* foreground: its ledger rows are `active`/`queued` while nothing in this process's `pending`/tracker owns them.
-		// // Since `pause` is a team-wide switch, this instance must still record the pause instead of answering "all members are idle"; the turns
-		// // themselves cannot be aborted from here, so they are named in the message and left to their owning foreground.
-		const foreignRunning = this.foreignRunningMembers(workingMembers);
-		// // The early-return test must include "only leftover retry items remain": that means somebody still waits to be picked up by the next resume,
-		// // so we must not answer "nothing to pause" and discard the snapshot.
-		// // With only retry members (`retryMembers`) we also cannot return early: `hasPausedTasks()` is already true, and answering "nothing to pause" would
-		// // create a contradictory "isPaused=false yet something still waits to resume" state. Filter candidates by generation/roster first; old-generation leftovers do not count as "work to recover".
-		this.pruneRetryMembers();
-		if (
-			!pauseBoss &&
-			bgRunning === 0 &&
-			taskSnapshot.length === 0 &&
-			workingMembers.size === 0 &&
-			carried.length === 0 &&
-			this.retryMembers.size === 0 &&
-			foreignRunning.length === 0
-		) {
-			return {
-				ok: true,
-				pausedTasks: 0,
-				pausedMembers: [],
-				message: "No member work is running or waiting; all members are idle, so there is nothing to pause.",
-				messageZh: "当前没有运行中或等待中的成员工作，所有成员均为空闲（idle），无需暂停。",
-			};
-		}
-
-		const talkOnlyMembers = [...workingMembers].filter((name) => !taskTargets.has(name));
-		// * The pause reason is user/model-supplied text that reaches pause.json and the injected state block, so M13 redaction applies before it is kept anywhere.
-		const trimmedReason = reason?.trim();
-		const cleanReason = trimmedReason ? redactCommandSecrets(trimmedReason) : undefined;
-		this.paused = true;
-		this.pausedReason = cleanReason;
-		if (pauseBoss) this.bossPaused = true;
-		if (incomingFault) this.bossFault = incomingFault;
-		this.acceptanceRunner.cancelAll();
-		this.bgTasks.cancelAll("team paused");
-		// // The union only affects "which tasks to start on resume"; it does not feed `workingMembers`/`taskTargets` — leftover-snapshot members are not necessarily running,
-		// // so we must not call `pool.abort` for them. Deduplicate by taskId once; for the same id the current round's snapshot wins (it carries this round's latest started/assigner).
-		// // Skipping the merge simply loses tasks: `resumeWorkInner` next time only hands this list to `resumeTasks(ids)` when `savedTasks` is non-empty.
-		const merged = new Map<string, ReloadTask>();
-		for (const task of taskSnapshot) merged.set(task.taskId, task);
-		for (const task of carried) if (!merged.has(task.taskId)) merged.set(task.taskId, task);
-		// // The summary reports "how many entries this pause saved", fixed before the await: if a member is fired meanwhile, `prunePausedMembers`
-		// // removes its entry from `pausedTasks`, and reading `pausedTasks.length` afterwards would under-report (the C10 re-hire scene).
-		const savedCount = merged.size;
-		this.pausedTasks = [...merged.values()];
-		this.pausedTalkMembers = talkOnlyMembers;
-		this.pausedTalkOwners.clear();
-		if (this.options.sessionId) for (const name of talkOnlyMembers) this.pausedTalkOwners.set(name, this.options.sessionId);
-
-		// // Release active waitBarriers so barriers neither linger during the pause nor swallow buffered receipts:
-		// // - Boss-side barrier receipts are persisted synchronously to `boss-buffer.json` (kept in the in-memory replay queue and only cleared from disk after successful delivery), so a crash during the pause cannot lose them;
-		// // - member-side barriers and follow-ups enter the handover ledger silently in silent mode, and must never wake Boss or a pausing manager on pause or team switch.
-		const releasedItems = this.drainBossBarrierBuffer();
-		if (releasedItems.length > 0) {
-			this.restoreBossBuffer(releasedItems);
-			try {
-				// // On pause or team switch everything is persisted per owner: a new session of the same team does not deliver it, only the original session replays it.
-				this.writeBossBufferLocked(this.bossBufferStoreFile(), releasedItems);
-			} catch {
-				// // When persistence fails the entry still sits in the in-memory replayedBoss queue.
-			}
-		}
-		for (const owner of Object.keys(this.team.members)) {
-			if (owner === "boss") continue;
-			if (this.waitBarriers.has(owner) || this.followUpBatcher.has(owner) || this.steerBatcher.has(owner)) {
-				this.delivery.handoverWaitBarrier(owner, this.team.members[owner]?.department, { silent: true });
-			}
-		}
-		// // Before pausing, flush each working member's usage so far into the active apportionment bucket, persisted with pause.json so it survives /reload or a restart.
-		for (const name of workingMembers) {
-			const gen = workingGenerations.get(name) ?? this.team.members[name]?.generation ?? 1;
-			this.usageTracker.syncMember(name, gen, this.usageOf(name));
-		}
-		this.persistPauseState();
-
-		// // Reported as part of the pause result: those turns keep running in their own foreground until it sees the shared pause.
-		const foreignNote =
-			foreignRunning.length > 0
-				? ` ${foreignRunning.length} task(s) (${foreignRunning.join(", ")}) are running in another foreground; they cannot be aborted from here and keep running until that foreground notices the pause.`
-				: "";
-		const foreignNoteZh =
-			foreignRunning.length > 0
-				? ` ${foreignRunning.length} 项任务（${foreignRunning.join("、")}）正在另一个前台运行；本处无法中止，它们会继续运行直到该前台注意到暂停。`
-				: "";
-
-		const runningPromises = this.tasks.pausePendingTasks(new Set(taskSnapshot.map((t) => t.taskId)));
-		const waitRunning = runningPromises.length > 0
-			? new Promise<void>((resolve) => {
-				const timer = setTimeout(resolve, 10_000);
-				timer.unref?.();
-				void Promise.allSettled(runningPromises).finally(() => {
-					clearTimeout(timer);
-					resolve();
-				});
-			})
-			: Promise.resolve();
-
-		await Promise.allSettled([
-			waitRunning,
-			...talkOnlyMembers.map((name) => this.pool.abort(name)),
-		]);
-		await Promise.allSettled([...taskTargets].map((name) => this.pool.abort(name)));
-		// // The abort may produce a final trailing usage or trigger settleDeliveredReport for a submitted ticket; after this sync, refresh the pause.json snapshot.
-		for (const name of workingMembers) {
-			const gen = workingGenerations.get(name) ?? this.team.members[name]?.generation ?? 1;
-			this.usageTracker.syncMember(name, gen, this.usageOf(name));
-		}
-		let persistFailure: string | undefined;
-		if (this.paused && !this.stopped && !this.closing) {
-			const persisted = this.persistPauseState();
-			if (!persisted.ok) persistFailure = persisted.error;
-		}
-		await Promise.allSettled(
-			[...workingMembers]
-				.filter((name) => this.worktrees.isBound(name))
-				.map((name) => this.releaseWorktree(name)),
-		);
-
-		// // The roster must be re-read after the awaits above: the `this.reload()` at the top was placed before every await,
-		// // so a new generation persisted by fire + same-name re-hire during that window is invisible to it, and writing the pause state from the stale team would land on the new generation.
-		this.reload();
-		const pausedNow: string[] = [];
-		for (const name of workingMembers) {
-			const member = this.team.members[name];
-			if (!member) continue;
-			if (this.stopped || this.closing) continue;
-			// // A different generation is a different person: it does not inherit the previous generation's interrupted state (fire has already cleared the new generation's state normally).
-			if ((member.generation ?? 1) !== workingGenerations.get(name)) continue;
-			this.tracker.markPaused(name, primaryTaskByMember.get(name));
-			pausedNow.push(name);
-		}
-
-		// // The summary only reports names whose pause state was really written, otherwise it would say "2 paused" while the tracker holds one interrupted.
-		const pausedList = pausedNow;
-		// Same notify path as the other summaries: codenames may come from a hand-edited team.json, so both halves are sanitized.
-		const whoNames = pausedList.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`);
-		const whoText = whoNames.length > 0 ? ` (${whoNames.join(", ")})` : "";
-		const whoTextZh = whoNames.length > 0 ? `（${whoNames.join("、")}）` : "";
-		const reasonSuffix = cleanReason ? ` (reason: ${cleanReason})` : "";
-		const reasonSuffixZh = cleanReason ? `（原因：${cleanReason}）` : "";
-		// // The count reports the merged full set (this round's in-flight plus last round's retry leftovers): all of them will be picked up on resume,
-		// // and reporting only `taskSnapshot.length` would hide "1 item still waiting for retry" from the summary.
-		// // With only retry members and nobody working, the summary must not say "everyone idle": work still waits for the next "continue" retry.
-		const waiting = this.retryMembers.size;
-		const summary = pausedList.length > 0
-					? `Paused ${pausedList.length} working member(s)${whoText}; kept ${savedCount} in-flight task(s) and the current state${reasonSuffix}${waiting > 0 ? `, plus ${waiting} member(s) awaiting retry` : ""}; idle members stay idle. Call resume (or /steward resume) to continue.`
-					: pauseBoss && savedCount === 0 && waiting === 0
-						? `Paused boss${bgRunning > 0 ? ` and cancelled ${bgRunning} background task(s)` : ""}${reasonSuffix}. Call resume (or /steward resume) to continue.`
-						: `Paused (nothing is running in this session${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /steward resume) to continue.`;
-		// The Chinese counterpart is built alongside the English `message` (which stays the only model-facing text): the zh CLI echo shows it verbatim.
-		const summaryZh = pausedList.length > 0
-					? `已暂停 ${pausedList.length} 名工作成员${whoTextZh}，保留 ${savedCount} 条在途任务与当前状态${reasonSuffixZh}${waiting > 0 ? `，另有 ${waiting} 名成员待重试` : ""}；空闲成员保持 idle。恢复时请调用 resume 或 /steward resume。`
-					: pauseBoss && savedCount === 0 && waiting === 0
-						? `已暂停 boss${bgRunning > 0 ? `并取消 ${bgRunning} 个后台任务` : ""}${reasonSuffixZh}。恢复时请调用 resume 或 /steward resume。`
-						: `已暂停（本会话当前没有正在运行的工作${waiting > 0 ? `，另有 ${waiting} 名成员将在下次「继续」时重试` : ""}），保留 ${savedCount} 条在途任务${reasonSuffixZh}。恢复时请调用 resume 或 /steward resume。`;
-		// * A pause that never reached the disk is still in effect for this session, but it dies with it: say so instead of reporting a clean pause.
-		const persistNote = persistFailure
-			? ` Warning: the pause state could not be written to disk (${persistFailure}); it only applies to this session and can be lost on restart.`
-			: "";
-		const persistNoteZh = persistFailure
-			? ` 警告：暂停状态写入磁盘失败（${persistFailure}）；它只在本次会话内生效，重启后可能丢失。`
-			: "";
-		const finalSummary = `${summary}${foreignNote}${persistNote}`;
-		const finalSummaryZh = `${summaryZh}${foreignNoteZh}${persistNoteZh}`;
-		this.emitViz({
-			kind: "message",
-			from: "system",
-			to: "boss",
-			messageKind: "system",
-			summary: finalSummary,
-		});
-		this.options.onChange?.();
-		return {
-			ok: true,
-			pausedTasks: savedCount,
-			pausedMembers: pausedList,
-			...(this.bossPaused ? { bossPaused: true } : {}),
-			message: finalSummary,
-			messageZh: finalSummaryZh,
-		};
-	}
-
-	/**
-	 * Members whose ledger row is `active`/`queued` while nothing in this process owns them: their turn runs in another foreground.
-	 *
-	 * The local `pending` snapshot and the tracker both reflect only this process (a stale local `idle` is exactly the false "all members are idle"
-	 * pause used to answer), so the ledger is the one cross-process evidence of running work. An unreadable ledger or a generation mismatch proves
-	 * nothing and counts as idle.
-	 */
-	private foreignRunningMembers(locallyWorking: ReadonlySet<string>): string[] {
-		const names: string[] = [];
-		for (const name of Object.keys(this.team.members)) {
-			if (locallyWorking.has(name) || !this.tracker.isForeignRun(name)) continue;
-			const state = this.tracker.get(name)?.state;
-			if (state === "running" || state === "waiting" || state === "stuck") names.push(name);
-		}
-		if (this.taskStore.readFault !== undefined) return names;
-		const locallyPaused = new Set(this.pausedTasks.map((task) => task.taskId));
-		for (const rec of this.assignedTasks.values()) {
-			if (rec.state !== "active" && rec.state !== "queued") continue;
-			// * A task this foreground already paused/aborted, or a run whose session id is ours, is local even when the tracker row has
-			// * already gone idle: it must not be reported back as another foreground's in-flight work.
-			if (locallyPaused.has(rec.taskId) || (this.options.sessionId !== undefined && rec.run?.sessionId === this.options.sessionId)) continue;
-			const member = this.team.members[rec.target];
-			if (!member || locallyWorking.has(rec.target) || names.includes(rec.target)) continue;
-			if (rec.generation !== undefined && rec.generation !== (member.generation ?? 1)) continue;
-			names.push(rec.target);
-		}
-		return names;
-	}
-
-	/** /** Resume paused work: only wake the members that were working before the pause (clear their old status block and inject the latest `[STEWARD ACTIVE]` block); idle members stay idle. */
-	async resumeWork(): Promise<ResumeResult> {
-		return this.withLifecycle(() => this.resumeWorkInner());
-	}
-
-	private async resumeWorkInner(): Promise<ResumeResult> {
-		if (this.closing || this.stopped) {
-			return {
-				ok: false,
-				resumedTasks: 0,
-				resumedMembers: [],
-				message: "steward is shut down or shutting down; cannot resume.",
-				messageZh: "steward 已关闭或正在清理，无法恢复。",
-			};
-		}
-
-		this.reload();
-		const wasBossPaused = this.bossPaused;
-		const hadBossFault = this.bossFault !== undefined;
-		const savedTasks = [...this.pausedTasks];
-		const savedTalkMembers = [...this.pausedTalkMembers];
-		const retryNames = [...this.retryMembers.keys()];
-		const diskTasks = this.resumableDiskTasks();
-
-		if (
-			!this.paused &&
-			!wasBossPaused &&
-			!hadBossFault &&
-			savedTasks.length === 0 &&
-			savedTalkMembers.length === 0 &&
-			retryNames.length === 0 &&
-			diskTasks.length === 0
-		) {
-			const resetIdle = this.clearIdleInterruptedMembers();
-			if (resetIdle > 0) this.options.onChange?.();
-			await this.retryDeferredTemporaryReleases();
-			return {
-				ok: true,
-				resumedTasks: 0,
-				resumedMembers: [],
-				message:
-					resetIdle > 0
-											? `Nothing paused needs resuming; reset ${resetIdle} leftover interrupted member(s) with no in-flight task back to idle.`
-						: "Nothing paused needs resuming.",
-				messageZh:
-					resetIdle > 0
-						? `当前没有已暂停的工作需要恢复；已将 ${resetIdle} 名无在途工单的遗留中断成员复位为 idle。`
-						: "当前没有已暂停的工作需要恢复。",
-			};
-		}
-
-		// * A resume clears the team-wide switch for every foreground: the whole file goes, not only our own entries. It must succeed **before**
-		// * anything is resumed: returning ok while the file is still on disk would leave the next foreground paused over work this session already
-		// * woke up. Nothing is cleared in memory until the deletion is confirmed.
-		const cleared = this.persistPauseState(true);
-		if (!cleared.ok) {
-			return {
-				ok: false,
-				resumedTasks: 0,
-				resumedMembers: [],
-				message: `Could not resume: the shared pause file could not be removed (${cleared.error}); the team stays paused and nothing was resumed.`,
-				messageZh: `无法恢复：共享暂停文件删除失败（${cleared.error}）；团队保持暂停，未恢复任何工作。`,
-			};
-		}
-		this.paused = false;
-		this.pausedReason = undefined;
-		this.bossPaused = false;
-		this.bossFault = undefined;
-		this.pausedTasks = [];
-		this.pausedTalkMembers = [];
-		this.pausedTalkOwners.clear();
-
-		const beforePending = new Set(this.pending.keys());
-		const resumedTasks = this.resumeTasksCore(savedTasks.length > 0 ? savedTasks : undefined);
-		const resumedMemberSet = new Set<string>();
-		for (const [taskId, task] of this.pending) {
-			if (!beforePending.has(taskId)) resumedMemberSet.add(task.target);
-		}
-		// // `resumeTasks` only returns a count: tasks that never got a turn must be counted here, and failures written back into the pause snapshot for the next `resume`.
-		// // The test must match the ledger precisely by taskId: using "this member still has an active task" would implicate another running task of the same member,
-		// // and would also treat a `queued` failure as already resumed and drop it.
-		// // The in-memory fallback is only needed without a sessionId: with a sessionId, `resumeOne`'s failure branch has already left the snapshot in tasks.json,
-		// // and writing another copy back would make the next `resumeWork` resume the same task twice.
-		// // `attempted` is the full set of tasks this round actually attempted to resume (snapshot + on-disk fallback); the two have different sources and must not be added up:
-		// // without a session `savedTasks` is everything, with a session `savedTasks` is already empty and only `diskTasks` remains.
-		const attempted = savedTasks.length > 0 ? savedTasks : diskTasks;
-		const retryTasks = attempted.filter((task) => !this.pending.has(task.taskId) && this.isCurrentTask(task) && this.ledgerLive(task));
-		// // With a sessionId, `resumeOne`'s failure branch has already left the snapshot in tasks.json; writing it back into memory would make the next `resumeWork`
-		// // resume the same task twice.
-		if (!this.options.sessionId && retryTasks.length > 0) this.pausedTasks = retryTasks;
-
-		const wakePrompt = messageFrom("steward", "Work resumed; continue what was in progress before the pause (see the latest [STEWARD ACTIVE] block below for current state).");
-		// // The generation is fixed the moment the list is obtained: earlier members in the loop need to await their wake-up, and later members may have been fired and re-hired
-		// // meanwhile, so reading the generation "live" at that point would target the new generation instead.
-		const savedGenerations = new Map<string, number>();
-		for (const name of new Set([...savedTalkMembers, ...retryNames])) {
-			const member = this.team.members[name];
-			if (member) savedGenerations.set(name, member.generation ?? 1);
-		}
-		for (const name of savedGenerations.keys()) {
-			if (!this.team.members[name] || resumedMemberSet.has(name)) {
-				this.retryMembers.delete(name);
-				continue;
-			}
-			if ((this.team.members[name].generation ?? 1) !== savedGenerations.get(name)) {
-				// // Already re-hired: this wake-up request does not belong to the new generation; it neither succeeds nor stays for retry.
-				this.retryMembers.delete(name);
-				continue;
-			}
-			// // Leftovers of the old generation's name are pruned in place (same rule as `pruneRetryMembers`).
-			if (this.retryMembers.has(name) && this.retryMembers.get(name) !== (this.team.members[name].generation ?? 1)) {
-				this.retryMembers.delete(name);
-				continue;
-			}
-			if (!this.retryMembers.has(name) && this.tracker.get(name)?.state === "idle") {
-				this.retryMembers.delete(name);
-				continue;
-			}
-			// // `begin` is placed after the state-sync await and before the real wake-up: state collection needs the entry to exist, and the only await before it
-			// // is the re-hire window (`fire` + same-name re-hire, C10-b path A) — past that gate, the running state written belongs to the current generation.
-			try {
-				await this.syncMemberContext(name, true);
-				// // The wake-up request is only valid for the generation captured when the list was obtained: if a re-hire (fire + same-name re-hire) happened during the previous await, the whole request is void.
-				// // The contract of the re-hire branch is only "leave no trace": `fire`'s `drop()` has already removed the entry, so nothing writes a final state here, nothing fills in idle on its behalf
-				// // (visibility belongs to the join flow's `markAlive`/`hydrateMember`), and above all `begin` must not write a fake running state.
-				const gen = savedGenerations.get(name) ?? 1;
-				// // The roster may have changed during the previous await, so it must be re-read before comparing generations; only the same generation is the target of this wake-up.
-				// // "Off the roster" must be checked separately: when the member is missing, `undefined ?? 1` compares equal to the old generation 1 and would write an interrupted
-				// // entry for someone who is not on the roster. The re-read itself can throw (disk read failure); catch it and keep deciding with the current snapshot.
-				try {
-					this.reload();
-				} catch {
-					// // A failed re-read does not change the decision: without a fresh snapshot we keep the current one.
-				}
-				const fresh = this.team.members[name];
-				if (!fresh || (fresh.generation ?? 1) !== gen) {
-					this.retryMembers.delete(name);
-					continue;
-				}
-				await this.reconcileHomeBinding(name);
-				this.tasks.ensureActiveUsageBuckets(name, gen, this.usageOf(name));
-				this.tracker.begin(name, undefined, { resuming: true });
-				await this.pool.insert(name, wakePrompt);
-				// // The wake-up itself may also land in a re-hire window: a successful return from the old `insert` does not mean the current generation was woken.
-				// // Without a fresh snapshot we keep the current one; the check must still run (same reason as the catch block above).
-				try {
-					this.reload();
-				} catch {
-					// // Keep using the current snapshot.
-				}
-				const after = this.team.members[name];
-				if (!after || (after.generation ?? 1) !== gen) {
-					// // This wake-up went to an old generation that no longer exists: it counts neither as "resumed" nor as a record for retry.
-					this.retryMembers.delete(name);
-					continue;
-				}
-				resumedMemberSet.add(name);
-				this.retryMembers.delete(name);
-			} catch (error) {
-				// // A failure only leaves a retry record: `finish(name, ...)` would write "stopped/last task failed" semantics, so the retry chance must not be swallowed here.
-				// // The generation is the one at the moment of failure (`savedGenerations` is already fixed); never use a live read of the new generation in place of the original one.
-				const gen = savedGenerations.get(name) ?? 1;
-				// // The re-read only compares generations: one more throw here would escape the whole `for` loop, leaving `retryMembers`/`markPaused`/
-				// // the warning section all unexecuted — exactly reproducing the "new generation stained interrupted and pinned forever" bug this change fixes.
-				try {
-					this.reload();
-				} catch {
-					// // Caught: the check must always run.
-				}
-				const current = this.team.members[name];
-				// // Re-hired or off the roster: this retry record belongs to an old generation that no longer exists; writing it would stain the current generation
-				// // under the same name (`markPaused` writes entries by name) as "paused", and the next resume would wipe it as stale again.
-				// // Likewise nothing fills in idle and no warning is raised: a re-hire is not the boss's problem, and a "resume failed" notice would be pure noise.
-				if (!current || (current.generation ?? 1) !== gen) {
-					this.retryMembers.delete(name);
-					continue;
-				}
-				this.retryMembers.set(name, gen);
-				this.tracker.markPaused(name);
-				this.options.onWarning?.(`Restoring member ${name} failed; kept for retry: ${(error as Error).message}`);
-			}
-		}
-
-		// // Resume wrap-up: any idle member currently `interrupted` (whether from a pause snapshot or from an unreconciled crash restart) with no in-flight tickets,
-		// // no pending entry and not on the wake-up retry list is reset to `idle` with the interrupted wording cleared, so it cannot conflict with "idle members stay idle".
-		// // `pending_review` means "submitted, awaiting review" and does not count as in flight — the member holds no work, so the interrupted state must not linger.
-		this.clearIdleInterruptedMembers(resumedMemberSet);
-
-
-		// // `resumeTasks` replays the handover ledger only when it really resumed tasks; a zero-task resume (tasks closed while paused, only talk)
-		// // does not, so a paused manager returning to idle leaves the backlogged handovers undelivered. Replay here once on a successful wrap-up.
-		// // The test must be `resumedTasks === 0`: a non-empty `resumedMemberSet` does not prove the ledger was delivered (a woken member is not a manager).
-		if (resumedTasks === 0) {
-			this.roster.replayHandovers();
-			this.delivery.recoverPendingReceipts();
-		}
-
-		// Retry deferred temporary releases only after paused tasks/members above have been restored, so the retry cannot release a member that still owns resumed work.
-		await this.retryDeferredTemporaryReleases();
-
-		const resumedMembers = [...resumedMemberSet];
-		const whoNames = resumedMembers.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`);
-		const who = whoNames.join(", ");
-		const whoZh = whoNames.join("、");
-		const pendingRetry = [...this.retryMembers.keys()];
-		// // The retry task count uses the set actually attempted this round (not `pausedTasks.length`, which is always 0 with a sessionId).
-		const retryTaskCount = retryTasks.length;
-		// // When A resumed and B still awaits retry both must be reported: reporting only the member count would hide "some tasks never started" from the summary.
-		const retryNote = [
-			pendingRetry.length > 0 ? `${pendingRetry.length} member(s) failed to wake` : "",
-			retryTaskCount > 0 ? `${retryTaskCount} in-flight task(s) awaiting retry` : "",
-		].filter((part) => part.length > 0).join(", ");
-		const retryNoteZh = [
-			pendingRetry.length > 0 ? `${pendingRetry.length} 名成员唤醒失败` : "",
-			retryTaskCount > 0 ? `${retryTaskCount} 条在途任务待重试` : "",
-		].filter((part) => part.length > 0).join("、");
-		const retrySuffix = retryNote.length > 0 ? `; plus ${retryNote}` : "";
-		const retrySuffixZh = retryNoteZh.length > 0 ? `；另有 ${retryNoteZh}` : "";
-		const message = resumedMembers.length > 0
-					? `Work resumed: re-injected the latest state block to wake ${resumedMembers.length} previously working member(s) (${who})${resumedTasks > 0 ? `, resumed ${resumedTasks} in-flight task(s)` : ""}${retrySuffix}; idle members stay idle.`
-			: pendingRetry.length > 0 || retryTaskCount > 0
-				? `Left the paused state, but ${pendingRetry.length} member(s) still failed to wake and ${retryTaskCount} in-flight task(s) are still awaiting retry; run resume again once fixed.`
-				: wasBossPaused || hadBossFault
-					? "Work resumed (boss resumed); idle members stay idle."
-					: "Left the paused state (the paused members or tasks have ended/been removed); nothing left to wake; idle members stay idle.";
-		// The Chinese counterpart is built alongside the English `message` (which stays the only model-facing text): the zh CLI echo shows it verbatim.
-		const messageZh = resumedMembers.length > 0
-			? `已恢复工作：重新注入最新状态块唤醒 ${resumedMembers.length} 名原工作成员（${whoZh}）${resumedTasks > 0 ? `，续跑 ${resumedTasks} 条在途任务` : ""}${retrySuffixZh}；空闲成员保持 idle。`
-			: pendingRetry.length > 0 || retryTaskCount > 0
-				? `已退出暂停，但仍有 ${pendingRetry.length} 名成员唤醒失败、${retryTaskCount} 条在途任务待重试；修好后请再次执行 resume。`
-				: wasBossPaused || hadBossFault
-					? "已恢复工作（boss 已恢复）；空闲成员保持 idle。"
-					: "已退出暂停状态（暂停前的成员或任务已结束/移除），当前无待唤醒成员；空闲成员保持 idle。";
-
-		this.emitViz({
-			kind: "message",
-			from: "system",
-			to: "boss",
-			messageKind: "system",
-			summary: message,
-		});
-		this.options.onChange?.();
-		return {
-			ok: true,
-			resumedTasks,
-			resumedMembers,
-			...(wasBossPaused || hadBossFault ? { bossResumed: true } : {}),
-			message,
-			messageZh,
-		};
-	}
-
-	private pausedMemberNames(): string[] {
-		const names = new Set<string>();
-		for (const task of this.pausedTasks) {
-			if (this.team.members[task.target]) names.add(task.target);
-		}
-		for (const name of this.pausedTalkMembers) {
-			if (this.team.members[name]) names.add(name);
-		}
-		for (const name of this.retryMembers.keys()) {
-			if (this.team.members[name]) names.add(name);
-		}
-		return [...names];
-	}
-
-	private prunePausedMembers(names: ReadonlySet<string>): void {
-		this.prunePausedIdentities([...names].map((name) => ({ name })));
-	}
-
-	/**
-	 *  * Drop paused entries by "`name` + generation": only the one in `identities`, and only the copy whose generation matches.
-	 *
- *
-	 *  * Why generations matter: after a same-name re-hire it is another person, and the new generation's retry record does not belong to the old generation being dropped
-	 *  * (`pausedTasks` carries its own `generation`, and the value of `retryMembers` is the generation). `pausedTalkMembers` is a single global pause list, one pause has
-	 *  * only one copy, so dropping by name is enough. When `generation` is omitted the name-level rule applies.
-	 */
-	private prunePausedIdentities(identities: readonly { name: string; generation?: number }[]): void {
-		if (identities.length === 0) return;
-		const exact = new Map(identities.map((identity) => [identity.name, identity.generation]));
-		const hit = (name: string, generation: number | undefined): boolean => {
-			if (!exact.has(name)) return false;
-			const wanted = exact.get(name);
-			return wanted === undefined || wanted === (generation ?? 1);
-		};
-		this.pausedTasks = this.pausedTasks.filter((task) => !hit(task.target, task.generation));
-		this.pausedTalkMembers = this.pausedTalkMembers.filter((name) => !exact.has(name));
-		for (const name of [...this.pausedTalkOwners.keys()]) if (!this.pausedTalkMembers.includes(name)) this.pausedTalkOwners.delete(name);
-		for (const name of exact.keys()) {
-			if (hit(name, this.retryMembers.get(name))) this.retryMembers.delete(name);
-		}
-		if (this.paused || existsSync(pauseStateFile(this.paths))) {
-			this.persistPauseState();
-		}
-	}
-
-	/**
-	 *  * Drop retry records of members who left the roster or were re-hired: they belong to "the old generation's person" and must not count as "work to recover".
-	 *  * `pauseWorkInner`'s early-return test and `resumeWorkInner`'s wake-up loop share this single rule.
-	 */
-	private pruneRetryMembers(): void {
-		for (const [name, generation] of this.retryMembers) {
-			const member = this.team.members[name];
-			if (!member || (member.generation ?? 1) !== generation) this.retryMembers.delete(name);
-		}
-	}
-
-	/**
-	 *  * Member identities in this pause/retry snapshot, **with the generation at the moment of the pause**: leftovers of an old generation do not count as "this person was paused".
-	 *
- *
-	 *  * Why snapshot: after `/steward stop` succeeds the ledger has already been cleared precisely by taskId, so asking "does he have work" afterwards always answers
-	 *  * "no"; and the pause snapshot itself is dropped during wrap-up. Both must be captured first, so the decision can be made before dropping the snapshot.
-	 *
- *
-	 *  * Why generations instead of a name set: during `await roster.stopWork` a member may be `fire`d and re-hired under the same name.
-	 *  * With names only, wrap-up could only read the roster after the `await` (the new generation), so "generation 1 at snapshot time, generation 2 now"
-	 *  * would be treated as one person and an unrelated new generation would be written as "stopped" (the same root cause as the C10 family).
-	 *
- *
-	 *  * This does **not** narrow the list: the request names codenames, and who is really stopped is resolved by `roster.stopWork` after its own reload,
-	 *  * which may differ from what `locate()` saw at request time (a codename can be reassigned to someone else while waiting). The list is handed to the caller and
-	 *  * intersected with the identities `roster.stopWork` really stopped; pairing always uses the generation captured here and never the new roster's generation to recognize an old person.
-	 */
-	private pausedSnapshotIdentities(): Map<string, number> {
-		const found = new Map<string, number>();
-		const add = (name: string, generation: number | undefined) => {
-			const member = this.team.members[name];
-			if (!member) return;
-			const current = member.generation ?? 1;
-			// // The snapshot carries "the generation at the pause moment": anyone whose generation does not match the queue/ledger record is not part of this snapshot.
-			if ((generation ?? 1) !== current) return;
-			found.set(name, current);
-		};
-		for (const task of this.pausedTasks) add(task.target, task.generation);
-		for (const name of this.pausedTalkMembers) add(name, this.team.members[name]?.generation);
-		for (const [name, generation] of this.retryMembers) add(name, generation);
-		return found;
-	}
-
-	/**
-	 *  * Members whose work was just stopped by stop: reset the interrupted written by `markPaused` to idle + "stopped" only when they are
-	 *  * **really in this pause snapshot** and have no recoverable in-flight work left.
-	 *
- *
-	 *  * Why only the snapshot: `interrupted` has another source — leftovers from a previous process restart that cannot be reconciled.
-	 *  * Such members were never paused by this round, and clearing them on stop would fake "they were stopped normally".
-	 *  * Why still check the ledger: members of the same batch may hold other in-flight work (stopping clears only the taskIds caught this time),
-	 *  * and resetting them to idle would make the panel say "idle" while they are actually running.
-	 *  * Not using `|| state === "interrupted"`: that would also clear the two classes that must not be cleared.
-	 */
-	private settlePausedAfterStop(candidates: ReadonlyMap<string, number>): Set<string> {
-		const settled = new Set<string>();
-		if (candidates.size === 0) return settled;
-		// // The ledger generation can only be matched from the `tasks.json` snapshot of the same taskId: `AssignedTaskRecord` itself carries no member generation
-		// // (`assignerGeneration` is the dispatcher's; comparing it would swap the two sides).
-		// // An unreadable ledger must not throw out of `stopWork`: by now `roster.stopWork` has already cleared the stopped rows, and the pause snapshot is the
-		// // only thing left to prune — so degrade to an empty map (warn + skip this gate's fallback) instead of aborting the wrap-up and leaving cancelled
-		// // tasks resumable on disk.
-		let generations = new Map<string, number>();
-		try {
-			generations = new Map(readTasks(this.paths).map((task) => [task.taskId, task.generation]));
-		} catch (error) {
-			this.options.onWarning?.(`Task ledger unreadable; settling stop without the ledger generation gate: ${(error as Error).message}`);
-		}
-		for (const [name, snapshotGeneration] of candidates) {
-			// // Skip one by one rather than returning: when another stop all interrupts this stop, entries already computed stay effective.
-			// // What this gates is a **whole-process** shutdown (`stopped`/`closing`, when no state is written any more); "the target of this stop" does not rely on this field,
-			// // it relies on the three identity gates below: snapshot generation + same-generation in-flight registration + same-generation ledger.
-			if (this.stopped || this.closing) continue;
-			// // Identity gate (one): the person from the snapshot is still on the roster. If he is fired and re-hired as a new generation during the stop window, this stops him.
-			const member = this.team.members[name];
-			if (!member) continue;
-			const generation = member.generation ?? 1;
-			// // Identity gate (two): the generation must equal the one at the pause moment. A different generation is not the same person and must not inherit the old generation's paused state.
-			if (generation !== snapshotGeneration) continue;
-			if (this.tracker.get(name)?.state !== "interrupted") continue;
-			// // Only the current generation's in-flight registrations count: a pending entry left by an old generation is not this person and must not block the reset.
-			if ([...this.pending.values()].some((task) => task.target === name && (task.generation ?? 1) === generation)) continue;
-			// // The ledger side carries a generation gate too; prefer the unified ledger's `generation` and fall back to the journal when absent.
-			if (this.assignedTasksOf(name).some((rec) => {
-				if (rec.state !== "active" && rec.state !== "queued") return false;
-				const recorded = rec.generation ?? generations.get(rec.taskId);
-				return recorded === undefined ? true : recorded === generation;
-			})) continue;
-			// // `finish`'s `sessionStopped` branch clears the interrupted "paused" note along with it, so a "stopped" note follows right here.
-			this.tracker.finish(name, NOTE_STOPPED, true);
-			settled.add(name);
-		}
-		return settled;
-	}
-
-	/**
-	 *  * Leftover pause snapshots that are still valid and worth picking up by the next `resume`: the member still exists, the generation is still current, the ledger is not settled.
-	 *  * Entries with a "stale generation" or "already closed" are dropped — they must not count as work to save in this pause.
-	 *
- *
-	 *  * With a sessionId, a first resume failure only leaves the snapshot in `tasks.json` (the in-memory `pausedTasks` was emptied by that resume),
-	 *  * so valid unresolved items on disk are a leftover source too: looking at memory alone would make the next `pauseWork` miss that entry,
-	 *  * and the following `resumeTasks(savedTasks)` would filter the disk by the ids in the list and miss it (B permanently queued).
-	 */
-	private carriedRetryTasks(): ReloadTask[] {
-		const valid = (task: ReloadTask) =>
-			Boolean(this.team.members[task.target]) && this.isCurrentTask(task) && this.ledgerLive(task);
-		const merged = new Map<string, ReloadTask>();
-		for (const task of this.pausedTasks) if (valid(task)) merged.set(task.taskId, task);
-		if (this.options.sessionId) {
-			for (const task of this.resumableDiskTasks()) if (valid(task) && !merged.has(task.taskId)) merged.set(task.taskId, task);
-		}
-		return [...merged.values()];
-	}
-
-	/**
-	 *  * Whether this task is still in flight in the ledger (`active` or `queued`).
-	 *  * It must match precisely by taskId: matching only by member would let another running task of the same member make this failed one look resumed,
-	 *  * and the whole `queued` class would be dropped by mistake.
-	 */
-	private ledgerLive(task: ReloadTask): boolean {
-		// // When the member has left the roster (was fired) the ledger may not be cleaned on disk yet: a leftover snapshot must not count as "somebody still waits to resume".
-		if (!this.team.members[task.target]) return false;
-		return this.assignedTasksOf(task.target).some(
-			(rec) => rec.taskId === task.taskId && (rec.state === "active" || rec.state === "queued"),
-		);
+	/** Resume paused work: only wake the members that were working before the pause (clear their old status block and inject the latest `[STEWARD ACTIVE]` block); idle members stay idle. */
+	resumeWork(): Promise<ResumeResult> {
+		return this.pause.resumeWork();
 	}
 
 	/** /** Wait for the current in-flight tasks to wrap up, used by the runtime probes and tests. */
@@ -2389,35 +1645,8 @@ export class StewardRuntime {
 			this.approvalStatKey = nextApprovalKey;
 		}
 		this.tasks.reloadAssignedTasks();
-		this.reloadPauseState();
+		this.pause.reloadPauseState();
 		return this.team;
-	}
-
-	/**
-	 * * Re-read the shared pause snapshot when another foreground changed it.
-	 *
-	 * `pause.json` is the team's only pause truth: this process's memory is a snapshot of it, so a resume done elsewhere must drop it here too
-	 * (otherwise this session refuses dispatch/talk forever with nothing on disk backing it), and a pause done elsewhere must become visible here
-	 * at the next entry check rather than only after a restart.
-	 */
-	private reloadPauseState(): void {
-		const file = pauseStateFile(this.paths);
-		const key = fileStatKey(file);
-		// * The last write failed, so the file is stale or missing while this session really holds a pause: retry via compare-and-write
-		// * against the failure baseline so we persist when nobody else touched the shared pause state, and abandon the stale retry
-		// * (adopting disk truth) if another foreground paused or resumed in the meantime.
-		const needsRetry = Boolean(this.pausePersistFailure) && (this.paused || this.pausedTasks.length > 0 || this.pausedTalkMembers.length > 0);
-		if (key === this.pauseStatKey && !needsRetry) return;
-		if (needsRetry) {
-			const retried = this.persistPauseState(false, this.pausePersistBaseline);
-			if (retried.ok && retried.abandoned) {
-				this.pauseStatKey = fileStatKey(file);
-				this.loadPauseState();
-			}
-			return;
-		}
-		this.pauseStatKey = key;
-		this.loadPauseState();
 	}
 
 	/**
@@ -2573,33 +1802,20 @@ export class StewardRuntime {
 	async stopWork(target: string): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		const trimmed = target.trim();
 		const all = trimmed === "all";
-		// // Who is in this pause snapshot, and with which generation, must be captured **before** stopping work: when `roster.stopWork` returns success the
-		// // ledger has already been cleared precisely by taskId, and asking "does he still have work" afterwards always answers "no", unable to tell "already finished" from "just stopped".
-		const snapshot = this.pausedSnapshotIdentities();
+		// Capture pause snapshot + generation before stopping work so wrap-up can distinguish stopped vs already finished.
+		const snapshot = this.pause.pausedSnapshotIdentities();
 		const result = await this.roster.stopWork(target);
 		if (result.ok) {
-			// // The roster may have been changed during the stop window (re-hire/pause): the generation check depends on this freshly re-read copy.
 			this.reload();
-			// // "Who was really stopped this time" only trusts the identity snapshot `roster.stopWork` hands back itself (it uses a different roster than this one, so a
-			// // later `locate` would guess wrong: when the request names a codename, the codename may have been reassigned during the wait). Candidates = pause snapshot ∩ really stopped identities,
-			// // and **generations must be equal** — a different generation is not the same person; an empty intersection changes nothing at all.
 			const acted = result.targets;
 			const candidates = [...snapshot].reduce((found, [name, generation]) => {
-				if (!acted?.some((target) => target.name === name && target.generation === generation)) return found;
+				if (!acted?.some((entry) => entry.name === name && entry.generation === generation)) return found;
 				found.set(name, generation);
 				return found;
 			}, new Map<string, number>());
-			// // The order is a hard requirement: `clearStoppedLedger` has already run inside `roster.stopWork`'s lock, so only now can we decide "is any
-			// // recoverable work left"; the pause snapshot is dropped only further below, so this step can still see who is in it. Only reset when both hold.
-			const settled = this.settlePausedAfterStop(candidates);
+			const settled = this.pause.settlePausedAfterStop(candidates);
 			if (all) {
-				this.pausedTasks = [];
-				this.pausedTalkMembers = [];
-				this.pausedTalkOwners.clear();
-				this.retryMembers.clear();
-				// * Clearing the snapshot in memory alone leaves the shared file listing tasks that no longer exist: the next foreground reads it as
-				// * "paused with N task(s) to resume" and wakes work that was just cancelled. The pause flag itself is kept - the team is still paused.
-				const persisted = this.persistPauseState();
+				const persisted = this.pause.clearSnapshotsForStopAll();
 				if (!persisted.ok) {
 					return {
 						ok: result.ok,
@@ -2608,12 +1824,9 @@ export class StewardRuntime {
 					};
 				}
 			} else {
-				// // Drop the pause snapshot only for "the one really reset to idle": entries that still have in-flight work (and may still need resume),
-				// // or that were re-hired/reassigned meanwhile, are left untouched — the snapshot is the only wake-up list for the next resume.
-				this.prunePausedMembers(settled);
+				this.pause.prunePausedMembers(settled);
 			}
 		}
-		// // Externally still only `{ ok, message, messageZh }`: `targets` holds the really stopped identities for internal wrap-up and never leaks to the command or view layer.
 		return { ok: result.ok, message: result.message, ...(result.messageZh ? { messageZh: result.messageZh } : {}) };
 	}
 
@@ -2626,20 +1839,15 @@ export class StewardRuntime {
 		actor?: string,
 		options: { archive?: boolean; note?: string; beforeCommit?: (disk: Team) => void } = {},
 	): Promise<{ ok: boolean; message: string }> {
-		// // Dropping the paused entry must use the identity of "the one really removed from the roster"; `locate` must not be called here first:
-		// // `roster.fire` reloads and re-resolves the codename itself, and the codename may have been reassigned during the wait; when the two lookups diverge
-		// // the name computed here is **somebody else's** — the dropped entry would belong to a member still on the roster and still paused,
-		// // who could then never be woken again (`prunePausedMembers` is purely in memory, so a wrong drop takes effect immediately).
 		if (options.archive === true) return this.fireArchived(names, actor, options.note, options.beforeCommit);
 		const result = await this.roster.fire(names, actor);
-		if (result.ok) this.prunePausedIdentities(result.targets ?? []);
+		if (result.ok) this.pause.prunePausedIdentities(result.targets ?? []);
 		return result;
 	}
 
 	/**
 	 * Fire members with temporary-release archive semantics (temporary pool auto-dissolution and `pool dissolve releaseMembers`):
-	 * the same roster/ledger cleanup as `fire`, but the members are recorded in `archived` instead of a 30-min `recall` entry,
-	 * matching temporary member / temporary department auto-release, so they cannot be recalled back.
+	 * delegates to the shared `fireArchivedMembersForHost` helper in `roster/temporary-release.ts`.
 	 */
 	private async fireArchived(
 		names: string[],
@@ -2647,82 +1855,25 @@ export class StewardRuntime {
 		note?: string,
 		beforeCommit?: (disk: Team) => void,
 	): Promise<{ ok: boolean; message: string }> {
-		this.reload();
-		if (names.length === 0) return { ok: false, message: "fire needs at least one name" };
-		const unique = [...new Set(names.map((raw) => locate(this.team, raw)?.name ?? raw))];
-		for (const name of unique) {
-			assertSafeName(name, "member name");
-			if (!this.team.members[name]) return { ok: false, message: `unknown member: ${name}` };
-		}
-		const now = Date.now();
-		const generations = unique.map((name) => ({ name, generation: this.team.members[name]?.generation ?? 1 }));
-		const archives = unique.map((name) => {
-			const member = this.team.members[name];
-			if (!member) throw new Error(`unknown member: ${name}`);
-			return collectArchiveForHost(
-				this.host,
-				member,
-				"fire",
-				now,
-				now,
-				`Temporary pool released ${member.codename}(${member.name}); archived without recall.`,
-			);
-		});
-		const out = await stopMemberWorkForHost(this.host, unique, (stopped, assigned, targets) => {
-			let fired: Member[] = [];
-			let removedStopped: UnifiedTaskRecord[] = [];
-			const cleanup = commitRosterChangeForHost(this.host, (disk) => {
-				for (const target of generations) {
-					const live = disk.members[target.name];
-					if (!live || (live.generation ?? 1) !== target.generation) {
-						throw new Error(`Roster changed: ${target.name} is now a different generation; temporary release was not executed`);
-					}
-				}
-				beforeCommit?.(disk);
-				fired = fireMembers(disk, this.paths, unique);
-				const archivedMap = Object.assign(Object.create(null) as Record<string, number>, disk.archived);
-				for (const member of fired) archivedMap[member.name] = now;
-				disk.archived = archivedMap;
-			}, () => {
-				removedStopped = clearStoppedLedgerForHost(this.host, stopped, assigned);
-			});
-			flushStoppedTaskHistoryForHost(this.host, removedStopped, "member released with temporary pool; task stopped");
-			const archived = flushArchivesForHost(this.host, archives);
-			for (const member of fired) {
-				this.host.handoverWaitBarrier(member.name, member.department);
-				this.memberSnapshots.delete(member.name);
-				this.wfChangesTracker.reset(member.name);
-				this.pool.forget(member.name);
-				this.tracker.drop(member.name);
-			}
-			const firedNames = new Set(fired.map((m) => m.name));
-			this.worktrees.cleanupScratchWorktrees((entry) => Boolean(entry.owner && firedNames.has(entry.owner)));
-			const actorLabel = actor === "system" ? "⚙ steward" : actor === "boss" ? "boss" : this.codenameOf(actor);
-			this.host.emitViz({
-				kind: "roster_event",
-				action: "fired",
-				names: [...firedNames],
+		const out = await fireArchivedMembersForHost(
+			this.host,
+			{
+				commitRosterChange: (apply, afterSave) => commitRosterChangeForHost(this.host, apply, afterSave),
+				collectArchive: (member, reason, firedAt, deadline, summary) =>
+					collectArchiveForHost(this.host, member, reason, firedAt, deadline, summary),
+				flushArchives: (files) => flushArchivesForHost(this.host, files),
+				stopMemberWork: (targetNames, finish) => stopMemberWorkForHost(this.host, targetNames, finish),
+				clearStoppedLedger: (stopped, assigned) => clearStoppedLedgerForHost(this.host, stopped, assigned),
+				flushStoppedTaskHistory: (removed, reason) => flushStoppedTaskHistoryForHost(this.host, removed, reason),
+			},
+			names,
+			{
 				actor,
-				actorLabel,
-				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
-				note: note ?? (actor === "system" ? "temporary pool auto-dissolved" : "temporary pool release"),
-			});
-			if (actor !== "boss" && actor !== "system") this.host.markBossExternalStateChange();
-			this.host.broadcastMemberContexts(false);
-			this.host.checkWaitStalls();
-			this.host.onChange();
-			const list = fired.map((member) => `${member.codename}(${member.name})`).join(", ");
-			return {
-				ok: true as const,
-				targets,
-				message: [
-					`Released ${list} (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
-					`Archived: ${archived.map((entry) => entry.path).join(", ")}`,
-					...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
-				].join("\n"),
-			};
-		}).catch((error: Error) => ({ ok: false as const, message: error.message }));
-		if (out.ok) this.prunePausedIdentities(out.targets ?? []);
+				...(note !== undefined ? { note } : {}),
+				...(beforeCommit ? { beforeCommit } : {}),
+			},
+		);
+		if (out.ok) this.pause.prunePausedIdentities(out.targets);
 		return { ok: out.ok, message: out.message };
 	}
 
@@ -2737,11 +1888,8 @@ export class StewardRuntime {
 		archive?: string;
 		targets?: readonly StoppedTargetIdentity[];
 	}> {
-		// // Same as `fire`: dissolving a department removes members from the roster in bulk, so their paused entries (`pausedTasks`/`pausedTalkMembers`/
-		// // `retryMembers`) must be dropped together by "person + generation", otherwise `hasPausedTasks()` stays true forever,
-		// // the panel keeps showing "paused work waiting to resume", and `resume` keeps waiting for people no longer on the roster.
 		const result = await this.roster.suspendDepartment(department, note);
-		if (result.ok) this.prunePausedIdentities(result.targets ?? []);
+		if (result.ok) this.pause.prunePausedIdentities(result.targets ?? []);
 		return result;
 	}
 
@@ -2767,7 +1915,7 @@ export class StewardRuntime {
 				this.paths,
 				() => {
 					// Pause-state written by another foreground (including a single member's own pause) is only visible after re-reading the file.
-					this.loadPauseState();
+					this.pause.loadPauseState();
 					available = this.targetTakesUserInput();
 				},
 				// Fail closed fast when another process holds the state lock: the user is waiting on this keystroke, not on a retry loop.
@@ -2795,7 +1943,7 @@ export class StewardRuntime {
 	}
 
 	async forwardToBoss(text: string): Promise<void> {
-		this.options.deliverToBoss(messageFrom("user", text), "steer");
+		return this.bossBuffer.forwardToBoss(text);
 	}
 
 	announceToBoss(
@@ -2811,559 +1959,64 @@ export class StewardRuntime {
 			eventType?: WaitEventType;
 		},
 	): boolean {
-		return this.delivery.announceToBoss(text, urgent, opts);
+		return this.bossBuffer.announceToBoss(text, urgent, opts);
 	}
 
 	flushFollowUps(owner: string): boolean {
-		return this.delivery.flushFollowUps(owner);
+		return this.bossBuffer.flushFollowUps(owner);
 	}
 
 	flushSteers(owner: string): boolean {
-		return this.delivery.flushSteers(owner);
+		return this.bossBuffer.flushSteers(owner);
 	}
 
-	private readOptionalPauseFile(path: string): string | undefined {
-		return readRegularFileSync(path);
-	}
-
-	/** /** Atomically persist the team's current pause state (keeping the pause and the talk-only member list across /reload and restarts), holding the state lock throughout so concurrent writes cannot overwrite it. */
-	private persistPauseState(
-		clearWholeFile = false,
-		expectedBaseline?: { pauseContent: string | undefined; tombstoneContent: string | undefined },
-	): { ok: true; abandoned?: boolean } | { ok: false; error: string } {
-		const file = pauseStateFile(this.paths);
-		const tombstone = `${file}.resumed`;
-		try {
-			let abandoned = false;
-			withStateLock(this.paths, () => {
-				// * Resume is a team-wide switch (there is one boolean, not a per-owner set): clearing it removes the file for every foreground
-				// * and stamps a unique resume-generation tombstone so another foreground's failed pause write cannot replay and resurrect the pause.
-				if (clearWholeFile) {
-					rmSync(file, { force: true });
-					try {
-						writeJsonAtomic(tombstone, { version: 1, generation: randomUUID(), resumedAt: Date.now() });
-					} catch {
-						// Best-effort tombstone: pause.json is already deleted.
-					}
-					return;
-				}
-				// * Compare-and-write for failed-write replays: if another foreground modified `pause.json` or stamped a newer resume tombstone
-				// * since our failure baseline, drop this stale replay and let the caller adopt the newer shared disk truth.
-				if (expectedBaseline !== undefined) {
-					const currentPause = this.readOptionalPauseFile(file);
-					const currentTombstone = this.readOptionalPauseFile(tombstone);
-					if (currentPause !== expectedBaseline.pauseContent || currentTombstone !== expectedBaseline.tombstoneContent) {
-						abandoned = true;
-						return;
-					}
-				}
-				// * Pause merges with what the other foregrounds already wrote under the same lock instead of replacing it: two instances pausing
-				// * different members at the same time must both end up in the file, otherwise the later write silently drops the earlier members
-				// * and a new runtime can only resume the survivor.
-				const merged = this.mergeForeignPauseEntries();
-				// * Anything that is not a resume must only drop the entries of the members it pruned: with the team-wide flag off and our own
-				// * snapshot empty, the file can still carry another foreground's entries or a legacy `talkMembers` list, and deleting the whole
-				// * file would erase them. Only a truly empty union removes the file.
-				if (!this.paused && merged.tasks.length === 0 && merged.talkMembers.length === 0) {
-					rmSync(file, { force: true });
-					return;
-				}
-				const usageSnapshot = this.usageTracker.exportSnapshot();
-				writeJsonAtomic(file, {
-					version: 1,
-					paused: this.paused,
-					...(this.pausedReason ? { reason: redactCommandSecrets(this.pausedReason) } : {}),
-					...(this.bossPaused ? { bossPaused: true } : {}),
-					...(this.bossFault ? { bossFault: sanitizeBossFault(this.bossFault) } : {}),
-					tasks: merged.tasks,
-					// * Preserve the owner tag each entry already carries: a legacy untagged talk member must stay untagged, and an entry written by another foreground keeps its own `by` instead of being re-labelled as ours.
-					talkMembers: merged.talkMembers,
-					...(usageSnapshot.members.length > 0 ? { usageSnapshot } : {}),
-					updatedAt: Date.now(),
-				});
-				// * Later decisions (resume, `hasPausedTasks`) must see the same union that was just written, otherwise our own snapshot and the
-				// * shared file disagree about who is paused.
-				if (merged.added) {
-					this.pausedTasks = merged.tasks;
-					this.pausedTalkMembers = merged.talkMembers.map((entry) => entry.name);
-					this.pausedTalkOwners.clear();
-					for (const entry of merged.talkMembers) if (entry.by !== undefined) this.pausedTalkOwners.set(entry.name, entry.by);
-				}
-			});
-			// * The key may only move on a real write: advancing it after a failed attempt would make `reloadPauseState` treat the stale (or
-			// * missing) file as "already read" and leave the in-memory pause with nothing on disk behind it.
-			this.pauseStatKey = fileStatKey(file);
-			this.pausePersistFailure = undefined;
-			this.pausePersistBaseline = undefined;
-			return abandoned ? { ok: true, abandoned: true } : { ok: true };
-		} catch (error) {
-			// // The in-memory pause/resume flow still works without the file, but the caller must tell the user: this state dies with the session.
-			this.pausePersistFailure = pausePersistMessage(error);
-			// * Every failed write needs a baseline for the next retry's compare-and-write, including a failed clear: without it a retry would
-			// * blindly rewrite the paused snapshot after another foreground already resumed (foreign tombstone) and resurrect the pause.
-			if (expectedBaseline === undefined) {
-				this.pausePersistBaseline = {
-					pauseContent: this.readOptionalPauseFile(file),
-					tombstoneContent: this.readOptionalPauseFile(tombstone),
-				};
-			}
-			return { ok: false, error: this.pausePersistFailure };
-		}
-	}
-
-	/** Tag one pause entry with the foreground that owns it; entries from the shared file keep the `by` they were written with. */
-	private pauseEntryBy<T extends { by?: string }>(entry: T): T {
-		const sessionId = this.options.sessionId;
-		if (entry.by !== undefined || !sessionId) return entry;
-		return { ...entry, by: sessionId };
-	}
-
-	/**
-	 * Merge the entries this foreground paused with the ones already in `pause.json` (read inside the state lock by the caller).
-	 *
-	 * Ownership is "same task / same member name + generation": our snapshot wins for entries we own, the other foregrounds' entries are kept as-is.
-	 * A corrupted or unreadable file is treated as empty - failing to persist the union must not turn a pause into an error.
-	 */
-	private mergeForeignPauseEntries(): { tasks: ReloadTask[]; talkMembers: { name: string; by?: string }[]; added: boolean } {
-		const ours = this.pausedTasks.map((task) => this.pauseEntryBy(task as ReloadTask & { by?: string })) as ReloadTask[];
-		const talk: { name: string; by?: string }[] = this.pausedTalkMembers.map((name) => {
-			const by = this.pausedTalkOwners.get(name);
-			return by !== undefined ? { name, by } : { name };
-		});
-		let foreign: { tasks: ReloadTask[]; talkMembers: { name: string; by?: string }[] } = { tasks: [], talkMembers: [] };
-		try {
-			const text = readRegularFileSync(pauseStateFile(this.paths));
-			const raw = text === undefined ? undefined : (JSON.parse(text) as { version?: unknown; tasks?: unknown; talkMembers?: unknown });
-			if (raw?.version === 1) {
-				const other = (task: ReloadTask & { by?: string }): boolean =>
-					typeof task?.taskId === "string" && typeof task?.target === "string" && Boolean(this.team.members[task.target]) && task.by !== this.options.sessionId;
-				const talkName = (n: unknown): { name: string; by?: string } | undefined =>
-					typeof n === "string"
-						? { name: n }
-						: n && typeof n === "object" && typeof (n as { name?: unknown }).name === "string"
-							? { name: (n as { name: string }).name, by: (n as { by?: string }).by }
-							: undefined;
-				foreign = {
-					tasks: Array.isArray(raw.tasks) ? (raw.tasks as ReloadTask[]).filter(other) : [],
-					// * Same owner rule as the tasks: entries this foreground wrote are not re-merged (a fired member must stay dropped),
-					// * entries from another foreground (or the legacy untagged form) are preserved.
-					talkMembers: Array.isArray(raw.talkMembers)
-						? (raw.talkMembers as unknown[])
-								.map(talkName)
-								.filter((e): e is { name: string; by?: string } => Boolean(e && this.team.members[e.name] && e.by !== this.options.sessionId))
-						: [],
-				};
-			}
-		} catch {
-			// // Unreadable shared file: keep our own snapshot only.
-		}
-		const taskById = new Map<string, ReloadTask>();
-		for (const task of ours) taskById.set(task.taskId, task);
-		const talkByName = new Map<string, { name: string; by?: string }>();
-		for (const entry of talk) talkByName.set(entry.name, entry);
-		let added = false;
-		for (const task of foreign.tasks) {
-			if (taskById.has(task.taskId)) continue;
-			taskById.set(task.taskId, task);
-			added = true;
-		}
-		for (const entry of foreign.talkMembers) {
-			if (!talkByName.has(entry.name)) {
-				talkByName.set(entry.name, entry);
-				added = true;
-			}
-		}
-		return { tasks: [...taskById.values()], talkMembers: [...talkByName.values()], added };
-	}
-
-	/** /** Restore this team's unresolved pause state at startup or reload. */
-	private loadPauseState(): void {
-		const file = pauseStateFile(this.paths);
-		// * A missing file is the truth "nothing is paused": keeping the old snapshot would leave this session paused forever after another
-		// * foreground resumed (its resume removes the file), and a fresh pause would be overwritten by that stale snapshot.
-		if (!existsSync(file)) {
-			this.paused = false;
-			this.pausedReason = undefined;
-			this.bossPaused = false;
-			this.bossFault = undefined;
-			this.pausedTasks = [];
-			this.pausedTalkMembers = [];
-			this.pausedTalkOwners.clear();
-			return;
-		}
-		const pauseText = readRegularFileSync(file);
-		if (pauseText === undefined) {
-			// A FIFO placeholder (or vanished file) reads as "nothing paused" without blocking.
-			this.paused = false;
-			this.pausedReason = undefined;
-			this.bossPaused = false;
-			this.bossFault = undefined;
-			this.pausedTasks = [];
-			this.pausedTalkMembers = [];
-			this.pausedTalkOwners.clear();
-			return;
-		}
-		try {
-			const raw = JSON.parse(pauseText) as {
-				version?: number;
-				paused?: unknown;
-				reason?: unknown;
-				bossPaused?: unknown;
-				bossFault?: unknown;
-				tasks?: unknown;
-				talkMembers?: unknown;
-				usageSnapshot?: unknown;
-			};
-			if (raw?.version !== 1) return;
-			const tasks = Array.isArray(raw.tasks)
-				? (raw.tasks as ReloadTask[]).filter(
-						(t) =>
-							t &&
-							typeof t.taskId === "string" &&
-							typeof t.target === "string" &&
-							Boolean(this.team.members[t.target]),
-					)
-				: [];
-			// * Talk-only pause entries carry the foreground that wrote them (`{ name, by }`); plain strings are the legacy single-instance form.
-			const talkEntries = Array.isArray(raw.talkMembers)
-				? (raw.talkMembers as unknown[])
-						.map((n): { name: string; by?: string } | undefined =>
-							typeof n === "string"
-								? { name: n }
-								: n && typeof n === "object" && typeof (n as { name?: unknown }).name === "string"
-									? { name: (n as { name: string }).name, ...(typeof (n as { by?: unknown }).by === "string" ? { by: (n as { by: string }).by } : {}) }
-									: undefined,
-						)
-						.filter((e): e is { name: string; by?: string } => Boolean(e && this.team.members[e.name]))
-				: [];
-			const talkMembers = talkEntries.map((entry) => entry.name);
-			if (raw.usageSnapshot !== undefined) {
-				this.usageTracker.importSnapshot(raw.usageSnapshot, (taskId) => {
-					if (this.taskStore.readFault !== undefined) return true;
-					const rec = this.assignedTasks.get(taskId);
-					return Boolean(rec && rec.metricStatus !== "done");
-				});
-			}
-			// * The team-wide switch is `paused` alone: a file that only carries member entries (a member's own talk-only/retry pause) must not turn
-			// * the whole team paused, while a pause written by any foreground still must. Entries from other foregrounds load exactly like our own, so a
-			// * fresh instance can resume everything the file lists. An explicit `paused: false` with empty live entries also clears stale in-memory state.
-			this.paused = raw.paused === true;
-			// * Redact on read as well: a pause.json written by an older build (or another foreground) may still carry a raw secret, and its reason is injected into context verbatim.
-			const rawReason = typeof raw.reason === "string" ? raw.reason.trim() : "";
-			this.pausedReason = rawReason ? redactCommandSecrets(rawReason) : undefined;
-			this.bossPaused = raw.bossPaused === true;
-			this.bossFault = sanitizeBossFault(raw.bossFault);
-			this.pausedTasks = tasks;
-			this.pausedTalkMembers = talkMembers;
-			this.pausedTalkOwners.clear();
-			for (const entry of talkEntries) if (entry.by !== undefined) this.pausedTalkOwners.set(entry.name, entry.by);
-		} catch {
-			// // A corrupted pause-state file does not affect normal startup.
-		}
-	}
-
-	/**
-	 *  * After an ungraceful crash and restart (SIGKILL / OOM / WSL restart, no `pause.json` snapshot), backfill from the persisted `token-trace.jsonl`
-	 *  * the pre-crash Token/Cost usage and real active time of tickets that are still open, so a resumed run does not record only the post-restart increment,
-	 *
- * while the downtime gap is excluded at the same time.
-	 *  *
-	 *  * - Existing buckets (e.g. just restored from `pause.json`) are skipped and never double-counted;
-	 *  * - truncated by the last `finishedAt` persisted in `metrics.jsonl` for the same `(member, taskId)`, so a rework round never backfills an old round twice;
-	 *  * - tickets not yet submitted fall into the `suspended` bucket (settled when they resume into `active` or are closed directly), submitted tickets into the `reported` bucket.
-	 */
-	private rehydrateUsageFromTokenTrace(): void {
-		if (this.assignedTasks.size === 0) return;
-		const candidates: Array<{
-			rec: AssignedTaskRecord;
-			member: Member;
-			generation: number;
-		}> = [];
-		for (const rec of this.assignedTasks.values()) {
-			if (rec.target === "boss") continue;
-			const member = this.team.members[rec.target];
-			if (!member) continue;
-			const generation = member.generation ?? 1;
-			if (rec.generation !== undefined && rec.generation !== generation) continue;
-			if (this.usageTracker.hasUnsettledBucket(rec.target, generation, rec.taskId)) continue;
-			candidates.push({ rec, member, generation });
-		}
-		if (candidates.length === 0) return;
-
-		let traces: TokenTraceRecord[];
-		try {
-			traces = readTokenTrace(this.paths);
-		} catch {
-			return;
-		}
-		if (traces.length === 0) return;
-
-		const lastSettledByTask = new Map<string, number>();
-		try {
-			for (const m of readTaskMetrics(this.paths)) {
-				const key = `${m.member}\0${m.taskId}`;
-				const prev = lastSettledByTask.get(key);
-				if (prev === undefined || m.finishedAt > prev) {
-					lastSettledByTask.set(key, m.finishedAt);
-				}
-			}
-		} catch {
-			// // Conserve when old metrics cannot be read: only the createdAt lower bound is used for filtering.
-		}
-
-		for (const { rec, member, generation } of candidates) {
-			const lastSettled = lastSettledByTask.get(`${rec.target}\0${rec.taskId}`);
-			// // If metrics.jsonl already holds an earlier round of the same task (before rework, or with done already written), only backfill increments strictly later than lastSettled.
-			const rehydrated = aggregatePreCrashTraceUsage(traces, {
-				member: rec.target,
-				generation,
-				taskId: rec.taskId,
-				...(lastSettled !== undefined ? { afterTs: lastSettled } : {}),
-				...(rec.createdAt !== undefined ? { createdAt: rec.createdAt } : {}),
-			});
-			if (!rehydrated) continue;
-			const startedAt = rec.run?.started?.at ?? rec.createdAt ?? rehydrated.startedAt;
-			const model = resolveMemberModelConfig(member, this.config, this.defaultModel, this.team).model;
-			this.usageTracker.seedRehydratedTask(
-				rec.taskId,
-				{
-					member: rec.target,
-					generation,
-					role: member.role,
-					department: member.department ?? "",
-					...(model ? { model } : {}),
-					worktree: Boolean(rec.worktreeBranch || this.worktreeOf(rec.taskId)),
-					startedAt,
-				},
-				{ usage: rehydrated.usage, cost: rehydrated.cost },
-				this.usageOf(rec.target),
-				{
-					priorDurationMs: rehydrated.activeDurationMs,
-					reportedDone: rec.reportedDone === true,
-				},
-			);
-		}
-	}
-
-	/** /** Under the state lock, deduplicate and append Boss's undelivered entries to the given buffer file (each entry gets a stable `persistedId`). */
-	private writeBossBufferLocked(file: string, items: QueuedFollowUp[]): number {
-		if (items.length === 0) return 0;
-		return withStateLock(this.paths, () => {
-			let existing: QueuedFollowUp[] = [];
-			const text = readRegularFileSync(file);
-			if (text !== undefined) {
-				try {
-					const parsed = JSON.parse(text) as { version?: number; items?: QueuedFollowUp[] };
-					if (parsed?.version === 1 && Array.isArray(parsed.items)) {
-						existing = parsed.items.filter((i) => i && typeof i.text === "string" && i.text.trim().length > 0);
-					}
-				} catch {
-					existing = [];
-				}
-			}
-			const existingIds = new Set<string>();
-			for (const entry of existing) {
-				if (!entry.persistedId) entry.persistedId = randomUUID();
-				existingIds.add(entry.persistedId);
-			}
-			let added = 0;
-			for (const item of items) {
-				if (!item.persistedId) item.persistedId = randomUUID();
-				if (existingIds.has(item.persistedId)) continue;
-				existingIds.add(item.persistedId);
-				existing.push({ ...item });
-				added++;
-			}
-			writeJsonAtomic(file, { version: 1, items: existing, updatedAt: Date.now() });
-			return added;
-		});
-	}
-
-	/** /** On a non-reload shutdown or team switch: with a stable sessionId persist to the original session's file (same protocol, only the owning file differs), replayed only when the original session matches; an ad-hoc foreground falls back to the team-wide file. */
+	/** On a non-reload shutdown or team switch: persist Boss's undelivered buffer to its session-owned or team-wide file. */
 	persistBossBuffer(): number {
-		const items = this.takeBossBuffer();
-		if (items.length === 0) return 0;
-		try {
-			this.writeBossBufferLocked(this.bossBufferStoreFile(), items);
-			return items.length;
-		} catch {
-			// // When persistence fails, put it back into memory instead of swallowing the message.
-			this.restoreBossBuffer(items);
-			return 0;
-		}
+		return this.bossBuffer.persistBossBuffer();
 	}
 
-	/** /** Persistence target for the Boss undelivered buffer: with a stable sessionId use the session-owned file (only the original session can replay it), otherwise fall back to the team-wide file (compatible with ad-hoc foreground and historical records). */
+	/** Persistence target for the Boss undelivered buffer. */
 	bossBufferStoreFile(): string {
-		const sessionId = this.options.sessionId;
-		return sessionId ? bossBufferOwnerFile(this.paths, sessionId) : bossBufferFile(this.paths);
+		return this.bossBuffer.bossBufferStoreFile();
 	}
 
-	/**
-	 *  * Load the previously persisted boss undelivered buffer at startup or when switching back to a team.
-	 *
- *
-	 *  * The shared `boss-buffer.json` keeps its old semantics (any session's cold start may load it, for historical compatibility);
-	 *  * the session-owned `boss-buffer.owner-<sessionId>.json` is only read when the original session constructs, a wrong session cannot see it.
-	 *  * Deliberately nothing is deleted during construction: if the process crashes before delivery the on-disk buffer stays intact;
-	 *  * entries are removed atomically by `persistedId` through `acknowledgePersistedBossBuffer` only after `flushFollowUps("boss")` really delivered them.
-	 */
-	private hydratePersistedBossBuffer(): void {
-		const files = [bossBufferFile(this.paths)];
-		const sessionId = this.options.sessionId;
-		if (sessionId) files.push(bossBufferOwnerFile(this.paths, sessionId));
-		for (const file of files) {
-			const loaded = this.readBossBufferFile(file);
-			if (loaded.length > 0) this.restoreBossBuffer(loaded);
-		}
-	}
-
-	/** /** Read one boss buffer file (missing/corrupted returns empty), fill in old entries that lack `persistedId` and write it back. */
-	private readBossBufferFile(file: string): QueuedFollowUp[] {
-		try {
-			return withStateLock(this.paths, () => {
-				const text = readRegularFileSync(file);
-				if (text === undefined) return [] as QueuedFollowUp[];
-				const parsed = JSON.parse(text) as { version?: number; items?: QueuedFollowUp[] };
-				if (parsed?.version !== 1 || !Array.isArray(parsed.items) || parsed.items.length === 0) {
-					return [] as QueuedFollowUp[];
-				}
-				const valid = parsed.items.filter((i) => i && typeof i.text === "string" && i.text.trim().length > 0);
-				let needsIdUpgrade = false;
-				for (const item of valid) {
-					if (!item.persistedId) {
-						item.persistedId = randomUUID();
-						needsIdUpgrade = true;
-					}
-				}
-				if (needsIdUpgrade) {
-					writeJsonAtomic(file, { version: 1, items: valid, updatedAt: Date.now() });
-				}
-				return valid;
-			});
-		} catch {
-			// // A corrupted buffer file does not block startup.
-			return [];
-		}
-	}
-
-	/** /** After successful delivery to Boss, remove exactly the delivered entries by `persistedId` from the shared file and this session's owned file inside the state lock (concurrently appended undelivered entries are kept). */
+	/** After successful delivery to Boss, remove delivered entries by `persistedId` from the shared and session-owned buffer files. */
 	acknowledgePersistedBossBuffer(items: readonly QueuedFollowUp[]): void {
-		const ackIds = new Set<string>();
-		const collectIds = (list: readonly QueuedFollowUp[]): void => {
-			for (const item of list) {
-				if (item.persistedId) ackIds.add(item.persistedId);
-				if (item.mergedItems?.length) collectIds(item.mergedItems);
-			}
-		};
-		collectIds(items);
-		if (ackIds.size === 0) return;
-		const files = [bossBufferFile(this.paths)];
-		const sessionId = this.options.sessionId;
-		if (sessionId) files.push(bossBufferOwnerFile(this.paths, sessionId));
-		for (const file of files) this.prunePersistedBossBuffer(file, ackIds);
-	}
-
-	/** /** Remove delivered entries by `persistedId` from one buffer file; an emptied file is deleted, concurrently appended undelivered entries are kept. */
-	private prunePersistedBossBuffer(file: string, ackIds: ReadonlySet<string>): void {
-		try {
-			withStateLock(this.paths, () => {
-				const text = readRegularFileSync(file);
-				if (text === undefined) return;
-				const parsed = JSON.parse(text) as { version?: number; items?: QueuedFollowUp[] };
-				if (parsed?.version !== 1 || !Array.isArray(parsed.items)) {
-					rmSync(file, { force: true });
-					return;
-				}
-				const remaining = parsed.items.filter((i) => !(i?.persistedId && ackIds.has(i.persistedId)));
-				if (remaining.length === 0) {
-					// // Emptied means deleted: the shared file and the owned file share the same semantics, so the original session does not load it next time.
-					rmSync(file, { force: true });
-				} else {
-					writeJsonAtomic(file, { version: 1, items: remaining, updatedAt: Date.now() });
-				}
-			});
-		} catch {
-			// // Cleanup failure does not affect messages already delivered.
-		}
-	}
-
-	/** /** Take the barriers' collected receipts before pausing or shutting down, reusing the Boss replay queue's identity and acknowledgement mechanism. */
-	private drainBossBarrierBuffer(): QueuedFollowUp[] {
-		const released = this.waitBarriers.release("boss", "interrupted");
-		return (released?.collected ?? []).map((item) => ({
-			text: item.text,
-			kind: "receipt",
-			from: item.from,
-			...(item.taskId ? { taskId: item.taskId } : {}),
-			// The versioned marker must survive a queue switch / orderly stop: a version-less projection made the flush clear nothing and a restart double it.
-			...(item.receiptVersion === undefined ? {} : { receiptVersion: item.receiptVersion }),
-			...(item.department === undefined ? {} : { department: item.department }),
-			...(item.guard ? { guard: item.guard } : {}),
-			persistedId: randomUUID(),
-		}));
+		this.bossBuffer.acknowledgePersistedBossBuffer(items);
 	}
 
 	/** Take Boss's raw undelivered entries for reload handover or shutdown persistence. The existing replay queue takes priority. */
 	takeBossBuffer(options?: { keepBarrier?: boolean }): QueuedFollowUp[] {
-		this.delivery.cancelIdleCoalesce("boss");
-		const replayed = this.replayedBoss;
-		this.replayedBoss = [];
-		const keepBarrier = options?.keepBarrier === true || this.reloadPreservedBarrierOwners?.has("boss") === true;
-		return [
-			...replayed,
-			...(keepBarrier ? [] : this.drainBossBarrierBuffer()),
-			...this.steerBatcher.take("boss"),
-			...this.followUpBatcher.take("boss"),
-		];
+		return this.bossBuffer.takeBossBuffer(options);
 	}
 
-	/** /** Put entries brought back by reload handoff or a persisted buffer into the replay queue (deduplicated by `persistedId`, order preserved), waiting for the single delivery after the session is rebuilt. */
+	/** Put entries brought back by reload handoff or a persisted buffer into the replay queue (deduplicated by `persistedId`, order preserved). */
 	restoreBossBuffer(items: readonly QueuedFollowUp[]): void {
-		const seenIds = new Set<string>();
-		for (const existing of this.replayedBoss) {
-			if (existing.persistedId) seenIds.add(existing.persistedId);
-		}
-		for (const item of items) {
-			if (item.persistedId && seenIds.has(item.persistedId)) continue;
-			if (item.persistedId) seenIds.add(item.persistedId);
-			this.replayedBoss.push(item);
-		}
+		this.bossBuffer.restoreBossBuffer(items);
 	}
 
-	/** /** Take and refill of the replay queue; delivery semantics are handled uniformly in `DeliveryController.flushFollowUps`. */
+	/** Take and refill of the replay queue; delivery semantics are handled uniformly in `DeliveryController.flushFollowUps`. */
 	takeReplayedBoss(): QueuedFollowUp[] {
-		const replayed = this.replayedBoss;
-		this.replayedBoss = [];
-		return replayed;
+		return this.bossBuffer.takeReplayedBoss();
 	}
 
 	restoreReplayedBoss(items: readonly QueuedFollowUp[]): void {
-		this.restoreBossBuffer(items);
+		this.bossBuffer.restoreReplayedBoss(items);
 	}
 
 	/** Read-only view of the replay queue (replay dedupe must see copies that already sit there). */
 	peekReplayedBoss(): readonly QueuedFollowUp[] {
-		return this.replayedBoss;
+		return this.bossBuffer.peekReplayedBoss();
 	}
 
 	/** Transform or evict items from the Boss replay queue and return dropped items. */
 	pruneReplayedBoss(transform: (item: QueuedFollowUp) => FollowUpPruneResult): QueuedFollowUp[] {
-		if (this.replayedBoss.length === 0) return [];
-		const kept: QueuedFollowUp[] = [];
-		const dropped: QueuedFollowUp[] = [];
-		for (const item of this.replayedBoss) {
-			const res = transform(item);
-			if (res.keep) kept.push(res.keep);
-			if (res.dropped.length > 0) dropped.push(...res.dropped);
-		}
-		this.replayedBoss = kept;
-		return dropped;
+		return this.bossBuffer.pruneReplayedBoss(transform);
 	}
 
-	/** /** One replay delivery after the session is rebuilt: the same semantics as a regular flush (merge, backfill on failure, clear on success). */
+	/** One replay delivery after the session is rebuilt: the same semantics as a regular flush (merge, backfill on failure, clear on success). */
 	flushReplayedBoss(): boolean {
-		return this.flushFollowUps("boss");
+		return this.bossBuffer.flushReplayedBoss();
 	}
 
 	checkBossWait(
@@ -3657,20 +2310,6 @@ export class StewardRuntime {
 		};
 	}
 
-	private notesHost(): RuntimeNotesHost {
-		return {
-			paths: this.paths,
-			team: this.team,
-			assignedTasks: this.assignedTasks,
-			reload: () => this.reload(),
-			reloadAssignedTasks: () => this.tasks.reloadAssignedTasks(),
-			mutateAssignedTasks: (mutate, options) => this.tasks.mutateAssignedTasks(mutate, options),
-			codenameOf: (name) => this.codenameOf(name),
-			syncMemberContext: (member, force) => this.syncMemberContext(member, force),
-			emitViz: (event) => this.emitViz(event),
-		};
-	}
-
 	/**
 	 * Execute a managed asynchronous background command (`bg_task`) for Boss or a sitting Manager.
 	 * Enforces role authorization, directory isolation, empty-team / root-repo read-only sandboxing,
@@ -3700,7 +2339,7 @@ export class StewardRuntime {
 	}
 
 	private executeMemberNote(actor: MemberIdentity, event: NoteEvent): MemberRpcReply {
-		return executeMemberNoteForHost(this.notesHost(), actor, event);
+		return this.boards.executeMemberNote(actor, event);
 	}
 
 	async handleMemberRpc(member: string, request: MemberRpcPayload): Promise<MemberRpcReply> {
@@ -4219,59 +2858,8 @@ export class StewardRuntime {
 		return this.tasks.executeTask(taskId, target, text, reportPath, assigner, sender);
 	}
 
-	/** /** Reset `interrupted` idle members that have no in-flight/queued ticket and no retry registration back to `idle` (no session wake-up, no ledger change). */
-	private clearIdleInterruptedMembers(skip?: ReadonlySet<string>): number {
-		let cleared = 0;
-		for (const name of Object.keys(this.team.members)) {
-			if (skip?.has(name)) continue;
-			if (this.retryMembers.has(name)) continue;
-			if (this.tracker.get(name)?.state !== "interrupted") continue;
-			if ([...this.pending.values()].some((task) => task.target === name)) continue;
-			if (this.assignedTasksOf(name).some((rec) => !rec.waitingDependency && (rec.state === "active" || rec.state === "queued"))) continue;
-			this.tracker.finish(name, undefined, true);
-			cleared += 1;
-		}
-		return cleared;
-	}
-
 	hasWaitBarrier(owner: string): boolean {
 		return this.waitBarriers.has(owner);
-	}
-
-	private restoreWaitStateAfterReload(waitState: ReloadWaitState): void {
-		const waitingByMember = new Map<string, ReloadWaitingMember>();
-		for (const wm of waitState.members) {
-			const member = this.team.members[wm.member];
-			if (!member || (member.generation ?? 1) !== wm.generation) continue;
-			waitingByMember.set(wm.member, wm);
-		}
-		for (const snap of waitState.barriers) {
-			if (snap.owner !== "boss" && !waitingByMember.has(snap.owner)) continue;
-			const runningBgIds = new Set(this.bgTasks.runningIdsOf(snap.owner));
-			const activeRemaining = snap.remaining.filter(
-				(id) =>
-					this.pending.has(id) ||
-					this.hasActiveWorkflowForOwner(snap.owner, id) ||
-					runningBgIds.has(id),
-			);
-			const restored = this.waitBarriers.restore({ ...snap, remaining: activeRemaining });
-			if (restored && snap.mode === "all" && activeRemaining.length === 0) {
-				// All awaited targets already settled before/during reload: release any buffered receipts cleanly.
-				this.releaseWaitBarrier(snap.owner, "interrupted", true);
-			}
-		}
-		// Restore wait timers for waiting members who have no pending task (e.g. a wait entered during a direct `talk` turn).
-		const pendingTargets = new Set<string>();
-		for (const task of this.pending.values()) pendingTargets.add(task.target);
-		for (const wm of waitingByMember.values()) {
-			if (pendingTargets.has(wm.member)) continue;
-			const hasSubordinateWork =
-				this.waitBarriers.has(wm.member) ||
-				this.hasActiveWorkflowForOwner(wm.member) ||
-				[...this.pending.values()].some((t) => t.assigner === wm.member);
-			if (!hasSubordinateWork) continue;
-			void this.pool.restoreBareWait?.(wm.member, wm.remainingSeconds, wm.notifyHost).catch(() => {});
-		}
 	}
 
 	private resumeTasksCore(interrupted?: readonly ReloadTask[], waitState?: ReloadWaitState): number {
@@ -4281,7 +2869,7 @@ export class StewardRuntime {
 		resumeRunningWorkflowGatesForHost(this.host, this.workflowEngineHooks());
 		if (waitState) {
 			// Restore wait barriers BEFORE replaying handovers / pending receipts so buffered receipts stay held.
-			this.restoreWaitStateAfterReload(waitState);
+			this.waitInspector.restoreWaitStateAfterReload(waitState);
 		}
 		if (resumed > 0) {
 			this.roster.replayHandovers();
@@ -4292,8 +2880,8 @@ export class StewardRuntime {
 
 	resumeTasks(interrupted?: readonly ReloadTask[], waitState?: ReloadWaitState): number {
 		const resumed = this.resumeTasksCore(interrupted, waitState);
-		if (!this.paused && this.pausedTalkMembers.length === 0 && this.retryMembers.size === 0) {
-			this.clearIdleInterruptedMembers();
+		if (!this.pause.isPaused && this.pause.pausedTalkMembers.length === 0 && this.pause.retryMembers.size === 0) {
+			this.pause.clearIdleInterruptedMembers();
 		}
 		return resumed;
 	}
@@ -4336,9 +2924,9 @@ export class StewardRuntime {
 		if (this.bossLiveState === state) return;
 		const prev = this.bossLiveState;
 		this.bossLiveState = state;
-		this.wakingWaiters.delete("boss");
+		this.waitInspector.clearWakingWaiter("boss");
 		if (state === "idle" || (state === "running" && prev === "waiting")) {
-			this.awaitingReplyTargets.delete("boss");
+			this.waitInspector.clearAwaitingReply("boss");
 		}
 		if (state === "waiting" || state === "idle") {
 			this.checkWaitStalls();
@@ -4346,171 +2934,23 @@ export class StewardRuntime {
 				this.delivery.armTailAlertWake("boss");
 			}
 		}
-		// // Boss's live state is no longer written into the member `[TEAM]` or the scope, so boss starting and stopping every turn does not broadcast to everyone and break the member cache.
+		// Boss's live state is no longer written into the member `[TEAM]` or the scope, so boss starting and stopping every turn does not broadcast to everyone and break the member cache.
 	}
 
 	noteAwaitingReply(from: string, target: string): void {
-		if (!from || !target || from === target) return;
-		let set = this.awaitingReplyTargets.get(from);
-		if (!set) {
-			set = new Set<string>();
-			this.awaitingReplyTargets.set(from, set);
-		}
-		set.add(target);
-		// // `from` has just talked to / reported to `target`: if `target` was waiting for `from`'s reply, drop that old edge.
-		const reverse = this.awaitingReplyTargets.get(target);
-		if (reverse) {
-			reverse.delete(from);
-			if (reverse.size === 0) this.awaitingReplyTargets.delete(target);
-		}
+		this.waitInspector.noteAwaitingReply(from, target);
 	}
 
 	markTalkDeliveryInFlight(target: string, active: boolean): void {
-		if (!target) return;
-		const cur = this.talkDeliveriesInFlight.get(target) ?? 0;
-		if (active) {
-			this.talkDeliveriesInFlight.set(target, cur + 1);
-		} else if (cur <= 1) {
-			this.talkDeliveriesInFlight.delete(target);
-		} else {
-			this.talkDeliveriesInFlight.set(target, cur - 1);
-		}
+		this.waitInspector.markTalkDeliveryInFlight(target, active);
 	}
 
 	markWorkflowEffectInFlight(wfId: string, owner: string, active: boolean): void {
-		if (!wfId) return;
-		const cur = this.workflowEffectsInFlight.get(wfId);
-		if (active) {
-			this.workflowEffectsInFlight.set(wfId, { owner: owner || cur?.owner || "boss", count: (cur?.count ?? 0) + 1 });
-		} else if (!cur || cur.count <= 1) {
-			this.workflowEffectsInFlight.delete(wfId);
-		} else {
-			this.workflowEffectsInFlight.set(wfId, { owner: cur.owner, count: cur.count - 1 });
-		}
+		this.waitInspector.markWorkflowEffectInFlight(wfId, owner, active);
 	}
 
-	/**
-	 *  * Event-driven check for the two kinds of stall in the current wait graph:
-	 *  * 1. Circular-wait deadlock (e.g. `A -> B -> A`): immediately wake the highest-ranked party in the cycle;
-	 *  * 2. Isolated idle wait (every target being waited on is back to `idle`/gone and has no task to run): immediately wake the idle waiter instead of letting it sit up to the 1-hour fallback.
-	 */
 	checkWaitStalls(justWoken?: ReadonlySet<string>): void {
-		if (justWoken) {
-			for (const owner of justWoken) this.wakingWaiters.add(owner);
-		}
-		if (this.stopped || this.closing || this.paused) return;
-		const waiters = new Set<string>();
-		// // When boss itself still has buffered/replay receipts waiting to be flushed, this is not an isolated idle wait (it will be woken by settlement shortly).
-		if (
-			this.bossLiveState === "waiting" &&
-			!this.steerBatcher.has("boss") &&
-			!this.followUpBatcher.has("boss") &&
-			this.replayedBoss.length === 0
-		) {
-			waiters.add("boss");
-		}
-		for (const st of this.tracker.all()) {
-			if (
-				st.state === "waiting" &&
-				this.team.members[st.name] &&
-				!this.stoppingMembers.has(st.name) &&
-				!this.pausedTarget(st.name) &&
-				!this.steerBatcher.has(st.name) &&
-				!this.followUpBatcher.has(st.name)
-			) {
-				waiters.add(st.name);
-			}
-		}
-		if (waiters.size === 0) return;
-
-		const activeNodes = new Set<string>();
-		if (this.bossLiveState === "running" || this.steerBatcher.has("boss") || this.followUpBatcher.has("boss")) {
-			activeNodes.add("boss");
-		}
-		for (const st of this.tracker.all()) {
-			if (st.state === "running" && this.team.members[st.name]) activeNodes.add(st.name);
-		}
-		for (const job of this.pending.values()) {
-			if (this.team.members[job.target]) activeNodes.add(job.target);
-		}
-		for (const [target, count] of this.talkDeliveriesInFlight) {
-			if (count > 0 && (target === "boss" || this.team.members[target])) activeNodes.add(target);
-		}
-		for (const name of Object.keys(this.team.members)) {
-			if (this.followUpBatcher.has(name) || this.steerBatcher.has(name)) activeNodes.add(name);
-		}
-
-		const pendingApp = this.pendingApproval();
-		if (pendingApp) {
-			activeNodes.add("__approval__");
-		}
-		const ownerBgIds = new Map<string, string[]>();
-		for (const owner of waiters) {
-			const bgIds = this.bgTasks.runningIdsOf(owner);
-			ownerBgIds.set(owner, bgIds);
-			for (const bgId of bgIds) {
-				activeNodes.add(`__bg__:${owner}:${bgId}`);
-			}
-		}
-		for (const [wfId, fxState] of this.workflowEffectsInFlight) {
-			if (fxState.count > 0) activeNodes.add(`__wf_fx__:${wfId}`);
-		}
-
-		let liveWorkflows: Record<string, import("./graph-model.js").GraphWorkflowRecord> = {};
-		try {
-			liveWorkflows = readWorkflowLedger(this.paths).workflows;
-		} catch {
-			// Best-effort ledger read; fall back to member/bg stall detection.
-		}
-
-		const edges = new Map<string, string[]>();
-		const priority = new Map<string, number>();
-		const modes = new Map<string, WaitMode>();
-		for (const owner of waiters) {
-			priority.set(owner, owner === "boss" ? 3 : this.team.members[owner]?.role === "manager" ? 2 : 1);
-			const barrier = this.waitBarriers.get(owner);
-			// // An active mode="all" barrier must wait for every target; a default wait or mode="any" event filter follows wait(any) semantics,
-			// // where one advancing target wakes it, so as long as another advancing path exists on the cycle it is not a deadlock.
-			modes.set(owner, barrier && barrier.mode === "all" && barrier.remaining.size > 0 ? "all" : "any");
-			edges.set(
-				owner,
-				this.waitStallTargetsOf(owner, barrier, ownerBgIds.get(owner) ?? [], pendingApp, liveWorkflows, activeNodes),
-			);
-		}
-
-		const stalls = detectWaitStalls({ waiters, activeNodes, edges, priority, modes });
-		for (const stall of stalls) {
-			const target = stall.kind === "deadlock" ? stall.breaker : stall.waiter;
-			if (this.wakingWaiters.has(target)) continue;
-			if (this.delivery.hasIdleCoalesce(target)) continue;
-			if (target !== "boss" && (this.stoppingMembers.has(target) || this.pausedTarget(target))) continue;
-			this.wakingWaiters.add(target);
-
-			const released = this.waitBarriers.release(target, "interrupted");
-			const buffered = released?.text;
-			const releasedDone = (released?.collected ?? [])
-				.filter((item): item is typeof item & { taskId: string; receiptVersion: number } =>
-					Boolean(item.taskId) && item.receiptVersion !== undefined,
-				)
-				.map((item) => ({ taskId: item.taskId, version: item.receiptVersion }));
-			let notice: string;
-			if (stall.kind === "deadlock") {
-				const chain = stall.cycle.map((n) => (n === "boss" ? "boss" : this.codenameOf(n))).join(" → ");
-				notice = `[steward DEADLOCK WARNING] Circular wait detected (${chain}); all parties are waiting and will not advance on their own, so you were woken early to break the deadlock — decide, reply, or continue the task directly.`;
-			} else {
-				notice = "[steward WAIT OVER] The tasks or conversation partners you were waiting for are no longer in flight (they ended or are idle, so no further receipt will arrive); you were woken early — check the current state and continue.";
-			}
-			const payload = buffered ? `${notice}\n\n${buffered}` : notice;
-			if (target === "boss") {
-				this.delivery.deliverBossDirect(payload, true, releasedDone.length ? { receiptsDone: releasedDone } : undefined);
-			} else {
-				this.delivery.deliverMemberDirect(target, payload, {
-					from: "steward",
-					department: this.team.members[target]?.department,
-					...(releasedDone.length ? { receiptsDone: releasedDone } : {}),
-				});
-			}
-		}
+		this.waitInspector.checkWaitStalls(justWoken);
 	}
 
 	memberContextOf(name: string, reanchor = false): MemberContextBlock | null {
@@ -4518,32 +2958,6 @@ export class StewardRuntime {
 		if (!member) return null;
 		// // The ledger's unreadable state must be refreshed from disk every turn: the member block's task area must also say "unreadable" explicitly, and revert to the normal block as soon as it is repaired.
 		this.tasks.reloadAssignedTasks();
-		const dept = departmentOf(member);
-		const isHead = Boolean(dept && member.role === "manager" && departmentBy(this.team, dept)?.manager === member.name);
-		let board: string;
-		let boardPath: string;
-		let parentBoard: string | undefined;
-		let parentBoardLabel: string | undefined;
-		let parentBoardPath: string | undefined;
-		if (!dept) {
-			board = this.readBoard();
-			boardPath = this.paths.board;
-		} else {
-			board = this.readDepartmentBoard(dept);
-			boardPath = departmentBoardFile(this.paths, dept);
-			if (isHead) {
-				const parentDept = parentOf(this.team, dept);
-				if (parentDept) {
-					parentBoard = this.readDepartmentBoard(parentDept);
-					parentBoardLabel = `superior "${parentDept}" board`;
-					parentBoardPath = departmentBoardFile(this.paths, parentDept);
-				} else {
-					parentBoard = this.readBoard();
-					parentBoardLabel = "root board";
-					parentBoardPath = this.paths.board;
-				}
-			}
-		}
 		const notes = this.readNotes(name);
 		let factsText = "";
 		try {
@@ -4582,30 +2996,8 @@ export class StewardRuntime {
 			// superior can still accept the earlier deliverable by task id); legacy rows without a generation stay visible.
 			// Tasks still waiting on upstream dependencies (`waitingDependency === true`) are hidden from the target until activated.
 			.filter((rec) => rec.waitingDependency !== true && (rec.generation === undefined || rec.generation === member.generation));
-		const workflowBoards: WorkflowBoardEntry[] = [];
-		if (member.role !== "explorer") {
-			const seenBoardIds = new Set<string>();
-			const addWorkflowBoard = (candidateId: string | undefined): void => {
-				const id = candidateId?.trim();
-				if (!id || seenBoardIds.has(id)) return;
-				const wfEntry = ownWorkflow(wfLedger, id);
-				const content = wfEntry?.board?.trim() || this.assignedTasks.get(id)?.board?.trim() || "";
-				if (!content) return;
-				seenBoardIds.add(id);
-				workflowBoards.push({ wfId: id, content });
-			};
-			const orderedActionable = [
-				...visibleRows.filter((r) => r.state === "active"),
-				...visibleRows.filter((r) => r.state === "queued"),
-			];
-			for (const rec of orderedActionable) {
-				if (rec.independent === true) continue;
-				addWorkflowBoard(rec.workflowId);
-				addWorkflowBoard(rec.parentTaskId);
-				addWorkflowBoard(rec.rootTaskId);
-				if (!rec.workflowId) addWorkflowBoard(rec.taskId);
-			}
-		}
+		const boardCtx = this.boards.resolveMemberBoardContext(member, visibleRows, wfLedger);
+		const { board, boardPath, parentBoard, parentBoardLabel, parentBoardPath, workflowBoards } = boardCtx;
 		const tasks: MemberTaskEntry[] = visibleRows.map((rec) => {
 			const parentMeta = resolveParentSummary(rec.parentTaskId);
 			const wf = rec.workflowId ? ownWorkflow(wfLedger, rec.workflowId) : undefined;
@@ -4767,67 +3159,16 @@ export class StewardRuntime {
 	 *  * with an explicit warning (the same rule as `resumableDiskTasks`) instead of throwing out of the delivery gate. A missing ledger
 	 *  * is already an empty ledger inside `readTaskLedger`, so it needs no special case here.
 	 */
-	private safeJournalTasks(): readonly StoredTask[] {
-		try {
-			return readTasks(this.paths);
-		} catch (error) {
-			this.options.onWarning?.(`Task ledger unreadable; treating it as no formal tasks: ${(error as Error).message}`);
-			return [];
-		}
+	private hasPausedTask(target: string, tasks?: readonly StoredTask[]): boolean {
+		return this.pause.hasPausedTask(target, tasks);
 	}
 
-	private hasPausedTask(target: string, tasks: readonly StoredTask[] = this.safeJournalTasks()): boolean {
-		// // ① talk-only paused members: no ticket, never findable in the journal, only the in-memory list can tell.
-		if (this.pausedTalkMembers.includes(target)) return true;
-		// // ② retry-only members: only the same generation counts (a re-hire voids the old record, which must not block the new generation).
-		if (this.retryMembers.get(target) === (this.team.members[target]?.generation ?? 1)) return true;
-		// // ③ formal tasks in the pause snapshot: exclude those already running in pending (in flight in this process, no delivery block) and those already closed/submitted.
-		const live = (task: { target: string; taskId: string; generation: number }) =>
-			task.target === target && !this.pending.has(task.taskId) && this.isCurrentTask(task);
-		if (this.pausedTasks.some((task) => live(task) && !isTaskReportSettled(this.paths, task))) return true;
-		// // ④ On-disk fallback (cross-process/cross-session cases): `tasks` defaults to the full journal without a session filter;
-		// //    paused tasks persisted by another session have taskIds outside this process's `pending`, so they are naturally preserved and protected.
-		return tasks.some(live);
-	}
-
-	/**
-	 *  * Whether this member is currently "held by this pause" (the single test for delivery and handover replay; no copies may be written elsewhere).
-	 *
- *
-	 *  * Two unioned layers, both required:
-	 *  * - The first reuses `hasPausedTask` (journal / tasks.json rule): it covers "there are still paused tasks", and paused tasks persisted
-	 *  *   by another session are blocked here too;
-	 *  * - The second is member-level ownership: the state is still `interrupted`, and one of this pause's three sources matches **on the same generation**.
-	 *  *   Once a ticket is closed by `finish_task` during the pause the first layer loosens (a persisted report no longer counts as "a paused task"), but the
-	 *  *   member still awaits resume, so this layer must keep blocking delivery.
-	 *
- *
-	 *  * Judging by `interrupted` alone would also block old-generation remnants after a re-hire (the old-generation accounting of C10 / F1), so all three sources compare generations;
-	 *  * when the member is no longer on the roster treat it as "no block" (`?.generation ?? 1` would take a missing person as generation 1, which is the unsafe direction).
-	 */
 	pausedTarget(name: string, tasks?: readonly StoredTask[]): boolean {
-		if (this.hasPausedTask(name, tasks)) return true;
-		const member = this.team.members[name];
-		if (!member || this.tracker.get(name)?.state !== "interrupted") return false;
-		const generation = member.generation ?? 1;
-		if (this.pausedTalkMembers.includes(name)) return true;
-		if (this.retryMembers.get(name) === generation) return true;
-		return this.pausedTasks.some((task) => task.target === name && (task.generation ?? 1) === generation);
+		return this.pause.pausedTarget(name, tasks);
 	}
 
 	private lockPausedSessions(tasks: readonly StoredTask[]): () => void {
-		const releases: Array<() => void> = [];
-		try {
-			for (const sessionId of new Set(tasks.map((task) => task.sessionId))) {
-				if (sessionId !== this.options.sessionId) releases.push(lockTaskSession(this.paths, sessionId));
-			}
-		} catch (error) {
-			for (const release of releases) release();
-			throw error;
-		}
-		return () => {
-			for (const release of releases) release();
-		};
+		return this.pause.lockPausedSessions(tasks);
 	}
 
 	hasPausedTasks(): boolean {
@@ -4836,55 +3177,17 @@ export class StewardRuntime {
 		return this.resumableDiskTasks().length > 0;
 	}
 
-	/**
-	 *  * On-disk tasks this session has not finished yet: `hasPausedTasks()` and `resumeWorkInner` share this single test,
-	 *  * because two separately written equivalent filters tear apart as soon as one category is missed (for example "member still there, generation unchanged"):
-	 *  * the state would say "work awaits resume" while resume picks up nothing. `readTasks()` has already filtered out closed entries.
-	 */
 	private resumableDiskTasks(): ReloadTask[] {
-		const { sessionId } = this.options;
-		if (!sessionId) return [];
-		// // A corrupted ledger degrades to "no tasks awaiting resume": status hints and `/steward resume` must not be thrown off by one
-		// // bad JSON, the ledger itself stays untouched, and the unreadable state keeps being reported explicitly by get_task/the status block.
-		try {
-			return readTasks(this.paths).filter(
-				(task) => task.sessionId === sessionId && !this.pending.has(task.taskId) && this.isCurrentTask(task),
-			);
-		} catch (error) {
-			this.options.onWarning?.(`Task ledger unreadable; treating it as no tasks awaiting recovery: ${(error as Error).message}`);
-			return [];
-		}
+		return this.pause.resumableDiskTasks();
 	}
 
 	snapshotReloadTasks(): ReloadTask[] {
-		// // Memory-only bookkeeping: the pause/retry snapshot must not carry the foreign task ids of an unfinished run (they are used once, for the turn-end receipt).
+		// Memory-only bookkeeping: the pause/retry snapshot must not carry the foreign task ids of an unfinished run (they are used once, for the turn-end receipt).
 		return Array.from(this.pending, ([taskId, { cancellation: _cancellation, foreignDeliveries: _foreignDeliveries, ...task }]) => ({ taskId, ...task }));
 	}
 
-	/**
-	 * Capture all currently waiting members and active wait barriers right before `/reload` shutdown
-	 * so waiting roles stay in `wait` across reload instead of being woken with a resume prompt.
-	 */
 	snapshotReloadWaitState(): ReloadWaitState {
-		const now = Date.now();
-		const fallbackSec = resolveWaitSeconds(this.config.waitTimeoutMs);
-		const members: ReloadWaitingMember[] = [];
-		for (const member of Object.values(this.team.members)) {
-			const status = this.tracker.get(member.name);
-			if (!status || status.state !== "waiting" || this.tracker.isForeignRun(member.name)) continue;
-			const deadlineAt = this.tracker.waitDeadlineOf(member.name);
-			const remainingSeconds =
-				deadlineAt !== undefined ? Math.max(1, (deadlineAt - now) / 1000) : fallbackSec;
-			members.push({
-				member: member.name,
-				generation: member.generation ?? 1,
-				remainingSeconds,
-				notifyHost: member.role === "manager" || this.waitBarriers.has(member.name),
-			});
-		}
-		const barriers = this.waitBarriers.snapshotAll();
-		this.reloadPreservedBarrierOwners = new Set(barriers.map((b) => b.owner));
-		return { members, barriers };
+		return this.waitInspector.snapshotReloadWaitState();
 	}
 
 	private isolationVerdict(target: string, forceIsolate = false) {
@@ -5608,303 +3911,54 @@ export class StewardRuntime {
 	}
 
 	writeNotes(name: string, content: string, wfId?: string): string {
-		return writeNotesForHost(this.notesHost(), name, content, wfId);
+		return this.boards.writeNotes(name, content, wfId);
 	}
 
 	/** Prepend a numbered handover note (`1. ...`, newest first, bounded to 4,000 chars) to a member's project notes or a live workflow/task's notes. */
 	prependNotes(name: string, text: string, authorLabel = "boss", wfId?: string): string {
-		return prependNotesForHost(this.notesHost(), name, text, authorLabel, wfId);
+		return this.boards.prependNotes(name, text, authorLabel, wfId);
 	}
 
-	/**
-	 * Read handover notes (optional context). A missing file or a read failure returns `undefined`.
-	 */
+	/** Read handover notes (optional context). A missing file or a read failure returns `undefined`. */
 	readNotes(name: string): string | undefined {
-		return readNotesForHost(this, name);
+		return this.boards.readNotes(name);
 	}
 
-	// // ---- Usage and metrics ----
+	// // ---- Usage and metrics (delegated to UsageAccountant) ----
 
-	/** /** Resolve the model and thinking level a member actually uses (member-specific → role/manager level → boss's current default). */
+	/** Resolve the model and thinking level a member actually uses (member-specific -> role/manager level -> boss's current default). */
 	resolvedModelOf(member: Member): { model?: string; thinkingLevel?: ThinkingLevel } {
 		return resolveMemberModelConfig(member, this.config, this.defaultModel, this.team);
 	}
 
-	/** /** Accumulate two token usage records. */
-	private static sumUsage(a: MemberUsage, b: MemberUsage): MemberUsage {
-		return {
-			input: a.input + b.input,
-			output: a.output + b.output,
-			cacheRead: a.cacheRead + b.cacheRead,
-			cacheWrite: a.cacheWrite + b.cacheWrite,
-			total: a.total + b.total,
-		};
-	}
-
-	private absorbUsage(member: string, event: UsageEvent, generation?: number): void {
-		const incoming = normalizeUsage(event.usage);
-		const incomingCost = typeof event.cost === "number" && Number.isFinite(event.cost) && event.cost >= 0 ? event.cost : 0;
-		if (incoming.total <= 0 && incomingCost <= 0) return;
-
-		let updated = false;
-		let prevSnapshot: { usage: MemberUsage; cost: number } | undefined;
-		const next = withStateLock(this.paths, () => {
-			const team = loadTeam(this.paths);
-			const entry = team.members[member];
-			if (!entry || (generation !== undefined && (entry.generation ?? 1) !== generation)) return undefined;
-
-			const prevTotal = normalizeUsage(entry.usage);
-			const prevCost = entry.cost ?? 0;
-			const watermark = entry.usageWatermark ?? { usage: prevTotal, cost: prevCost };
-			const delta = usageDelta(watermark.usage, incoming);
-			const costDelta = Math.max(0, incomingCost - watermark.cost);
-			if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) return undefined;
-
-			prevSnapshot = { usage: prevTotal, cost: prevCost };
-			entry.usage = StewardRuntime.sumUsage(prevTotal, delta);
-			entry.cost = prevCost + costDelta;
-			entry.usageWatermark = {
-				usage: maxUsage(watermark.usage, incoming),
-				cost: Math.max(watermark.cost, incomingCost),
-			};
-			saveTeamNow(this.paths, team);
-			updated = true;
-			return team;
-		});
-
-		if (updated && next) {
-			Object.assign(this.team, next);
-			this.markRosterSaved();
-			const activeEntry = next.members[member];
-			if (activeEntry) {
-				const activeGen = activeEntry.generation ?? 1;
-				const currentSnapshot = {
-					usage: normalizeUsage(activeEntry.usage),
-					cost: activeEntry.cost ?? ZERO_COST,
-				};
-				// // Fallback: when the first usage arrives via crash recovery / direct chat / a non-standard wake-up, and the accountant has no active bucket but the ledger has an active ticket, first rebuild the apportionment bucket from this round's prior watermark.
-				if (prevSnapshot) {
-					this.tasks.ensureActiveUsageBuckets(member, activeGen, prevSnapshot, { onlyIfEmpty: true });
-				}
-				this.usageTracker.observeUsage(member, activeGen, currentSnapshot);
-			}
-			this.options.onChange?.();
-		}
-	}
-
-	/** /** Read the persisted cumulative active time and latest timestamp of the foreground boss. */
+	/** Read the persisted cumulative active time and latest timestamp of the foreground boss. */
 	bossTiming(): { totalActiveMs: number; lastEventAt?: number } {
-		this.reload();
-		return {
-			totalActiveMs: this.team.bossActiveMs ?? 0,
-			...(this.team.bossLastEventAt ? { lastEventAt: this.team.bossLastEventAt } : {}),
-		};
+		return this.usage.bossTiming();
 	}
 
-	/** /** Persist a member's cumulative active time to team.json (monotonic, plus a generation check so an old generation cannot pollute a same-name new one). */
-	private persistMemberActiveMs(name: string, totalActiveMs: number): void {
-		if (this.closing || !name || name === "boss") return;
-		if (!Number.isFinite(totalActiveMs) || totalActiveMs <= 0) return;
-		const local = this.team.members[name];
-		if (!local || totalActiveMs <= (local.totalActiveMs ?? 0)) return;
-		const expectedGeneration = local.generation ?? 1;
-		try {
-			const next = withStateLock(this.paths, () => {
-				const team = loadTeam(this.paths);
-				const diskMember = team.members[name];
-				if (!diskMember || (diskMember.generation ?? 1) !== expectedGeneration) return undefined;
-				const merged = Math.max(diskMember.totalActiveMs ?? 0, totalActiveMs);
-				if (merged === (diskMember.totalActiveMs ?? 0)) return undefined;
-				diskMember.totalActiveMs = merged;
-				saveTeamNow(this.paths, team);
-				return team;
-			}, { timeoutMs: 0 });
-			if (next) {
-				Object.assign(this.team, next);
-				this.markRosterSaved();
-			}
-		} catch {
-			// // A failed side-channel stat write (including a briefly busy lock) does not affect the main flow; the next fragment settlement catches up to the monotonic maximum.
-		}
-	}
-
-	/** /** Persist the foreground boss's cumulative active time and latest timestamp to team.json. */
+	/** Persist the foreground boss's cumulative active time and latest timestamp to team.json. */
 	persistBossTiming(input: { totalActiveMs?: number; lastEventAt?: number }): void {
-		const nextActive = typeof input.totalActiveMs === "number" && Number.isFinite(input.totalActiveMs) && input.totalActiveMs > 0
-			? input.totalActiveMs
-			: 0;
-		const nextLast = typeof input.lastEventAt === "number" && Number.isFinite(input.lastEventAt) && input.lastEventAt > 0
-			? input.lastEventAt
-			: 0;
-		const curActive = this.team.bossActiveMs ?? 0;
-		const curLast = this.team.bossLastEventAt ?? 0;
-		if (nextActive <= curActive && nextLast <= curLast) return;
-		try {
-			const next = withStateLock(this.paths, () => {
-				const team = loadTeam(this.paths);
-				const mergedActive = Math.max(team.bossActiveMs ?? 0, nextActive);
-				const mergedLast = Math.max(team.bossLastEventAt ?? 0, nextLast);
-				if (mergedActive === (team.bossActiveMs ?? 0) && mergedLast === (team.bossLastEventAt ?? 0)) return undefined;
-				if (mergedActive > 0) team.bossActiveMs = mergedActive;
-				if (mergedLast > 0) team.bossLastEventAt = mergedLast;
-				saveTeamNow(this.paths, team);
-				return team;
-			});
-			if (next) {
-				Object.assign(this.team, next);
-				this.markRosterSaved();
-			}
-		} catch {
-			// // A failed side-channel stat write does not affect the main flow.
-		}
+		this.usage.persistBossTiming(input);
 	}
 
-	/**
-	 *  * Sync and persist the foreground boss's cumulative usage and cost (accumulated across reload / pause / new sessions, never double-counted).
-	 *  * When nothing changed, return the in-memory snapshot directly, so the render loop does not trigger needless disk writes.
-	 *
- *
-	 *  * When identity is missing (`sessionId` unavailable) no persistent watermark is written, only a display fallback;
-	 *  * a brief state-lock contention also does not count as accounting failure, and the next sync makes up that increment.
-	 */
+	/** Sync and persist the foreground boss's cumulative usage and cost (accumulated across reload / pause / new sessions, never double-counted). */
 	syncBossUsage(
 		sessionId: string | undefined,
 		sessionStats: { usage: MemberUsage; cost: number } | undefined,
 	): { usage: MemberUsage; cost: number } | undefined {
-		this.reload();
-		if (!sessionId) {
-			// // A snapshot without an ID must not be booked onto an unidentified watermark: the same usage would be counted once on the unidentified watermark
-			// // and again in full once the real ID appears. Here we only fall back for display: keep the existing totals, show the current snapshot only when there are none (no disk write).
-			const persisted = normalizeUsage(this.team.bossUsage);
-			const persistedCost = this.team.bossCost ?? 0;
-			if (persisted.total > 0 || persistedCost > 0) return { usage: persisted, cost: persistedCost };
-			if (!sessionStats || (sessionStats.usage.total <= 0 && sessionStats.cost <= 0)) return undefined;
-			return {
-				usage: normalizeUsage(sessionStats.usage),
-				cost: Number.isFinite(sessionStats.cost) && sessionStats.cost > 0 ? sessionStats.cost : 0,
-			};
-		}
-		const sessionKey = sessionId;
-		if (!sessionStats || (sessionStats.usage.total <= 0 && sessionStats.cost <= 0)) {
-			const persisted = normalizeUsage(this.team.bossUsage);
-			const persistedCost = this.team.bossCost ?? 0;
-			return persisted.total > 0 || persistedCost > 0 ? { usage: persisted, cost: persistedCost } : undefined;
-		}
-
-		const incoming = normalizeUsage(sessionStats.usage);
-		const incomingCost = Number.isFinite(sessionStats.cost) && sessionStats.cost >= 0 ? sessionStats.cost : 0;
-		const existingSession = this.team.bossSessions?.[sessionKey];
-		if (
-			existingSession &&
-			existingSession.usage.total === incoming.total &&
-			existingSession.usage.input === incoming.input &&
-			existingSession.usage.output === incoming.output &&
-			existingSession.usage.cacheRead === incoming.cacheRead &&
-			existingSession.usage.cacheWrite === incoming.cacheWrite &&
-			existingSession.cost === incomingCost
-		) {
-			const persisted = normalizeUsage(this.team.bossUsage);
-			const persistedCost = this.team.bossCost ?? 0;
-			return persisted.total > 0 || persistedCost > 0 ? { usage: persisted, cost: persistedCost } : undefined;
-		}
-
-		let next: Team | undefined;
-		try {
-			next = withStateLock(this.paths, () => {
-				const team = loadTeam(this.paths);
-				const prevTotal = normalizeUsage(team.bossUsage);
-				const prevCost = team.bossCost ?? 0;
-				const sessions: NonNullable<Team["bossSessions"]> = bareRecord(team.bossSessions);
-				// // Compatible with older team.json: the old version kept the watermark of only the most recent session, so merge it into the session table first.
-				const legacy = team.bossSession;
-				if (legacy && !sessions[legacy.id]) sessions[legacy.id] = legacy;
-				const wm = sessions[sessionKey];
-
-				// // An existing watermark (including a returning old session) only takes the increment; only a new session is counted in full.
-				const delta = wm ? usageDelta(wm.usage, incoming) : incoming;
-				const costDelta = wm ? Math.max(0, incomingCost - wm.cost) : incomingCost;
-				const nextUsage = StewardRuntime.sumUsage(prevTotal, delta);
-				const nextCost = prevCost + costDelta;
-				// // Watermarks take the max per item: session stats that roll back or reload are never double-counted, and growth after a rollback is not re-added.
-				const watermark = {
-					id: sessionKey,
-					usage: maxUsage(wm?.usage, incoming),
-					cost: Math.max(wm?.cost ?? 0, incomingCost),
-				};
-				sessions[sessionKey] = watermark;
-
-				team.bossUsage = nextUsage;
-				team.bossCost = nextCost;
-				team.bossSession = watermark;
-				team.bossSessions = sessions;
-				saveTeamNow(this.paths, team);
-				return team;
-			});
-		} catch (error) {
-			if (!(error instanceof ProjectBusyError)) throw error;
-			// // Another Steward process holds the state lock: this round neither persists nor counts as success, and the watermark stays put;
-			// // the next round that gets the lock makes up this increment from the old watermark, and the view keeps using the committed total for now.
-			const committed = normalizeUsage(this.team.bossUsage);
-			const committedCost = this.team.bossCost ?? 0;
-			return committed.total > 0 || committedCost > 0 ? { usage: committed, cost: committedCost } : undefined;
-		}
-
-		Object.assign(this.team, next);
-		this.markRosterSaved();
-		return {
-			usage: normalizeUsage(this.team.bossUsage),
-			cost: this.team.bossCost ?? 0,
-		};
+		return this.usage.syncBossUsage(sessionId, sessionStats);
 	}
 
 	costReport(): CostReportRow[] {
-		this.reload();
-		return Object.values(this.team.members)
-			.map((member) => {
-				const { usage, cost } = this.usageOf(member.name);
-				const model = resolveMemberModelConfig(member, this.config, this.defaultModel, this.team).model;
-				const parsedHired = Date.parse(member.hiredAt);
-				return {
-					// The report row is rendered straight into `/steward cost` notify text, and a hand-edited team.json can put ESC/C1 in either field,
-					// so both halves are sanitized here, the same way every other dynamic value is.
-					who: `${sanitizeCellText(member.codename)}(${sanitizeCellText(member.name)})`,
-					name: member.name,
-					role: member.role,
-					...(member.department ? { department: member.department } : {}),
-					...(Number.isFinite(parsedHired) ? { hiredAt: parsedHired } : {}),
-					tokens: usage.total,
-					cost,
-					usage,
-					...(model ? { model } : {}),
-				};
-			})
-			.sort((a, b) => b.tokens - a.tokens || b.cost - a.cost);
+		return this.usage.costReport();
 	}
 
 	costRoster(): ActivityRosterEntry[] {
-		this.reload();
-		const entries: ActivityRosterEntry[] = [];
-		const activeNames = new Set<string>();
-		for (const member of Object.values(this.team.members)) {
-			activeNames.add(member.name);
-			const parsedHired = Date.parse(member.hiredAt);
-			entries.push({
-				name: member.name,
-				codename: sanitizeCellText(member.codename),
-				role: member.role,
-				department: member.department,
-				...(Number.isFinite(parsedHired) ? { hiredAt: parsedHired } : {}),
-			});
-		}
-		for (const [name, retiredAt] of Object.entries(this.team.tombstones ?? {})) {
-			if (activeNames.has(name) || !Number.isFinite(retiredAt)) continue;
-			entries.push({ name, retiredAt });
-		}
-		return entries;
+		return this.usage.costRoster();
 	}
 
 	taskMetrics(): TaskMetricRecord[] {
-		return readTaskMetrics(this.paths);
+		return this.usage.taskMetrics();
 	}
 
 	flushPendingBossMetrics(finishedAt?: number): boolean {
@@ -5912,11 +3966,7 @@ export class StewardRuntime {
 	}
 
 	usageOf(member: string): { usage: MemberUsage; cost: MemberCost } {
-		const entry = this.team.members[member];
-		return {
-			usage: { ...ZERO_USAGE, ...(entry?.usage ?? {}) },
-			cost: entry?.cost ?? ZERO_COST,
-		};
+		return this.usage.usageOf(member);
 	}
 
 	// // ---- Draft gates, focus switching, blackboard and UI snapshots ----
@@ -6176,9 +4226,7 @@ export class StewardRuntime {
 			...(rec.taskFile ? { taskFile: rec.taskFile } : {}),
 			...(rec.plan ? { plan: rec.plan } : {}),
 		}));
-		const bossWorkflowBoards: WorkflowBoardEntry[] = bossRecords
-			.filter((rec) => Boolean(rec.board?.trim()))
-			.map((rec) => ({ wfId: rec.taskId, content: rec.board!.trim() }));
+		const bossWorkflowBoards = this.boards.collectBossWorkflowBoards(bossRecords);
 		return this.planState.buildState({
 			spanConfig: this.config,
 			team: this.team,
@@ -6194,12 +4242,12 @@ export class StewardRuntime {
 			lastRequest: this.lastRequest,
 			revisionCount: this.tracker.revisionCount,
 			externalRevision: this.bossExternalRevision,
-			...(this.paused
+			...(this.pause.isPaused
 				? {
 					paused: true,
-					pausedTasks: this.pausedTasks.length,
-					pausedMembers: this.pausedMemberNames().length,
-					...(this.pausedReason ? { pausedReason: this.pausedReason } : {}),
+					pausedTasks: this.pause.pausedTasks.length,
+					pausedMembers: this.pause.pausedMemberNames().length,
+					...(this.pause.pauseReason ? { pausedReason: this.pause.pauseReason } : {}),
 				}
 				: {}),
 		});
@@ -6218,234 +4266,31 @@ export class StewardRuntime {
 	}
 
 	readBoard(): string {
-		return readBoard(this.paths);
+		return this.boards.readBoard();
 	}
 
 	writeBoard(content: string): string {
-		const path = writeBoard(this.paths, content);
-		// Sync only the members that read the root board (boss's direct reports and sitting level-1 department managers); ordinary department workers and deeper sub-departments do not read the root board directly.
-		for (const member of Object.values(this.team.members)) {
-			const dept = departmentOf(member);
-			const isL1Manager = Boolean(
-				dept &&
-				!parentOf(this.team, dept) &&
-				member.role === "manager" &&
-				departmentBy(this.team, dept)?.manager === member.name,
-			);
-			if (!dept || isL1Manager) {
-				void this.syncMemberContext(member.name, false).catch(() => {});
-			}
-		}
-		this.options.onChange?.();
-		return path;
+		return this.boards.writeBoard(content);
 	}
 
 	readDepartmentBoard(department: string): string {
-		return readDepartmentBoard(this.paths, department);
+		return this.boards.readDepartmentBoard(department);
 	}
 
 	writeDepartmentBoard(department: string, content: string): string {
-		const path = writeDepartmentBoard(this.paths, department, content);
-		// Sync this department's members (ordinary staff: strong scope; sitting manager: lazyScope own-board cache) and sitting managers of direct sub-departments (superior board: strong scope).
-		for (const member of Object.values(this.team.members)) {
-			const dept = departmentOf(member);
-			const isDirectSubManager = Boolean(
-				dept &&
-				parentOf(this.team, dept) === department &&
-				member.role === "manager" &&
-				departmentBy(this.team, dept)?.manager === member.name,
-			);
-			if (dept === department || isDirectSubManager) {
-				void this.syncMemberContext(member.name, false).catch(() => {});
-			}
-		}
-		this.options.onChange?.();
-		return path;
+		return this.boards.writeDepartmentBoard(department, content);
 	}
 
-	private actorParticipatesInWorkflow(actor: string, wfId: string): boolean {
-		for (const rec of this.assignedTasks.values()) {
-			if (rec.target !== actor || (rec.state !== "active" && rec.state !== "queued")) continue;
-			if (
-				rec.taskId === wfId ||
-				rec.workflowId === wfId ||
-				rec.parentTaskId === wfId ||
-				rec.rootTaskId === wfId
-			) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	private canManageWorkflowScope(actor: string, owner: string, ownerDepartment: string): boolean {
-		if (actor === "boss") return true;
-		if (owner === actor) return true;
-		const actorMember = this.team.members[actor];
-		const actorDept = (actorMember?.department ?? "").trim();
-		const wfDept = ownerDepartment.trim();
-		if (!actorDept || !wfDept) return false;
-		return (
-			wfDept === actorDept ||
-			isSameOrDirectChildDepartment(this.team, wfDept, actorDept) ||
-			actingSuperiorOfDepartment(this.team, wfDept) === actor
-		);
-	}
-
-	private syncWorkflowBoardMembers(wfId: string): void {
-		const affected = new Set<string>();
-		for (const rec of this.assignedTasks.values()) {
-			if (!rec.target || rec.target === "boss") continue;
-			if (rec.state !== "active" && rec.state !== "queued") continue;
-			if (
-				rec.taskId === wfId ||
-				rec.workflowId === wfId ||
-				rec.parentTaskId === wfId ||
-				rec.rootTaskId === wfId
-			) {
-				if (this.team.members[rec.target]) affected.add(rec.target);
-			}
-		}
-		for (const memberName of affected) {
-			void this.syncMemberContext(memberName, false).catch(() => {});
-		}
-	}
-
-	readWorkflowBoard(wfId: string, actor = "boss"): import("./runtime-types.js").WorkflowBoardReadResult {
-		const cleanId = wfId.trim();
-		if (!cleanId) return { ok: false, message: "Refused: wfId cannot be empty." };
-		this.reload();
-		this.tasks.reloadAssignedTasks();
-		const wfLedger = readWorkflowLedger(this.paths);
-		const directWf = ownWorkflow(wfLedger, cleanId);
-		if (directWf) {
-			const allowed =
-				this.canManageWorkflowScope(actor, directWf.owner, directWf.ownerDepartment) ||
-				this.actorParticipatesInWorkflow(actor, cleanId);
-			if (!allowed) {
-				return { ok: false, message: `Refused: workflow ${cleanId} is outside your department's scope.` };
-			}
-			return { ok: true, wfId: cleanId, content: directWf.board ?? "" };
-		}
-		const rec = this.assignedTasks.get(cleanId);
-		if (rec) {
-			if (rec.workflowId && ownWorkflow(wfLedger, rec.workflowId)) {
-				return this.readWorkflowBoard(rec.workflowId, actor);
-			}
-			const allowed =
-				actor === "boss" ||
-				rec.assigner === actor ||
-				rec.target === actor ||
-				this.actorParticipatesInWorkflow(actor, cleanId);
-			if (!allowed) {
-				return { ok: false, message: `Refused: workflow ${cleanId} is outside your scope.` };
-			}
-			return { ok: true, wfId: cleanId, content: rec.board ?? "" };
-		}
-		return {
-			ok: false,
-			message: `Workflow ${cleanId} not found or already finished (omit wfId to access the persistent board).`,
-		};
+	readWorkflowBoard(wfId: string, actor = "boss"): WorkflowBoardReadResult {
+		return this.boards.readWorkflowBoard(wfId, actor);
 	}
 
 	mutateWorkflowBoard(
 		wfId: string,
 		mutation: BoardMutationInput,
 		actor = "boss",
-	): import("./runtime-types.js").WorkflowBoardWriteResult {
-		const cleanId = wfId.trim();
-		if (!cleanId) return { ok: false, message: "Refused: wfId cannot be empty." };
-		this.reload();
-		this.tasks.reloadAssignedTasks();
-		const wfLedger = readWorkflowLedger(this.paths);
-		const directWf = ownWorkflow(wfLedger, cleanId);
-		const stepRec = !directWf ? this.assignedTasks.get(cleanId) : undefined;
-		const resolvedWfId =
-			directWf?.id ??
-			(stepRec?.workflowId && ownWorkflow(wfLedger, stepRec.workflowId) ? stepRec.workflowId : undefined);
-
-		if (resolvedWfId) {
-			let outcome: import("./runtime-types.js").WorkflowBoardWriteResult = {
-				ok: false,
-				message: `Workflow ${resolvedWfId} not found or already finished (omit wfId to access the persistent board).`,
-			};
-			mutateWorkflowLedger(this.paths, (ledger, markDirty) => {
-				const wf = ownWorkflow(ledger, resolvedWfId);
-				if (!wf) return;
-				if (!this.canManageWorkflowScope(actor, wf.owner, wf.ownerDepartment)) {
-					outcome = {
-						ok: false,
-						message: `Refused: workflow ${resolvedWfId} is outside your department's scope.`,
-					};
-					return;
-				}
-				const applied = applyBoardMutation(wf.board ?? "", mutation);
-				if (!applied.ok) {
-					outcome = { ok: false, message: applied.message };
-					return;
-				}
-				if (applied.next.trim().length > 0) wf.board = applied.next;
-				else delete wf.board;
-				wf.updatedAt = Date.now();
-				markDirty();
-				outcome = {
-					ok: true,
-					wfId: resolvedWfId,
-					mode: applied.mode,
-					length: applied.next.length,
-					content: applied.next,
-				};
-			});
-			if (outcome.ok) {
-				this.syncWorkflowBoardMembers(resolvedWfId);
-				this.options.onChange?.();
-			}
-			return outcome;
-		}
-
-		if (stepRec) {
-			let outcome: import("./runtime-types.js").WorkflowBoardWriteResult = {
-				ok: false,
-				message: `Workflow ${cleanId} not found or already finished (omit wfId to access the persistent board).`,
-			};
-			this.tasks.mutateAssignedTasks((tasks, markDirty) => {
-				const live = tasks.get(cleanId);
-				if (!live) return;
-				const allowed = actor === "boss" || live.assigner === actor || (live.target === actor && live.target !== "boss");
-				if (!allowed) {
-					outcome = {
-						ok: false,
-						message: `Refused: workflow ${cleanId} is outside your authority to edit.`,
-					};
-					return;
-				}
-				const applied = applyBoardMutation(live.board ?? "", mutation);
-				if (!applied.ok) {
-					outcome = { ok: false, message: applied.message };
-					return;
-				}
-				if (applied.next.trim().length > 0) live.board = applied.next;
-				else delete live.board;
-				markDirty();
-				outcome = {
-					ok: true,
-					wfId: cleanId,
-					mode: applied.mode,
-					length: applied.next.length,
-					content: applied.next,
-				};
-			});
-			if (outcome.ok) {
-				this.syncWorkflowBoardMembers(cleanId);
-				this.options.onChange?.();
-			}
-			return outcome;
-		}
-
-		return {
-			ok: false,
-			message: `Workflow ${cleanId} not found or already finished (omit wfId to access the persistent board).`,
-		};
+	): WorkflowBoardWriteResult {
+		return this.boards.mutateWorkflowBoard(wfId, mutation, actor);
 	}
 
 	pendingTaskSummaries(): Map<string, { target: string; text: string; assigner?: string }> {
@@ -6556,7 +4401,7 @@ export class StewardRuntime {
 
 	/** Return the turn-level Token trace records persisted locally (rotation backups merged by default, oldest → newest). */
 	tokenTraces(limit?: number): TokenTraceRecord[] {
-		return readTokenTrace(this.paths, limit !== undefined ? { limit } : {});
+		return this.usage.tokenTraces(limit);
 	}
 
 	/** Return all persisted per-task worktree verification ledgers (read-only, used for duplicate verification stats). */
@@ -6606,215 +4451,9 @@ export class StewardRuntime {
 		return readTaskHistory(this.paths, limit).reverse();
 	}
 
-	/** /** Compute which target member names each role in `waiting` state is waiting on (for weak hints and wait edges in the visualization view). */
+	/** Compute which target member names each role in `waiting` state is waiting on (for weak hints and wait edges in the visualization view). */
 	waitingTargetsMap(): Map<string, string[]> {
-		const out = new Map<string, string[]>();
-		if (this.bossLiveState === "waiting") {
-			const targets = this.waitTargetsOf("boss");
-			if (targets.length > 0) out.set("boss", targets);
-		}
-		for (const st of this.tracker.all()) {
-			if (st.state !== "waiting" || !this.team.members[st.name] || this.stoppingMembers.has(st.name) || this.pausedTarget(st.name)) continue;
-			const targets = this.waitTargetsOf(st.name);
-			if (targets.length > 0) out.set(st.name, targets);
-		}
-		return out;
-	}
-
-	/**
-	 * Resolve concrete stall-graph targets for a live running workflow (`{ run }` gates, running agent steps,
-	 * queued pool steps, and unfired external upstream workflows).
-	 *
-	 * - Running/gate-queued `{ run }` nodes execute asynchronously on the host without waiting on any member,
-	 *   so they seed a synthetic active node `__wf_run__:<wfId>`.
-	 * - Running agent steps resolve to their real member target so circular `manager <-> worker` deadlocks
-	 *   and crashed/idle orphan workers are still detected accurately.
-	 */
-	private collectWorkflowStallTargets(
-		wfId: string,
-		liveWorkflows: Readonly<Record<string, import("./graph-model.js").GraphWorkflowRecord>>,
-		activeNodes: Set<string>,
-		out: Set<string>,
-		visited = new Set<string>(),
-	): void {
-		if (visited.has(wfId)) return;
-		visited.add(wfId);
-		const wf = Object.hasOwn(liveWorkflows, wfId) ? liveWorkflows[wfId] : undefined;
-		if (!wf || wf.status !== "running") return;
-
-		for (const node of Object.values(wf.nodes)) {
-			if (node.state !== "running") continue;
-			if (node.kind === "run") {
-				const runNode = `__wf_run__:${wf.id}`;
-				activeNodes.add(runNode);
-				out.add(runNode);
-				continue;
-			}
-			const stepRec = node.taskId ? this.assignedTasks.get(node.taskId) : undefined;
-			const stepJob = node.taskId ? this.pending.get(node.taskId) : undefined;
-			if (stepRec?.waitingPool === true) {
-				const poolName = stepRec.pool?.trim();
-				const pool = poolName
-					? (this.team.pools ?? []).find(
-							(p) => p.name === poolName && (p.department === wf.ownerDepartment || !wf.ownerDepartment),
-						) ?? (this.team.pools ?? []).find((p) => p.name === poolName)
-					: undefined;
-				let addedPoolMember = false;
-				for (const memberName of pool?.members ?? []) {
-					if (!this.team.members[memberName] || this.stoppingMembers.has(memberName) || this.pausedTarget(memberName)) {
-						continue;
-					}
-					const st = this.tracker.get(memberName)?.state;
-					if (st === "running" || st === "waiting" || activeNodes.has(memberName)) {
-						out.add(memberName);
-						addedPoolMember = true;
-					}
-				}
-				if (!addedPoolMember && stepJob?.target && this.team.members[stepJob.target]) {
-					out.add(stepJob.target);
-				}
-				continue;
-			}
-			const member =
-				stepJob?.target ??
-				node.assignedMember ??
-				(stepRec && !stepRec.target.startsWith("pool:") ? stepRec.target : undefined) ??
-				(node.target && this.team.members[node.target] ? node.target : undefined);
-			if (member && (member === "boss" || this.team.members[member])) {
-				out.add(member);
-			}
-		}
-
-		for (const edge of wf.edges) {
-			if (Object.hasOwn(wf.nodes, edge.from)) continue;
-			if ((wf.edgeStates[edge.id]?.token ?? "none") !== "none") continue;
-			if (Object.hasOwn(liveWorkflows, edge.from) && liveWorkflows[edge.from]?.status === "running") {
-				this.collectWorkflowStallTargets(edge.from, liveWorkflows, activeNodes, out, visited);
-				continue;
-			}
-			const extTarget = this.pending.get(edge.from)?.target ?? this.assignedTasks.get(edge.from)?.target;
-			if (extTarget && (extTarget === "boss" || this.team.members[extTarget])) {
-				out.add(extTarget);
-			}
-		}
-	}
-
-	/** Wait targets for stall detection: extends real member targets with synthetic active nodes for running `bg_task`s, running workflow `{ run }` nodes, and pending human approvals, honoring `targets`, `mode="all"`, and `events` filters. */
-	private waitStallTargetsOf(
-		owner: string,
-		barrier: BarrierEntry | undefined,
-		bgIds: readonly string[],
-		pendingApp: HireRequest | undefined,
-		liveWorkflows: Readonly<Record<string, import("./graph-model.js").GraphWorkflowRecord>>,
-		activeNodes: Set<string>,
-	): string[] {
-		const targets = new Set<string>();
-		const bgSet = new Set(bgIds);
-		const canWaitApproval = Boolean(pendingApp && (owner === "boss" || pendingApp.applicant?.name === owner));
-		const explicitTargets =
-			barrier && barrier.mode === "all" && barrier.remaining.size > 0
-				? [...barrier.remaining]
-				: barrier && barrier.mode === "any" && barrier.targets.length > 0
-					? barrier.targets
-					: undefined;
-		if (explicitTargets) {
-			for (const id of explicitTargets) {
-				if (bgSet.has(id)) {
-					targets.add(`__bg__:${owner}:${id}`);
-					continue;
-				}
-				if ((this.workflowEffectsInFlight.get(id)?.count ?? 0) > 0) {
-					targets.add(`__wf_fx__:${id}`);
-					continue;
-				}
-				if (Object.hasOwn(liveWorkflows, id) && liveWorkflows[id]?.status === "running") {
-					this.collectWorkflowStallTargets(id, liveWorkflows, activeNodes, targets);
-					continue;
-				}
-				const target = this.pending.get(id)?.target ?? this.assignedTasks.get(id)?.target;
-				if (target && (target === "boss" || this.team.members[target])) targets.add(target);
-			}
-			return [...targets];
-		}
-		const events = barrier?.events;
-		const hasEventFilter = Boolean(events && events.size > 0);
-		const includeMembers =
-			!hasEventFilter ||
-			events!.has("delivery") ||
-			events!.has("progress") ||
-			events!.has("blocker") ||
-			events!.has("stalled") ||
-			events!.has("talk");
-		const includeBg = !hasEventFilter || events!.has("bg_complete") || events!.has("bg_failed");
-		const includeApproval = !hasEventFilter || events!.has("approval");
-		if (includeMembers) {
-			for (const target of this.waitTargetsOf(owner)) targets.add(target);
-			for (const [wfId, fxState] of this.workflowEffectsInFlight) {
-				if (fxState.count > 0 && (fxState.owner === owner || owner === "boss")) {
-					targets.add(`__wf_fx__:${wfId}`);
-				}
-			}
-			for (const wf of Object.values(liveWorkflows)) {
-				if (wf.status !== "running") continue;
-				if (wf.owner === owner) {
-					this.collectWorkflowStallTargets(wf.id, liveWorkflows, activeNodes, targets);
-					continue;
-				}
-				// Department workflows running under a subordinate manager: if Boss (or an upper manager) has an open
-				// task delegated to that manager — or Boss has an unfiltered wait with a live department `{ run }` gate —
-				// keep the superior's wait alive even if the manager ended its turn idle without calling `wait()`.
-				if (owner === "boss") {
-					const hasOpenTaskForManager = [...this.assignedTasks.values()].some(
-						(rec) =>
-							rec.target === wf.owner &&
-							(rec.assigner === "boss" || rec.assigner === "user") &&
-							(rec.state === "active" || rec.state === "queued") &&
-							rec.reportedDone !== true,
-					);
-					const hasRunningDeptRunNode = Object.values(wf.nodes).some(
-						(n) => n.kind === "run" && n.state === "running",
-					);
-					if (hasOpenTaskForManager || hasRunningDeptRunNode) {
-						this.collectWorkflowStallTargets(wf.id, liveWorkflows, activeNodes, targets);
-					}
-				}
-			}
-		}
-		if (includeBg) {
-			for (const bgId of bgIds) targets.add(`__bg__:${owner}:${bgId}`);
-		}
-		if (includeApproval && canWaitApproval) {
-			targets.add("__approval__");
-		}
-		return [...targets];
-	}
-
-	/** /** Real member/boss wait targets used by visualization views (never emits synthetic `__bg__:` or `__approval__` nodes). */
-	private waitTargetsOf(owner: string): string[] {
-		const targets = new Set<string>();
-		const barrier = this.waitBarriers.get(owner);
-		if (barrier && barrier.mode === "all" && barrier.remaining.size > 0) {
-			for (const taskId of barrier.remaining) {
-				const target = this.pending.get(taskId)?.target ?? this.assignedTasks.get(taskId)?.target;
-				if (target && (target === "boss" || this.team.members[target])) targets.add(target);
-			}
-			return [...targets];
-		}
-		for (const job of this.pending.values()) {
-			const jobOwner = job.assigner || "boss";
-			if (jobOwner === owner && this.team.members[job.target]) targets.add(job.target);
-		}
-		for (const target of this.awaitingReplyTargets.get(owner) ?? []) {
-			if (target === "boss" || this.team.members[target]) targets.add(target);
-		}
-		if (owner === "boss" && targets.size === 0) {
-			for (const st of this.tracker.all()) {
-				if ((st.state === "running" || st.state === "waiting") && this.team.members[st.name]) {
-					targets.add(st.name);
-				}
-			}
-		}
-		return [...targets];
+		return this.waitInspector.waitingTargetsMap();
 	}
 
 	private emitViz(event: VizEvent): void {

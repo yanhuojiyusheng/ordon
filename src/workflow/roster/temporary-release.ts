@@ -1,3 +1,5 @@
+import { assertSafeName, type StewardPaths } from "../../project/paths.js";
+import { locate } from "../../team/authz.js";
 import {
 	childDepartments,
 	departmentAncestors,
@@ -35,6 +37,8 @@ import {
 
 export type TemporaryReleaseResult = { released: boolean; deferred?: boolean; note?: string };
 
+export type TemporaryArchiveHooks = Omit<TemporaryReleaseHooks, "releasingTempTargets">;
+
 export interface TemporaryReleaseHooks {
 	readonly releasingTempTargets: Map<string, Promise<TemporaryReleaseResult>>;
 	commitRosterChange(apply: (disk: Team) => void, afterSave?: (disk: Team) => void): Error | undefined;
@@ -56,6 +60,131 @@ export interface TemporaryReleaseHooks {
 	): Promise<T>;
 	clearStoppedLedger(stopped: ReadonlySet<string>, assigned: readonly StoppedAssigned[]): UnifiedTaskRecord[];
 	flushStoppedTaskHistory(removed: readonly UnifiedTaskRecord[], reason?: string): void;
+}
+
+/**
+ * Remove `names` from `disk` and stamp them directly in `disk.archived` (no 30-min recall entry).
+ * Must run inside `commitRosterChange`'s synchronous state lock.
+ */
+function archiveFiredMembersOnDisk(
+	disk: Team,
+	paths: StewardPaths,
+	names: string[],
+	now: number,
+): Member[] {
+	const fired = fireMembers(disk, paths, names);
+	const archivedMap = Object.assign(Object.create(null) as Record<string, number>, disk.archived);
+	for (const member of fired) archivedMap[member.name] = now;
+	disk.archived = archivedMap;
+	return fired;
+}
+
+/**
+ * Shared post-commit teardown after archive-firing members (temporary auto-release, temporary department
+ * auto-dissolve, and temporary pool archive-fire): clears barriers/snapshots/pool/tracker/scratch worktrees,
+ * emits the roster event, updates Boss external revision when needed, and broadcasts updated contexts.
+ */
+function finalizeArchivedMemberTeardown(
+	host: RuntimeHost,
+	fired: readonly Member[],
+	options: {
+		actor: string;
+		actorLabel: string;
+		note: string;
+		markBossExternal: boolean;
+	},
+): void {
+	for (const member of fired) {
+		host.handoverWaitBarrier(member.name, member.department);
+		host.memberSnapshots.delete(member.name);
+		host.wfChangesTracker?.reset(member.name);
+		host.pool.forget(member.name);
+		host.tracker.drop(member.name);
+	}
+	const firedNames = new Set(fired.map((m) => m.name));
+	host.worktrees.cleanupScratchWorktrees((entry) => Boolean(entry.owner && firedNames.has(entry.owner)));
+	host.emitViz({
+		kind: "roster_event",
+		action: "fired",
+		names: [...firedNames],
+		actor: options.actor,
+		actorLabel: options.actorLabel,
+		details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
+		note: options.note,
+	});
+	if (options.markBossExternal) host.markBossExternalStateChange();
+	host.broadcastMemberContexts(false);
+	host.checkWaitStalls();
+	host.onChange();
+}
+
+/**
+ * Fire members with temporary-release archive semantics (temporary pool auto-dissolution and `pool dissolve releaseMembers`):
+ * runs the same generation-checked two-phase stop + in-lock roster commit + archive flush + teardown as temporary auto-release,
+ * recording members in `disk.archived` instead of a 30-min `recall` entry so they cannot be recalled back.
+ */
+export async function fireArchivedMembersForHost(
+	host: RuntimeHost,
+	hooks: TemporaryArchiveHooks,
+	names: string[],
+	options: { actor?: string; note?: string; beforeCommit?: (disk: Team) => void } = {},
+): Promise<{ ok: true; targets: readonly StoppedTargetIdentity[]; message: string } | { ok: false; message: string }> {
+	const actor = options.actor ?? "boss";
+	host.reload();
+	if (names.length === 0) return { ok: false, message: "fire needs at least one name" };
+	const unique = [...new Set(names.map((raw) => locate(host.team, raw)?.name ?? raw))];
+	for (const name of unique) {
+		assertSafeName(name, "member name");
+		if (!host.team.members[name]) return { ok: false, message: `unknown member: ${name}` };
+	}
+	const now = Date.now();
+	const generations = unique.map((name) => ({ name, generation: host.team.members[name]?.generation ?? 1 }));
+	const archives = unique.map((name) => {
+		const member = host.team.members[name];
+		if (!member) throw new Error(`unknown member: ${name}`);
+		return hooks.collectArchive(
+			member,
+			"fire",
+			now,
+			now,
+			`Temporary pool released ${member.codename}(${member.name}); archived without recall.`,
+		);
+	});
+	return hooks.stopMemberWork(unique, (stopped, assigned, targets) => {
+		let fired: Member[] = [];
+		let removedStopped: UnifiedTaskRecord[] = [];
+		const cleanup = hooks.commitRosterChange((disk) => {
+			for (const target of generations) {
+				const live = disk.members[target.name];
+				if (!live || (live.generation ?? 1) !== target.generation) {
+					throw new Error(`Roster changed: ${target.name} is now a different generation; temporary release was not executed`);
+				}
+			}
+			options.beforeCommit?.(disk);
+			fired = archiveFiredMembersOnDisk(disk, host.paths, unique, now);
+		}, () => {
+			removedStopped = hooks.clearStoppedLedger(stopped, assigned);
+		});
+		hooks.flushStoppedTaskHistory(removedStopped, "member released with temporary pool; task stopped");
+		const archived = hooks.flushArchives(archives);
+		const actorLabel = actor === "system" ? "⚙ steward" : actor === "boss" ? "boss" : host.codenameOf(actor);
+		finalizeArchivedMemberTeardown(host, fired, {
+			actor,
+			actorLabel,
+			note: options.note ?? (actor === "system" ? "temporary pool auto-dissolved" : "temporary pool release"),
+			markBossExternal: actor !== "boss" && actor !== "system",
+		});
+		const list = fired.map((member) => `${member.codename}(${member.name})`).join(", ");
+		return {
+			ok: true as const,
+			targets,
+			message: [
+				`Released ${list} (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
+				`Archived: ${archived.map((entry) => entry.path).join(", ")}`,
+				...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
+			].join("\n"),
+		};
+	}).catch((error: Error) => ({ ok: false as const, message: error.message }));
 }
 
 /** Collect a department and all its descendant departments in post-order (deepest children first, `rootDeptName` last). */
@@ -419,37 +548,18 @@ export async function autoReleaseTemporaryMemberForHost(
 						throw new Error(`temporary member ${name} is still part of workflow (${liveWf.id}); auto-release skipped`);
 					}
 				}
-				fired = fireMembers(disk, host.paths, [name]);
-				const archivedMap = Object.assign(Object.create(null) as Record<string, number>, disk.archived);
-				for (const m of fired) archivedMap[m.name] = now;
-				disk.archived = archivedMap;
+				fired = archiveFiredMembersOnDisk(disk, host.paths, [name], now);
 			}, () => {
 				removedStopped = hooks.clearStoppedLedger(stopped, assigned);
 			});
 			hooks.flushStoppedTaskHistory(removedStopped, "temporary member auto-released");
 			hooks.flushArchives([archive]);
-			for (const m of fired) {
-				host.handoverWaitBarrier(m.name, m.department);
-				host.memberSnapshots.delete(m.name);
-				host.wfChangesTracker?.reset(m.name);
-				host.pool.forget(m.name);
-				host.tracker.drop(m.name);
-			}
-			const firedNames = new Set(fired.map((m) => m.name));
-			host.worktrees.cleanupScratchWorktrees((entry) => Boolean(entry.owner && firedNames.has(entry.owner)));
-			host.emitViz({
-				kind: "roster_event",
-				action: "fired",
-				names: [...firedNames],
+			finalizeArchivedMemberTeardown(host, fired, {
 				actor: "system",
 				actorLabel: "⚙ steward",
-				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
 				note: "temporary auto-release",
+				markBossExternal: triggerActor !== "boss",
 			});
-			if (triggerActor !== "boss") host.markBossExternalStateChange();
-			host.broadcastMemberContexts(false);
-			host.checkWaitStalls();
-			host.onChange();
 			return {
 				released: true,
 				note: `[temp released] Auto-released temporary member ${member.codename}(${member.name}) (deliverables and history preserved).`,
@@ -723,10 +833,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 						throw new Error(`temporary department "${deptName}" still has open workflow ${liveWf.id}; auto-dissolve skipped`);
 					}
 				}
-				fired = fireMembers(disk, host.paths, memberNames);
-				const archivedMap = Object.assign(Object.create(null) as Record<string, number>, disk.archived);
-				for (const m of fired) archivedMap[m.name] = now;
-				disk.archived = archivedMap;
+				fired = archiveFiredMembersOnDisk(disk, host.paths, memberNames, now);
 				for (const d of subtreeDepts) {
 					if (departmentBy(disk, d.name)) dissolveDepartment(disk, d.name, now);
 				}
@@ -743,28 +850,12 @@ export async function autoDissolveTemporaryDepartmentForHost(
 				else flushedByDept.set(dName, [item]);
 			}
 			finalizeBoardsAndHandover(flushedByDept);
-			for (const m of fired) {
-				host.handoverWaitBarrier(m.name, m.department);
-				host.memberSnapshots.delete(m.name);
-				host.wfChangesTracker?.reset(m.name);
-				host.pool.forget(m.name);
-				host.tracker.drop(m.name);
-			}
-			const firedNames = new Set(fired.map((m) => m.name));
-			host.worktrees.cleanupScratchWorktrees((entry) => Boolean(entry.owner && firedNames.has(entry.owner)));
-			host.emitViz({
-				kind: "roster_event",
-				action: "fired",
-				names: [...firedNames],
+			finalizeArchivedMemberTeardown(host, fired, {
 				actor: "system",
 				actorLabel: "⚙ steward",
-				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
 				note: `temporary department "${deptName}" auto-dissolved`,
+				markBossExternal: triggerActor !== "boss",
 			});
-			if (triggerActor !== "boss") host.markBossExternalStateChange();
-			host.broadcastMemberContexts(false);
-			host.checkWaitStalls();
-			host.onChange();
 			const who = fired.map((m) => `${m.codename}(${m.name})`).join(", ");
 			const subDepts = subtreeDepts.filter((d) => d.name !== deptName).map((d) => d.name);
 			const subNote = subDepts.length > 0 ? ` (including sub-department(s): ${subDepts.join(", ")})` : "";
