@@ -1005,3 +1005,49 @@ it("view/tasks-panel: tab sub-hints are judged whole against the real width (kee
 	expect(short.includes(hint), `1 column short (${exact - 1} columns) must drop the whole sub-hint：\n${short}`).toBeFalsy();
 	expect(short.includes("1-5 ·"), `dropping must not leave any partial fragment：\n${short}`).toBeFalsy();
 });
+
+it("view/controller: avoids 50ms 20fps spin when boss is running without visible arrows or while covered by an overlay", () => {
+	const clock = useMockTimers();
+	const feed = new ViewFeed();
+	feed.onBossTurnStart(1000);
+	const source = makeSnapshotSource(makeTeamFixture(1, 2));
+	let comp = dev<StewardViewComponent>(undefined);
+	comp = new StewardViewComponent(
+		dev<TUI>({
+			terminal: { rows: 28, columns: 100 },
+			requestRender() {},
+		}),
+		fakeTheme("dark"),
+		feed,
+		{
+			getCtx: () => undefined,
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "on", ascii: true, language: "en" }),
+		},
+		[],
+		() => {},
+	);
+	try {
+		// 1. Boss running with no flying arrows ticks at 250ms instead of spinning at 50ms.
+		comp.render(100);
+		expect(last(clock.scheduled)?.ms).toBe(250);
+
+		// 2. When a visible message arrow starts flying on the main canvas, cadence switches to 50ms.
+		clock.tick(250);
+		feed.pushMessage({ from: "boss", to: "m1", kind: "assign", summary: "ship it" });
+		clock.tick(50);
+		comp.render(100);
+		expect(last(clock.scheduled)?.ms).toBe(50);
+
+		// 3. Opening the tasks overlay covers the main canvas, so even with active arrows it drops back to 250ms.
+		clock.tick(50);
+		comp.handleInput("k");
+		comp.render(100);
+		expect(last(clock.scheduled)?.ms).toBe(250);
+	} finally {
+		comp.dispose();
+		clock.restore();
+	}
+});

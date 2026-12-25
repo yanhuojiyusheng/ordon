@@ -264,7 +264,8 @@ export class StewardViewComponent implements Component {
 			const pathLen = this.lastLayout ? (routeMessage(this.lastLayout, msg.from, msg.to)?.points.length ?? 40) : 40;
 			const delayMs = this.animator.enqueue(msg, now, pathLen);
 			if (delayMs > 0) this.feed.extendBubble(msg.to, msg.id, delayMs);
-			this.scheduleRender(true);
+			const mainCanvasVisible = !this.detailId && !this.tasksOpen && !this.showHelp;
+			this.scheduleRender(mainCanvasVisible);
 		});
 
 		this.unsubUpdate = feed.onUpdate(() => {
@@ -490,16 +491,19 @@ export class StewardViewComponent implements Component {
 		this.tasksDetailScroll = Math.min(this.tasksDetailScroll, this.scrollLimits.tasksDetail);
 		this.detailTaskScroll = Math.min(this.detailTaskScroll, this.scrollLimits.detailTask);
 
-		// Keep a 20fps driver while there are active animations, running/waiting actors or blinking alerts; mount no timer when idle.
+		const mainCanvasVisible = !this.detailId && !this.tasksOpen && !this.showHelp;
+		const visibleMainAnimation = mainCanvasVisible && (this.animator.hasActive || arrows.length > 0);
+		// Keep a 20fps driver only while flying message arrows are visibly animating on the main canvas;
+		// running/waiting clocks, breathing cards, alerts, and full-screen overlays tick at 100ms (flow dot) or 250ms.
 		const hasActiveMember = snapshot.departments.some(
 			(d) => d.runningCount > 0 || d.alertCount > 0 || d.members.some((m) => m.state === "waiting"),
 		);
 		// The Workflows tab ticks while any live workflow is shown: running clocks, breathing cards and the flow dot.
-		const liveWorkflowsVisible = this.tasksOpen && this.tasksTab === "workflows" && (snapshot.workflows ?? []).some((w) => w.live);
+		const workflows = snapshot.workflows ?? [];
+		const liveWorkflowsVisible = this.tasksOpen && this.tasksTab === "workflows" && workflows.some((w) => w.live);
 		const needsLoop =
-			this.animator.hasActive ||
-			arrows.length > 0 ||
-			this.feed.hasActiveEffects(now) ||
+			visibleMainAnimation ||
+			(mainCanvasVisible && this.feed.hasActiveEffects(now)) ||
 			hasActiveMember ||
 			snapshot.boss.state === "running" ||
 			snapshot.boss.state === "waiting" ||
@@ -508,13 +512,20 @@ export class StewardViewComponent implements Component {
 			liveWorkflowsVisible ||
 			(Boolean(this.detailId) && (this.detailMode === "tasks" || this.detailMode === "task_detail") && snapshot.tasks.length > 0);
 		if (needsLoop && !this.disposed && !this.timer) {
-			const flowing = liveWorkflowsVisible && cfg?.motion !== "off" && !this.tasksDetailOpen;
-			const delay =
-				this.animator.hasActive || arrows.length > 0 || snapshot.boss.state === "running"
-					? ANIM_FRAME_MS
-					: flowing
-						? ANIM_FRAME_MS * 2
-						: 250;
+			const selectedWf = liveWorkflowsVisible
+				? workflows[Math.min(this.wfState.cursor, Math.max(0, workflows.length - 1))]
+				: undefined;
+			const flowing =
+				liveWorkflowsVisible &&
+				cfg?.motion !== "off" &&
+				!this.tasksDetailOpen &&
+				!this.showHelp &&
+				Boolean(selectedWf?.live && selectedWf.nodes.some((n) => n.state === "running"));
+			const delay = visibleMainAnimation
+				? ANIM_FRAME_MS
+				: flowing
+					? ANIM_FRAME_MS * 2
+					: 250;
 			this.timer = setTimeout(() => {
 				this.timer = undefined;
 				if (!this.disposed) this.tui.requestRender();
