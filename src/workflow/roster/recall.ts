@@ -701,6 +701,7 @@ export async function fireForHost(
 		for (const member of fired) {
 			host.handoverWaitBarrier(member.name, member.department);
 			host.memberSnapshots.delete(member.name);
+			host.wfChangesTracker?.reset(member.name);
 			host.pool.forget(member.name);
 			host.tracker.drop(member.name);
 		}
@@ -1047,6 +1048,7 @@ export async function suspendDepartmentForHost(
 		for (const member of fired) {
 			host.handoverWaitBarrier(member.name, member.department);
 			host.memberSnapshots.delete(member.name);
+			host.wfChangesTracker?.reset(member.name);
 			host.pool.forget(member.name);
 			host.tracker.drop(member.name);
 		}

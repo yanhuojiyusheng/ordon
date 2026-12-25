@@ -26,4 +26,26 @@ describe("config gateQueue layer clearing", () => {
 		const loaded = loadConfig(paths, globalCfg);
 		expect(loaded.gateQueue).toEqual({ maxCpuRatio: 0.5 });
 	});
+
+	it("clamps stallTimeoutMs to signed 32-bit timer max (2_147_483_647) alongside other timeout configs", () => {
+		const dir = mkdtempSync(join(tmpdir(), "steward-stall-clamp-"));
+		tmpDirs.push(dir);
+		const paths = stewardPaths(dir);
+		const globalCfg = join(dir, "global-config.json");
+		writeFileSync(
+			globalCfg,
+			JSON.stringify({
+				stallTimeoutMs: 9_999_999_999,
+				taskTimeoutMs: 9_999_999_999,
+				maxTaskDurationMs: 9_999_999_999,
+				waitTimeoutMs: 9_999_999_999,
+			}),
+			"utf8",
+		);
+		const loaded = loadConfig(paths, globalCfg);
+		expect(loaded.stallTimeoutMs).toBe(2_147_483_647);
+		expect(loaded.taskTimeoutMs).toBe(2_147_483_647);
+		expect(loaded.maxTaskDurationMs).toBe(2_147_483_647);
+		expect(loaded.waitTimeoutMs).toBe(2_147_483_647);
+	});
 });

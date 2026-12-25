@@ -310,10 +310,11 @@ export class WorktreeCoordinator {
 		await this.settleChain;
 	}
 
-	/** A lock closure can sit in several buckets at once (displaced + orphaned), so it must be closed exactly once. */
-	private readonly releasedLocks = new Set<() => void>();
+	/** A lock closure can sit in several buckets at once (displaced + orphaned), so it must be closed exactly once (WeakSet avoids retaining closures & DatabaseSync handles for the whole session). */
+	private readonly releasedLocks = new WeakSet<() => void>();
 
 	private releaseOnce(binding: { release: () => void }): void {
+		this.orphanedLocks.delete(binding.release);
 		if (this.releasedLocks.has(binding.release)) return;
 		this.releasedLocks.add(binding.release);
 		binding.release();
@@ -324,9 +325,8 @@ export class WorktreeCoordinator {
 		this.boundWorktrees.clear();
 		for (const displaced of this.displacedBindings.values()) this.releaseOnce(displaced);
 		this.displacedBindings.clear();
-		for (const release of this.orphanedLocks) this.releaseOnce({ release });
+		for (const release of [...this.orphanedLocks]) this.releaseOnce({ release });
 		this.orphanedLocks.clear();
-		this.releasedLocks.clear();
 	}
 
 	/** Decide whether the current target needs a temporary worktree. */

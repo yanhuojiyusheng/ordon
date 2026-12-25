@@ -82,9 +82,15 @@ async function waitUntil(pred: () => boolean, timeoutMs = 10_000, label = "condi
 }
 
 function listIntegrationTmpDirs(dir: string): string[] {
-	const tmpRoot = join(stewardPaths(dir).root, "tmp");
-	if (!existsSync(tmpRoot)) return [];
-	return readdirSync(tmpRoot).filter((name) => name.startsWith("integration-"));
+	const out: string[] = [];
+	const paths = stewardPaths(dir);
+	for (const tmpRoot of [paths.tmp, join(paths.root, "tmp")]) {
+		if (!existsSync(tmpRoot)) continue;
+		for (const name of readdirSync(tmpRoot)) {
+			if (name.startsWith("integration-") || name.startsWith("steward-integration-")) out.push(name);
+		}
+	}
+	return out;
 }
 
 it("formatIntegrationDriftBlock returns empty string when there is no drift", () => {
@@ -459,13 +465,17 @@ it("Layer 2: passes compatible overlapping drift and blocks merge conflicts", as
 		worktreePath: wtPass,
 		targetDir: dir,
 		baseBranch: "master",
-		checks: ["node src/workflow/caller.mjs"],
+		checks: [
+			"node src/workflow/caller.mjs",
+			// Integration worktree lives under `.pi/steward/tmp/steward-integration-*/wt` with `.steward-tmp-owner.json` on the outer container dir (not inside `wt`).
+			'test -f ../.steward-tmp-owner.json && test ! -e .steward-tmp-owner.json && case "$PWD" in */.pi/steward/tmp/steward-integration-*/wt) exit 0;; *) exit 1;; esac',
+		],
 		runner,
 	});
 	expect(passRes.aborted).toBe(false);
 	expect(passRes.status).toBe("passed");
-	expect(passRes.results).toHaveLength(1);
-	expect(passRes.results[0]?.ok).toBe(true);
+	expect(passRes.results).toHaveLength(2);
+	expect(passRes.results.every((r) => r.ok)).toBe(true);
 	expect(listIntegrationTmpDirs(dir)).toEqual([]);
 
 	// Advance master on line 2 of api.mjs so wtConflict genuinely conflicts with master.

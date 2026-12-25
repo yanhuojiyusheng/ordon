@@ -285,4 +285,43 @@ describe("get_wf({ section: 'changes' }) incremental queries", () => {
 		// Keep runtime referenced so cleanup hook tracks it.
 		expect(runtime.paths.root).toBe(paths.root);
 	});
+
+	it("evicts WfChangesTracker baselines when members leave and uses WeakSet + orphanedLocks cleanup in WorktreeCoordinator", async () => {
+		const dir = freshRepo("get-wf-changes-leak-cleanup");
+		const { runtime } = setupTeamRuntime(dir);
+		runtime.pool.say = async () => {};
+		runtime.pool.insert = async () => "";
+		runtime.pool.setMemberDir = async () => {};
+		runtime.pool.releaseMemberDir = async () => {};
+		runtime.pool.abort = async () => {};
+
+		// Seed a Host-side WfChangesTracker baseline for w1, then fire w1 -> baseline must be evicted!
+		runtime.getWfText("w1", { section: "changes" });
+		const tracker = (runtime as unknown as { wfChangesTracker: { get(k: string): unknown } }).wfChangesTracker;
+		expect(tracker.get("w1")).toBeDefined();
+		const fired = await runtime.fire(["w1"], "done with role");
+		expect(fired.ok, fired.message).toBe(true);
+		expect(tracker.get("w1")).toBeUndefined();
+
+		// WorktreeCoordinator.releasedLocks is a WeakSet (not a growing Set) and releaseOnce removes from orphanedLocks.
+		const wtCoord = (
+			runtime as unknown as {
+				worktrees: {
+					releasedLocks: unknown;
+					orphanedLocks: Set<() => void>;
+					releaseOnce: (b: { release: () => void }) => void;
+				};
+			}
+		).worktrees;
+		expect(wtCoord.releasedLocks).toBeInstanceOf(WeakSet);
+		let calls = 0;
+		const fn = () => {
+			calls += 1;
+		};
+		wtCoord.orphanedLocks.add(fn);
+		wtCoord.releaseOnce({ release: fn });
+		wtCoord.releaseOnce({ release: fn });
+		expect(calls).toBe(1);
+		expect(wtCoord.orphanedLocks.has(fn)).toBe(false);
+	});
 });

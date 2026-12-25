@@ -791,6 +791,10 @@ it("explorer/cache-and-gates: LiveContext.replayFrozen preserves exact anchor du
 	expect(distillTurn![3]).toBe(m3);
 	expect(live.didReanchor("e1")).toBe(false);
 
+	// If a message before anchorIndex was rewritten (e.g. external compression or /tree), replayFrozen MUST fail closed (`null`).
+	const mutatedM1 = { role: "user", content: "rewritten prefix" };
+	expect(live.replayFrozen("e1", [mutatedM1, m2, m3])).toBeNull();
+
 	// Preamble, structure-only distillation prompt, & tool surface checks (including bili exclusion).
 	expect(ROLE_PREAMBLES.explorer).toContain("read-only");
 	expect(ROLE_PREAMBLES.explorer).toContain("acceptance");

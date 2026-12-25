@@ -431,6 +431,7 @@ export async function autoReleaseTemporaryMemberForHost(
 			for (const m of fired) {
 				host.handoverWaitBarrier(m.name, m.department);
 				host.memberSnapshots.delete(m.name);
+				host.wfChangesTracker?.reset(m.name);
 				host.pool.forget(m.name);
 				host.tracker.drop(m.name);
 			}
@@ -745,6 +746,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 			for (const m of fired) {
 				host.handoverWaitBarrier(m.name, m.department);
 				host.memberSnapshots.delete(m.name);
+				host.wfChangesTracker?.reset(m.name);
 				host.pool.forget(m.name);
 				host.tracker.drop(m.name);
 			}

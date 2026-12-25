@@ -410,7 +410,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		hireApprovalMinSize: pickNumber("hireApprovalMinSize", 1, true),
 		growthApprovalThreshold: pickNumber("growthApprovalThreshold", 0, false, 1),
 		absoluteApprovalThreshold: pickNumber("absoluteApprovalThreshold", 0, true),
-		stallTimeoutMs: pickNumber("stallTimeoutMs", 1, true),
+		stallTimeoutMs: Math.min(pickNumber("stallTimeoutMs", 1, true), 2_147_483_647),
 		taskTimeoutMs: Math.min(pickNumber("taskTimeoutMs", 0, true), 2_147_483_647),
 		maxTaskDurationMs: Math.min(pickNumber("maxTaskDurationMs", 0, true), 2_147_483_647),
 		waitTimeoutMs: Math.min(pickNumber("waitTimeoutMs", 1_000, true), 2_147_483_647),

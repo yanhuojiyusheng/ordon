@@ -7,9 +7,10 @@
  * predate the unified `wf-*` pipeline model and are dropped cleanly on load.
  */
 
-import { appendFileSync, mkdirSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { pickLang, type StewardLanguage } from "../i18n/index.js";
+import { replaceFileAtomic } from "../project/atomic-file.js";
 import { withStateLock, type NotPromise } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
@@ -443,32 +444,116 @@ function archiveRecordIdentity(record: Pick<GraphWorkflowHistoryRecord, "id" | "
 	return `${record.id}\u0000${record.round}\u0000${record.status}`;
 }
 
-function historyAlreadyArchived(
-	paths: Pick<StewardPaths, "workflowHistory">,
-	record: GraphWorkflowHistoryRecord,
-): boolean {
-	const key = archiveRecordIdentity(record);
-	return readWorkflowHistory(paths).some((existing) => archiveRecordIdentity(existing) === key);
+/** Maximum archived workflow history records retained before on-disk compaction trims older entries. */
+export const MAX_WORKFLOW_HISTORY_ENTRIES = 500;
+/** Maximum byte size of `logs/workflow-history.jsonl` before on-disk compaction trims older entries. */
+export const MAX_WORKFLOW_HISTORY_BYTES = 4 * 1024 * 1024;
+
+export interface WorkflowHistoryCompactOptions {
+	maxEntries?: number;
+	maxBytes?: number;
+}
+
+function collectLiveReferencedWorkflowIds(
+	paths: Pick<StewardPaths, "workflowHistory"> & Partial<Pick<StewardPaths, "workflows">>,
+): Set<string> {
+	const pinned = new Set<string>();
+	if (!paths.workflows) return pinned;
+	try {
+		const ledger = readWorkflowLedger({ workflows: paths.workflows });
+		for (const wf of Object.values(ledger.workflows)) {
+			if (wf.parentWfId) pinned.add(wf.parentWfId);
+			for (const edge of wf.edges) {
+				if (!ownNode(wf, edge.from)) pinned.add(edge.from);
+			}
+			for (const node of Object.values(wf.nodes)) {
+				for (const ref of node.refs ?? []) {
+					const wfPart = ref.split(/[/@:]/)[0]?.trim();
+					if (wfPart) pinned.add(wfPart);
+				}
+			}
+		}
+	} catch {
+		// Best-effort pinning; unreadable live ledger must never block compaction.
+	}
+	return pinned;
+}
+
+function compactWorkflowHistoryEntries(
+	records: readonly GraphWorkflowHistoryRecord[],
+	pinnedIds: ReadonlySet<string>,
+	maxEntries: number,
+	maxBytes: number,
+): GraphWorkflowHistoryRecord[] {
+	const limitEntries = Math.max(1, Math.floor(maxEntries));
+	const limitBytes = Math.max(256, Math.floor(maxBytes));
+	const recentFrom = Math.max(0, records.length - limitEntries);
+	const kept: Array<{ rec: GraphWorkflowHistoryRecord; line: string; bytes: number; pinned: boolean }> = [];
+	let totalBytes = 0;
+	for (let i = 0; i < records.length; i += 1) {
+		const rec = records[i]!;
+		const pinned = pinnedIds.has(rec.id);
+		if (i < recentFrom && !pinned) continue;
+		const line = `${JSON.stringify(rec)}\n`;
+		const bytes = Buffer.byteLength(line, "utf8");
+		kept.push({ rec, line, bytes, pinned });
+		totalBytes += bytes;
+	}
+	// If byte cap is still exceeded, drop oldest unpinned entries first, then oldest pinned entries,
+	// always preserving at least the newest single record.
+	while (totalBytes > limitBytes && kept.length > 1) {
+		const dropIdx = kept.findIndex((item, idx) => idx < kept.length - 1 && !item.pinned);
+		const victim = dropIdx >= 0 ? dropIdx : 0;
+		totalBytes -= kept[victim]!.bytes;
+		kept.splice(victim, 1);
+	}
+	return kept.map((k) => k.rec);
 }
 
 function appendHistoryRecordLocked(
-	paths: Pick<StewardPaths, "locks" | "workflowHistory">,
+	paths: Pick<StewardPaths, "locks" | "workflowHistory"> & Partial<Pick<StewardPaths, "workflows">>,
 	record: GraphWorkflowHistoryRecord,
+	options?: WorkflowHistoryCompactOptions,
 ): boolean {
-	if (historyAlreadyArchived(paths, record)) return false;
+	const key = archiveRecordIdentity(record);
+	const existing = readWorkflowHistory(paths);
+	if (existing.some((item) => archiveRecordIdentity(item) === key)) return false;
 	mkdirSync(dirname(paths.workflowHistory), { recursive: true });
 	appendFileSync(paths.workflowHistory, `${JSON.stringify(record)}\n`, "utf8");
+
+	const maxEntries = options?.maxEntries ?? MAX_WORKFLOW_HISTORY_ENTRIES;
+	const maxBytes = options?.maxBytes ?? MAX_WORKFLOW_HISTORY_BYTES;
+	let fileSize = 0;
+	try {
+		fileSize = statSync(paths.workflowHistory).size;
+	} catch {
+		fileSize = 0;
+	}
+	if (existing.length + 1 > maxEntries || fileSize > maxBytes) {
+		try {
+			const combined = [...existing, record];
+			const pinned = collectLiveReferencedWorkflowIds(paths);
+			const compacted = compactWorkflowHistoryEntries(combined, pinned, maxEntries, maxBytes);
+			const content = compacted.map((r) => `${JSON.stringify(r)}\n`).join("");
+			replaceFileAtomic(`${paths.workflowHistory}.compact.${process.pid}.tmp`, paths.workflowHistory, (tmp) => {
+				writeFileSync(tmp, content, "utf8");
+			});
+		} catch {
+			// Compaction is best-effort; the freshly appended record is already durable on disk.
+		}
+	}
 	return true;
 }
 
-/** Append an archived completed/cancelled workflow record to `logs/workflow-history.jsonl` (M13 redacted, idempotent). */
+/** Append an archived completed/cancelled workflow record to `logs/workflow-history.jsonl` (M13 redacted, idempotent, auto-compacted). */
 export function appendWorkflowHistory(
-	paths: Pick<StewardPaths, "locks" | "workflowHistory">,
+	paths: Pick<StewardPaths, "locks" | "workflowHistory"> & Partial<Pick<StewardPaths, "workflows">>,
 	record: GraphWorkflowHistoryRecord,
+	options?: WorkflowHistoryCompactOptions,
 ): void {
 	const safe = redactHistoryRecord(record);
 	withStateLock(paths, () => {
-		appendHistoryRecordLocked(paths, safe);
+		appendHistoryRecordLocked(paths, safe, options);
 	});
 }
 

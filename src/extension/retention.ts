@@ -574,7 +574,14 @@ export class LiveContext {
 		const retained = session?.retained;
 		if (!session || !retained) return null;
 		if (retained.anchorIndex > base.length) return null;
-		if (retained.anchorIndex > 0 && splitsToolBatch(base[retained.anchorIndex])) return null;
+		if (retained.anchorIndex > 0) {
+			if (!unchanged(retained.anchorSnapshot, base[retained.anchorIndex - 1])) return null;
+			if (session.baseSnapshots.length < retained.anchorIndex) return null;
+			for (let i = 0; i < retained.anchorIndex; i++) {
+				if (!unchanged(session.baseSnapshots[i] ?? null, base[i])) return null;
+			}
+			if (splitsToolBatch(base[retained.anchorIndex])) return null;
+		}
 		session.lastReanchored = false;
 		const messages: Array<T | LiveMessage> = [...base];
 		messages.splice(retained.anchorIndex, 0, makeLiveMessage(retained.state));

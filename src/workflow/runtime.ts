@@ -1,7 +1,8 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ActivityRosterEntry } from "./activity.js";
 import { existsSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import {
 	loadConfigForHost,
 	patchConfigFile,
@@ -1165,7 +1166,18 @@ export class StewardRuntime {
 				// // A background sweep never interferes with normal work.
 			}
 			try {
-				sweepProjectTmpDir(this.paths.tmp, { lockRoot: join(this.paths.projectRoot, STEWARD_LOCK_DIR) });
+				const swept = sweepProjectTmpDir(this.paths.tmp, { lockRoot: join(this.paths.projectRoot, STEWARD_LOCK_DIR) });
+				if (swept.removed.some((p) => basename(p).startsWith("steward-integration-"))) {
+					try {
+						execFileSync("git", ["worktree", "prune"], {
+							cwd: this.cwd,
+							timeout: 5_000,
+							stdio: ["ignore", "ignore", "ignore"],
+						});
+					} catch {
+						// Non-git workspace or git unavailable.
+					}
+				}
 			} catch {
 				// // Failure to sweep the project temp directory does not affect normal work.
 			}
@@ -1232,6 +1244,7 @@ export class StewardRuntime {
 		this.delivery.cancelIdleCoalesce();
 		this.delivery.cancelTailAlertWake();
 		this.delivery.resetFooterDelta();
+		this.wfChangesTracker.reset();
 		this.completedBgReceiptIds.clear();
 		this.acknowledgedBgTasks.clear();
 		this.followUpBatcher.clear();
@@ -2627,6 +2640,7 @@ export class StewardRuntime {
 			for (const member of fired) {
 				this.host.handoverWaitBarrier(member.name, member.department);
 				this.memberSnapshots.delete(member.name);
+				this.wfChangesTracker.reset(member.name);
 				this.pool.forget(member.name);
 				this.tracker.drop(member.name);
 			}

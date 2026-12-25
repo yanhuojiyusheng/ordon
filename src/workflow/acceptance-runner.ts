@@ -21,6 +21,7 @@ import {
 import { dirname, join, relative, resolve } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import type { StewardPaths } from "../project/paths.js";
+import { markManagedTempDir } from "../project/tmp-owner.ts";
 import { resolveWorktreeBinDir, rewriteWorktreeBashEnv } from "../rack/guard/path-policy.js";
 import type { Member } from "../team/types.js";
 import type { AcceptanceCheckResult } from "./acceptance.js";
@@ -688,9 +689,16 @@ export async function runIntegrationCandidateChecks(
 		};
 	}
 	const mergeBase = runGitText(options.targetDir, ["merge-base", wtHead, currentBaseSha])?.trim();
-	const tmpRoot = join(options.paths.root, "tmp");
+	const tmpRoot = options.paths.tmp;
 	mkdirSync(tmpRoot, { recursive: true });
-	const tmpDir = join(tmpRoot, `integration-${safeFileSegment(options.taskId)}-${randomBytes(4).toString("hex")}`);
+	const containerDir = join(
+		tmpRoot,
+		`steward-integration-${safeFileSegment(options.taskId)}-${randomBytes(4).toString("hex")}`,
+	);
+	// Mark the outer container directory (not the git checkout itself) so stale crash leftovers under `.pi/steward/tmp/`
+	// are reclaimed cleanly without adding an untracked `.steward-tmp-owner.json` inside the checked-out repository.
+	markManagedTempDir(containerDir);
+	const tmpDir = join(containerDir, "wt");
 
 	const gitEnv = sanitizedGitEnv(process.env, {
 		GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "steward",
@@ -709,7 +717,7 @@ export async function runIntegrationCandidateChecks(
 		});
 	} catch (err) {
 		try {
-			if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+			if (existsSync(containerDir)) rmSync(containerDir, { recursive: true, force: true });
 		} catch {
 			// Best effort.
 		}
@@ -916,7 +924,7 @@ export async function runIntegrationCandidateChecks(
 			}
 		}
 		try {
-			if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+			if (existsSync(containerDir)) rmSync(containerDir, { recursive: true, force: true });
 		} catch {
 			// Best effort.
 		}
