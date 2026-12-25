@@ -8,6 +8,8 @@
 
 ### Changed
 
+- Removed the per-department/per-tier `<= 1` standing `explorer` hard cap so boss and managers can freely hire, pool, move, and recall multiple standing `explorer`s for parallel recon and blind acceptance, and updated `org-axioms.md` to default to standing staff/pools/depts for recurring work rather than overusing `temporary: true`.
+- Tightened `package.json` `peerDependencies` (`@earendil-works/pi-coding-agent >=1.6.0`, `@earendil-works/pi-tui >=1.6.0`, `typebox >=1.3.0`), pinned `@types/node` to `^22.19.0` to match `engines.node`, added a root MIT `LICENSE` file (included in `"files"`), and added `tsconfig.build.json` + `pnpm build` (`scripts/build.mjs`) to compile `dist/` with `src/prompts/*.md` templates for non-Amaro Node builds.
 - Aligned minor prompt & runtime SSOT wording: deferred optional `deliver` field enumeration from `member.md` to the `deliver` schema, updated `[Review target]` headers to direct `deliver({ verdict: "pass" | "fail" })` (matching `reviewer.md`), softened `boss.md`'s `codemode` hint to `prefer \`codemode\` when available`, and generalized the Explorer distillation prompt to cover both codebases and document/data corpora.
 - Replaced `"trivial 1-hop"` wording in `create_wf` prompts and tool descriptions with neutral `"standalone 1-hop"` (avoiding nudges to over-wrap heavy 1-hop manager/pool delegations in unnecessary multi-node graphs), and clarified in the `writeScope` schema that it enforces edit boundaries and overlap checks on parallel writers.
 - Assembled `manager` system prompts with the manager identity and authority/orchestration sections first (`manager.md` ahead of shared `member.md` discipline, removing the duplicate `"You are a member of ..."` lead line), and refined `deliver` worktree-freeze wording in `member.md` / `deliver.ts` to specify isolated task worktrees rather than standing `dept-*` branches.
@@ -41,6 +43,7 @@
 - Preserved earlier task history across `steward-context-reset` / `steward-explorer-seed` boundaries in `/steward view` member & workflow-node transcript views, added progressive upward history loading past the initial 512 KB / 240-block tail window (up to 64 MB) with memoized row wrapping, and anchored scrolled-up transcript viewports so live streaming no longer pushes historical replies off screen.
 - Preserved `worktreeId` (and explicit `isolate`) when reading stored tasks from `tasks.json`, looked up resumed pipeline worktrees by `pending.worktreeId ?? taskId` instead of `taskId`, and initialized resumed task `startedAt` from `pending.started.at` so pause/resume restores shared `wf-*` worktrees cleanly and workspace-preparation failures settle/block nodes instead of stranding zombie `running` workflow nodes with `idle` members.
 - Widened adjacent-layer workflow graph gutters in `/steward view` when single-hop forward edges carry a loop bound (`max=N`) so every bounded forward edge reliably displays its `runs/max` counter on the canvas.
+- Surfaced forward-edge loop bounds (`runs/max`) on both the workflow graph canvas and the selected-node inspector in `/steward view` so limits placed on forward `fail` edges remain visible even when the closing back edge has no `max`.
 
 ## [0.8.8] - 2026-12-24
 
@@ -62,15 +65,12 @@
 
 ### Changed
 
-- Removed the per-department/per-tier `<= 1` standing `explorer` hard cap so boss and managers can freely hire, pool, move, and recall multiple standing `explorer`s for parallel recon and blind acceptance, and updated `org-axioms.md` to default to standing staff/pools/depts for recurring work rather than overusing `temporary: true`.
 - Consolidated organization axioms (pre-hire direct-report span guard and topology-independent capacity reuse) into the resident `org-axioms.md` prompt shared by boss and managers, retired the `/steward <task>`-only `steward-staffing` side-channel templates, and ensured empty-team `[NOW]` bootstrap guidance is always surfaced in `[STEWARD ACTIVE]` (including after `/steward start`).
 - Extended `wait()` to track running `{ run }` workflow gates, in-flight workflow effects, department workflows, and `mode: "any"` targets accurately so it never exits prematurely while a gate is still running.
 - Hooked `scripts/sync-docs.mjs` into `package.json`'s `version` lifecycle so version bumps automatically keep README reference blocks and `CHANGELOG.md` synchronized.
 
 ### Fixed
 
-- Allowed hiring and expanding standing `explorer` pools via `hire({ pools })` (exempting pooled explorers from the standalone `<= 1` per-tier standing explorer cap while keeping standalone explorers capped).
-- Surfaced forward-edge loop bounds (`runs/max`) on both the workflow graph canvas and the selected-node inspector in `/steward view` so limits placed on forward `fail` edges remain visible even when the closing back edge has no `max`.
 - Prevented stale review verdicts, including `reviewOfVersion: 0` reviews created before a deliverable existed, from applying to later deliverable versions.
 - Aligned Rack's legacy task-ledger merge with Host: preserved `generation`/`run`, lifted legacy `sender`/`acceptedAt` fields, and rejected malformed `reviewVerdict` records.
 - Disambiguated space-containing member codenames in `/steward` commands instead of splitting them into multiple member names.

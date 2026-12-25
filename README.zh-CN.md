@@ -14,7 +14,7 @@ Status: **v0.8.8** — 层级化团队（boss → 部长 → worker/reviewer/exp
 pi install ./pi-steward        # 或：pi -e ./pi-steward
 ```
 
-需要 Node.js >= 22.19.0。扩展内的 rack 源码按 Node 自带的 TypeScript 擦除直接运行，所以 Node 必须是编译期启用该能力的构建（官方发行版均满足）。Debian/Ubuntu 等发行版仓库的 `node` 常在编译期关掉 Amaro（`process.config.variables.node_use_amaro === false`），此时用 `tsc` 编过的 `rack.js` 仍可正常工作，仅源码直跑会被拒绝并给出提示：换用官方 Node.js ≥ 22.19.0 / 24.x，或在完整构建下运行。父进程带 `--no-experimental-strip-types` 不影响（子进程显式启用）。
+需要 Node.js >= 22.19.0。扩展内的 rack 源码按 Node 自带的 TypeScript 擦除直接运行，所以 Node 必须是编译期启用该能力的构建（官方发行版均满足）。Debian/Ubuntu 等发行版仓库的 `node` 常在编译期关掉 Amaro（`process.config.variables.node_use_amaro === false`），此时可运行 `pnpm build`（按 `tsconfig.build.json` 编译并同步 `src/prompts/*.md` 到 `dist/`）基于 `dist/rack/rack.js` 运行，或换用官方 Node.js ≥ 22.19.0 / 24.x 构建。父进程带 `--no-experimental-strip-types` 不影响（子进程显式启用）。
 
 ## 用法
 
@@ -75,7 +75,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward 修复 README 里的错字
   ↓ 闲聊问答直接回复；实质性需求由 boss 先只读调研，调 create_wf({ target: "boss", goal: "..." }) 自建根工作流
   ↓ 1~2 步免调 plan；预计 ≥ 3 步调 plan({ note?, wfId?, steps }) 维护 2～8 步三态清单（传 [] 清空，零弹窗、保前缀缓存）
-  ↓ 空团队首建期：write / edit 与对成员 create_wf / talk 被硬拦；bash 套只读沙箱跑
+  ↓ 空团队首建期：业务目录的 write / edit（`.pi/steward/tmp/**` 临时草稿除外）与对成员 create_wf / talk 被硬拦；bash 套只读沙箱跑
   ↓ hire 直接招募初始团队（maxTeamSize 内免审批直接入册）→ 成员入册
   ↓ 已有团队跨任务复用全程无弹窗（仅受 maxTeamSize 最大人数硬上限约束）
   ↓ 经 create_wf 派发工作流 → 成员 deliver 提交版本化成果 → boss 验收并用 finish_wf 结清子工作流 → 最后用 finish_wf 结掉自身根工作流
@@ -83,7 +83,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 
 - **只读审查转修复与发现追踪（工作流图边）**：在 `create_wf({ nodes, edges })` 图内把只读审查/审计节点直接连到一个或多个隔离修复节点（如 `"audit -> fix"` 或发现切片 `"audit#F1 -> fix (fail, max=2)"`），也可把已返回的审查工作流作为外部源接入（`"<wfId> -> join"`）；上游交付摘要/全文（或 `#<findingRef>` 切片）会自动管道传入下游节点，消费后的只读 `pending_review` 源任务默认自动结单。`get_wf({ wfId })` 可查看完整拓扑、轮次历史、步骤产出与带实时指纹校验的 `[Verification]` 详情。
 - **需求演进可就地修订**：用户中途调整或补充需求时，boss 与部长可调用 `update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context? })` 就地更新未返回工作流的根契约或运行中节点目标（修改 `writeScope` 会实时同步至运行中的成员会话；仍在等待依赖或排队在池等待队列中的任务尚无归属成员会话，修订只改写账本契约，待任务被激活或认领时自动生效）；已返回工作流拒绝原地修订，会引导改用 `create_wf({ wfId, ... })` 启动第 `N+1` 轮返工。
-- **空团队硬拦而不是软提示**：花名册为空且尚未完成首批入册时，对成员的 `create_wf` / `talk` 直接拦截，`write` / `edit` 以及**会写文件的** `bash` / `powershell` 命令被 `tool_call` 钩子 `block`（`runtime.blockedFromEditing()`）。
+- **空团队硬拦而不是软提示**：花名册为空且尚未完成首批入册时，对成员的 `create_wf` / `talk` 直接拦截，`<projectRoot>/.pi/steward/tmp/**`（经符号链接校验）之外的 `write` / `edit` 以及**会写文件的** `bash` / `powershell` 命令被 `tool_call` 钩子 `block`（`runtime.blockedFromEditing()`）。
 - **bash 交给内核，不靠字符串黑名单**：调研全靠 `bash`（`git log`、`git diff`、`rg`、`ls`、`pnpm typecheck`），一刀切会把调研也堵死。`runtime.shellGate()` 只有一种判法：
   沙箱可用 → **每一条** shell 命令都换成只读沙箱（Linux 的 `bwrap --ro-bind / /`）跑：整个文件系统挂只读、`/tmp` 换一份**只活这一条命令**的 tmpfs，命令照常出结果但写不动任何业务文件（写进 `/tmp` 的内容命令结束即丢弃，不跨下一次调用保留；cwd 落在 `/tmp` 下时这份 tmpfs 不挂，`/tmp` 也一并只读）。
   白名单（`src/workflow/readonly.ts` 的 `isReadOnlyCommand()`）**不做快速通道**：它只认命令名和常见参数，认不出 `git grep -O'cmd'`、`less -o FILE`、`rg --pre`、`fd -x`、`find -fls`、`sort -oFILE` 这些藏在参数里的写/执行能力（审计就是拿这些打穿的），为毫秒级开销留一条旁路不值得。
@@ -101,7 +101,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 
 ## 等待与恢复
 
-boss 和所有成员在有在途工作流/成员任务、运行中的 `bg_task`、待审批招聘或待回复消息时可单独调用 `wait()`（`wait({ targets?, events?, idleTimeoutMs?, mode? })`，默认 `mode: "any"` 流水线模式，无需传时间参数，内置可配置兜底唤醒，默认 **1 小时**；仅当确实无任何匹配待等事项时才直接拒绝，避免空转）。任一成员交付、工作流返回/阻塞、阻塞/失败、阶段进展 `report({ kind: "progress" })`、`bg_task` 完成/失败、人工审批结果或用户消息到达时，原会话立即续跑；兜底到期仍无消息时，唤醒并附带所有在途工作流/成员任务及运行中 `bg_task` 的实时进度快照。传 `mode: "all"`（可通过 `targets: ["wf-1", "bg-1"]` 按前缀自动混排工作流与后台任务，或省略以汇聚本级全部在途工作流与运行中后台任务）可开启**汇聚等待屏障**：常规完成回执先在运行时缓冲，待目标全部结束后合并为一条批量回执唤醒；失败、卡死、阻塞 `report`、失败的 `bg_task` 或用户输入仍会立刻打破屏障唤醒。传 `events: [...]`（如 `["delivery", "blocker", "bg_complete"]`，支持 `delivery` / `progress` / `blocker` / `bg_complete`（同时匹配成功与失败）/ `bg_failed` / `talk` / `approval`）可按事件过滤唤醒：未匹配的常规更新先缓冲不提前打断，待匹配事件、紧急告警、用户输入或超时到达时一并刷出。成员等待期间保留原任务和工作目录。切到该成员后直接输入补充信息，会送进这条任务，实际交付后才写报告。
+boss 和所有成员在有在途工作流/成员任务、运行中的 `bg_task`、待审批招聘或待回复消息时可单独调用 `wait()`（`wait({ targets?, events?, idleTimeoutMs?, mode? })`，默认 `mode: "any"` 流水线模式，无需传时间参数，内置可配置兜底唤醒，默认 **1 小时**；仅当确实无任何匹配待等事项时才直接拒绝，避免空转）。任一成员交付、工作流返回/阻塞、阻塞/失败、阶段进展 `report({ kind: "progress" })`、`bg_task` 完成/失败、人工审批结果或用户消息到达时，原会话立即续跑；兜底到期仍无消息时，唤醒并附带所有在途工作流/成员任务及运行中 `bg_task` 的实时进度快照。传 `mode: "all"`（可通过 `targets: ["wf-1", "bg-1"]` 按前缀自动混排工作流与后台任务，或省略以汇聚本级全部在途工作流与运行中后台任务）可开启**汇聚等待屏障**：常规完成回执先在运行时缓冲，待目标全部结束后合并为一条批量回执唤醒；失败、卡死、阻塞 `report`、失败的 `bg_task` 或用户输入仍会立刻打破屏障唤醒。传 `events: [...]`（如 `["delivery", "blocker", "bg_complete"]`，支持 `delivery` / `progress` / `blocker` / `stalled` / `bg_complete`（同时匹配成功与失败）/ `bg_failed` / `talk` / `approval`）可按事件过滤唤醒：未匹配的常规更新先缓冲不提前打断，待匹配事件、紧急告警、用户输入或超时到达时一并刷出。成员等待期间保留原任务和工作目录。切到该成员后直接输入补充信息，会送进这条任务，实际交付后才写报告。
 
 退出 Pi 会暂停团队、取消所有等待。重新打开原 Pi 会话，对 boss 说「继续」，未完成的派活按原任务编号恢复，成员沿用原会话和工作目录。需要再等时，重新调用 `wait`。仅退出 Steward 面板时，团队继续运行。Pi 的无会话模式只保留本次运行的任务。
 
@@ -152,7 +152,7 @@ worktree({ action: "list" | "show" | "merge" | "drop" | "prune", id?, ids?, deta
 
 - **已完成事实与上下文统一由动态状态块承载**：同任务内任一成员完工后，系统自动从 git 提取本轮真实改动文件（排除 `.pi/steward*`）连同紧凑结论沉淀到 `.pi/steward/teams/<name>/facts.json`（含待合并 worktree 分支标记；合入后自动清除标注并按实际合入根刷新状态根地图 `<paths.root>/map.md` 代码骨架（嵌套部门合入同样刷新，boss 直接写盘后重刷），新开任务自动清空）。共享黑板 `board.md`、有界裁剪的交接笔记 `members/<dir>/notes.md`（默认上限 4000 字，头插最新条目并裁切最早条目）与 `facts.json` 统一进入成员的 `[STEWARD ACTIVE]` 状态块（`[BOARD]` / `[NOTES]` / `[FACTS]`），按慢变 scope 尾部锚定并跨轮原地冻结，不在派活正文里重复粘贴。跨任务复用成员会话过长时可用 `/steward compact <成员|all> [说明]` 手动压缩。
 
-- **主目录已有写任务时排队，支持显式 `isolate: true` 并行，并可通过 `writeScope` 精确管控写范围**：单个写任务已经在主目录开工，后来未传 `isolate` 的写任务等它收工再按当时的并行情况选择工作目录；跨轮或跨部门交错派活时，可在 `create_wf` 中显式传 `isolate: true` 直接为该写任务分配独立 git worktree，无需等待主目录写者。派活时可声明 `writeScope`（支持字符串形式的精确路径、目录前缀与 Glob 模式如 `test/team/approval*.test.ts`，以及结构化条目 `{ file: ".gitignore" }`、`{ dir: ".github" }` 与 `{ path: "src/workflow/runtime-tasks.ts", symbols: ["resetMemberProfiles"] }` 用于显式区分文件/目录与声明符号级修改意图；与 `readOnly: true` 互斥，而 `files` 仅作只读参考指针不触发写冲突预警）：系统会全仓扫描所有在途写任务及未合入的 `pending_review` 隔离 worktree（跨部门隐藏非直属下级人名），存在路径/符号重叠时返回非阻断的 `[Potential write overlap]` 提醒（命中符号重叠时直接标出冲突符号），若两个任务在同一文件声明了互不相交的 `symbols` 则降级为轻量提示 `[Same-file parallel (disjoint symbols)]`；运行期仍机械硬拦成员对 `writeScope` 之外路径的 `write`/`edit` 改写，并在 `deliver` 时对隔离工作树真实 diff 做闭环兜底（确需扩界时由成员报 `blocker`，上级通过 `update_wf` 实时放宽）。部门内 `worker` 的写任务不走主目录：所属部门已有部门主分支（或由本部门部长派活时懒建）就一律从部门主分支切出隔离 worktree，由部长验收后合入部门主分支。
+- **主目录已有写任务时排队，支持显式 `isolate: true` 并行，并可通过 `writeScope` 精确管控写范围**：单个写任务已经在主目录开工，后来未传 `isolate` 的写任务等它收工再按当时的并行情况选择工作目录；跨轮或跨部门交错派活时，可在 `create_wf` 中显式传 `isolate: true` 直接为该写任务分配独立 git worktree，无需等待主目录写者。派活时可声明 `writeScope`（统一使用字符串简写：精确路径、带尾部斜杠的目录前缀如 `src/dir/`、Glob 模式如 `test/team/approval*.test.ts`、显式文件/目录前缀 `"file:.gitignore"` / `"dir:.github"`，以及符号级修改意图 `"src/workflow/runtime-tasks.ts#resetMemberProfiles"` / `"path#sym1,sym2"`；与 `readOnly: true` 互斥，而 `files` 仅作只读参考指针不触发写冲突预警）：系统会全仓扫描所有在途写任务及未合入的 `pending_review` 隔离 worktree（跨部门隐藏非直属下级人名），存在路径/符号重叠时返回非阻断的 `[Potential write overlap]` 提醒（命中符号重叠时直接标出冲突符号），若两个任务在同一文件声明了互不相交的 `symbols` 则降级为轻量提示 `[Same-file parallel (disjoint symbols)]`；运行期仍机械硬拦成员对 `writeScope` 之外路径的 `write`/`edit` 改写，并在 `deliver` 时对隔离工作树真实 diff 做闭环兜底（确需扩界时由成员报 `blocker`，上级通过 `update_wf` 实时放宽）。部门内 `worker` 的写任务不走主目录：所属部门已有部门主分支（或由本部门部长派活时懒建）就一律从部门主分支切出隔离 worktree，由部长验收后合入部门主分支。
 - **惰性退出隔离会话**：隔离任务完成后，成员通过 `release-dir` 立即释放 worktree 会话与 checkout 锁（方便立刻验收/合并），不再在主目录急切重建空转会话；下次派活再按目标目录惰性启动，同 rack 内共享 `ModelRuntime` 减少冷启开销。
 
 - **只在并行时才隔离**：只有一个写任务、或者非 git 仓库 / detached HEAD，一律在主目录跑 ——
@@ -213,7 +213,7 @@ worktree({ action: "list" | "show" | "merge" | "drop" | "prune", id?, ids?, deta
 
 通过正交组合即可覆盖熟悉模块的长期开发者（`worker + continue + permanent`）、干净上下文开发或返工重置（`worker + fresh + permanent`）、保留项目地图的开发者（`worker + distilled + permanent`）、临时突击开发（`worker + fresh + temporary`）、独立补丁复审（`reviewer + fresh + permanent`）以及全新视角/陌生项目探索（`explorer + distilled/fresh + permanent/temporary`），无需无限膨胀角色数量。
 
-- **干净房间独立验收（`create_wf({ target: <explorer>, independent: true })`）**：仅限 explorer（含 explorer 池）的只读全新视角验收，遍历实时账本与完整任务历史（`task-history.jsonl`）还原根任务血统，使历史父任务或已归档根任务下的活跃子任务都解析到真正的根需求，而不是冒充子任务；已记录的根上下文、验收标准与约束会清晰透传，未记录项不输出多余占位。禁用 `isolate`/`writeScope` 与 `contextMode: "continue"`，始终强制 `pipe: "none"` 并重置 explorer 会话上下文，且不继承任何既往审查结论、修复建议、`[BOARD]` 或 `[FACTS]`。
+- **干净房间独立验收（`create_wf({ target: <explorer>, independent: true })`）**：仅限 explorer（含 explorer 池）的只读全新视角验收。由 boss 发起时遍历实时账本与完整任务历史（`task-history.jsonl`）继承全局根需求；由部门部长发起时锚定到该部长自身承接的部门任务契约（`parent`），不会越过部门任务去拿 boss 的全局根需求，从而避免因兄弟部门尚未合并而误判失败。已记录的上下文、验收标准与约束会清晰透传，未记录项不输出多余占位。禁用 `isolate`/`writeScope` 与 `contextMode: "continue"`，始终强制 `pipe: "none"` 并重置 explorer 会话上下文，且不继承任何既往审查结论、修复建议、`[BOARD]` 或 `[FACTS]`。
 
 - **全员 `codemode` 与 `model-only` 边界**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；前后台全部写状态、控制流与管理类工具（`wait` / `plan` / `hire` / `fire` / `dept` / `pool` / `create_wf` / `update_wf` / `finish_wf` / `worktree` / `bg_task` / `board` / `note` / `talk` / `deliver` / `report` / `pause` / `resume`）统一标为 `exposure: "model-only"`，仅纯只读查询工具 `get_wf` 对 `codemode` 脚本开放。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
 - **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` / `explorer` 的 `bash`，以及 git 仓库内尚未驻留本部门主分支工作树的 `manager` 的 `bash`（驻留后自动解除），默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
@@ -233,7 +233,7 @@ worktree({ action: "list" | "show" | "merge" | "drop" | "prune", id?, ids?, deta
 - 想收紧时改 `src/rack/rack-protocol.ts` 的 `ROLE_TOOLS`（`reviewer` 去掉 `bash`）——代价是审查只能读、不能跑测试。
 - `reviewer` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
 - 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（每位新招成员第 1 代独占 `members/<department>-<role>-<codename>-<name>/`（boss 直属成员省略空部门，`<codename>` 与 `<name>` 相同时去重），第 2 代起追加 `-g<generation>`——撞名时退避为 `--g<generation>`——内含 `session.jsonl`、`status.json`、`notes.md`、`worktrees/<taskId>/` 与 `deliverables/<taskId>.v<N>.md`；已记录的旧成员目录保持不变）。
-- 审查是**选审**：boss 派活时决定要不要 reviewer；没审就在报告里写一句「没审，因为…」。
+- 审查是**选审**：boss 或部长在派活时按需决定是否引入独立审查或探索验收。
 - 部门是**常驻编制**，不是一次任务的分组：成员归属跨任务保留，部门成员由部长管理，部长空缺时部门进入「待补任」状态（离任期间的回执与汇报按部门落盘，补任或召回后按序交接）。
 
 ## 落盘脱敏：status 里只有工具名（M13）
@@ -288,7 +288,7 @@ fire({ names: ["w1", "w2"] })
 - **两级向下可见与树形隔离**：boss 与各级部长在 `[TEAM]` 中均采用统一的向下两级可见模型（第一级为直属成员与直属下级部长，优先派活；第二级为下级部长的直属下属；更深层级对上级透明，boss 仍保留显式 `taskId` 查询与全局兜底权限）。普通成员只见完整直线上级汇报链（如 `二级部长 → 一级部长 → boss`）与同部门同事；部长之间仅同父级兄弟部长可见可协作（跨分支硬隔离）；`/steward view`、`/steward dept` 与 `/steward status` 等人类视图始终展示完整多级树。
 - **不在任何部门 = 直属 boss**，部长管不到它们，它们也没有管理权。现任部长只可为本部门招聘执行者、审查者和探索者，其 `worktree` 查看/清理范围覆盖本部门与直属子部门（主分支 `merge` 仍归 boss）。
 - 部长离任后部门保留为「部长空缺」。主动汇报和原部长所派任务的回执按部门保存在 `.pi/steward/teams/<name>/handover.json`（二级子部长向上汇报时若父部长空缺，同样落入父部门交接簿），补任后按到达顺序交给新部长。每条消息写入成员会话后才从交接簿清除，投递失败会保留。
-- 员工提示词首行写明归属（`你是「研发部」部门的成员。` / `你是 boss 直属的成员。`）。
+- 员工内置英文提示词（`src/prompts/*.md`）首段自动锚定其所属部门（或直属 boss）的身份与权限边界。
 - 老花名册里的兜底部门 `general` 会在加载时迁成「直属 boss」（`migrateDirect()`）。
 
 ### 暂离、解散与召回
