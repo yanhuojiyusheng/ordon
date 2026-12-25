@@ -35,7 +35,17 @@ import { isThinkingLevel, type BossDelivery, type Role, type StewardLanguage, ty
 import { BgOverlayController, type BgOverlayHostBridge } from "../tui/bg-overlay.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
 import { buildCostGoalRows, buildCostSnapshot, CostOverlayController, parseCostArgs, renderActivityPlain, renderBossSchedulingPlain, renderGoalTreePlain, renderMemberFactsPlain, type CostHostBridge, type CostTab } from "../tui/cost/index.js";
-import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab, type ViewConfig } from "../tui/view/index.js";
+import {
+	createHandoverCountsViewReader,
+	createSessionUsageCache,
+	createTaskHistoryViewReader,
+	createWorktreeBranchesViewReader,
+	StewardViewController,
+	ViewFeed,
+	type SnapshotSource,
+	type TasksTab,
+	type ViewConfig,
+} from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
 import { shellJoin } from "../workflow/readonly.js";
@@ -1381,7 +1391,7 @@ export default function (pi: ExtensionAPI) {
 		bossWakingTimer.unref();
 	};
 
-	// One stat-cached reader per team ledger path: `getSource()` rebuilds the source every frame, the cache must outlive it.
+	// Stat-cached per-team readers for `/steward view`: `getSource()` rebuilds the SnapshotSource wrapper every frame, so caches must outlive it.
 	const workflowReaders = new Map<string, ReturnType<typeof createWorkflowViewReader>>();
 	const workflowReaderOf = (rt: StewardRuntime) => {
 		let reader = workflowReaders.get(rt.paths.workflows);
@@ -1391,6 +1401,34 @@ export default function (pi: ExtensionAPI) {
 		}
 		return reader;
 	};
+	const worktreeBranchReaders = new Map<string, ReturnType<typeof createWorktreeBranchesViewReader>>();
+	const worktreeBranchReaderOf = (rt: StewardRuntime) => {
+		let reader = worktreeBranchReaders.get(rt.paths.root);
+		if (!reader) {
+			reader = createWorktreeBranchesViewReader(rt.paths);
+			worktreeBranchReaders.set(rt.paths.root, reader);
+		}
+		return reader;
+	};
+	const taskHistoryReaders = new Map<string, ReturnType<typeof createTaskHistoryViewReader>>();
+	const taskHistoryReaderOf = (rt: StewardRuntime) => {
+		let reader = taskHistoryReaders.get(rt.paths.taskHistory);
+		if (!reader) {
+			reader = createTaskHistoryViewReader(rt.paths);
+			taskHistoryReaders.set(rt.paths.taskHistory, reader);
+		}
+		return reader;
+	};
+	const handoverCountReaders = new Map<string, ReturnType<typeof createHandoverCountsViewReader>>();
+	const handoverCountReaderOf = (rt: StewardRuntime) => {
+		let reader = handoverCountReaders.get(rt.paths.root);
+		if (!reader) {
+			reader = createHandoverCountsViewReader(rt.paths);
+			handoverCountReaders.set(rt.paths.root, reader);
+		}
+		return reader;
+	};
+	const bossSessionUsageCache = createSessionUsageCache();
 
 	const snapshotSourceOf = (rt: StewardRuntime): SnapshotSource => ({
 		cwd: rt.cwd,
@@ -1404,12 +1442,12 @@ export default function (pi: ExtensionAPI) {
 		bossActivePlan: () => rt.bossActivePlan(),
 		pendingApproval: () => rt.pendingApproval(),
 		statuses: () => new Map(rt.tracker.all().map((st) => [st.name, st])),
-		handoverCounts: () => new Map(rt.handoverBacklog().map((entry) => [entry.department, entry.count])),
+		handoverCounts: () => handoverCountReaderOf(rt)(rt.team.departments),
 		recalls: () => rt.recalls(),
-		worktreeBranches: () => new Map(rt.worktreeList().map((rec) => [rec.taskId, rec.branch])),
+		worktreeBranches: () => worktreeBranchReaderOf(rt)(),
 		pendingTasks: () => rt.pendingTaskSummaries(),
 		inFlightTasks: (worktreeBranches) => rt.inFlightTasks(worktreeBranches),
-		taskHistory: () => rt.taskHistory(),
+		taskHistory: () => taskHistoryReaderOf(rt)(),
 		workflows: () => workflowReaderOf(rt)(),
 		waitingTargets: () => rt.waitingTargetsMap(),
 		resolveMemberModel: (member) => rt.resolvedModelOf(member),
@@ -1431,7 +1469,7 @@ export default function (pi: ExtensionAPI) {
 
 	const resolveBossUsage = (ctxOverride?: ExtensionContext) => {
 		const target = ctxOverride ?? lastCtx;
-		const raw = extractSessionUsage(target?.sessionManager?.getEntries?.(), target?.modelRegistry);
+		const raw = bossSessionUsageCache(target?.sessionManager?.getEntries?.(), target?.modelRegistry);
 		// When the ID is missing, only fall back for display: faking the current session with the previous runtimeSessionId would record another session's usage under it.
 		const sid = liveSessionId(target);
 		return runtime ? runtime.syncBossUsage(sid, raw) : raw;

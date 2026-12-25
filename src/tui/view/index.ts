@@ -57,6 +57,12 @@ export {
 } from "./route.js";
 export { buildViewSnapshot, type SnapshotContext, type SnapshotSource } from "./snapshot.js";
 export {
+	createHandoverCountsViewReader,
+	createSessionUsageCache,
+	createTaskHistoryViewReader,
+	createWorktreeBranchesViewReader,
+} from "./snapshot-cache.js";
+export {
 	buildTranscriptFromEntries,
 	DeliverableContentCache,
 	DetailTranscriptCache,
