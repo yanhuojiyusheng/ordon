@@ -328,11 +328,29 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 	const segRun = new Map<Segment, Run>();
 	const fanOut = new Map<string, number>();
 	const gutterHasLabel = new Array<boolean>(maxLayer + 2).fill(false);
+	const gutterPadLeft = new Array<number>(maxLayer + 2).fill(GUTTER_PAD_LEFT);
+	const gutterPadRight = new Array<number>(maxLayer + 2).fill(0);
+	const gutterStraightMinW = new Array<number>(maxLayer + 2).fill(3);
 	for (const s of segments) fanOut.set(s.from, (fanOut.get(s.from) ?? 0) + 1);
 	for (const s of segments) {
 		const a = lnodes.get(s.from)!;
 		const b = lnodes.get(s.to)!;
-		if (s.last && wf.edges[s.edge]!.when !== "always") gutterHasLabel[b.layer] = true;
+		const edge = wf.edges[s.edge]!;
+		if (s.last && edge.when !== "always") gutterHasLabel[b.layer] = true;
+		if (a.real && b.real && edge.max !== undefined) {
+			// Single-hop forward edge carrying a loop bound (`runs/max`): reserve horizontal room in this gutter so
+			// `wf-draw` can always render `runs/max` on an exclusive horizontal stem rather than silently dropping it.
+			const boundW = `${edge.runs}/${edge.max}`.length;
+			const g = b.layer;
+			if (port(a) === port(b)) {
+				gutterPadLeft[g] = Math.max(gutterPadLeft[g]!, boundW + 4);
+				gutterStraightMinW[g] = Math.max(gutterStraightMinW[g]!, boundW + 4 + (edge.when !== "always" ? 3 : 2));
+			} else if ((fanOut.get(s.from) ?? 0) > 1) {
+				gutterPadRight[g] = Math.max(gutterPadRight[g]!, boundW + 4 + (edge.when !== "always" ? 2 : 1));
+			} else {
+				gutterPadLeft[g] = Math.max(gutterPadLeft[g]!, boundW + 4);
+			}
+		}
 		if (port(a) === port(b)) continue;
 		const group = (fanOut.get(s.from) ?? 0) > 1 ? `out:${s.from}` : `in:${s.to}`;
 		const gutter = b.layer;
@@ -428,9 +446,10 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 		(layers[maxLayer] ?? []).some((n) => n.real && byId.get(n.id)?.isOutput && !hasForwardOut.has(n.id));
 	const gutterW = channelsPerGutter.map((c, g) => {
 		if (g === 0) return Math.max(hasLeftEntry ? 1 : 0, c > 0 ? c + 2 : 0);
-		if (g === gutterCount - 1) return Math.max(hasRightExitTail ? WF_EXIT_TAIL_W : 0, c > 0 ? c + GUTTER_PAD_LEFT + 1 : 0);
-		if (c === 0) return 3; // straight `──▶` or `─✓▶`
-		return GUTTER_PAD_LEFT + c + (gutterHasLabel[g] ? 3 : 2); // `─╮` + channel(s) + (`─✓▶` or `─▶`)
+		if (g === gutterCount - 1) return Math.max(hasRightExitTail ? WF_EXIT_TAIL_W : 0, c > 0 ? c + gutterPadLeft[g]! + 1 : 0);
+		if (c === 0) return gutterStraightMinW[g]!; // straight `──▶`, `─✓▶`, or `─ 0/3 ─✗▶`
+		const rightPad = Math.max(gutterHasLabel[g] ? 3 : 2, gutterPadRight[g]!);
+		return gutterPadLeft[g]! + c + rightPad; // `─╮` + channel(s) + (`─✓▶` or `─▶`)
 	});
 	const layerX: number[] = [];
 	let cursor = gutterW[0]!;
@@ -442,7 +461,7 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 	const gutterX0 = (g: number): number => (g === 0 ? 0 : layerX[g - 1]! + colW[g - 1]!);
 	const channelX = (r: Run): number => {
 		if (r.gutter === 0) return gutterW[0]! - 3 - r.channel;
-		return gutterX0(r.gutter) + GUTTER_PAD_LEFT + r.channel;
+		return gutterX0(r.gutter) + gutterPadLeft[r.gutter]! + r.channel;
 	};
 
 	const boxes = new Map<string, WfNodeBox>();

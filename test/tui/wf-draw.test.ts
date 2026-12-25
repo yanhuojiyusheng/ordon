@@ -199,4 +199,69 @@ describe("workflow graph drawing", () => {
 		expect(wfClock(252_000)).toBe("04:12");
 		expect(wfClock(3_725_000)).toBe("1:02:05");
 	});
+
+	it("widens adjacent-layer gutters so every forward max-bounded edge renders its runs/max label", () => {
+		const renderText = (wf: ReturnType<typeof sampleWorkflow>, density: "card" | "pill" = "card") => {
+			const layout = layoutWorkflowGraph(wf, density);
+			const canvas = new Canvas(layout.width + 2, layout.height + 2);
+			const palette = createPalette(fakeTheme(), false, "en");
+			drawWorkflowGraph(canvas, wf, layout, { x: 1, y: 1, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+				palette,
+				lang: "en",
+				now: NOW,
+				motion: false,
+			});
+			return canvas.toLines().map(strip).join("\n");
+		};
+
+		// Overlapping dual-loop graph: both the long-span `test -> fix (0/3)` and the adjacent-layer `review -> fix (1/2)` must show their bounds.
+		const dualLoop = sampleWorkflow({
+			nodes: [
+				wfNode("work", { state: "done", isEntry: true }),
+				wfNode("test", { kind: "run", state: "passed", label: "$ node --test" }),
+				wfNode("review", { state: "failed", readOnly: true, label: "wen", isOutput: true }),
+				wfNode("fix", { state: "running", label: "kai" }),
+			],
+			edges: [
+				wfEdge("work", "test"),
+				wfEdge("test", "review", { when: "pass" }),
+				wfEdge("test", "fix", { when: "fail", max: 3, runs: 0 }),
+				wfEdge("review", "fix", { when: "fail", max: 2, runs: 1 }),
+				wfEdge("fix", "test", { when: "always", back: true, runs: 1 }),
+			],
+		});
+		for (const density of ["card", "pill"] as const) {
+			const text = renderText(dualLoop, density);
+			expect(text, `${density}: long-span test -> fix bound must render`).toContain("0/3");
+			expect(text, `${density}: adjacent-layer review -> fix bound must render`).toContain("1/2");
+		}
+
+		// Straight single-hop forward bounded edge (`test -> fix (fail, max=3)`).
+		const straightLoop = sampleWorkflow({
+			nodes: [
+				wfNode("test", { kind: "run", state: "failed", label: "$ test", isEntry: true }),
+				wfNode("fix", { state: "waiting", label: "kai" }),
+			],
+			edges: [
+				wfEdge("test", "fix", { when: "fail", max: 3, runs: 1 }),
+				wfEdge("fix", "test", { when: "always", back: true, runs: 1 }),
+			],
+		});
+		expect(renderText(straightLoop)).toContain("1/3");
+
+		// Fan-out adjacent-layer forward bounded edge (`test` splits directly into `review` and `fix`).
+		const fanOutLoop = sampleWorkflow({
+			nodes: [
+				wfNode("test", { kind: "run", state: "failed", label: "$ test", isEntry: true }),
+				wfNode("review", { state: "waiting", readOnly: true, label: "wen", isOutput: true }),
+				wfNode("fix", { state: "waiting", label: "kai" }),
+			],
+			edges: [
+				wfEdge("test", "review", { when: "pass" }),
+				wfEdge("test", "fix", { when: "fail", max: 4, runs: 2 }),
+				wfEdge("fix", "test", { when: "always", back: true, runs: 2 }),
+			],
+		});
+		expect(renderText(fanOutLoop)).toContain("2/4");
+	});
 });
