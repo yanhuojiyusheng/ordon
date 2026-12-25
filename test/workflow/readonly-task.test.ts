@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -43,6 +43,21 @@ it("read-only analysis task tool guard: only .pi/steward/tmp/** is allowed, whil
 				{ repoRoot: dir, role: "worker", readOnlyTask: true },
 			),
 		).toBeUndefined();
+
+		// Inside an isolated worktree (cwd !== repoRoot), relative `.pi/steward/tmp/*` auto-remaps onto `<repoRoot>/.pi/steward/tmp/*`.
+		const wtDir = join(dir, ".pi", "steward", "teams", "default", "worktrees", "wf-ro-tmp");
+		mkdirSync(wtDir, { recursive: true });
+		const wtWriteRec = { toolName: "write", input: { path: ".pi/steward/tmp/r1-notes.md", content: "# notes" } };
+		expect(
+			checkWorktreeToolCall(wtWriteRec, wtDir, { isolated: true, repoRoot: dir, role: "reviewer", readOnlyTask: true }),
+		).toBeUndefined();
+		expect(wtWriteRec.input.path).toBe(join(realpathSync(dir), ".pi", "steward", "tmp", "r1-notes.md"));
+
+		// Path traversal via `.pi/steward/tmp/../src/app.ts` inside an isolated worktree must remain blocked.
+		const wtTraversal = { toolName: "write", input: { path: ".pi/steward/tmp/../../src/app.ts", content: "bad" } };
+		expect(
+			checkWorktreeToolCall(wtTraversal, wtDir, { isolated: true, repoRoot: dir, role: "reviewer", readOnlyTask: true })?.block,
+		).toBe(true);
 
 		// Block writes / edits to repo sources and give an explicit read-only-task hint
 		const writeBlocked = checkWorktreeToolCall(

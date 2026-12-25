@@ -1129,6 +1129,7 @@ export function sandboxCommand(
 					useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
 				});
 	const tmpMounts = target === "/" ? [] : stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp });
+	const stewardTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
 	return [
 		bwrap,
 		"--ro-bind", "/", "/",
@@ -1144,6 +1145,7 @@ export function sandboxCommand(
 		...(tmpfsCoversTmp ? ["--tmpfs", "/tmp"] : []),
 		...nmMounts,
 		...tmpMounts,
+		...(stewardTmpDir ? ["--setenv", "STEWARD_TMP_DIR", stewardTmpDir] : []),
 		"--chdir", target,
 		"--die-with-parent",
 		"--",

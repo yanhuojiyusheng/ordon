@@ -20,6 +20,7 @@ import {
 	isWorktreeNodeModulesWritePath,
 	isWorktreeOutOfBoundsWritePath,
 	normalizeToolInputPath,
+	remapRelativeStewardTmpPath,
 	resolveWorktreeMainRoot,
 	rewriteWorktreeBashEnv,
 } from "./path-policy.ts";
@@ -76,14 +77,25 @@ export function checkWorktreeToolCall(
 		options.taskWorktreeId ? (options.worktreePath ?? cwd) : undefined,
 	);
 	if (record.toolName === "write" || record.toolName === "edit") {
-		const rawPath =
+		const pathKey =
 			typeof args?.path === "string"
-				? args.path
+				? "path"
 				: typeof args?.file_path === "string"
-					? args.file_path
+					? "file_path"
 					: typeof args?.filePath === "string"
-						? args.filePath
+						? "filePath"
 						: undefined;
+		let rawPath = pathKey && args ? (args[pathKey] as string) : undefined;
+		// When running inside an isolated worktree (`cwd !== projectRoot`), remap relative `.pi/steward/tmp/...`
+		// writes onto `<projectRoot>/.pi/steward/tmp/...` so read-only members never hit a self-contradictory
+		// refusal and isolated writers never pollute the worktree checkout with a local `.pi/` directory.
+		if (rawPath && pathKey && args) {
+			const remapped = remapRelativeStewardTmpPath(rawPath, cwd, options.repoRoot);
+			if (remapped) {
+				args[pathKey] = remapped;
+				rawPath = remapped;
+			}
+		}
 		if (options.readOnlyTask) {
 			if (!rawPath || !isReadOnlyTaskAllowedWritePath(rawPath, cwd, options.repoRoot)) {
 				return { block: true, reason: READONLY_TASK_WRITE_BLOCK_REASON };

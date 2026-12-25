@@ -355,6 +355,32 @@ export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, rep
 }
 
 /**
+ * When a member inside an isolated worktree (where `cwd !== projectRoot`) passes a relative `.pi/steward/tmp/...`
+ * path to `write` / `edit`, transparently remap it to `<projectRoot>/.pi/steward/tmp/...` after verifying there
+ * are no `..` traversals or symlink escapes. Returns `undefined` when no remap applies or the target fails validation.
+ */
+export function remapRelativeStewardTmpPath(rawPath: string, cwd: string, repoRoot?: string): string | undefined {
+	const trimmed = normalizeToolInputPath(rawPath).trim();
+	if (!trimmed) return undefined;
+	const normalizedRaw = trimmed.replace(/\\/g, "/");
+	if (isAbsolute(normalizedRaw)) return undefined;
+	const stripped = normalizedRaw.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+	if (!stripped || stripped.split("/").includes("..")) return undefined;
+	if (!STEWARD_ROOT_TMP_RE.test(stripped)) return undefined;
+	const baseRoot = (
+		repoRoot
+			? canonicalExistingPath(repoRoot)
+			: resolveWorktreeMainRoot(cwd) ?? findNearestGitRoot(cwd) ?? canonicalExistingPath(cwd)
+	)
+		.replace(/\\/g, "/")
+		.replace(/\/+$/, "");
+	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+	if (!baseRoot || normCwd === baseRoot) return undefined;
+	const mapped = join(baseRoot, stripped);
+	return isReadOnlyTaskAllowedWritePath(mapped, cwd, repoRoot) ? mapped : undefined;
+}
+
+/**
  * Check whether a `write`/`edit` target violates an active task's `writeScope`.
  *
  * Returns the repository-relative path that was rejected, or `undefined` when the write is permitted

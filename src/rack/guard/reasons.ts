@@ -28,12 +28,12 @@ export const MANAGER_ROOT_WRITE_BLOCK_REASON =
 	"to change files, first call `worktree({ action: \"init\" })` to create the department main branch and enter the department worktree, or delegate the change to a `worker`.";
 
 export const READONLY_TASK_WRITE_BLOCK_REASON =
-	"This task is a read-only analysis ticket (readOnly: true); repository files must not be modified (only temporary design notes or verification artifacts under `.pi/steward/tmp/` are allowed)." +
+	"This task is a read-only analysis ticket (readOnly: true); repository files must not be modified (only temporary design notes or verification artifacts under `<projectRoot>/.pi/steward/tmp/` are allowed; relative `.pi/steward/tmp/*` in `write`/`edit` auto-maps there)." +
 	"If repository code must change, explain it to the dispatcher and ask for a normal write task.";
 
 export const READONLY_TASK_BASH_BLOCK_REASON =
 	"This task is a read-only analysis ticket (readOnly: true); shell commands that write or modify repository files are blocked." +
-	"Use read-only query commands (e.g. `git log`/`git diff`/`rg`/`cat`/`ls`); to persist a design note, `write` it under `.pi/steward/tmp/`; if repository code must change, explain it to the dispatcher and ask for a normal write task.";
+	"Use read-only query commands (e.g. `git log`/`git diff`/`rg`/`cat`/`ls`); to persist a design note, `write` it under `<projectRoot>/.pi/steward/tmp/` (or `$STEWARD_TMP_DIR` in sandboxed bash); if repository code must change, explain it to the dispatcher and ask for a normal write task.";
 
 export const READONLY_ROLE_BASH_BLOCK_REASON =
 	"Read-only member roles (`reviewer` / `explorer`) cannot run mutating shell commands when the kernel read-only sandbox is unavailable or disabled. " +

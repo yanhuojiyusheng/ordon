@@ -184,6 +184,19 @@ it("read-only bwrap sandbox: .pi/steward/tmp is writable/deletable across calls 
 		}
 		expect(readFileSync(join(root, "src.ts"), "utf8")).toBe("export const v = 1;\n");
 		expect(readFileSync(join(root, ".pi", "steward", "config.json"), "utf8")).toBe("{}\n");
+
+		// 4) Inside an isolated worktree (cwd !== projectRoot), `$STEWARD_TMP_DIR` points to the mounted writable project tmp dir.
+		const wtDir = join(root, ".pi", "steward", "teams", "default", "worktrees", "wf-bwrap");
+		mkdirSync(wtDir, { recursive: true });
+		const argvWt = sandboxCommand('printf "wt-ok" > "$STEWARD_TMP_DIR/wt-probe.txt" && cat "$STEWARD_TMP_DIR/wt-probe.txt"', wtDir, {
+			projectRoot: root,
+		});
+		expect(argvWt).toBeTruthy();
+		expect(argvWt).toContain("--setenv");
+		expect(argvWt).toContain("STEWARD_TMP_DIR");
+		const wtOut = execFileSync(argvWt![0]!, argvWt!.slice(1), { cwd: wtDir, encoding: "utf8" });
+		expect(wtOut).toBe("wt-ok");
+		expect(readFileSync(join(root, ".pi", "steward", "tmp", "wt-probe.txt"), "utf8")).toBe("wt-ok");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
