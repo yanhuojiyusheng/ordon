@@ -119,6 +119,8 @@ export interface BgTaskStartInput {
 	dirLabel: string;
 	taskId?: string;
 	timeoutSeconds?: number;
+	/** Optional shell execution command (e.g. with worktree PATH/pnpm env prefix) when distinct from display/verification `command`. */
+	execCommand?: string;
 	/** Optional sandboxed command argv (e.g. from `shellGate()` during empty-team bootstrap or read-only manager mode). */
 	sandboxArgv?: string[];
 	/** Worktree content fingerprint captured at start (computed by runtime.ts; rejecting verification writes after mid-run drift). */
@@ -1507,6 +1509,7 @@ export class BgTaskManager {
 		}
 
 		const useSandbox = Boolean(input.sandboxArgv && input.sandboxArgv.length > 0);
+		const execCmd = input.execCommand?.trim() || validated.command;
 		const spawnCmd = useSandbox
 			? input.sandboxArgv![0]!
 			: process.platform === "win32"
@@ -1515,8 +1518,8 @@ export class BgTaskManager {
 		const spawnArgs = useSandbox
 			? input.sandboxArgv!.slice(1)
 			: process.platform === "win32"
-				? ["/d", "/s", "/c", validated.command]
-				: ["-c", validated.command];
+				? ["/d", "/s", "/c", execCmd]
+				: ["-c", execCmd];
 
 		let child: ChildProcess;
 		try {

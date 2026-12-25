@@ -140,7 +140,7 @@ export function runBgTaskForHost(
 	if (host.isPaused) {
 		return { ok: false, code: "PAUSED", text: "The team is paused; call resume (or /steward resume) before starting a background task." };
 	}
-	let command = params.command?.trim() ?? "";
+	const command = params.command?.trim() ?? "";
 	if (!command) {
 		return { ok: false, text: "Refused: bg_task start requires a non-empty command." };
 	}
@@ -149,6 +149,7 @@ export function runBgTaskForHost(
 	let dirLabel = "root";
 	let boundTaskId: string | undefined;
 	let sandboxArgv: string[] | undefined;
+	let execCommand: string | undefined;
 
 	const cleanSnapshotId = params.snapshotId?.trim() || undefined;
 	const cleanRef = params.wfId?.trim() || params.taskId?.trim() || undefined;
@@ -280,7 +281,9 @@ export function runBgTaskForHost(
 		if (!auth.allow) {
 			return { ok: false, text: auth.reason };
 		}
-		command = auth.command;
+		if (auth.command !== command) {
+			execCommand = auth.command;
+		}
 		if (auth.sandboxArgv) {
 			sandboxArgv = auth.sandboxArgv;
 		}
@@ -292,6 +295,7 @@ export function runBgTaskForHost(
 		...(member?.department ? { ownerDepartment: member.department } : {}),
 		...(member ? { ownerGeneration: member.generation ?? 1 } : {}),
 		command,
+		...(execCommand ? { execCommand } : {}),
 		...(params.label?.trim() ? { label: params.label.trim() } : {}),
 		dir: targetDir,
 		dirLabel,
