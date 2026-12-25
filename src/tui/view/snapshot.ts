@@ -3,6 +3,7 @@ import { departmentTreeOrder } from "../../team/department.js";
 import type { Member, MemberPool, MemberStatus, Team } from "../../team/types.js";
 import type { GateQueueEntryInfo } from "../../workflow/gate-queue.js";
 import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
+import { redactCommandSecrets } from "../../workflow/report.js";
 import type { ViewFeed } from "./feed.js";
 import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
 import type {
@@ -197,6 +198,8 @@ export function buildViewSnapshot(
 			state: st?.state ?? "idle",
 			...(st?.currentTool ? { currentTool: st.currentTool } : {}),
 			...(st?.lastText ? { lastText: st.lastText } : {}),
+			...(st?.liveThinking ? { liveThinking: redactCommandSecrets(st.liveThinking) } : {}),
+			...(st?.liveReply ? { liveReply: redactCommandSecrets(st.liveReply) } : {}),
 			...(st?.recent ? { recent: st.recent.slice() } : {}),
 			...(st?.preview?.text ? { preview: st.preview.text } : {}),
 			...(taskId ? { taskId } : {}),

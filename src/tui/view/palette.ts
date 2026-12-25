@@ -89,6 +89,8 @@ export interface ViewPalette {
 	messageVisual(kind: ViewMessageKind, ok?: boolean): MessageVisual;
 	/** Dedicated system colors (for `⚙ steward` and system messages). */
 	systemStyle(extra?: Omit<CellStyle, "fg">): CellStyle;
+	/** Soft light-green style for model thinking blocks in the detail transcript. */
+	thinkingStyle(extra?: Omit<CellStyle, "fg">): CellStyle;
 }
 
 /** Deterministic FNV-1a hash. */
@@ -173,6 +175,22 @@ export function createPalette(
 		italic: true,
 		...extra,
 	});
+
+	let cachedThinkingFg: string | undefined;
+	const thinkingStyle = (extra?: Omit<CellStyle, "fg">): CellStyle => {
+		if (cachedThinkingFg === undefined) {
+			const color = appearance === "dark" ? oklchColor(0.84, 0.1, 148) : oklchColor(0.56, 0.11, 148);
+			try {
+				cachedThinkingFg = foregroundAnsi(color, mode) || fg("success");
+			} catch {
+				cachedThinkingFg = fg("success");
+			}
+		}
+		return {
+			fg: cachedThinkingFg || undefined,
+			...extra,
+		};
+	};
 
 	const roleStyle = (role: string): CellStyle => {
 		switch (role) {
@@ -358,6 +376,7 @@ export function createPalette(
 		stateVisual,
 		messageVisual,
 		systemStyle,
+		thinkingStyle,
 	};
 }
 

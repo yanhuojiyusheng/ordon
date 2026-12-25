@@ -2812,7 +2812,7 @@ export default function (pi: ExtensionAPI) {
 			ui?.refresh();
 			const delta = event.assistantMessageEvent as { type?: string; delta?: unknown } | undefined;
 			if ((delta?.type === "text_delta" || delta?.type === "thinking_delta") && typeof delta.delta === "string") {
-				viewFeed.onBossTextDelta(delta.delta);
+				viewFeed.onBossTextDelta(delta.delta, undefined, delta.type === "thinking_delta");
 			}
 		}
 	});

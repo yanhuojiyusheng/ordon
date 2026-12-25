@@ -459,6 +459,8 @@ export function redactStatus(status: MemberStatus): MemberStatus {
 	const {
 		currentTool: _tool,
 		lastText: _text,
+		liveThinking: _liveThinking,
+		liveReply: _liveReply,
 		recent: _recent,
 		preview: _preview,
 		planCurrent: _planCurrent,
@@ -533,6 +535,34 @@ function appendPreview(status: MemberStatus, delta: string): void {
 		start: (status.preview?.start ?? 0) + first,
 		...(status.preview?.settledEnd !== undefined ? { settledEnd: status.preview.settledEnd } : {}),
 	};
+}
+
+/** Character cap for in-memory multi-line streaming buffers (`liveThinking` / `liveReply`), trimmed cleanly on newline boundaries. */
+const LIVE_STREAM_MAX_CHARS = 16_000;
+
+function appendLiveStream(prev: string | undefined, delta: string): string {
+	const prior = prev ?? "";
+	const lastNl = prior.lastIndexOf("\n");
+	// Completed lines before the last newline were already redacted on earlier deltas; re-redact the whole buffer only
+	// when a multi-line PEM block could close across lines, otherwise redact only the active line + incoming delta.
+	const needsFullRedact =
+		lastNl >= 0 && prior.includes("-----BEGIN ") && delta.includes("PRIVATE KEY-----");
+	const combined = needsFullRedact
+		? redactCommandSecrets(prior + delta)
+		: lastNl >= 0
+			? prior.slice(0, lastNl + 1) + redactCommandSecrets(prior.slice(lastNl + 1) + delta)
+			: redactCommandSecrets(prior + delta);
+	if (combined.length <= LIVE_STREAM_MAX_CHARS) return combined;
+	const cut = combined.length - LIVE_STREAM_MAX_CHARS;
+	// Prefer trimming at a newline boundary so the top displayed line never slides horizontally mid-sentence.
+	const nl = combined.indexOf("\n", cut);
+	if (nl >= 0 && nl < combined.length - 1) return combined.slice(nl + 1);
+	return combined.slice(cut).replace(/^[\uDC00-\uDFFF]/, "");
+}
+
+function clearLiveStream(status: MemberStatus): void {
+	delete status.liveThinking;
+	delete status.liveReply;
 }
 
 function appendFocusText(status: MemberStatus, delta: string): void {
@@ -1361,6 +1391,7 @@ export class StatusTracker {
 				if (seg > 0) current.totalActiveMs = (current.totalActiveMs ?? 0) + seg;
 			}
 			delete current.waitStartedAt;
+			clearLiveStream(current);
 			current.state = "running";
 			current.taskId = taskId;
    // The previous round's failure note belongs to the previous round: the session is alive and a new round has started,
@@ -1491,6 +1522,7 @@ export class StatusTracker {
 				this.activeSessions.add(name);
 				delete status.retry;
 				delete status.compactingSince;
+				clearLiveStream(status);
 				status.activityPhase = "awaiting_model";
 				status.lastOperation = "agent turn started";
 				this.recordActivity(status, now);
@@ -1506,11 +1538,17 @@ export class StatusTracker {
 				if (delta) {
 					appendPreview(status, delta);
 					appendFocusText(status, delta);
+					if (event.thinking) {
+						status.liveThinking = appendLiveStream(status.liveThinking, delta);
+					} else {
+						status.liveReply = appendLiveStream(status.liveReply, delta);
+					}
 				}
 				break;
 			}
 			case "request_start":
 				this.streaming.add(name);
+				clearLiveStream(status);
 				if (status.activityPhase !== "retrying" && !status.compactingSince) {
 					status.activityPhase = "awaiting_model";
 					status.lastOperation = "model request started";
@@ -1606,6 +1644,7 @@ export class StatusTracker {
 			}
 			case "waiting":
 				finishFocusLine(status);
+				clearLiveStream(status);
 				// Entering `waiting`: settle the finished `running` segment into `totalActiveMs` and start a fresh count-up wait timer from 0.
 				// Waiting pauses the round rather than closing the task, so the resumed round's priorRunMs must survive it.
 				this.settleRunSegment(status, now, true);
@@ -1629,6 +1668,7 @@ export class StatusTracker {
 			case "settled": {
 				finishFocusLine(status);
 				if (event.kind === "settled") {
+					clearLiveStream(status);
 					this.waitDeadlines.delete(name);
 					this.revision += 1;
 					status.state = "idle";
@@ -1688,6 +1728,7 @@ export class StatusTracker {
 				delete status.note;
 			}
 			finishFocusLine(status);
+			clearLiveStream(status);
 			// An idle member must not keep the previous round's stall warning ("idle · no tokens or tools for 42s" reads like a live problem).
 			if (!note && STALL_NOTE_RE.test(status.note ?? "")) delete status.note;
 			status.state = "idle";
@@ -1712,6 +1753,7 @@ export class StatusTracker {
 		const now = Date.now();
 		const status = this.states.get(name) ?? { name, state: "dead" as MemberState, lastEventAt: now };
 		finishFocusLine(status);
+		clearLiveStream(status);
 		this.settleRunSegment(status, now, true);
 		status.state = "dead";
 		status.note = NOTE_DEAD;
@@ -1740,6 +1782,7 @@ export class StatusTracker {
 			lastEventAt: now,
 		};
 		finishFocusLine(status);
+		clearLiveStream(status);
 		if (taskId) status.taskId = taskId;
 		this.settleRunSegment(status, now, true);
 		delete status.currentTool;

@@ -155,6 +155,10 @@ export interface BossView {
 	recent: string[];
 	/** Streaming tail text that has not reached a newline yet. */
 	liveTail?: string;
+	/** Full multi-line live thinking buffer for the current streaming turn (detail view). */
+	liveThinking?: string;
+	/** Full multi-line live reply buffer for the current streaming turn (detail view). */
+	liveReply?: string;
 	/** Pending-approval hint (plan confirmation / hiring approval). */
 	pendingHint?: string;
 	/** boss wait deadline (epoch ms). */
@@ -176,6 +180,10 @@ export interface MemberView {
 	state: MemberState | string;
 	currentTool?: string;
 	lastText?: string;
+	/** Full multi-line live thinking buffer for the current streaming turn (detail view). */
+	liveThinking?: string;
+	/** Full multi-line live reply buffer for the current streaming turn (detail view). */
+	liveReply?: string;
 	recent?: string[];
 	preview?: string;
 	taskId?: string;

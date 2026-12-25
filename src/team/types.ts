@@ -282,6 +282,10 @@ export interface MemberStatus {
 	currentToolName?: string;
 	/** Not-yet-newline-terminated text in the focus log; kept in memory only. */
 	lastText?: string;
+	/** Full multi-line live thinking buffer for the current streaming turn; kept in memory only (stripped on persist). */
+	liveThinking?: string;
+	/** Full multi-line live reply buffer for the current streaming turn; kept in memory only (stripped on persist). */
+	liveReply?: string;
 	/** Contiguous text for the panel preview. start is the UTF-16 offset before clipping, settledEnd the settled offset (used to backfill history); the original text stays in memory only. */
 	preview?: { text: string; start: number; settledEnd?: number };
 	/** Completed original lines of the focus log, blank lines included, newest last; kept in memory only. */

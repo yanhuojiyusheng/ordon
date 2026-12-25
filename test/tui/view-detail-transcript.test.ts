@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sliceByColumn, stripTerminalSequences, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, expect, it } from "vitest";
+import { loadConfig } from "../../src/project/config.js";
 import { memberDeliverableFile, stewardPaths } from "../../src/project/paths.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import {
@@ -24,7 +25,7 @@ import {
 } from "../../src/tui/view/index.js";
 import { wrapLogLineDetailed } from "../../src/tui/view/render.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
-import { describeTool } from "../../src/workflow/status.js";
+import { describeTool, redactStatus, StatusTracker } from "../../src/workflow/status.js";
 import type { TaskHistoryRecord, InFlightTaskRecord } from "../../src/workflow/task-history.js";
 import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture } from "./_view-helpers.js";
 
@@ -1464,4 +1465,133 @@ it("DetailTranscriptCache appends growing session.jsonl incrementally from byte 
 	);
 	const w5 = cache.readMemberWindow(sessionPath);
 	expect(w5.entries.map((e) => e.lines.join(""))).toEqual(["Fresh file"]);
+});
+
+it("view/detail: renders thinking blocks in light green and streams multi-line live thinking/reply smoothly across newlines without jumping or persisting secrets", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-detail-live-smooth-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+
+	// 1) StatusTracker accumulates multi-line liveThinking & liveReply across newlines and strips both in redactStatus (M13).
+	const tracker = new StatusTracker(paths, loadConfig(paths), () => {}, () => {});
+	tracker.begin("m1", "t-1");
+	tracker.observe("m1", { kind: "request_start", generation: 1 });
+	tracker.observe("m1", { kind: "text_delta", text: "Think line 1\n", thinking: true, generation: 1 });
+	expect(tracker.get("m1")?.lastText).toBeUndefined();
+	expect(tracker.get("m1")?.liveThinking).toBe("Think line 1\n");
+	tracker.observe("m1", { kind: "text_delta", text: "Think line 2\n", thinking: true, generation: 1 });
+	tracker.observe("m1", { kind: "text_delta", text: "Reply line 1\n", generation: 1 });
+	expect(tracker.get("m1")?.lastText).toBeUndefined();
+	expect(tracker.get("m1")?.liveReply).toBe("Reply line 1\n");
+	tracker.observe("m1", { kind: "text_delta", text: "Reply line 2 TOKEN=sk-secret999\n", generation: 1 });
+	const rawSt = tracker.get("m1")!;
+	expect(rawSt.liveThinking).toBe("Think line 1\nThink line 2\n");
+	expect(rawSt.liveReply).toBe("Reply line 1\nReply line 2 TOKEN=[REDACTED]\n");
+	expect(JSON.stringify(rawSt)).not.toContain("sk-secret999");
+	const redacted = redactStatus(rawSt);
+	expect(redacted.liveThinking).toBeUndefined();
+	expect(redacted.liveReply).toBeUndefined();
+
+	// 2) Detail rendering uses light green (`palette.thinkingStyle()`) for thinking and shows full multi-line live thinking + reply without vanishing on `\n`.
+	const palette = createPalette(fakeTheme("dark"), false, "en");
+	const lightGreenFg = palette.thinkingStyle().fg!;
+	expect(lightGreenFg).toBeTruthy();
+
+	const feed = new ViewFeed();
+	feed.onBossTurnStart();
+	feed.onBossTextDelta("Boss think A\nBoss think B\n", Date.now(), true);
+	feed.onBossTextDelta("Boss reply A\nBoss reply B\n", Date.now(), false);
+	const bossSnap = feed.bossSnapshot({ inMode: true, cost: 0, tokens: 0 });
+	expect(bossSnap.liveThinking).toBe("Boss think A\nBoss think B\n");
+	expect(bossSnap.liveReply).toBe("Boss reply A\nBoss reply B\n");
+
+	const team = makeTeamFixture();
+	const baseSource = makeSnapshotSource(team);
+	const statuses = new Map(baseSource.statuses());
+	statuses.set("m1", rawSt);
+	const now = Date.now();
+	const snapshot = buildViewSnapshot(
+		{ ...baseSource, statuses: () => statuses },
+		feed,
+		{ inMode: true, bossCost: 0, bossTokens: 0, now },
+	);
+	const layout = computeLayout(snapshot, 90, 32, { page: 0, scrollY: 0, timelineMode: "compact", lang: "en" });
+	const baseTranscript: TranscriptEntry[] = [{ kind: "input", lines: ["Investigate issue"] }];
+	const renderState: RenderState = {
+		now,
+		selectedId: "m1",
+		detailId: "m1",
+		detailScroll: 0,
+		detailMode: "log",
+		detailTranscript: baseTranscript,
+		detailExpanded: false,
+		showHelp: false,
+		filter: "all",
+		timelineMode: "compact",
+		timelineCursor: 0,
+		arrows: [],
+		lang: "en",
+	};
+
+	const liveRawLines = renderViewLines(snapshot, layout, palette, renderState);
+	const livePlain = liveRawLines.map((l) => stripTerminalSequences(l)).join("\n");
+	// Both multi-line thinking and multi-line reply stay visible right after trailing `\n` (never vanishing or dropping line 1).
+	expect(livePlain).toContain("◇ THINKING");
+	expect(livePlain).toContain("Think line 1");
+	expect(livePlain).toContain("Think line 2");
+	expect(livePlain).toContain("◆ REPLY · streaming");
+	expect(livePlain).toContain("Reply line 1");
+	expect(livePlain).toContain("Reply line 2");
+	expect(livePlain).not.toContain("sk-secret999");
+	// Thinking header and body use light green ANSI foreground.
+	const thinkHeaderLine = liveRawLines.find((l) => stripTerminalSequences(l).includes("◇ THINKING"))!;
+	const thinkBodyLine = liveRawLines.find((l) => stripTerminalSequences(l).includes("Think line 1"))!;
+	expect(thinkHeaderLine).toContain(lightGreenFg);
+	expect(thinkBodyLine).toContain(lightGreenFg);
+
+	// 3) Once session.jsonl persists the turn, live blocks dedupe cleanly with zero duplication.
+	const persistedTranscript: TranscriptEntry[] = [
+		{ kind: "input", lines: ["Investigate issue"] },
+		{ kind: "thinking", lines: ["Think line 1", "Think line 2"] },
+		{ kind: "reply", lines: ["Reply line 1", "Reply line 2 TOKEN=[REDACTED]"] },
+	];
+	const persistedRawLines = renderViewLines(snapshot, layout, palette, {
+		...renderState,
+		detailTranscript: persistedTranscript,
+	});
+	const persistedPlain = persistedRawLines.map((l) => stripTerminalSequences(l)).join("\n");
+	expect(persistedPlain.match(/Think line 1/g)?.length).toBe(1);
+	expect(persistedPlain.match(/Reply line 1/g)?.length).toBe(1);
+	expect(persistedPlain).not.toContain("· streaming");
+	const persistedThinkLine = persistedRawLines.find((l) => stripTerminalSequences(l).includes("Think line 1"))!;
+	expect(persistedThinkLine).toContain(lightGreenFg);
+
+	// 4) Long thinking blocks fold earlier lines at the top and keep the latest 14 lines visible (while `e` expands all lines).
+	const longThinking = Array.from({ length: 20 }, (_, i) => `think_step_${String(i + 1).padStart(2, "0")}`);
+	const longThinkLayout = computeLayout(snapshot, 90, 56, { page: 0, scrollY: 0, timelineMode: "compact", lang: "en" });
+	const collapsedLongThink = renderViewLines(snapshot, longThinkLayout, palette, {
+		...renderState,
+		detailTranscript: [{ kind: "thinking", lines: longThinking }],
+		detailExpanded: false,
+	})
+		.map((l) => stripTerminalSequences(l))
+		.join("\n");
+	expect(collapsedLongThink).toContain("6 earlier lines folded");
+	expect(collapsedLongThink).not.toContain("think_step_01");
+	expect(collapsedLongThink).not.toContain("think_step_06");
+	expect(collapsedLongThink).toContain("think_step_07");
+	expect(collapsedLongThink).toContain("think_step_20");
+	expect(collapsedLongThink.indexOf("6 earlier lines folded")).toBeLessThan(collapsedLongThink.indexOf("think_step_07"));
+
+	const expandedLongThink = renderViewLines(snapshot, longThinkLayout, palette, {
+		...renderState,
+		detailTranscript: [{ kind: "thinking", lines: longThinking }],
+		detailExpanded: true,
+	})
+		.map((l) => stripTerminalSequences(l))
+		.join("\n");
+	expect(expandedLongThink).not.toContain("earlier lines folded");
+	expect(expandedLongThink).toContain("think_step_01");
+	expect(expandedLongThink).toContain("think_step_20");
 });

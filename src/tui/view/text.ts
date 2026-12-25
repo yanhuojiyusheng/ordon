@@ -156,6 +156,7 @@ export const TXT = {
 		roleSystem: { en: "SYSTEM", zh: "系统" },
 		liveTag: { en: "streaming", zh: "实时" },
 		foldHint: { en: "… (+{n} lines · press e to expand)", zh: "…（余 {n} 行 · 按 e 展开全文）" },
+		foldHintTop: { en: "… ({n} earlier lines folded · press e to expand)", zh: "…（上方 {n} 行已折叠 · 按 e 展开全文）" },
 		historyMoreHint: { en: "↑ Scroll up to load older history…", zh: "↑ 继续上滑加载更早历史…" },
 		historyCapHint: { en: "↑ Earlier history exceeds 64 MB display cap", zh: "↑ 更早的历史超出 64 MB 显示上限" },
 		roleTasksTitle: { en: " {who} · Tasks ({n}) ", zh: " {who} · 任务列表 ({n}) " },

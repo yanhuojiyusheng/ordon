@@ -1,4 +1,4 @@
-import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
+import { replaceControlCharacters, sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { roleLabel } from "../../rack/rack-protocol.js";
 import { taskDisplayTitle } from "../../workflow/brief.js";
 import { formatCacheRate } from "../../workflow/metrics.js";
@@ -1513,6 +1513,17 @@ interface DetailVisualRow {
 	style: CellStyle;
 }
 
+function sanitizeLiveLines(raw: string): string[] {
+	if (!raw) return [];
+	const out = raw
+		.replace(/\r\n?/g, "\n")
+		.split("\n")
+		.map((line) => redactCommandSecrets(replaceControlCharacters(stripTerminalSequences(line).replace(/\t/g, "  "))));
+	while (out.length > 0 && out[0]!.trim() === "") out.shift();
+	while (out.length > 0 && out[out.length - 1]!.trim() === "") out.pop();
+	return out;
+}
+
 /**
  * True when the transcript's last reply already ends with the live streaming tail, comparing line by line so multi-line
  * tails are deduped too; the first live line may be a suffix of its persisted line while streaming mid-line.
@@ -1689,10 +1700,52 @@ function buildDetailVisualRows(input: {
 		style: CellStyle,
 		indent: string,
 		foldLimit: number | undefined,
+		foldSide: "bottom" | "top" = "bottom",
 	): void => {
 		const contentW = Math.max(1, innerW - visibleWidth(indent));
 		const collapsedFold = foldLimit !== undefined && !expanded;
 		const storeLimit = collapsedFold ? foldLimit : DETAIL_EXPANDED_BLOCK_MAX_LINES;
+		if (foldSide === "top") {
+			// Fold earlier lines above and show the latest `storeLimit` wrapped rows so live & long thinking always shows the newest reasoning.
+			const tailRev: string[] = [];
+			let total = 0;
+			for (let i = lines.length - 1; i >= 0; i--) {
+				const need = storeLimit - tailRev.length;
+				const part = wrapLogLineDetailed(lines[i]!, contentW, need > 0 ? Number.MAX_SAFE_INTEGER : 0, true);
+				total += part.total;
+				if (need > 0 && part.lines.length > 0) {
+					const takeFrom = Math.max(0, part.lines.length - need);
+					for (let j = part.lines.length - 1; j >= takeFrom; j--) {
+						tailRev.push(part.lines[j]!);
+					}
+				}
+			}
+			tailRev.reverse();
+			if (collapsedFold && total > foldLimit) {
+				target.push({
+					text: `${indent}${fill(lang, TXT.detail.foldHintTop, { n: total - foldLimit })}`,
+					style: palette.style("muted"),
+				});
+				for (const row of tailRev) {
+					target.push({ text: `${indent}${row}`, style });
+				}
+				return;
+			}
+			if (total > storeLimit) {
+				const extra = total - storeLimit;
+				target.push({
+					text: `${indent}${pickLang(lang, {
+						en: `… (${extra} earlier ${extra === 1 ? "line" : "lines"} truncated · ${storeLimit}-row cap)`,
+						zh: `…（上方 ${extra} 行已截断 · 上限 ${storeLimit} 行）`,
+					})}`,
+					style: palette.style("muted"),
+				});
+			}
+			for (const row of tailRev) {
+				target.push({ text: `${indent}${row}`, style });
+			}
+			return;
+		}
 		const wrapped: string[] = [];
 		let total = 0;
 		for (const line of lines) {
@@ -1741,11 +1794,12 @@ function buildDetailVisualRows(input: {
 			appendWrappedBlock(target, entry.lines, palette.style("text"), "  ", undefined);
 		} else if (entry.kind === "thinking") {
 			const icon = ascii ? "~" : "◇";
+			const tag = entry.label ? ` · ${entry.label}` : "";
 			target.push({
-				text: `${icon} ${pickLang(lang, TXT.detail.roleThinking)}${timePart}`,
-				style: palette.style("muted", { bold: true }),
+				text: `${icon} ${pickLang(lang, TXT.detail.roleThinking)}${tag}${timePart}`,
+				style: palette.thinkingStyle({ bold: true }),
 			});
-			appendWrappedBlock(target, entry.lines, palette.style("muted"), "  ", DETAIL_FOLD_THINKING_LINES);
+			appendWrappedBlock(target, entry.lines, palette.thinkingStyle(), "  ", DETAIL_FOLD_THINKING_LINES, "top");
 		} else if (entry.kind === "reply") {
 			const icon = ascii ? "*" : "◆";
 			const tag = entry.label ? ` · ${entry.label}` : "";
@@ -1790,6 +1844,14 @@ function buildDetailVisualRows(input: {
 		}
 	};
 
+	const isRunning = isBoss ? snapshot.boss.state === "running" : member?.state === "running";
+	const rawLiveThinking = isBoss ? snapshot.boss.liveThinking : member?.liveThinking;
+	const rawLiveReply = isBoss ? snapshot.boss.liveReply : member?.liveReply;
+	const hasStructuredLive = Boolean(rawLiveThinking || rawLiveReply);
+	const liveThinkingLines = rawLiveThinking ? sanitizeLiveLines(rawLiveThinking) : [];
+	const liveReplyLines = rawLiveReply ? sanitizeLiveLines(rawLiveReply) : [];
+	const runningTool = isBoss ? snapshot.boss.currentTool : member?.currentTool;
+
 	if (transcript && transcript.length > 0) {
 		let baseRows: DetailVisualRow[];
 		if (
@@ -1830,22 +1892,54 @@ function buildDetailVisualRows(input: {
 		}
 
 		// Supplement live in-flight streaming output (or a just-ended tail not yet flushed into session.jsonl).
+		// Only dedupe against assistant blocks at the very tail of `transcript` (after the last input/tool_result/system),
+		// so a new turn's live thinking/reply is never swallowed by an earlier turn and hands over cleanly once persisted.
+		let tailStart = transcript.length;
+		while (tailStart > 0) {
+			const k = transcript[tailStart - 1]!.kind;
+			if (k === "input" || k === "tool_result" || k === "system") break;
+			tailStart -= 1;
+		}
+		const trailingAssistant = transcript.slice(tailStart);
+
 		const liveExtra: TranscriptEntry[] = [];
-		const isRunning = isBoss ? snapshot.boss.state === "running" : member?.state === "running";
-		const rawLiveText = (isBoss ? snapshot.boss.liveTail : member?.lastText)?.trim();
-		const liveText = rawLiveText ? redactCommandSecrets(rawLiveText) : undefined;
-		if (liveText) {
-			const lastTextBlock = [...transcript].reverse().find((e) => e.kind === "reply" || e.kind === "thinking");
-			const liveLines = liveText.split(/\r?\n/);
-			if (!lastTextBlock || !replyEndsWithLiveText(lastTextBlock.lines, liveLines)) {
-				liveExtra.push({
-					kind: "reply",
-					...(isRunning ? { label: pickLang(lang, TXT.detail.liveTag) } : {}),
-					lines: liveLines,
-				});
+		if (hasStructuredLive) {
+			if (liveThinkingLines.length > 0) {
+				const lastThinking = [...trailingAssistant].reverse().find((e) => e.kind === "thinking");
+				if (!lastThinking || !replyEndsWithLiveText(lastThinking.lines, liveThinkingLines)) {
+					liveExtra.push({
+						kind: "thinking",
+						...(isRunning && liveReplyLines.length === 0 ? { label: pickLang(lang, TXT.detail.liveTag) } : {}),
+						lines: liveThinkingLines,
+					});
+				}
+			}
+			if (liveReplyLines.length > 0) {
+				const lastReply = [...trailingAssistant].reverse().find((e) => e.kind === "reply");
+				if (!lastReply || !replyEndsWithLiveText(lastReply.lines, liveReplyLines)) {
+					liveExtra.push({
+						kind: "reply",
+						...(isRunning ? { label: pickLang(lang, TXT.detail.liveTag) } : {}),
+						lines: liveReplyLines,
+					});
+				}
+			}
+		} else {
+			// Legacy/test-stub fallback when only single-line `liveTail` / `lastText` is populated.
+			const rawLiveText = (isBoss ? snapshot.boss.liveTail : member?.lastText)?.trim();
+			const liveText = rawLiveText ? redactCommandSecrets(rawLiveText) : undefined;
+			if (liveText) {
+				const lastTextBlock = [...transcript].reverse().find((e) => e.kind === "reply" || e.kind === "thinking");
+				const liveLines = liveText.split(/\r?\n/);
+				if (!lastTextBlock || !replyEndsWithLiveText(lastTextBlock.lines, liveLines)) {
+					liveExtra.push({
+						kind: "reply",
+						...(isRunning ? { label: pickLang(lang, TXT.detail.liveTag) } : {}),
+						lines: liveLines,
+					});
+				}
 			}
 		}
-		const runningTool = isBoss ? snapshot.boss.currentTool : member?.currentTool;
 		if (runningTool) {
 			const lastEntry = liveExtra.at(-1) ?? transcript.at(-1);
 			const runningName = runningTool.split(/\s+/)[0] ?? runningTool;
@@ -1869,7 +1963,38 @@ function buildDetailVisualRows(input: {
 
 	const rows: DetailVisualRow[] = [];
 
-	// Fallback when no session transcript is available (e.g. brand-new member before first persisted turn, or unit-test snapshot stubs):
+	// Brand-new session still streaming its very first turn before `session.jsonl` exists: show structured live blocks smoothly.
+	if (liveThinkingLines.length > 0 || liveReplyLines.length > 0) {
+		const liveEntries: TranscriptEntry[] = [];
+		if (liveThinkingLines.length > 0) {
+			liveEntries.push({
+				kind: "thinking",
+				...(isRunning && liveReplyLines.length === 0 ? { label: pickLang(lang, TXT.detail.liveTag) } : {}),
+				lines: liveThinkingLines,
+			});
+		}
+		if (liveReplyLines.length > 0) {
+			liveEntries.push({
+				kind: "reply",
+				...(isRunning ? { label: pickLang(lang, TXT.detail.liveTag) } : {}),
+				lines: liveReplyLines,
+			});
+		}
+		if (runningTool) {
+			const runningName = runningTool.split(/\s+/)[0] ?? runningTool;
+			liveEntries.push({
+				kind: "tool_call",
+				label: `${runningName} · ${pickLang(lang, TXT.detail.liveTag)}`,
+				lines: runningTool.length > runningName.length ? [runningTool.slice(runningName.length).trim()] : [],
+			});
+		}
+		for (let i = 0; i < liveEntries.length; i++) {
+			appendEntryRows(rows, liveEntries[i]!, i > 0);
+		}
+		return rows;
+	}
+
+	// Fallback when no session transcript or structured live stream is available (e.g. unit-test snapshot stubs):
 	// wrap every line cleanly to `innerW` instead of right-clipping at the border.
 	const rawLogs = isBoss
 		? [...snapshot.boss.recent, ...(snapshot.boss.liveTail ? [snapshot.boss.liveTail] : [])]

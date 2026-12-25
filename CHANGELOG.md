@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Styled `/steward view` detail-pane thinking blocks (`◇ Thinking` / `◇ 思考`, both persisted and live) in soft light green (`palette.thinkingStyle()`), folded long thinking blocks from the top so the latest 14 reasoning lines stay visible by default, and replaced the volatile single-line `lastText`/`liveTail` detail supplement with dedicated in-memory multi-line `liveThinking` and `liveReply` turn buffers (M13-redacted and stripped on disk persistence) so live streaming replies and thinking no longer vanish, flicker, or jump on every newline.
 - Fixed `/steward view` workflow flow-dot animation on loop re-entries (`wf-draw.ts` / `wf-snapshot.ts`): when a running node was re-entered via a back-edge (`enteredVia`), flow pulses now travel along the triggering back-edge (with spaced pulses on long loop lanes and cleanly passing behind `↺ runs/max` badges) instead of continuing to pulse stale forward edges on the left.
 
 ## [0.8.9] - 2026-12-25

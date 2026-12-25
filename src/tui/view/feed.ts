@@ -258,6 +258,8 @@ export class ViewFeed {
 	private bossTool: string | undefined;
 	private bossRecent: string[] = [];
 	private bossLiveTail = "";
+	private bossLiveThinking = "";
+	private bossLiveReply = "";
 	private bossWaitUntil: number | undefined;
 
 	private isOpen = false;
@@ -582,13 +584,28 @@ export class ViewFeed {
 	}
 
 	onBossTurnStart(now = Date.now()): void {
+		this.bossLiveThinking = "";
+		this.bossLiveReply = "";
 		this.enterBossRunning(now);
 		this.notify();
 	}
 
-	onBossTextDelta(delta: string, now = Date.now()): void {
+	onBossTextDelta(delta: string, now = Date.now(), thinking = false): void {
 		if (!delta) return;
 		this.enterBossRunning(now);
+		const appendStream = (prev: string): string => {
+			const combined = prev + delta;
+			if (combined.length <= 16_000) return combined;
+			const cut = combined.length - 16_000;
+			const nl = combined.indexOf("\n", cut);
+			if (nl >= 0 && nl < combined.length - 1) return combined.slice(nl + 1);
+			return combined.slice(cut).replace(/^[\uDC00-\uDFFF]/, "");
+		};
+		if (thinking) {
+			this.bossLiveThinking = appendStream(this.bossLiveThinking);
+		} else {
+			this.bossLiveReply = appendStream(this.bossLiveReply);
+		}
 		const parts = (this.bossLiveTail + delta).split(/\r?\n/);
 		const tail = parts.pop() ?? "";
 		// M13: the raw tail stays unredacted so a secret split across deltas is still masked once the line is whole, and it is
@@ -626,6 +643,8 @@ export class ViewFeed {
 		this.bossWaitStartedAt = now;
 		this.bossWaitUntil = deadlineEpochMs;
 		this.bossTool = undefined;
+		this.bossLiveThinking = "";
+		this.bossLiveReply = "";
 		this.bossLastEventAt = now;
 		this.notify();
 	}
@@ -635,6 +654,8 @@ export class ViewFeed {
 			this.bossRecent = [...this.bossRecent, boundLine(this.bossLiveTail)].slice(-BOSS_LOG_MAX);
 			this.bossLiveTail = "";
 		}
+		this.bossLiveThinking = "";
+		this.bossLiveReply = "";
 		this.bossTool = undefined;
 		this.bossLastEventAt = now;
 		if (!options?.forceIdle && this.bossWaitUntil && this.bossWaitUntil > now) {
@@ -675,6 +696,8 @@ export class ViewFeed {
 			...(this.bossTool ? { currentTool: this.bossTool } : {}),
 			recent: this.bossRecent.slice(),
 			...(this.bossLiveTail ? { liveTail: boundLine(this.bossLiveTail) } : {}),
+			...(this.bossLiveThinking ? { liveThinking: redactCommandSecrets(this.bossLiveThinking) } : {}),
+			...(this.bossLiveReply ? { liveReply: redactCommandSecrets(this.bossLiveReply) } : {}),
 			...(opts.pendingHint ? { pendingHint: opts.pendingHint } : {}),
 			...(this.bossWaitUntil !== undefined ? { waitUntil: this.bossWaitUntil } : {}),
 			...(opts.waitingOn?.length ? { waitingOn: opts.waitingOn } : {}),
