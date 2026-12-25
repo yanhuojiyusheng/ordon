@@ -4,8 +4,16 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { archivedTopologyOf, type GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
-import { appendWorkflowHistory, mutateWorkflowLedger, readWorkflowHistory } from "../../src/workflow/graph-store.ts";
+import {
+	appendWorkflowHistory,
+	lookupWorkflowHistoryById,
+	MAX_WORKFLOW_HISTORY_ENTRIES,
+	mutateWorkflowLedger,
+	readWorkflowHistory,
+	readWorkflowHistoryMap,
+} from "../../src/workflow/graph-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
 function sampleWorkflow(): GraphWorkflowRecord {
@@ -155,5 +163,53 @@ describe("archived workflow topology", () => {
 		);
 		const afterByteCap = readWorkflowHistory(paths).map((r) => r.id);
 		expect(afterByteCap).toEqual(["wf-big"]);
+	});
+
+	it("serves O(1) cached workflow-history map lookups with incremental byte-offset appends and compaction rebuilds", () => {
+		expect(MAX_WORKFLOW_HISTORY_ENTRIES).toBe(2_000);
+		const { paths } = freshProject("wf-history-hash-cache");
+		const base = sampleWorkflow();
+
+		const makeRec = (id: string, seq: number) => ({
+			version: 3 as const,
+			id,
+			owner: "m1",
+			ownerDepartment: "eng",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			status: "completed" as const,
+			nodeCount: 1,
+			edgeCount: 0,
+			createdAt: base.createdAt + seq,
+			finishedAt: base.createdAt + seq + 1,
+			nodeSummary: [{ id: "step", kind: "agent" as const, state: "done" as const, activations: 1, outputSummary: `done ${id}` }],
+		});
+
+		appendWorkflowHistory(paths, makeRec("wf-h1", 1));
+		appendWorkflowHistory(paths, makeRec("wf-h2", 2));
+		const map1 = readWorkflowHistoryMap(paths);
+		expect(map1.size).toBe(2);
+		expect(lookupWorkflowHistoryById(paths, "wf-h1")?.id).toBe("wf-h1");
+		// Unchanged file returns the exact same cached Map reference (zero disk reads).
+		expect(readWorkflowHistoryMap(paths)).toBe(map1);
+		expect(readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-h1")).toContain("done wf-h1");
+
+		// Incremental append picks up wf-h3 without losing wf-h1/wf-h2 and yields a fresh Map reference.
+		appendWorkflowHistory(paths, makeRec("wf-h3", 3));
+		const map2 = readWorkflowHistoryMap(paths);
+		expect(map2).not.toBe(map1);
+		expect([...map2.keys()]).toEqual(["wf-h1", "wf-h2", "wf-h3"]);
+		expect(lookupWorkflowHistoryById(paths, "wf-h3")?.nodeSummary[0]?.outputSummary).toBe("done wf-h3");
+		expect(readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-h3")).toContain("done wf-h3");
+
+		// Compaction replaces the file atomically -> both Host and Rack caches rebuild and evict dropped old IDs.
+		appendWorkflowHistory(paths, makeRec("wf-h4", 4), { maxEntries: 2 });
+		const map3 = readWorkflowHistoryMap(paths);
+		expect([...map3.keys()]).toEqual(["wf-h3", "wf-h4"]);
+		expect(lookupWorkflowHistoryById(paths, "wf-h1")).toBeUndefined();
+		expect(lookupWorkflowHistoryById(paths, "wf-h4")?.id).toBe("wf-h4");
+		expect(readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-h4")).toContain("done wf-h4");
+		expect(readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-h1")).not.toContain("done wf-h1");
 	});
 });

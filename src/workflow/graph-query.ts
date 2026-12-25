@@ -33,7 +33,7 @@ import {
 	type GraphWorkflowRecord,
 } from "./graph-model.js";
 import { renderWorkflowSummaryLine } from "./graph-render.js";
-import { ownNode, ownWorkflow, readWorkflowHistory, readWorkflowLedger } from "./graph-store.js";
+import { lookupWorkflowHistoryById, ownNode, ownWorkflow, readWorkflowHistoryMap, readWorkflowLedger } from "./graph-store.js";
 import { bossVisibleMembers } from "./inject.js";
 import { clipText, formatNumberedNotes, redactCommandSecrets } from "./report.js";
 import type { RuntimeHost } from "./runtime-types.js";
@@ -386,10 +386,11 @@ function buildArchivedWorkflowStatusMap(
 	removedIds: readonly string[],
 ): Map<string, "completed" | "cancelled"> | undefined {
 	if (removedIds.length === 0) return undefined;
-	const wanted = new Set(removedIds);
+	const historyMap = readWorkflowHistoryMap(host.paths);
 	const out = new Map<string, "completed" | "cancelled">();
-	for (const rec of readWorkflowHistory(host.paths)) {
-		if (wanted.has(rec.id)) out.set(rec.id, rec.status);
+	for (const id of removedIds) {
+		const rec = historyMap.get(id);
+		if (rec) out.set(rec.id, rec.status);
 	}
 	return out;
 }
@@ -397,16 +398,7 @@ function buildArchivedWorkflowStatusMap(
 function buildHostArchivedLookup(
 	host: RuntimeHost,
 ): (id: string) => GraphWorkflowHistoryRecord | undefined {
-	let byId: Map<string, GraphWorkflowHistoryRecord> | undefined;
-	return (id: string) => {
-		if (!byId) {
-			byId = new Map();
-			for (const rec of readWorkflowHistory(host.paths)) {
-				byId.set(rec.id, rec);
-			}
-		}
-		return byId.get(id);
-	};
+	return (id: string) => lookupWorkflowHistoryById(host.paths, id);
 }
 
 function attachHostIntegrationPreview(

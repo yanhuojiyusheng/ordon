@@ -7,7 +7,7 @@
  * predate the unified `wf-*` pipeline model and are dropped cleanly on load.
  */
 
-import { appendFileSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { pickLang, type StewardLanguage } from "../i18n/index.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
@@ -15,7 +15,7 @@ import { withStateLock, type NotPromise } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { sanitizeDeliverableDecisionBrief } from "./deliverable.js";
-import { readRegularFileDetailedSync, readRegularFileSync } from "./safe-read-file.js";
+import { readRegularFileDetailedSync } from "./safe-read-file.js";
 import {
 	GRAPH_EDGE_OUTCOMES,
 	isValidHistoryNodeSummary,
@@ -444,10 +444,10 @@ function archiveRecordIdentity(record: Pick<GraphWorkflowHistoryRecord, "id" | "
 	return `${record.id}\u0000${record.round}\u0000${record.status}`;
 }
 
-/** Maximum archived workflow history records retained before on-disk compaction trims older entries. */
-export const MAX_WORKFLOW_HISTORY_ENTRIES = 500;
+/** Maximum archived workflow history records retained before on-disk compaction drops the oldest unpinned entries. */
+export const MAX_WORKFLOW_HISTORY_ENTRIES = 2_000;
 /** Maximum byte size of `logs/workflow-history.jsonl` before on-disk compaction trims older entries. */
-export const MAX_WORKFLOW_HISTORY_BYTES = 4 * 1024 * 1024;
+export const MAX_WORKFLOW_HISTORY_BYTES = 16 * 1024 * 1024;
 
 export interface WorkflowHistoryCompactOptions {
 	maxEntries?: number;
@@ -516,8 +516,8 @@ function appendHistoryRecordLocked(
 	options?: WorkflowHistoryCompactOptions,
 ): boolean {
 	const key = archiveRecordIdentity(record);
-	const existing = readWorkflowHistory(paths);
-	if (existing.some((item) => archiveRecordIdentity(item) === key)) return false;
+	const cached = loadWorkflowHistoryCache(paths.workflowHistory);
+	if (cached.identityKeys.has(key)) return false;
 	mkdirSync(dirname(paths.workflowHistory), { recursive: true });
 	appendFileSync(paths.workflowHistory, `${JSON.stringify(record)}\n`, "utf8");
 
@@ -529,15 +529,16 @@ function appendHistoryRecordLocked(
 	} catch {
 		fileSize = 0;
 	}
-	if (existing.length + 1 > maxEntries || fileSize > maxBytes) {
+	if (cached.records.length + 1 > maxEntries || fileSize > maxBytes) {
 		try {
-			const combined = [...existing, record];
+			const combined = [...cached.records, record];
 			const pinned = collectLiveReferencedWorkflowIds(paths);
 			const compacted = compactWorkflowHistoryEntries(combined, pinned, maxEntries, maxBytes);
 			const content = compacted.map((r) => `${JSON.stringify(r)}\n`).join("");
 			replaceFileAtomic(`${paths.workflowHistory}.compact.${process.pid}.tmp`, paths.workflowHistory, (tmp) => {
 				writeFileSync(tmp, content, "utf8");
 			});
+			workflowHistoryCache.delete(paths.workflowHistory);
 		} catch {
 			// Compaction is best-effort; the freshly appended record is already durable on disk.
 		}
@@ -659,25 +660,221 @@ function isWorkflowHistoryRecord(raw: unknown): raw is GraphWorkflowHistoryRecor
 	return true;
 }
 
-export function readWorkflowHistory(paths: Pick<StewardPaths, "workflowHistory">): GraphWorkflowHistoryRecord[] {
-	const raw = readRegularFileSync(paths.workflowHistory);
-	if (raw === undefined) return [];
+interface CachedWorkflowHistory {
+	ino: number;
+	size: number;
+	mtimeMs: number;
+	ctimeMs: number;
+	committedOffset: number;
+	records: GraphWorkflowHistoryRecord[];
+	byId: Map<string, GraphWorkflowHistoryRecord>;
+	identityKeys: Set<string>;
+}
+
+const WF_HISTORY_CACHE_MAX_FILES = 16;
+const EMPTY_WF_HISTORY_ENTRY: CachedWorkflowHistory = {
+	ino: -1,
+	size: 0,
+	mtimeMs: 0,
+	ctimeMs: 0,
+	committedOffset: 0,
+	records: [],
+	byId: new Map(),
+	identityKeys: new Set(),
+};
+
+/**
+ * Per-file `(ino, size, mtimeMs, ctimeMs)` + incremental byte-offset hash cache for `logs/workflow-history.jsonl`.
+ * - Unchanged file: O(1) memory lookup (0 disk I/O).
+ * - Monotonic append on same inode: reads only newly appended bytes `[committedOffset, size)` and updates `byId` / `identityKeys`.
+ * - Compaction / atomic replace / truncation / same-size rewrite: falls back to one full scan and rebuilds the hash map.
+ */
+const workflowHistoryCache = new Map<string, CachedWorkflowHistory>();
+
+function parseHistoryLines(text: string): GraphWorkflowHistoryRecord[] {
+	const out: GraphWorkflowHistoryRecord[] = [];
+	if (!text) return out;
+	for (const line of text.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		try {
+			const parsed: unknown = JSON.parse(trimmed);
+			if (isWorkflowHistoryRecord(parsed)) out.push(parsed);
+		} catch {
+			// Ignore corrupt or incomplete JSONL lines.
+		}
+	}
+	return out;
+}
+
+function tryIncrementalWorkflowHistoryRead(
+	filePath: string,
+	cached: CachedWorkflowHistory,
+): CachedWorkflowHistory | undefined {
+	let fd: number | undefined;
 	try {
-		const out: GraphWorkflowHistoryRecord[] = [];
-		for (const line of raw.split(/\r?\n/)) {
-			const trimmed = line.trim();
-			if (!trimmed) continue;
+		fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		const st = fstatSync(fd);
+		if (!st.isFile() || st.ino !== cached.ino || st.size < cached.committedOffset || st.size <= cached.size) {
+			return undefined;
+		}
+		const len = st.size - cached.committedOffset;
+		if (len <= 0) {
+			return { ...cached, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
+		}
+		const buf = Buffer.allocUnsafe(len);
+		let totalRead = 0;
+		while (totalRead < len) {
+			const n = readSync(fd, buf, totalRead, len - totalRead, cached.committedOffset + totalRead);
+			if (n <= 0) break;
+			totalRead += n;
+		}
+		if (totalRead !== len) return undefined;
+		const lastNl = buf.lastIndexOf(0x0a);
+		const committedLen = lastNl >= 0 ? lastNl + 1 : 0;
+		const trailingText = committedLen < buf.length ? buf.subarray(committedLen).toString("utf8") : "";
+		// If the file ends with an unterminated non-empty line, fall back to a full read so a later append never duplicates it.
+		if (trailingText.trim().length > 0) return undefined;
+		const committedText = committedLen > 0 ? buf.subarray(0, committedLen).toString("utf8") : "";
+		const committedNew = parseHistoryLines(committedText);
+
+		if (committedNew.length === 0) {
+			return {
+				...cached,
+				size: st.size,
+				mtimeMs: st.mtimeMs,
+				ctimeMs: st.ctimeMs,
+				committedOffset: cached.committedOffset + committedLen,
+			};
+		}
+
+		// Clone arrays/maps when appending so earlier snapshots held by readers (e.g. view memoization) stay immutable.
+		const nextRecords = [...cached.records, ...committedNew];
+		const nextById = new Map(cached.byId);
+		const nextKeys = new Set(cached.identityKeys);
+		for (const rec of committedNew) {
+			nextById.set(rec.id, rec);
+			nextKeys.add(archiveRecordIdentity(rec));
+		}
+
+		return {
+			ino: st.ino,
+			size: st.size,
+			mtimeMs: st.mtimeMs,
+			ctimeMs: st.ctimeMs,
+			committedOffset: cached.committedOffset + committedLen,
+			records: nextRecords,
+			byId: nextById,
+			identityKeys: nextKeys,
+		};
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
 			try {
-				const parsed: unknown = JSON.parse(trimmed);
-				if (isWorkflowHistoryRecord(parsed)) out.push(parsed);
+				closeSync(fd);
 			} catch {
-				// Ignore corrupt JSONL lines.
+				// ignore
 			}
 		}
-		return out;
-	} catch {
-		return [];
 	}
+}
+
+function loadWorkflowHistoryCache(filePath: string): CachedWorkflowHistory {
+	let st: ReturnType<typeof statSync>;
+	try {
+		st = statSync(filePath);
+	} catch {
+		workflowHistoryCache.delete(filePath);
+		return EMPTY_WF_HISTORY_ENTRY;
+	}
+	if (!st.isFile()) {
+		workflowHistoryCache.delete(filePath);
+		return EMPTY_WF_HISTORY_ENTRY;
+	}
+	const cached = workflowHistoryCache.get(filePath);
+	if (
+		cached &&
+		cached.ino === st.ino &&
+		cached.size === st.size &&
+		cached.mtimeMs === st.mtimeMs &&
+		cached.ctimeMs === st.ctimeMs
+	) {
+		return cached;
+	}
+	if (cached && cached.ino === st.ino && cached.committedOffset >= 0 && st.size > cached.size && st.size >= cached.committedOffset) {
+		const incremental = tryIncrementalWorkflowHistoryRead(filePath, cached);
+		if (incremental) {
+			workflowHistoryCache.set(filePath, incremental);
+			return incremental;
+		}
+	}
+
+	const read = readRegularFileDetailedSync(filePath);
+	if (!read.ok) {
+		workflowHistoryCache.delete(filePath);
+		return EMPTY_WF_HISTORY_ENTRY;
+	}
+	const records = parseHistoryLines(read.text);
+	const byId = new Map<string, GraphWorkflowHistoryRecord>();
+	const identityKeys = new Set<string>();
+	for (const rec of records) {
+		byId.set(rec.id, rec);
+		identityKeys.add(archiveRecordIdentity(rec));
+	}
+	const lastNl = read.bytes.lastIndexOf(0x0a);
+	const committedOffset = read.bytes.length === 0 || lastNl === read.bytes.length - 1 ? read.bytes.length : -1;
+	let cacheable = false;
+	try {
+		const freshSt = statSync(filePath);
+		cacheable =
+			freshSt.isFile() &&
+			freshSt.ino === st.ino &&
+			freshSt.size === read.bytes.length &&
+			freshSt.mtimeMs === st.mtimeMs &&
+			freshSt.ctimeMs === st.ctimeMs;
+	} catch {
+		cacheable = false;
+	}
+	const entry: CachedWorkflowHistory = {
+		ino: st.ino,
+		size: read.bytes.length,
+		mtimeMs: st.mtimeMs,
+		ctimeMs: st.ctimeMs,
+		committedOffset,
+		records,
+		byId,
+		identityKeys,
+	};
+	if (cacheable) {
+		if (workflowHistoryCache.size >= WF_HISTORY_CACHE_MAX_FILES && !workflowHistoryCache.has(filePath)) {
+			const oldestKey = workflowHistoryCache.keys().next().value;
+			if (oldestKey !== undefined) workflowHistoryCache.delete(oldestKey);
+		}
+		workflowHistoryCache.set(filePath, entry);
+	} else {
+		workflowHistoryCache.delete(filePath);
+	}
+	return entry;
+}
+
+export function readWorkflowHistory(paths: Pick<StewardPaths, "workflowHistory">): GraphWorkflowHistoryRecord[] {
+	return [...loadWorkflowHistoryCache(paths.workflowHistory).records];
+}
+
+/** O(1) cached `wfId -> GraphWorkflowHistoryRecord` hash map (incrementally updated on append, rebuilt on compaction). */
+export function readWorkflowHistoryMap(
+	paths: Pick<StewardPaths, "workflowHistory">,
+): ReadonlyMap<string, GraphWorkflowHistoryRecord> {
+	return loadWorkflowHistoryCache(paths.workflowHistory).byId;
+}
+
+/** O(1) cached archived workflow lookup by `wfId`. */
+export function lookupWorkflowHistoryById(
+	paths: Pick<StewardPaths, "workflowHistory">,
+	wfId: string,
+): GraphWorkflowHistoryRecord | undefined {
+	return loadWorkflowHistoryCache(paths.workflowHistory).byId.get(wfId);
 }
 
 /**
@@ -691,26 +888,21 @@ export function createWorkflowViewReader(
 	const stamp = (file: string): string => {
 		try {
 			const st = statSync(file);
-			return `${st.mtimeMs}:${st.size}`;
+			return `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
 		} catch {
 			return "missing";
 		}
 	};
 	let liveStamp = "";
-	let historyStamp = "";
 	let live: GraphWorkflowRecord[] = [];
-	let history: GraphWorkflowHistoryRecord[] = [];
 	return () => {
 		const ls = stamp(paths.workflows);
 		if (ls !== liveStamp) {
 			liveStamp = ls;
 			live = ls === "missing" ? [] : Object.values(readWorkflowLedger(paths).workflows);
 		}
-		const hs = stamp(paths.workflowHistory);
-		if (hs !== historyStamp) {
-			historyStamp = hs;
-			history = hs === "missing" ? [] : readWorkflowHistory(paths);
-		}
+		// Reuse the immutable cached `records` reference directly so `viewWorkflowsCache` hits across unchanged frames.
+		const history = loadWorkflowHistoryCache(paths.workflowHistory).records;
 		return { live, history };
 	};
 }

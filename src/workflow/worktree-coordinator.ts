@@ -6,7 +6,7 @@ import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
 import { isDeliveredAwaitingReview, readTasks } from "./task-journal.js";
 import { readTaskLedger, type TaskStore } from "./task-store.js";
-import { mutateWorkflowLedger, ownWorkflow, readWorkflowHistory, readWorkflowLedger } from "./graph-store.js";
+import { mutateWorkflowLedger, ownWorkflow, readWorkflowHistoryMap, readWorkflowLedger } from "./graph-store.js";
 import {
 	formatDepartmentDeliveryUnits,
 	inspectDepartmentDeliveryUnits,
@@ -1883,7 +1883,7 @@ export class WorktreeCoordinator {
 			try {
 				const resolved = resolveMergeTarget(record);
 				const targetDir = resolved.ok ? resolved.plan.targetDir : this.cwd;
-				const wfHistory = new Map(readWorkflowHistory(this.paths).map((h) => [h.id, h] as const));
+				const wfHistory = readWorkflowHistoryMap(this.paths);
 				const report = inspectDepartmentDeliveryUnits({
 					targetDir,
 					deptRecord: record,
@@ -1992,7 +1992,7 @@ export class WorktreeCoordinator {
 					`Refused: linear integration preview (strategy="linear" or units) only applies to department worktrees (got ${onlyId}).`,
 				);
 			}
-			const wfHistory = new Map(readWorkflowHistory(this.paths).map((h) => [h.id, h] as const));
+			const wfHistory = readWorkflowHistoryMap(this.paths);
 			return previewDepartmentLinearUnits({
 				targetDir,
 				deptRecord: record,
@@ -2205,7 +2205,7 @@ export class WorktreeCoordinator {
 	}
 
 	listDepartmentDeliveryReports(options: { ownerDepartment?: string } = {}): DepartmentDeliveryReport[] {
-		const wfHistory = new Map(readWorkflowHistory(this.paths).map((h) => [h.id, h] as const));
+		const wfHistory = readWorkflowHistoryMap(this.paths);
 		const deptRecords = this.worktreeList().filter((r) => isDepartmentWorktree(r) && Boolean(r.department));
 		const reports: DepartmentDeliveryReport[] = [];
 		const ownerDept = options.ownerDepartment?.trim() || "";
@@ -2292,7 +2292,7 @@ export class WorktreeCoordinator {
 		if (!resolved.ok) return fail(resolved.reason, resolved.reasonZh);
 		const targetDir = resolved.plan.targetDir;
 		const targetRecord = this.targetWorktreeFor(record, resolved.plan, Boolean(options.targetDir));
-		const wfHistory = new Map(readWorkflowHistory(this.paths).map((h) => [h.id, h] as const));
+		const wfHistory = readWorkflowHistoryMap(this.paths);
 		const sourceLockPath = worktreeLockFile(record.stateRoot ?? this.cwd, record.taskId, this.paths.teamName);
 		let releaseSource: (() => void) | undefined;
 		let releaseTarget: (() => void) | undefined;

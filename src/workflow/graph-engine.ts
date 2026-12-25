@@ -97,7 +97,7 @@ import {
 	mutateWorkflowLedger,
 	ownNode,
 	ownWorkflow,
-	readWorkflowHistory,
+	readWorkflowHistoryMap,
 	readWorkflowLedger,
 } from "./graph-store.js";
 import { isReadOnlyCommand, sandboxAvailable, worktreeSandboxCommand } from "./readonly.js";
@@ -333,7 +333,7 @@ const newEffects = (): Effects => ({ dispatch: [], runs: [], abortRuns: [], canc
 
 interface EngineCtx {
 	host: RuntimeHost;
-	wfHistoryMap: Map<string, GraphWorkflowHistoryRecord>;
+	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
 	taskHistoryMap: Map<string, TaskHistoryRecord>;
 	now: number;
 }
@@ -707,10 +707,8 @@ function resolveTargetInScope(
 	};
 }
 
-function buildWfHistoryMap(host: RuntimeHost): Map<string, GraphWorkflowHistoryRecord> {
-	const map = new Map<string, GraphWorkflowHistoryRecord>();
-	for (const rec of readWorkflowHistory(host.paths)) map.set(rec.id, rec);
-	return map;
+function buildWfHistoryMap(host: RuntimeHost): ReadonlyMap<string, GraphWorkflowHistoryRecord> {
+	return readWorkflowHistoryMap(host.paths);
 }
 
 function buildTaskHistoryMap(host: RuntimeHost): Map<string, TaskHistoryRecord> {
@@ -730,7 +728,7 @@ function buildTaskHistoryMap(host: RuntimeHost): Map<string, TaskHistoryRecord> 
 function lookupExternalSource(
 	host: RuntimeHost,
 	sourceId: string,
-	wfHistoryMap: Map<string, GraphWorkflowHistoryRecord>,
+	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
 	taskHistoryMap: Map<string, TaskHistoryRecord>,
 ): {
 	liveWf?: GraphWorkflowRecord;
@@ -811,7 +809,7 @@ function hasPendingExternal(
 	wf: GraphWorkflowRecord,
 	snapshots?: {
 		liveLedger?: GraphWorkflowLedger;
-		wfHist?: Map<string, GraphWorkflowHistoryRecord>;
+		wfHist?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
 		taskHist?: Map<string, TaskHistoryRecord>;
 	},
 ): boolean {
@@ -1238,7 +1236,7 @@ function buildUpstreamPipeBlock(
 	host: RuntimeHost,
 	wf: GraphWorkflowRecord,
 	node: GraphNodeRecord,
-	wfHistoryMap: Map<string, GraphWorkflowHistoryRecord>,
+	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
 	taskHistoryMap: Map<string, TaskHistoryRecord>,
 ): string | undefined {
 	const incoming = wf.edges.filter(
@@ -3790,7 +3788,7 @@ function taskIsReadOnly(
 
 function externalWfResolver(
 	host: RuntimeHost,
-	wfHistoryMap: Map<string, GraphWorkflowHistoryRecord>,
+	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
 	taskHistoryMap: Map<string, TaskHistoryRecord>,
 ) {
 	return (sourceId: string): { readOnly?: boolean } | undefined => {
@@ -7385,7 +7383,7 @@ export async function finishWfForHost(
 		}
 
 		// Already auto-completed read-only workflow in history? Give a clear helpful message.
-		const archived = readWorkflowHistory(host.paths).find((h) => h.id === entry.wfId);
+		const archived = readWorkflowHistoryMap(host.paths).get(entry.wfId);
 		if (archived) {
 			results.push({
 				wfId: entry.wfId,

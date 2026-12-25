@@ -169,7 +169,7 @@ export function createWorktreeBranchesViewReader(
  */
 export function createTaskHistoryViewReader(
 	paths: Pick<StewardPaths, "root" | "taskHistory">,
-	limit = 200,
+	limit = 500,
 ): () => TaskHistoryRecord[] {
 	const legacyPath = legacyLogFile(paths, "task-history.jsonl");
 	const checkLegacy = legacyPath !== paths.taskHistory;

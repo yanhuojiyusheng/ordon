@@ -8,7 +8,7 @@
  *   never grandparent tasks, sibling subtasks or tasks of other departments).
  */
 
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PAUSE_STATE_FILE, WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, verificationFileRel, worktreeIndexFileRel } from "../project/state-paths.ts";
 import { memberDirName, memberPathInside } from "../project/paths.ts";
@@ -1205,23 +1205,8 @@ function findDiskDeptWorktreePath(stewardRoot: string, deptName: string): string
 	return findDiskDeptWorktreeInfo(stewardRoot, deptName)?.path;
 }
 
-function readDiskWorkflowHistoryMap(stewardRoot: string): Map<string, GraphWorkflowHistoryRecord> {
-	const map = new Map<string, GraphWorkflowHistoryRecord>();
-	const text = readRegularFileSync(join(stewardRoot, WORKFLOW_HISTORY_REL));
-	if (!text) return map;
-	for (const line of text.split(/\r?\n/)) {
-		const trimmed = line.trim();
-		if (!trimmed) continue;
-		try {
-			const parsed = JSON.parse(trimmed) as GraphWorkflowHistoryRecord;
-			if (parsed && typeof parsed.id === "string" && parsed.id) {
-				map.set(parsed.id, parsed);
-			}
-		} catch {
-			// Skip malformed lines.
-		}
-	}
-	return map;
+function readDiskWorkflowHistoryMap(stewardRoot: string): ReadonlyMap<string, GraphWorkflowHistoryRecord> {
+	return loadDiskWorkflowHistoryMap(stewardRoot);
 }
 
 interface DiskSettlementQueryContext {
@@ -3180,29 +3165,158 @@ function formatDiskWfJsonSnapshot(input: {
 	return applyJsonMaxCharsBudget(snapshot, maxChars);
 }
 
-function buildDiskArchivedLookup(
-	stewardRoot: string,
-): (wfId: string) => GraphWorkflowHistoryRecord | undefined {
-	let byId: Map<string, GraphWorkflowHistoryRecord> | undefined;
-	return (wfId: string) => {
-		if (!byId) {
-			byId = new Map();
-			const text = readRegularFileSync(join(stewardRoot, WORKFLOW_HISTORY_REL));
-			if (text) {
-				for (const line of text.split(/\r?\n/)) {
-					const trimmed = line.trim();
-					if (!trimmed) continue;
-					try {
-						const parsed = JSON.parse(trimmed) as GraphWorkflowHistoryRecord;
-						if (parsed && typeof parsed.id === "string" && parsed.id) {
-							byId.set(parsed.id, parsed);
-						}
-					} catch {
-						// Skip malformed lines.
+interface CachedDiskWorkflowHistory {
+	ino: number;
+	size: number;
+	mtimeMs: number;
+	ctimeMs: number;
+	committedOffset: number;
+	byId: Map<string, GraphWorkflowHistoryRecord>;
+}
+
+const DISK_WF_HISTORY_CACHE_MAX = 16;
+const EMPTY_DISK_WF_HISTORY_MAP: ReadonlyMap<string, GraphWorkflowHistoryRecord> = new Map();
+const diskWfHistoryCache = new Map<string, CachedDiskWorkflowHistory>();
+
+function parseDiskWorkflowHistoryInto(text: string, target: Map<string, GraphWorkflowHistoryRecord>): number {
+	let added = 0;
+	if (!text) return added;
+	for (const line of text.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		try {
+			const parsed = JSON.parse(trimmed) as GraphWorkflowHistoryRecord;
+			if (parsed && typeof parsed.id === "string" && parsed.id) {
+				target.set(parsed.id, parsed);
+				added += 1;
+			}
+		} catch {
+			// Skip malformed lines.
+		}
+	}
+	return added;
+}
+
+function loadDiskWorkflowHistoryMap(stewardRoot: string): ReadonlyMap<string, GraphWorkflowHistoryRecord> {
+	const filePath = join(stewardRoot, WORKFLOW_HISTORY_REL);
+	let st: ReturnType<typeof statSync>;
+	try {
+		st = statSync(filePath);
+	} catch {
+		diskWfHistoryCache.delete(filePath);
+		return EMPTY_DISK_WF_HISTORY_MAP;
+	}
+	if (!st.isFile()) {
+		diskWfHistoryCache.delete(filePath);
+		return EMPTY_DISK_WF_HISTORY_MAP;
+	}
+	const cached = diskWfHistoryCache.get(filePath);
+	if (
+		cached &&
+		cached.ino === st.ino &&
+		cached.size === st.size &&
+		cached.mtimeMs === st.mtimeMs &&
+		cached.ctimeMs === st.ctimeMs
+	) {
+		return cached.byId;
+	}
+	// Monotonic append fast path on same inode: read only newly appended bytes from `committedOffset`.
+	if (cached && cached.ino === st.ino && cached.committedOffset >= 0 && st.size > cached.size && st.size >= cached.committedOffset) {
+		let fd: number | undefined;
+		try {
+			fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+			const fdSt = fstatSync(fd);
+			if (fdSt.isFile() && fdSt.ino === cached.ino && fdSt.size >= cached.committedOffset && fdSt.size > cached.size) {
+				const len = fdSt.size - cached.committedOffset;
+				const buf = Buffer.allocUnsafe(len);
+				let totalRead = 0;
+				while (totalRead < len) {
+					const n = readSync(fd, buf, totalRead, len - totalRead, cached.committedOffset + totalRead);
+					if (n <= 0) break;
+					totalRead += n;
+				}
+				if (totalRead === len) {
+					const lastNl = buf.lastIndexOf(0x0a);
+					const committedLen = lastNl >= 0 ? lastNl + 1 : 0;
+					const trailingText = committedLen < buf.length ? buf.subarray(committedLen).toString("utf8") : "";
+					// Fall back to full read if the file ends with an unterminated non-empty JSON record.
+					if (trailingText.trim().length === 0) {
+						const committedText = committedLen > 0 ? buf.subarray(0, committedLen).toString("utf8") : "";
+						const nextById = committedLen > 0 ? new Map(cached.byId) : cached.byId;
+						if (committedText) parseDiskWorkflowHistoryInto(committedText, nextById);
+						const next: CachedDiskWorkflowHistory = {
+							ino: fdSt.ino,
+							size: fdSt.size,
+							mtimeMs: fdSt.mtimeMs,
+							ctimeMs: fdSt.ctimeMs,
+							committedOffset: cached.committedOffset + committedLen,
+							byId: nextById,
+						};
+						diskWfHistoryCache.set(filePath, next);
+						return next.byId;
 					}
 				}
 			}
+		} catch {
+			// Fall through to full read below.
+		} finally {
+			if (fd !== undefined) {
+				try {
+					closeSync(fd);
+				} catch {
+					// ignore
+				}
+			}
 		}
+	}
+
+	const read = readRegularFileDetailedSync(filePath);
+	if (!read.ok) {
+		diskWfHistoryCache.delete(filePath);
+		return EMPTY_DISK_WF_HISTORY_MAP;
+	}
+	const byId = new Map<string, GraphWorkflowHistoryRecord>();
+	parseDiskWorkflowHistoryInto(read.text, byId);
+	const lastNl = read.bytes.lastIndexOf(0x0a);
+	const committedOffset = read.bytes.length === 0 || lastNl === read.bytes.length - 1 ? read.bytes.length : -1;
+	let cacheable = false;
+	try {
+		const fresh = statSync(filePath);
+		cacheable =
+			fresh.isFile() &&
+			fresh.ino === st.ino &&
+			fresh.size === read.bytes.length &&
+			fresh.mtimeMs === st.mtimeMs &&
+			fresh.ctimeMs === st.ctimeMs;
+	} catch {
+		cacheable = false;
+	}
+	const entry: CachedDiskWorkflowHistory = {
+		ino: st.ino,
+		size: read.bytes.length,
+		mtimeMs: st.mtimeMs,
+		ctimeMs: st.ctimeMs,
+		committedOffset,
+		byId,
+	};
+	if (cacheable) {
+		if (diskWfHistoryCache.size >= DISK_WF_HISTORY_CACHE_MAX && !diskWfHistoryCache.has(filePath)) {
+			const oldest = diskWfHistoryCache.keys().next().value;
+			if (oldest !== undefined) diskWfHistoryCache.delete(oldest);
+		}
+		diskWfHistoryCache.set(filePath, entry);
+	} else {
+		diskWfHistoryCache.delete(filePath);
+	}
+	return entry.byId;
+}
+
+function buildDiskArchivedLookup(
+	stewardRoot: string,
+): (wfId: string) => GraphWorkflowHistoryRecord | undefined {
+	let byId: ReadonlyMap<string, GraphWorkflowHistoryRecord> | undefined;
+	return (wfId: string) => {
+		if (!byId) byId = loadDiskWorkflowHistoryMap(stewardRoot);
 		return byId.get(wfId);
 	};
 }

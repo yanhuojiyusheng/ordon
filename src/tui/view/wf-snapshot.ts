@@ -27,8 +27,8 @@ export interface RawWorkflows {
 	history: readonly GraphWorkflowHistoryRecord[];
 }
 
-/** Archived workflows kept in the view (newest first). */
-export const WF_HISTORY_LIMIT = 30;
+/** Archived workflows kept in the view (newest first, aligned with disk `MAX_WORKFLOW_HISTORY_ENTRIES = 2000`). */
+export const WF_HISTORY_LIMIT = 2_000;
 
 const LIVE_RANK: Record<string, number> = { running: 0, blocked: 1, awaiting_settlement: 2 };
 
