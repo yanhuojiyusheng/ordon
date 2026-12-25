@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a Boss-rooted panoramic global running-workflows overview (`a` inside `/steward view` `[5] Workflows`, `Esc` back to normal view) that uses the full display area to render all currently running workflows fanning out from Boss, recursively expanding managers' running sub-workflows directly out of their parent nodes with `←→↑↓` 2D panning and `z` density switching.
+
 ### Changed
 
 - Improved `/steward view` rendering performance and eliminated UI stutter by replacing per-frame Git worktree subprocesses, uncached `handover.json`/`task-history.jsonl` reads, and full Boss session usage scans with stat/reference caches, dropping unnecessary 20fps timer spins when no animation is visibly active, adding a printable-ASCII single-pass fast path in `Canvas`, and memoizing workflow view projections and Sugiyama graph layouts across unchanged frames.

@@ -724,4 +724,164 @@ describe("k pane [5] Workflows tab", () => {
 		expect(qDetail).toContain("○ $ pnpm test");
 		comp.dispose();
 	});
+
+	it("opens Boss-rooted global running-workflows overview on `a`, expands manager sub-workflows, filters non-running flows, pans with arrows, and returns on Esc", () => {
+		const team = makeTeamFixture(2, 2);
+		const memberNames = Object.keys(team.members);
+		const mgrName = memberNames.find((n) => team.members[n]?.role === "manager") ?? memberNames[0]!;
+		const workers = memberNames.filter((n) => n !== mgrName);
+		const w1 = workers[0] ?? mgrName;
+		const w2 = workers[1] ?? w1;
+		const now = Date.now();
+
+		const bossRootWf: GraphWorkflowRecord = {
+			version: 3,
+			id: "wf-boss-root",
+			name: "Global Q4 Release",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			entryNodes: ["root"],
+			outputNodes: ["root"],
+			status: "running",
+			nodes: {
+				root: { id: "root", kind: "agent", state: "running", pipe: "summary", target: "boss", assignedMember: "boss", activations: 1, updatedAt: now - 180_000 },
+			},
+			nodeOrder: ["root"],
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+			activitySeq: 0,
+			createdAt: now - 180_000,
+			roundStartedAt: now - 180_000,
+			updatedAt: now - 180_000,
+		};
+		const bossToMgrWf: GraphWorkflowRecord = {
+			...bossRootWf,
+			id: "wf-boss-mgr",
+			name: "Core Fixes",
+			nodes: {
+				lead: { id: "lead", kind: "agent", state: "running", pipe: "summary", target: mgrName, assignedMember: mgrName, activations: 1, taskId: "t-mgr-lead", updatedAt: now - 120_000 },
+			},
+			nodeOrder: ["lead"],
+			entryNodes: ["lead"],
+			outputNodes: ["lead"],
+		};
+		const mgrSubWf1: GraphWorkflowRecord = {
+			...bossRootWf,
+			id: "wf-sub-1",
+			name: "SubPipeline Alpha",
+			owner: mgrName,
+			ownerDepartment: team.members[mgrName]?.department ?? "",
+			nodes: {
+				work: { id: "work", kind: "agent", state: "running", pipe: "summary", target: w1, assignedMember: w1, activations: 1, updatedAt: now - 60_000 },
+				check: { id: "check", kind: "run", state: "waiting", pipe: "none", run: ["pnpm test"], activations: 0, updatedAt: now - 60_000 },
+				review: { id: "review", kind: "agent", state: "waiting", pipe: "summary", target: w2, assignedMember: w2, readOnly: true, activations: 0, updatedAt: now - 60_000 },
+				verify: { id: "verify", kind: "agent", state: "waiting", pipe: "summary", target: w1, assignedMember: w1, readOnly: true, activations: 0, updatedAt: now - 60_000 },
+			},
+			nodeOrder: ["work", "check", "review", "verify"],
+			entryNodes: ["work"],
+			outputNodes: ["verify"],
+			edges: [
+				{ id: "e1", from: "work", to: "check", when: "always", back: false },
+				{ id: "e2", from: "check", to: "review", when: "pass", back: false },
+				{ id: "e3", from: "review", to: "verify", when: "pass", back: false },
+			],
+			edgeStates: { e1: { token: "none", runs: 0 }, e2: { token: "none", runs: 0 }, e3: { token: "none", runs: 0 } },
+			edgeSeq: 3,
+		};
+		const mgrSubWf2: GraphWorkflowRecord = {
+			...mgrSubWf1,
+			id: "wf-sub-2",
+			name: "SubPipeline Beta",
+			nodes: {
+				work2: { id: "work2", kind: "agent", state: "running", pipe: "summary", target: w2, assignedMember: w2, activations: 1, updatedAt: now - 50_000 },
+			},
+			nodeOrder: ["work2"],
+			entryNodes: ["work2"],
+			outputNodes: ["work2"],
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+		};
+		const settledWf: GraphWorkflowRecord = {
+			...bossRootWf,
+			id: "wf-ready-not-running",
+			name: "ShouldNotShowInRunningOverview",
+			status: "awaiting_settlement",
+			nodes: {
+				doneStep: { id: "doneStep", kind: "agent", state: "done", pipe: "summary", target: w1, assignedMember: w1, activations: 1, updatedAt: now - 20_000 },
+			},
+			nodeOrder: ["doneStep"],
+			entryNodes: ["doneStep"],
+			outputNodes: ["doneStep"],
+		};
+
+		const feed = new ViewFeed();
+		const source: SnapshotSource = {
+			...makeSnapshotSource(team),
+			workflows: () => ({ live: [bossRootWf, bossToMgrWf, mgrSubWf1, mgrSubWf2, settledWf], history: [] }),
+		};
+		const tui = dev<TUI>({ terminal: { rows: 28, columns: 124 }, requestRender: () => {} });
+		const bridge: ViewHostBridge = {
+			getCtx: () => undefined,
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
+		};
+		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		const internals = peek<WfInternals>(comp);
+		const plain = () => comp.render(124).map((l) => stripTerminalSequences(l)).join("\n");
+
+		comp.render(124);
+		comp.handleInput("w"); // open Workflows tab
+		expect(plain()).toContain("wf-ready-not-running");
+
+		// Press `a` -> enter full-area global running-workflows overview rooted at Boss
+		comp.handleInput("a");
+		expect(internals.wfState.overview).toBe(true);
+		const overview0 = plain();
+		// Boss's own root task (`wf-boss-root`) is NOT counted as a delegated running workflow; Boss card shows `1 issued` (`wf-boss-mgr`).
+		expect(overview0).toContain("Global Running Workflows (3)");
+		expect(overview0).toContain("BOSS");
+		expect(overview0).toContain("Global Q4 Release");
+		expect(overview0).toContain("1 issued");
+		expect(overview0).toContain("wf-boss-mgr");
+		// Non-running (`awaiting_settlement`) workflow is filtered out, and normal tab bar is hidden to maximize canvas space
+		expect(overview0).not.toContain("wf-ready-not-running");
+		expect(overview0).not.toContain("[1] Tasks");
+
+		// Pan right with → to reveal the expanded manager sub-workflows (`wf-sub-1`, `verify`, `wf-sub-2`)
+		for (let i = 0; i < 12; i += 1) {
+			comp.handleInput("\x1b[C");
+			plain();
+		}
+		expect((internals.wfState.overviewPanX ?? 0)).toBeGreaterThan(0);
+		const pannedRight = plain();
+		expect(pannedRight).toContain("wf-sub-1");
+		expect(pannedRight).toContain("verify");
+
+		// Pan back left with ←
+		for (let i = 0; i < 12; i += 1) {
+			comp.handleInput("\x1b[D");
+			plain();
+		}
+		expect(internals.wfState.overviewPanX).toBe(0);
+		expect(plain()).toContain("BOSS");
+
+		// `z` toggles density inside overview
+		comp.handleInput("z");
+		expect(internals.wfState.density).toBe("pill");
+
+		// `Esc` returns cleanly to normal Workflows view without closing the `k` panel!
+		comp.handleInput("\x1b");
+		expect(internals.wfState.overview).toBe(false);
+		expect(internals.tasksOpen).toBe(true);
+		expect(plain()).toContain("wf-ready-not-running");
+
+		comp.dispose();
+	});
 });

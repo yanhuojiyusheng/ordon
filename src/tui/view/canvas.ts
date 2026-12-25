@@ -253,7 +253,7 @@ export class Canvas {
 		ascii = false,
 	): number {
 		if (y < this.clipY0 || y >= this.clipY1 || maxWidth <= 0) return 0;
-		const limit = Math.min(maxWidth, this.width - Math.max(0, x));
+		const limit = Math.min(maxWidth, this.width - x);
 		if (limit <= 0) return 0;
 
 		const ell = ascii ? "." : "…";

@@ -389,6 +389,7 @@ export interface ViewWorkflow {
 	owner: string;
 	ownerLabel: string;
 	ownerDepartment: string;
+	parentWfId?: string;
 	status: "running" | "awaiting_settlement" | "blocked" | "completed" | "cancelled";
 	live: boolean;
 	round: number;

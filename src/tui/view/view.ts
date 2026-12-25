@@ -620,6 +620,11 @@ export class StewardViewComponent implements Component {
 		this.detailScroll = Math.min(this.detailScroll, this.scrollLimits.detail);
 		this.tasksDetailScroll = Math.min(this.tasksDetailScroll, this.scrollLimits.tasksDetail);
 		this.detailTaskScroll = Math.min(this.detailTaskScroll, this.scrollLimits.detailTask);
+		const overviewMaxPan = (this.wfOut as { geometry?: WfPaneGeometry }).geometry?.overviewMaxPan;
+		if (this.wfState.overview && overviewMaxPan) {
+			this.wfState.overviewPanX = Math.max(0, Math.min(this.wfState.overviewPanX ?? 0, overviewMaxPan.x));
+			this.wfState.overviewPanY = Math.max(0, Math.min(this.wfState.overviewPanY ?? 0, overviewMaxPan.y));
+		}
 
 		const mainCanvasVisible = !this.detailId && !this.tasksOpen && !this.showHelp;
 		const visibleMainAnimation = mainCanvasVisible && (this.animator.hasActive || arrows.length > 0);
@@ -650,7 +655,9 @@ export class StewardViewComponent implements Component {
 				cfg?.motion !== "off" &&
 				!this.tasksDetailOpen &&
 				!this.showHelp &&
-				Boolean(selectedWf?.live && selectedWf.nodes.some((n) => n.state === "running" && n.gateQueuePos === undefined));
+				(this.wfState.overview
+					? workflows.some((w) => w.live && w.status === "running" && w.nodes.some((n) => n.state === "running" && n.gateQueuePos === undefined))
+					: Boolean(selectedWf?.live && selectedWf.nodes.some((n) => n.state === "running" && n.gateQueuePos === undefined)));
 			const delay = visibleMainAnimation
 				? ANIM_FRAME_MS
 				: flowing
@@ -687,6 +694,7 @@ export class StewardViewComponent implements Component {
 			this.tasksOpen = !this.tasksOpen;
 			this.tasksDetailOpen = false;
 			this.tasksDetailScroll = 0;
+			this.wfState.overview = false;
 			if (this.tasksOpen) {
 				this.resetDetail();
 			}
@@ -703,6 +711,7 @@ export class StewardViewComponent implements Component {
 				this.tasksCursor = 0;
 				this.tasksDetailOpen = false;
 				this.tasksDetailScroll = 0;
+				this.wfState.overview = false;
 				this.resetDetail();
 			}
 			this.tui.requestRender();
@@ -710,13 +719,14 @@ export class StewardViewComponent implements Component {
 		}
 
 		if (data === "w" || data === "W") {
-			if (this.tasksOpen && this.tasksTab === "workflows" && !this.tasksDetailOpen) {
+			if (this.tasksOpen && this.tasksTab === "workflows" && !this.tasksDetailOpen && !this.wfState.overview) {
 				this.tasksOpen = false;
 			} else {
 				this.tasksOpen = true;
 				this.tasksTab = "workflows";
 				this.tasksDetailOpen = false;
 				this.tasksDetailScroll = 0;
+				this.wfState.overview = false;
 				this.resetDetail();
 			}
 			this.tui.requestRender();
@@ -737,6 +747,12 @@ export class StewardViewComponent implements Component {
 					this.wfDetailMode = "output";
 					this.wfDetailExpanded = false;
 					this.wfDetailEnteredViaTask = false;
+					this.tui.requestRender();
+					return;
+				}
+				// Global running-workflows overview: Esc returns cleanly to the normal Workflows view first.
+				if (matchesKey(data, "escape") && this.tasksTab === "workflows" && this.wfState.overview) {
+					this.wfState.overview = false;
 					this.tui.requestRender();
 					return;
 				}
@@ -922,10 +938,15 @@ export class StewardViewComponent implements Component {
 						const bottomAnchored = this.tasksTab === "workflows" && this.wfDetailMode === "output";
 						this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll + (bottomAnchored ? -delta : delta));
 					} else if (this.tasksTab === "workflows") {
-						const maxIdx = Math.max(0, this.currentTasksCount() - 1);
-						const next = Math.max(0, Math.min(maxIdx, this.wfState.cursor + (delta > 0 ? 1 : -1)));
-						if (next !== this.wfState.cursor) this.wfState.nodeId = undefined;
-						this.wfState.cursor = next;
+						if (this.wfState.overview) {
+							const maxY = this.wfOut.geometry?.overviewMaxPan?.y ?? 0;
+							this.wfState.overviewPanY = Math.max(0, Math.min(maxY, (this.wfState.overviewPanY ?? 0) + delta * 2));
+						} else {
+							const maxIdx = Math.max(0, this.currentTasksCount() - 1);
+							const next = Math.max(0, Math.min(maxIdx, this.wfState.cursor + (delta > 0 ? 1 : -1)));
+							if (next !== this.wfState.cursor) this.wfState.nodeId = undefined;
+							this.wfState.cursor = next;
+						}
 					} else {
 						const maxIdx = Math.max(0, this.currentTasksCount() - 1);
 						this.tasksCursor = Math.max(0, Math.min(maxIdx, this.tasksCursor + (delta > 0 ? 1 : -1)));
@@ -1330,9 +1351,48 @@ export class StewardViewComponent implements Component {
 		const maxIdx = Math.max(0, workflows.length - 1);
 		st.cursor = Math.min(st.cursor, maxIdx);
 		const wf = workflows[st.cursor];
+		if (data === "a" || data === "A") {
+			st.overview = !st.overview;
+			if (st.overview) {
+				st.overviewPanX = 0;
+				st.overviewPanY = 0;
+			}
+			this.tui.requestRender();
+			return true;
+		}
 		if (data === "z" || data === "Z") {
 			const current = this.wfOut.geometry?.density ?? st.density ?? "card";
 			st.density = current === "card" ? "pill" : "card";
+			this.tui.requestRender();
+			return true;
+		}
+		if (st.overview) {
+			const maxPan = this.wfOut.geometry?.overviewMaxPan ?? { x: 0, y: 0 };
+			const vpH = this.wfOut.geometry?.viewport?.h ?? Math.max(10, (this.lastLayout?.deptArea.h ?? 24) - 4);
+			const pageY = Math.max(6, Math.floor(vpH / 2));
+			const stepX = 6;
+			const stepY = 2;
+			if (matchesKey(data, "left")) {
+				st.overviewPanX = Math.max(0, (st.overviewPanX ?? 0) - stepX);
+			} else if (matchesKey(data, "right")) {
+				st.overviewPanX = Math.min(maxPan.x, (st.overviewPanX ?? 0) + stepX);
+			} else if (matchesKey(data, "up")) {
+				st.overviewPanY = Math.max(0, (st.overviewPanY ?? 0) - stepY);
+			} else if (matchesKey(data, "down")) {
+				st.overviewPanY = Math.min(maxPan.y, (st.overviewPanY ?? 0) + stepY);
+			} else if (matchesKey(data, "pageUp")) {
+				st.overviewPanY = Math.max(0, (st.overviewPanY ?? 0) - pageY);
+			} else if (matchesKey(data, "pageDown")) {
+				st.overviewPanY = Math.min(maxPan.y, (st.overviewPanY ?? 0) + pageY);
+			} else if (matchesKey(data, "home") || data === "g") {
+				st.overviewPanX = 0;
+				st.overviewPanY = 0;
+			} else if (matchesKey(data, "end") || data === "G") {
+				st.overviewPanY = maxPan.y;
+			} else {
+				// Absorb other tab/list keys while in global overview so ←→/Tab never accidentally leave overview.
+				return true;
+			}
 			this.tui.requestRender();
 			return true;
 		}

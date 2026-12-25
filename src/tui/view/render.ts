@@ -52,6 +52,7 @@ import type {
 } from "./types.js";
 import { wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
 import { wfStateIcon } from "./wf-layout.js";
+import { countGlobalRunningWorkflows, drawWorkflowsOverview } from "./wf-overview.js";
 import { drawWorkflowsPane, type WfPaneGeometry, type WfPaneState, workflowSelectedNode, workflowSelectedTaskId } from "./wf-pane.js";
 
 export interface RenderState {
@@ -2739,6 +2740,8 @@ function drawTasksPane(
 	const cursor = listLen > 0 ? Math.max(0, Math.min(state.tasksCursor ?? 0, listLen - 1)) : 0;
 	const detailOpen = Boolean(state.tasksDetailOpen) && listLen > 0;
 	const liveWfCount = workflows.filter((w) => w.live).length;
+	const runningWfCount = countGlobalRunningWorkflows(workflows);
+	const wfOverview = tab === "workflows" && !detailOpen && Boolean(state.wf?.overview);
 	const wfSel = tab === "workflows" ? workflowSelectedNode(workflows, state.wf) : undefined;
 	const wfDetailMode: WfDetailMode = state.wfDetailMode ?? "output";
 	const wfDetailEnteredViaTask = Boolean(state.wfDetailEnteredViaTask);
@@ -2752,14 +2755,16 @@ function drawTasksPane(
 						node: wfSel.node.id,
 					})
 			: pickLang(lang, tab === "waiting" ? TXT.tasks.waitingDetail : TXT.tasks.detail)
-		: tab === "workflows"
-			? fill(lang, TXT.wf.paneTitle, { live: liveWfCount, archived: workflows.length - liveWfCount })
-			: fill(lang, TXT.tasks.paneTitle, {
-					n: snapshot.tasks.length,
-					m: waitingRows.length,
-					p: planItems.length,
-					h: snapshot.taskHistory.length,
-				});
+		: wfOverview
+			? fill(lang, TXT.wf.overviewTitle, { n: runningWfCount })
+			: tab === "workflows"
+				? fill(lang, TXT.wf.paneTitle, { live: liveWfCount, archived: workflows.length - liveWfCount })
+				: fill(lang, TXT.tasks.paneTitle, {
+						n: snapshot.tasks.length,
+						m: waitingRows.length,
+						p: planItems.length,
+						h: snapshot.taskHistory.length,
+					});
 	const rightTitle = pickLang(
 		lang,
 		detailOpen
@@ -2768,7 +2773,9 @@ function drawTasksPane(
 					? TXT.keys.back
 					: TXT.keys.wfBackOutput
 				: TXT.tasks.backToList
-			: TXT.tasks.closePane,
+			: wfOverview
+				? TXT.wf.overviewBack
+				: TXT.tasks.closePane,
 	);
 
 	canvas.drawBox(area.x, area.y, area.w, area.h, palette.style("accent", { bold: true }), {
@@ -2803,6 +2810,21 @@ function drawTasksPane(
 			canvas.drawText(innerX, fromY + i, line.text, labelLineStyle(palette, line.labelKey, fallback), innerW, true, palette.ascii);
 		}
 	};
+
+	if (wfOverview) {
+		const overviewRows = Math.max(0, maxY - curY + 1);
+		if (overviewRows > 0) {
+			const geometry = drawWorkflowsOverview(canvas, workflows, { x: innerX, y: curY, w: innerW, h: overviewRows }, {
+				palette,
+				lang,
+				now: state.now,
+				motion: state.motion ?? true,
+				state: state.wf ?? { cursor: 0, focus: "list", overview: true },
+			});
+			if (state.wfOut) state.wfOut.geometry = geometry;
+		}
+		return;
+	}
 
 	if (detailOpen) {
 		if (tab === "waiting") {
@@ -3324,14 +3346,21 @@ function drawBottomBar(
 			}
 		} else if (state.tasksTab === "workflows") {
 			const sel = workflowSelectedNode(snapshot.workflows ?? [], state.wf);
-			hints =
-				state.wf?.focus === "graph"
+			hints = state.wf?.overview
+				? [
+						["Esc", K("wfNormalView"), 0],
+						["←→↑↓", K("wfPan"), 3],
+						["z", K("wfDensity"), 4],
+						["q", K("close"), 2],
+					]
+				: state.wf?.focus === "graph"
 					? [
 							["Esc", K("wfBackList"), 0],
 							["←→↑↓", K("wfMoveNode"), 4],
 							["Enter", K("wfNodeOutput"), 4],
 							...(sel?.node.kind === "agent" ? ([["t", K("wfNodeTask"), 5]] as Hint[]) : []),
-							["z", K("wfDensity"), 3],
+							["a", K("wfOverview"), 3],
+							["z", K("wfDensity"), 4],
 							["q", K("close"), 2],
 						]
 					: [
@@ -3339,7 +3368,8 @@ function drawBottomBar(
 							["Tab/←→", K("switchTab"), 4],
 							["↑↓", K("select"), 4],
 							["Enter", K("wfEnterGraph"), 4],
-							["z", K("wfDensity"), 3],
+							["a", K("wfOverview"), 3],
+							["z", K("wfDensity"), 4],
 							["q", K("close"), 2],
 						];
 		} else {

@@ -23,6 +23,10 @@ export interface WfPaneState {
 	nodeId?: string;
 	/** Manual density override (`z`); undefined = automatic by available space. */
 	density?: WfDensity;
+	/** Global panoramic overview showing only currently running workflows across the full display area (`a` toggle). */
+	overview?: boolean;
+	overviewPanX?: number;
+	overviewPanY?: number;
 }
 
 export interface WfPaneGeometry {
@@ -33,6 +37,8 @@ export interface WfPaneGeometry {
 	viewport?: Rect;
 	offset: { x: number; y: number };
 	layout?: WfGraphLayout;
+	/** Pan bounds for global running-workflows overview mode. */
+	overviewMaxPan?: { x: number; y: number };
 }
 
 const WIDE_MIN = 104;
