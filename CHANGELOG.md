@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Attributed automatic temporary member, temporary department, and temporary pool releases (`roster_event`) to the system (`actor: "system"`, `⚙ steward`) with `auto-released` / `自动释放` wording in `/steward view` instead of attributing them to Boss, while keeping manual `pool dissolve` / `fire` actions attributed to their caller.
 - Preserved `wait` states, remaining wait timers, and active wait barriers (including buffered receipts) for both Boss and waiting members across `/reload` via a non-waking `resume-wait` rack handoff instead of waking waiting roles with a `Resume task` LLM turn.
 - Preserved earlier task history across `steward-context-reset` / `steward-explorer-seed` boundaries in `/steward view` member & workflow-node transcript views, added progressive upward history loading past the initial 512 KB / 240-block tail window (up to 64 MB) with memoized row wrapping, and anchored scrolled-up transcript viewports so live streaming no longer pushes historical replies off screen.
 - Preserved `worktreeId` (and explicit `isolate`) when reading stored tasks from `tasks.json`, looked up resumed pipeline worktrees by `pending.worktreeId ?? taskId` instead of `taskId`, and initialized resumed task `startedAt` from `pending.started.at` so pause/resume restores shared `wf-*` worktrees cleanly and workspace-preparation failures settle/block nodes instead of stranding zombie `running` workflow nodes with `idle` members.

@@ -389,8 +389,7 @@ export async function autoReleaseTemporaryMemberForHost(
 			now,
 			`Temporary member ${member.codename} completed assigned work and was released automatically.`,
 		);
-		const actor = options.actor ?? "boss";
-		const actorLabel = actor === "boss" ? "boss" : host.codenameOf(actor);
+		const triggerActor = options.actor ?? "boss";
 		const out = await hooks.stopMemberWork([name], (stopped, assigned) => {
 			let fired: Member[] = [];
 			let removedStopped: UnifiedTaskRecord[] = [];
@@ -441,12 +440,12 @@ export async function autoReleaseTemporaryMemberForHost(
 				kind: "roster_event",
 				action: "fired",
 				names: [...firedNames],
-				actor,
-				actorLabel,
+				actor: "system",
+				actorLabel: "⚙ steward",
 				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
 				note: "temporary auto-release",
 			});
-			if (actor !== "boss") host.markBossExternalStateChange();
+			if (triggerActor !== "boss") host.markBossExternalStateChange();
 			host.broadcastMemberContexts(false);
 			host.checkWaitStalls();
 			host.onChange();
@@ -603,8 +602,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 
 		if (host.stopped || host.closing) return { released: false };
 		const now = Date.now();
-		const actor = options.actor ?? "boss";
-		const actorLabel = actor === "boss" ? "boss" : host.codenameOf(actor);
+		const triggerActor = options.actor ?? "boss";
 		const finalizeBoardsAndHandover = (
 			flushedByDept: ReadonlyMap<string, Array<{ file: ArchiveFile; path: string }>>,
 		): void => {
@@ -658,7 +656,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 				return { released: false };
 			}
 			finalizeBoardsAndHandover(new Map());
-			if (actor !== "boss") host.markBossExternalStateChange();
+			if (triggerActor !== "boss") host.markBossExternalStateChange();
 			host.broadcastMemberContexts(false);
 			host.onChange();
 			return {
@@ -756,12 +754,12 @@ export async function autoDissolveTemporaryDepartmentForHost(
 				kind: "roster_event",
 				action: "fired",
 				names: [...firedNames],
-				actor,
-				actorLabel,
+				actor: "system",
+				actorLabel: "⚙ steward",
 				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
 				note: `temporary department "${deptName}" auto-dissolved`,
 			});
-			if (actor !== "boss") host.markBossExternalStateChange();
+			if (triggerActor !== "boss") host.markBossExternalStateChange();
 			host.broadcastMemberContexts(false);
 			host.checkWaitStalls();
 			host.onChange();

@@ -15,6 +15,7 @@ import { stewardPaths } from "../../src/project/paths.ts";
 import { poolBy } from "../../src/team/pool.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createHireTool } from "../../src/tools/boss/hire.ts";
+import type { VizEvent } from "../../src/tui/view/types.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 
 const tmpDirs: string[] = [];
@@ -42,8 +43,8 @@ function initDir(prefix: string): string {
 	return dir;
 }
 
-function newRuntime(dir: string): StewardRuntime {
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onChange: () => {} });
+function newRuntime(dir: string, onViz?: (event: VizEvent) => void): StewardRuntime {
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onChange: () => {}, ...(onViz ? { onViz } : {}) });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -56,7 +57,8 @@ function newRuntime(dir: string): StewardRuntime {
 it("temporary pool auto-dissolution archives released members without a recall entry", async () => {
 	const dir = initDir("steward-temp-pool-archive-sweep-");
 	const paths = stewardPaths(dir);
-	const rt = newRuntime(dir);
+	const vizEvents: VizEvent[] = [];
+	const rt = newRuntime(dir, (ev) => vizEvents.push(ev));
 
 	const hireTool = createHireTool(() => rt);
 	const created = await hireTool.execute(
@@ -91,6 +93,15 @@ it("temporary pool auto-dissolution archives released members without a recall e
 	const recallAttempt = await rt.recall("tw1");
 	expect(recallAttempt.ok, "archived temporary pool member must not be recallable").toBe(false);
 	expect(loadTeam(paths).members.tw1).toBeUndefined();
+
+	const autoFire = vizEvents.find(
+		(ev): ev is Extract<VizEvent, { kind: "roster_event" }> =>
+			ev.kind === "roster_event" && ev.action === "fired" && ev.names.includes("tw1"),
+	);
+	expect(autoFire, "temporary pool auto-dissolution must emit a roster_event(fired)").toBeDefined();
+	expect(autoFire!.actor, "temporary pool auto-dissolution must attribute to system, not boss").toBe("system");
+	expect(autoFire!.actorLabel).toBe("⚙ steward");
+	expect(autoFire!.note).toBe('temporary pool "burst" auto-dissolved');
 });
 
 it("temporary pool dissolve with releaseMembers archives released members without a recall entry", async () => {
@@ -100,7 +111,8 @@ it("temporary pool dissolve with releaseMembers archives released members withou
 	hireMembers(team, paths, [{ name: "tw2", codename: "TW2", role: "worker", department: "", temporary: true }]);
 	saveTeam(paths, team);
 
-	const rt = newRuntime(dir);
+	const vizEvents: VizEvent[] = [];
+	const rt = newRuntime(dir, (ev) => vizEvents.push(ev));
 	const created = await rt.handlePoolAction("boss", {
 		action: "create",
 		name: "burst2",
@@ -126,6 +138,72 @@ it("temporary pool dissolve with releaseMembers archives released members withou
 	const recallAttempt = await rt.recall("tw2");
 	expect(recallAttempt.ok, "archived temporary pool member must not be recallable").toBe(false);
 	expect(loadTeam(paths).members.tw2).toBeUndefined();
+
+	const manualFire = vizEvents.find(
+		(ev): ev is Extract<VizEvent, { kind: "roster_event" }> =>
+			ev.kind === "roster_event" && ev.action === "fired" && ev.names.includes("tw2"),
+	);
+	expect(manualFire, "manual pool dissolve release must emit a roster_event(fired)").toBeDefined();
+	expect(manualFire!.actor, "manual pool dissolve by boss must remain attributed to boss").toBe("boss");
+	expect(manualFire!.actorLabel).toBe("boss");
+});
+
+it("standalone temporary member and temporary department auto-releases attribute roster_event to system", async () => {
+	const dir = initDir("steward-temp-system-viz-");
+	const paths = stewardPaths(dir);
+	const vizEvents: VizEvent[] = [];
+	const rt = newRuntime(dir, (ev) => vizEvents.push(ev));
+
+	const hireTool = createHireTool(() => rt);
+	const hired = await hireTool.execute(
+		"h-temp-actors",
+		{
+			members: [{ name: "tw_solo", codename: "Solo", role: "worker", temporary: true }],
+			departments: [
+				{
+					name: "strike",
+					temporary: true,
+					manager: { name: "tm_lead", codename: "Lead" },
+					members: [{ name: "tw_dept", codename: "Staff", role: "worker" }],
+				},
+			],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(hired.isError, JSON.stringify(hired.content)).not.toBe(true);
+
+	const soloTask = await rt.createTask("tw_solo", "One-off check", "boss", undefined, { readOnly: true });
+	await rt.settlePending(5_000);
+	const soloFin = await rt.finishTask("boss", soloTask.taskId, { outcome: "done" });
+	expect(soloFin.ok, soloFin.message).toBe(true);
+
+	const soloFire = vizEvents.find(
+		(ev): ev is Extract<VizEvent, { kind: "roster_event" }> =>
+			ev.kind === "roster_event" && ev.action === "fired" && ev.names.includes("tw_solo"),
+	);
+	expect(soloFire, "standalone temporary auto-release must emit roster_event(fired)").toBeDefined();
+	expect(soloFire!.actor).toBe("system");
+	expect(soloFire!.actorLabel).toBe("⚙ steward");
+	expect(soloFire!.note).toBe("temporary auto-release");
+
+	const deptTask = await rt.createTask("tm_lead", "One-off squad mission", "boss", undefined, { readOnly: true });
+	await rt.settlePending(5_000);
+	const deptFin = await rt.finishTask("boss", deptTask.taskId, { outcome: "done" });
+	expect(deptFin.ok, deptFin.message).toBe(true);
+
+	const deptFire = vizEvents.find(
+		(ev): ev is Extract<VizEvent, { kind: "roster_event" }> =>
+			ev.kind === "roster_event" && ev.action === "fired" && ev.names.includes("tm_lead"),
+	);
+	expect(deptFire, "temporary department auto-dissolve must emit roster_event(fired)").toBeDefined();
+	expect(deptFire!.actor).toBe("system");
+	expect(deptFire!.actorLabel).toBe("⚙ steward");
+	expect(deptFire!.names).toEqual(expect.arrayContaining(["tm_lead", "tw_dept"]));
+	expect(deptFire!.note).toBe('temporary department "strike" auto-dissolved');
+	expect(loadTeam(paths).members.tw_solo).toBeUndefined();
+	expect(loadTeam(paths).members.tm_lead).toBeUndefined();
 });
 
 it("ordinary fire keeps recall semantics (no archive entry, recallable within the window)", async () => {

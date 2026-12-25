@@ -740,6 +740,58 @@ it("view/runtime: onViz telemetry covers hiring, notes, leave, recall and system
 	}
 });
 
+it("view/feed: system-initiated temporary auto-release displays as system (⚙ steward) instead of boss", () => {
+	const zhFeed = new ViewFeed();
+	zhFeed.setLanguage("zh");
+	// Simulate StewardRuntime's codenameOf fallback that returns the raw id ("system") for virtual nodes.
+	zhFeed.ingestVizEvent(
+		{
+			kind: "roster_event",
+			action: "fired",
+			names: ["tw1"],
+			actor: "system",
+			details: [{ name: "tw1", codename: "Lin", role: "explorer" }],
+			note: "temporary auto-release",
+		},
+		(id) => id,
+	);
+	const zhMsg = nth(zhFeed.allMessages(), 0);
+	expect(zhMsg.from).toBe("system");
+	expect(zhMsg.fromLabel).toBe("⚙ steward");
+	expect(zhMsg.to).toBe("system");
+	expect(zhMsg.toLabel).toBe("Lin");
+	expect(zhMsg.kind).toBe("roster");
+	expect(zhMsg.ok).toBe(false);
+	expect(zhMsg.summary).toContain("自动释放");
+	expect(zhMsg.summary).not.toContain("解雇暂离");
+	expect(filterMessages([zhMsg], "selected", "boss")).toEqual([]);
+	expect(filterMessages([zhMsg], "no-system")).toHaveLength(1);
+
+	const enFeed = new ViewFeed();
+	enFeed.setLanguage("en");
+	enFeed.ingestVizEvent(
+		{
+			kind: "roster_event",
+			action: "fired",
+			names: ["tw1", "tw2"],
+			actor: "system",
+			actorLabel: "⚙ steward",
+			details: [
+				{ name: "tw1", codename: "Lin", role: "worker" },
+				{ name: "tw2", codename: "Kai", role: "worker" },
+			],
+			note: 'temporary department "strike" auto-dissolved',
+		},
+		(id) => id,
+	);
+	const enMsg = nth(enFeed.allMessages(), 0);
+	expect(enMsg.from).toBe("system");
+	expect(enMsg.fromLabel).toBe("⚙ steward");
+	expect(enMsg.toLabel).toBe("2 people");
+	expect(enMsg.summary).toContain("auto-released:");
+	expect(enMsg.summary).toContain("Lin·worker, Kai·worker");
+});
+
 it("view/persistence: pipeline persists to project timeline.jsonl, restart restores history without fake bubbles/unread and restores boss history output", async () => {
 	const { paths } = freshProject("view-timeline-persist");
 	const feed1 = new ViewFeed();

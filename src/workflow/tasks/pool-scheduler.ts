@@ -57,7 +57,10 @@ export interface PoolSchedulerHooks {
 		writeScope?: WriteScopeEntry[],
 	): QueuedTask;
 	queueTask(taskId: string, pending: QueuedTask, reportPath?: string): Promise<void>;
-	fireMembers(names: string[], options?: { actor?: string; archive?: boolean }): Promise<{ ok: boolean; message: string }>;
+	fireMembers(
+		names: string[],
+		options?: { actor?: string; archive?: boolean; note?: string },
+	): Promise<{ ok: boolean; message: string }>;
 	syncMemberContext(member: string, force?: boolean): Promise<void>;
 	onChange(): void;
 }
@@ -1217,7 +1220,11 @@ export async function sweepTemporaryPoolsForHost(
 		if (!dissolvedNow) continue;
 		host.reload();
 		if (membersToRelease.length > 0) {
-			await hooks.fireMembers(membersToRelease, { actor: "boss", archive: true });
+			await hooks.fireMembers(membersToRelease, {
+				actor: "system",
+				archive: true,
+				note: `temporary pool "${pool.name}" auto-dissolved`,
+			});
 		}
 		dissolved.push(pool.name);
 	}

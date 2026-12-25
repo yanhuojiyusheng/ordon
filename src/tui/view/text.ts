@@ -445,6 +445,7 @@ export const TXT = {
 		hired: { en: "hired", zh: "雇佣入册" },
 		recalled: { en: "recalled", zh: "召回入册" },
 		fired: { en: "fired", zh: "解雇暂离" },
+		autoReleased: { en: "auto-released", zh: "自动释放" },
 		note: { en: " ({note})", zh: "（{note}）" },
 		summary: { en: "{verb}: {who}{note}", zh: "{verb}：{who}{note}" },
 	},

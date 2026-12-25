@@ -806,7 +806,7 @@ export class ViewFeed {
 				this.transitions.set(name, { kind: transKind, startedAt: now });
 			}
 			const from = event.actor ?? "boss";
-			const fromLabel = event.actorLabel ?? labelOf?.(from) ?? defaultNodeLabel(from, this.lang);
+			const fromLabel = resolveNodeLabel(from, event.actorLabel, labelOf, this.lang);
 			const details: Array<{ name: string; codename: string; role?: string; department?: string }> = event.details?.length
 				? event.details
 				: event.names.map((name) => ({ name, codename: labelOf?.(name) ?? name }));
@@ -825,7 +825,13 @@ export class ViewFeed {
 				.join(pickLang(this.lang, LIST_SEP));
 			const verb = pickLang(
 				this.lang,
-				event.action === "hired" ? TXT.feed.hired : event.action === "recalled" ? TXT.feed.recalled : TXT.feed.fired,
+				event.action === "hired"
+					? TXT.feed.hired
+					: event.action === "recalled"
+						? TXT.feed.recalled
+						: from === "system"
+							? TXT.feed.autoReleased
+							: TXT.feed.fired,
 			);
 			const noteSuffix = event.note ? fill(this.lang, TXT.feed.note, { note: event.note }) : "";
 			const department = details.length === 1 ? details[0]?.department || undefined : undefined;
@@ -844,9 +850,9 @@ export class ViewFeed {
 		}
 		this.pushMessage({
 			from: event.from,
-			fromLabel: event.fromLabel ?? labelOf?.(event.from) ?? defaultNodeLabel(event.from, this.lang),
+			fromLabel: resolveNodeLabel(event.from, event.fromLabel, labelOf, this.lang),
 			to: event.to,
-			toLabel: event.toLabel ?? labelOf?.(event.to) ?? defaultNodeLabel(event.to, this.lang),
+			toLabel: resolveNodeLabel(event.to, event.toLabel, labelOf, this.lang),
 			kind: event.messageKind,
 			ok: event.ok,
 			taskId: event.taskId,
@@ -1013,6 +1019,27 @@ export function defaultNodeLabel(id: string, lang: StewardLanguage = "en"): stri
 	if (id.startsWith("dept:")) return fill(lang, TXT.node.inbox, { dept: id.slice(5) });
 	if (id.startsWith("pool:")) return `⊞ ${id.slice(5)}`;
 	return id;
+}
+
+/** Resolve a node display label, keeping built-in virtual nodes (`user`/`boss`/`system`/`dept:`/`pool:`) on `defaultNodeLabel` even when `labelOf` falls back to returning the raw id. */
+function resolveNodeLabel(
+	id: string,
+	explicit: string | undefined,
+	labelOf: ((id: string) => string) | undefined,
+	lang: StewardLanguage,
+): string {
+	if (explicit) return explicit;
+	if (
+		id === "user" ||
+		id === "boss" ||
+		id === "system" ||
+		id === "steward" ||
+		id.startsWith("dept:") ||
+		id.startsWith("pool:")
+	) {
+		return defaultNodeLabel(id, lang);
+	}
+	return labelOf?.(id) ?? defaultNodeLabel(id, lang);
 }
 
 /** Check whether a non-empty JSONL file ends with `\n`: only ENOENT/0 bytes return true; any exception or short read conservatively returns false — rather one extra blank line than a glued broken record. */

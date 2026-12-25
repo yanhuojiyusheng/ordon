@@ -2551,12 +2551,16 @@ export class StewardRuntime {
 		return this.roster.compactWork(target, instructions);
 	}
 
-	async fire(names: string[], actor?: string, options: { archive?: boolean } = {}): Promise<{ ok: boolean; message: string }> {
+	async fire(
+		names: string[],
+		actor?: string,
+		options: { archive?: boolean; note?: string } = {},
+	): Promise<{ ok: boolean; message: string }> {
 		// // Dropping the paused entry must use the identity of "the one really removed from the roster"; `locate` must not be called here first:
 		// // `roster.fire` reloads and re-resolves the codename itself, and the codename may have been reassigned during the wait; when the two lookups diverge
 		// // the name computed here is **somebody else's** — the dropped entry would belong to a member still on the roster and still paused,
 		// // who could then never be woken again (`prunePausedMembers` is purely in memory, so a wrong drop takes effect immediately).
-		if (options.archive === true) return this.fireArchived(names, actor);
+		if (options.archive === true) return this.fireArchived(names, actor, options.note);
 		const result = await this.roster.fire(names, actor);
 		if (result.ok) this.prunePausedIdentities(result.targets ?? []);
 		return result;
@@ -2567,7 +2571,7 @@ export class StewardRuntime {
 	 * the same roster/ledger cleanup as `fire`, but the members are recorded in `archived` instead of a 30-min `recall` entry,
 	 * matching temporary member / temporary department auto-release, so they cannot be recalled back.
 	 */
-	private async fireArchived(names: string[], actor = "boss"): Promise<{ ok: boolean; message: string }> {
+	private async fireArchived(names: string[], actor = "boss", note?: string): Promise<{ ok: boolean; message: string }> {
 		this.reload();
 		if (names.length === 0) return { ok: false, message: "fire needs at least one name" };
 		const unique = [...new Set(names.map((raw) => locate(this.team, raw)?.name ?? raw))];
@@ -2616,7 +2620,7 @@ export class StewardRuntime {
 			}
 			const firedNames = new Set(fired.map((m) => m.name));
 			this.worktrees.cleanupScratchWorktrees((entry) => Boolean(entry.owner && firedNames.has(entry.owner)));
-			const actorLabel = actor === "boss" ? "boss" : this.codenameOf(actor);
+			const actorLabel = actor === "system" ? "⚙ steward" : actor === "boss" ? "boss" : this.codenameOf(actor);
 			this.host.emitViz({
 				kind: "roster_event",
 				action: "fired",
@@ -2624,9 +2628,9 @@ export class StewardRuntime {
 				actor,
 				actorLabel,
 				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
-				note: "temporary pool release",
+				note: note ?? (actor === "system" ? "temporary pool auto-dissolved" : "temporary pool release"),
 			});
-			if (actor !== "boss") this.host.markBossExternalStateChange();
+			if (actor !== "boss" && actor !== "system") this.host.markBossExternalStateChange();
 			this.host.broadcastMemberContexts(false);
 			this.host.checkWaitStalls();
 			this.host.onChange();
@@ -3777,7 +3781,10 @@ export class StewardRuntime {
 			queueTask: (taskId, pending, reportPath) =>
 				this.tasks.queueTask(taskId, pending as QueuedTask, reportPath ?? ""),
 			fireMembers: async (names, opts) => {
-				const res = await this.fire(names, opts?.actor ?? "boss", { archive: opts?.archive === true });
+				const res = await this.fire(names, opts?.actor ?? "boss", {
+					archive: opts?.archive === true,
+					...(opts?.note ? { note: opts.note } : {}),
+				});
 				return { ok: res.ok, message: res.message };
 			},
 			syncMemberContext: (member, force) => this.syncMemberContext(member, force),

@@ -70,7 +70,7 @@ export type VizEvent =
 			kind: "roster_event";
 			action: "hired" | "fired" | "recalled";
 			names: string[];
-			/** Initiator (defaults to `"boss"`; a manager name when the manager hired/fired on someone's behalf). */
+			/** Initiator (defaults to `"boss"`; `"system"` for automatic system lifecycle releases; a manager name when the manager hired/fired on someone's behalf). */
 			actor?: string;
 			actorLabel?: string;
 			/** Member display summary so codename and role still show on the timeline after firing. */
