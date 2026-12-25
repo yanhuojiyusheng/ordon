@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Improved `/steward view` rendering performance and eliminated UI stutter by replacing per-frame Git worktree subprocesses, uncached `handover.json`/`task-history.jsonl` reads, and full Boss session usage scans with stat/reference caches, dropping unnecessary 20fps timer spins when no animation is visibly active, adding a printable-ASCII single-pass fast path in `Canvas`, and memoizing workflow view projections and Sugiyama graph layouts across unchanged frames.
+
 ## [0.8.8] - 2026-12-24
 
 ### New Features

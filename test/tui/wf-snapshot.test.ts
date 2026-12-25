@@ -260,4 +260,41 @@ describe("buildViewWorkflows", () => {
 		const third = read();
 		expect(third.history.map((h) => h.id)).toEqual(["wf-hist-1"]);
 	});
+
+	it("memoizes ViewWorkflow projections across unchanged frames and reuses archived records across live updates", () => {
+		const live1 = [makeLive("wf-live-memo", { updatedAt: 100 })];
+		const archivedRec: GraphWorkflowHistoryRecord = {
+			version: 3,
+			id: "wf-arch-memo",
+			name: "archived",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: ["w1"],
+			status: "completed",
+			nodeCount: 1,
+			edgeCount: 0,
+			createdAt: 10,
+			finishedAt: 20,
+			nodeSummary: [{ id: "step", kind: "agent", state: "done", activations: 1 }],
+		};
+		const history = [archivedRec];
+		const tasks = [{ taskId: "t-impl", startedAt: 500, createdAt: 400 }];
+
+		const first = buildViewWorkflows({ live: live1, history }, TEAM, tasks);
+		const second = buildViewWorkflows({ live: live1, history }, TEAM, tasks);
+		expect(second).toBe(first);
+
+		// When a live workflow updates (new live array), archived ViewWorkflow objects keep their cached references.
+		const live2 = [makeLive("wf-live-memo", { updatedAt: 200 })];
+		const third = buildViewWorkflows({ live: live2, history }, TEAM, tasks);
+		expect(third).not.toBe(first);
+		expect(third[1]).toBe(first[1]);
+
+		// Changing a running task's startedAt invalidates the live projection.
+		const fourth = buildViewWorkflows({ live: live2, history }, TEAM, [{ taskId: "t-impl", startedAt: 600, createdAt: 400 }]);
+		expect(fourth).not.toBe(third);
+		expect(fourth[0]?.nodes.find((n) => n.id === "impl")?.startedAt).toBe(600);
+	});
 });

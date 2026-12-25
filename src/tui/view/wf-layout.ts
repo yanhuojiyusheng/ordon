@@ -132,7 +132,44 @@ interface Segment {
 	last: boolean;
 }
 
+interface CachedWfLayout {
+	nodesRef: readonly ViewWfNode[];
+	edgesRef: readonly ViewWfEdge[];
+	nodesLen: number;
+	edgesLen: number;
+	layout: WfGraphLayout;
+}
+
+const layoutCache = new WeakMap<Pick<ViewWorkflow, "nodes" | "edges">, Partial<Record<WfDensity, CachedWfLayout>>>();
+
 export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, density: WfDensity): WfGraphLayout {
+	let byDensity = layoutCache.get(wf);
+	const cached = byDensity?.[density];
+	if (
+		cached &&
+		cached.nodesRef === wf.nodes &&
+		cached.edgesRef === wf.edges &&
+		cached.nodesLen === wf.nodes.length &&
+		cached.edgesLen === wf.edges.length
+	) {
+		return cached.layout;
+	}
+	const layout = computeWorkflowGraphLayout(wf, density);
+	if (!byDensity) {
+		byDensity = {};
+		layoutCache.set(wf, byDensity);
+	}
+	byDensity[density] = {
+		nodesRef: wf.nodes,
+		edgesRef: wf.edges,
+		nodesLen: wf.nodes.length,
+		edgesLen: wf.edges.length,
+		layout,
+	};
+	return layout;
+}
+
+function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, density: WfDensity): WfGraphLayout {
 	const ids = wf.nodes.map((n) => n.id);
 	const byId = new Map(wf.nodes.map((n) => [n.id, n]));
 	const decl = new Map(ids.map((id, i) => [id, i]));

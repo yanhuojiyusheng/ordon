@@ -230,15 +230,81 @@ function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWork
 	};
 }
 
-/** Build the ordered `ViewSnapshot.workflows` list. */
+interface CachedArchivedWorkflow {
+	labelsStamp: string;
+	view: ViewWorkflow;
+}
+
+interface CachedViewWorkflows {
+	history: readonly GraphWorkflowHistoryRecord[];
+	liveLen: number;
+	historyLen: number;
+	labelsStamp: string;
+	startedStamp: string;
+	result: ViewWorkflow[];
+}
+
+const archivedWorkflowCache = new WeakMap<GraphWorkflowHistoryRecord, CachedArchivedWorkflow>();
+const viewWorkflowsCache = new WeakMap<readonly GraphWorkflowRecord[], CachedViewWorkflows>();
+
+function memberLabelsStamp(members: Pick<Team, "members">["members"]): string {
+	let out = "";
+	for (const id of Object.keys(members)) {
+		const m = members[id];
+		if (m) out += `${id}=${m.codename}|${m.role}\0`;
+	}
+	return out;
+}
+
+function runningTaskStartsStamp(
+	live: readonly GraphWorkflowRecord[],
+	startedAt: ReadonlyMap<string, number>,
+): string {
+	if (live.length === 0) return "";
+	let out = "";
+	for (const wf of live) {
+		for (const id of wf.nodeOrder) {
+			const n = wf.nodes[id];
+			if (n && n.state === "running" && n.taskId) {
+				out += `${wf.id}/${id}:${n.taskId}=${startedAt.get(n.taskId) ?? ""}\0`;
+			}
+		}
+	}
+	return out;
+}
+
+function cachedArchivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler, labelsStamp: string): ViewWorkflow {
+	const hit = archivedWorkflowCache.get(rec);
+	if (hit && hit.labelsStamp === labelsStamp) return hit.view;
+	const view = archivedWorkflow(rec, L);
+	archivedWorkflowCache.set(rec, { labelsStamp, view });
+	return view;
+}
+
+/** Build the ordered `ViewSnapshot.workflows` list (memoized across unchanged frames). */
 export function buildViewWorkflows(
 	raw: RawWorkflows,
 	team: Pick<Team, "members">,
 	tasks: readonly Pick<ViewTaskItem, "taskId" | "startedAt" | "createdAt">[],
 ): ViewWorkflow[] {
-	const L = makeLabeler(team);
+	const labelsStamp = memberLabelsStamp(team.members);
 	const startedAt = new Map<string, number>();
-	for (const t of tasks) startedAt.set(t.taskId, t.startedAt ?? t.createdAt);
+	if (raw.live.length > 0) {
+		for (const t of tasks) startedAt.set(t.taskId, t.startedAt ?? t.createdAt);
+	}
+	const startedStamp = runningTaskStartsStamp(raw.live, startedAt);
+	const cached = viewWorkflowsCache.get(raw.live);
+	if (
+		cached &&
+		cached.history === raw.history &&
+		cached.liveLen === raw.live.length &&
+		cached.historyLen === raw.history.length &&
+		cached.labelsStamp === labelsStamp &&
+		cached.startedStamp === startedStamp
+	) {
+		return cached.result;
+	}
+	const L = makeLabeler(team);
 	const live = raw.live
 		.map((wf) => liveWorkflow(wf, L, startedAt))
 		.sort((a, b) => (LIVE_RANK[a.status] ?? 3) - (LIVE_RANK[b.status] ?? 3) || b.updatedAt - a.updatedAt);
@@ -249,10 +315,19 @@ export function buildViewWorkflows(
 		const rec = raw.history[i]!;
 		if (liveIds.has(rec.id) || seen.has(rec.id)) continue;
 		seen.add(rec.id);
-		archived.push(archivedWorkflow(rec, L));
+		archived.push(cachedArchivedWorkflow(rec, L, labelsStamp));
 	}
 	archived.sort((a, b) => b.updatedAt - a.updatedAt);
-	return [...live, ...archived];
+	const result = [...live, ...archived];
+	viewWorkflowsCache.set(raw.live, {
+		history: raw.history,
+		liveLen: raw.live.length,
+		historyLen: raw.history.length,
+		labelsStamp,
+		startedStamp,
+		result,
+	});
+	return result;
 }
 
 /** Nodes that count towards progress (external upstream refs excluded). */

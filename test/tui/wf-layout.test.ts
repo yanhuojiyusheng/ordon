@@ -169,4 +169,15 @@ describe("workflow graph layout", () => {
 		expect(wfNavigate(layout, "review", "right")).toBe("review");
 		expect(wfNavigate(layout, "impl", "left")).toBe("plan");
 	});
+
+	it("memoizes layout results per (workflow, density) across frames", () => {
+		const wf = sampleWorkflow();
+		const card1 = layoutWorkflowGraph(wf, "card");
+		const card2 = layoutWorkflowGraph(wf, "card");
+		const pill1 = layoutWorkflowGraph(wf, "pill");
+		const pill2 = layoutWorkflowGraph(wf, "pill");
+		expect(card2).toBe(card1);
+		expect(pill2).toBe(pill1);
+		expect(pill1).not.toBe(card1);
+	});
 });
