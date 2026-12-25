@@ -5378,22 +5378,7 @@ function planInFlightGraphTransition(
 		newEdgeByKey.set(edgeSemanticKey(edge), edge);
 	}
 
-	// 2) Every historical edge that has already fired (or ran) must remain present in the revised edge list.
-	const missingFired: string[] = [];
-	for (const [key, { edge, state }] of oldEdgeByKey) {
-		if ((state.token === "fired" || state.runs > 0) && !newEdgeByKey.has(key)) {
-			missingFired.push(`"${formatGraphEdgeLabel(edge, ownNode(liveWf, edge.from))}"`);
-		}
-	}
-	if (missingFired.length > 0) {
-		return {
-			ok: false,
-			status: "blocked",
-			message: `Refused: revised edges omitted historical edge(s) that already fired: ${missingFired.join(", ")}. Keep all already-fired edges in edges.`,
-		};
-	}
-
-	// 3) Protect running nodes from retroactive verdict-requirement flips or new forward incoming edges.
+	// 2) Protect running nodes from retroactive verdict-requirement flips.
 	const nextWfView = {
 		nodeOrder: compiled.nodeOrder,
 		edges: compiled.edges,
@@ -5411,8 +5396,12 @@ function planInFlightGraphTransition(
 		}
 	}
 
-	// 4) Migrate existing edge states by semantic key and validate/initialize newly added edges.
+	// 3) Migrate existing edge states by semantic key (tracking old->new edge IDs for node metadata remap)
+	// and validate/initialize newly added edges. Previously fired/traversed edges may be removed or rewired
+	// by the workflow owner (e.g. modifying a join/summary path after a loop iteration) as long as the graph
+	// remains a single connected component and running/completed node immutability holds.
 	const nextEdgeStates = Object.create(null) as Record<string, GraphEdgeState>;
+	const oldEdgeIdToNewEdgeId = new Map<string, string>();
 	const addedEdges: string[] = [];
 	let edgeMetaChanged = false;
 
@@ -5420,6 +5409,7 @@ function planInFlightGraphTransition(
 		const key = edgeSemanticKey(newEdge);
 		const prev = oldEdgeByKey.get(key);
 		if (prev) {
+			oldEdgeIdToNewEdgeId.set(prev.edge.id, newEdge.id);
 			const effMax = effectiveEdgeMax(newEdge, prev.state);
 			if (effMax !== undefined && prev.state.runs > effMax) {
 				const extraNote = (prev.state.extraMax ?? 0) > 0 ? ` (base ${newEdge.max} + ${prev.state.extraMax} extended)` : "";
@@ -5489,14 +5479,32 @@ function planInFlightGraphTransition(
 		}
 	}
 
-	// 5) Build merged node map preserving all untouched runtime node records verbatim.
+	// 4) Build merged node map preserving untouched runtime node records while remapping/clearing edge-ID pointers.
 	const touchedSet = new Set([...touched.addedNodes, ...touched.updatedNodes]);
 	const mergedNodes = Object.create(null) as Record<string, GraphNodeRecord>;
 	for (const id of compiled.nodeOrder) {
 		if (touchedSet.has(id)) {
 			mergedNodes[id] = { ...compiled.nodes[id]! };
 		} else {
-			mergedNodes[id] = ownNode(liveWf, id) ?? { ...compiled.nodes[id]! };
+			const existing = ownNode(liveWf, id);
+			if (!existing) {
+				mergedNodes[id] = { ...compiled.nodes[id]! };
+			} else {
+				const clonedNode: GraphNodeRecord = { ...existing };
+				if (clonedNode.enteredVia) {
+					const remapped = oldEdgeIdToNewEdgeId.get(clonedNode.enteredVia);
+					if (remapped) clonedNode.enteredVia = remapped;
+					else delete clonedNode.enteredVia;
+				}
+				if (clonedNode.blockedLoopEdges?.length) {
+					const remapped = clonedNode.blockedLoopEdges
+						.map((oldId) => oldEdgeIdToNewEdgeId.get(oldId))
+						.filter((newId): newId is string => Boolean(newId));
+					if (remapped.length > 0) clonedNode.blockedLoopEdges = remapped;
+					else delete clonedNode.blockedLoopEdges;
+				}
+				mergedNodes[id] = clonedNode;
+			}
 		}
 	}
 
@@ -5740,25 +5748,6 @@ async function applyInFlightGraphPatchForHost(
 			},
 		);
 		if (components.length !== 1) {
-			const allCompiledEdgeKeys = new Set<string>();
-			for (const comp of components) {
-				for (const edge of comp.edges) allCompiledEdgeKeys.add(edgeSemanticKey(edge));
-			}
-			const missingFired: string[] = [];
-			for (const edge of wf.edges) {
-				const st = ownEdgeStateOf(wf, edge.id);
-				if ((st?.token === "fired" || (st?.runs ?? 0) > 0) && !allCompiledEdgeKeys.has(edgeSemanticKey(edge))) {
-					missingFired.push(`"${formatGraphEdgeLabel(edge, ownNode(wf, edge.from))}"`);
-				}
-			}
-			if (missingFired.length > 0) {
-				return {
-					ok: false,
-					status: "blocked",
-					wfId: cleanId,
-					message: `Refused: revised edges omitted historical edge(s) that already fired: ${missingFired.join(", ")}. Keep all already-fired edges in edges.`,
-				};
-			}
 			return {
 				ok: false,
 				status: "error",

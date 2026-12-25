@@ -241,7 +241,7 @@ const commonUpdateWfProps = {
 	edges: Type.Optional(
 		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
 			description:
-				"[in-flight graph edit, single wfId only] Full revised edge list (same DSL as create_wf; omit to inherit existing edges when only patching waiting nodes). Already-fired historical edges must remain present.",
+				"[in-flight graph edit, single wfId only] Full revised edge list (same DSL as create_wf; omit to inherit existing edges when only patching waiting nodes). Already-fired/traversed edges may be removed or rewired as long as the workflow stays one connected component.",
 		}),
 	),
 	output: Type.Optional(outputSchema),

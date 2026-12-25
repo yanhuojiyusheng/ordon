@@ -2024,15 +2024,15 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect(readWorkflowLedger(h.paths).workflows[wfId]!.topologyVersion).toBeUndefined();
 
 		// 1b) Hard refusals before applying real edit:
-		// - Cannot omit already-fired historical edge `A -> B`
-		const omitFired = await h.rt.updateWf("boss", {
+		// - Cannot omit edge `A -> B` in a way that splits the workflow into disconnected components
+		const splitGraph = await h.rt.updateWf("boss", {
 			wfId,
 			nodes: { D: { target: "r1", goal: "Eval" } },
 			edges: ["B -> D", "D -> C (pass)"],
 		});
-		expect(omitFired.ok).toBe(false);
-		expect(omitFired.message).toMatch(/historical edge/i);
-		expect(omitFired.message).toContain("A -> B");
+		expect(splitGraph.ok).toBe(false);
+		expect(splitGraph.message).toMatch(/single connected component/i);
+		expect(splitGraph.message).toContain("A");
 
 		// - Cannot modify or remove completed (`A`) or running (`B`) nodes
 		expect((await h.rt.updateWf("boss", { wfId, nodes: { A: { goal: "Tamper" } } })).ok).toBe(false);
@@ -2784,5 +2784,119 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 
 		await h.rt.resumeWork();
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("allows boss to delete or rewire already-traversed join/summary and loop edges in-flight via update_wf", async () => {
+		const h = makeHarness("steward-rewire-traversed-", [
+			{ name: "w1", codename: "Min", role: "worker" },
+			{ name: "r1", codename: "Zhi", role: "reviewer" },
+			{ name: "r2", codename: "Ken", role: "reviewer" },
+			{ name: "e1", codename: "Evan", role: "explorer" },
+			{ name: "e2", codename: "Nora", role: "explorer" },
+		]);
+
+		// 1) Loop + join pipeline: fix -> (ui, ledger) -> synth -> fix (fail, max=3)
+		const created = await h.rt.createWf("boss", {
+			name: "Join Loop Pipeline",
+			nodes: {
+				fix: { target: "w1", goal: "Apply fix", writeScope: ["app.ts"] },
+				ui: { target: "r1", goal: "Check UI", readOnly: true },
+				ledger: { target: "r2", goal: "Check ledger", readOnly: true },
+				synth: { target: "e1", goal: "Synthesize verdict", readOnly: true },
+			},
+			edges: ["fix -> ui", "fix -> ledger", "ui -> synth (always)", "ledger -> synth (always)", "synth -> fix (fail, max=3)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wt = h.rt.worktreeOf(wfId)!;
+
+		// Round 1 traverses the full join + summary path and loops back to fix via synth -> fix (fail)
+		await h.waitForMemberRunning("w1");
+		expect(
+			h.deliverAs("w1", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.fix!.taskId!, "Fix round 1", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "app.ts"), "export const v = 1;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		expect(h.deliverAs("r1", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.ui!.taskId!, "UI ok", { verdict: "pass" }).ok).toBe(true);
+		expect(h.deliverAs("r2", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.ledger!.taskId!, "Ledger ok", { verdict: "pass" }).ok).toBe(true);
+		await h.waitForMemberRunning("e1");
+		expect(h.deliverAs("e1", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.synth!.taskId!, "Needs fix", { verdict: "fail" }).ok).toBe(true);
+
+		// Round 2: fix is running with enteredVia set, while ui/ledger/synth are waiting and all join/loop edges have runs=1
+		await waitFor(
+			() => {
+				const wf = readWorkflowLedger(h.paths).workflows[wfId];
+				return wf?.nodes.fix?.state === "running" && wf.nodes.fix.activations === 2 && wf.nodes.synth?.state === "waiting";
+			},
+			10_000,
+			"round 2 fix running",
+		);
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.nodes.fix!.enteredVia).toBeTruthy();
+
+		// Boss removes waiting node `synth` and the already-traversed edges (`ui -> synth`, `ledger -> synth`, `synth -> fix`),
+		// replacing them with a new summary node `final` (no back-edge).
+		const rewired = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: {
+				synth: null,
+				final: { target: "e2", goal: "New final summary", readOnly: true },
+			},
+			edges: ["fix -> ui", "fix -> ledger", "ui -> final (always)", "ledger -> final (always)"],
+		});
+		expect(rewired.ok, rewired.message).toBe(true);
+
+		const afterRewire = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(afterRewire.nodes.synth).toBeUndefined();
+		expect(afterRewire.nodes.final?.state).toBe("waiting");
+		expect(afterRewire.nodes.fix?.enteredVia, "deleting the triggering back-edge must clear fix.enteredVia").toBeUndefined();
+		expect(afterRewire.topologyHistory?.at(-1)?.removedNodes).toEqual(["synth"]);
+		expect(afterRewire.topologyHistory?.at(-1)?.removedEdges?.length).toBe(3);
+
+		// Complete fix round 2 and ui (so ui -> final fires while ledger is still running),
+		// then delete the already-fired edge `ui -> final` and insert `check` between `ui` and `final`.
+		expect(
+			h.deliverAs("w1", afterRewire.nodes.fix!.taskId!, "Fix round 2", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "app.ts"), "export const v = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		expect(h.deliverAs("r1", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.ui!.taskId!, "UI round 2", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(
+			() => {
+				const wf = readWorkflowLedger(h.paths).workflows[wfId]!;
+				const e = wf.edges.find((edge) => edge.from === "ui" && edge.to === "final");
+				return Boolean(e && wf.edgeStates[e.id]?.token === "fired");
+			},
+			10_000,
+			"ui -> final fired",
+		);
+
+		const midJoinRewire = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: {
+				check: { target: "e1", goal: "Extra UI verification", readOnly: true },
+			},
+			edges: ["fix -> ui", "fix -> ledger", "ui -> check (always)", "check -> final (always)", "ledger -> final (always)"],
+		});
+		expect(midJoinRewire.ok, midJoinRewire.message).toBe(true);
+
+		// `check` must immediately dispatch from already-done `ui`, and `final` only runs after both `check` and `ledger` finish.
+		await h.waitForMemberRunning("e1");
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.nodes.final!.state).toBe("waiting");
+		expect(h.deliverAs("e1", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.check!.taskId!, "Check ok", { verdict: "pass" }).ok).toBe(true);
+		expect(h.deliverAs("r2", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.ledger!.taskId!, "Ledger round 2", { verdict: "pass" }).ok).toBe(true);
+		await h.waitForMemberRunning("e2");
+		expect(h.deliverAs("e2", readWorkflowLedger(h.paths).workflows[wfId]!.nodes.final!.taskId!, "All good", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+			10_000,
+			"workflow awaiting settlement",
+		);
+		const finished = await h.rt.finishWf("boss", { wfId, outcome: "done", merge: true });
+		expect(finished.ok, finished.message).toBe(true);
+		expect(readFileSync(join(h.dir, "app.ts"), "utf8")).toBe("export const v = 2;\n");
 	});
 });
