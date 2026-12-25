@@ -8,7 +8,7 @@ import {
 	departmentOf,
 	membersOf,
 } from "../../team/department.js";
-import { poolBy } from "../../team/pool.js";
+import { poolBy, stripPoolPrefix } from "../../team/pool.js";
 import {
 	dissolveDepartment,
 	fireMembers,
@@ -395,14 +395,24 @@ function workflowExecutesMember(wf: GraphWorkflowRecord, memberName: string): bo
 	return false;
 }
 
-function workflowReferencesAnyMember(wf: GraphWorkflowRecord, memberNames: ReadonlySet<string>): boolean {
+function workflowReferencesAnyMember(
+	wf: GraphWorkflowRecord,
+	memberNames: ReadonlySet<string>,
+	poolNames?: ReadonlySet<string>,
+): boolean {
 	if (memberNames.has(wf.owner)) return true;
 	for (const c of wf.contributors) {
 		if (memberNames.has(c)) return true;
 	}
 	for (const node of Object.values(wf.nodes)) {
 		if (node.assignedMember && memberNames.has(node.assignedMember)) return true;
-		if (node.kind === "agent" && node.target && memberNames.has(node.target)) return true;
+		if (node.kind === "agent" && node.target) {
+			if (memberNames.has(node.target)) return true;
+			if (poolNames && poolNames.size > 0) {
+				const cleanPool = stripPoolPrefix(node.target).name;
+				if (cleanPool && poolNames.has(cleanPool)) return true;
+			}
+		}
 	}
 	return false;
 }
@@ -412,12 +422,13 @@ function openWorkflowsForTargets(
 	memberNames: ReadonlySet<string>,
 	ignoreWfId?: string,
 ): GraphWorkflowRecord[] {
+	const poolNames = poolsForMemberSet(host.team, memberNames);
 	const workflows = readWorkflowLedger(host.paths).workflows;
 	const found: GraphWorkflowRecord[] = [];
 	for (const wf of Object.values(workflows)) {
 		if (ignoreWfId && wf.id === ignoreWfId) continue;
 		if (wf.status !== "running" && wf.status !== "awaiting_settlement" && wf.status !== "blocked") continue;
-		if (workflowReferencesAnyMember(wf, memberNames)) found.push(wf);
+		if (workflowReferencesAnyMember(wf, memberNames, poolNames)) found.push(wf);
 	}
 	return found;
 }
@@ -544,7 +555,7 @@ export async function autoReleaseTemporaryMemberForHost(
 					if (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement" && liveWf.status !== "blocked") {
 						continue;
 					}
-					if (workflowReferencesAnyMember(liveWf, memberSet)) {
+					if (workflowReferencesAnyMember(liveWf, memberSet, livePools)) {
 						throw new Error(`temporary member ${name} is still part of workflow (${liveWf.id}); auto-release skipped`);
 					}
 				}
@@ -829,7 +840,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 					if (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement" && liveWf.status !== "blocked") {
 						continue;
 					}
-					if (workflowReferencesAnyMember(liveWf, memberNameSet)) {
+					if (workflowReferencesAnyMember(liveWf, memberNameSet, livePools)) {
 						throw new Error(`temporary department "${deptName}" still has open workflow ${liveWf.id}; auto-dissolve skipped`);
 					}
 				}

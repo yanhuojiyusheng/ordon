@@ -111,6 +111,7 @@ export {
 } from "./worktree/git-ops.js";
 
 export {
+	listIndexedWorktrees,
 	loadWorktreeById,
 	loadWorktrees,
 	loadWorktreesDetailed,

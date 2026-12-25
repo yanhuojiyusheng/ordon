@@ -213,6 +213,45 @@ export function loadWorktreeById(
 }
 
 /**
+ * Zero-subprocess snapshot of tracked `<state>/worktree-index/*.json` records.
+ * Safe to invoke inside synchronous `withStateLock` commits (never spawns `git rev-parse` or `git worktree list`).
+ */
+export function listIndexedWorktrees(dir: string, teamName: string = DEFAULT_TEAM): WorktreeRecord[] {
+	const anchor = canonicalDir(dir);
+	const records: WorktreeRecord[] = [];
+	const seen = new Set<string>();
+	for (const state of teamStateDirs(anchor, teamName)) {
+		const indexDir = join(state, "worktree-index");
+		let files: string[];
+		try {
+			files = readdirSync(indexDir);
+		} catch {
+			continue;
+		}
+		for (const file of files) {
+			if (!file.endsWith(".json")) continue;
+			const raw = readRegularFileSync(join(indexDir, file));
+			if (raw === undefined) continue;
+			try {
+				const parsed = JSON.parse(raw);
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+				const stored = parsed as Record<string, unknown>;
+				if (typeof stored.root !== "string" || !stored.root.trim()) continue;
+				const storedRoot = canonicalDir(stored.root);
+				const record = parseWorktreeIndexRecord(state, anchor, storedRoot, file, teamName, stored);
+				if (record && !seen.has(record.taskId)) {
+					seen.add(record.taskId);
+					records.push(record);
+				}
+			} catch {
+				// Ignore corrupt index entries in fast lock-safe scans; full git probes report them elsewhere.
+			}
+		}
+	}
+	return records;
+}
+
+/**
  * Restore the acceptance entry point from the persisted index, tolerating old git worktrees without a baseline record.
  *
  * A failed repository/worktree-list probe is returned as a structured failure instead of silently looking like an empty list:

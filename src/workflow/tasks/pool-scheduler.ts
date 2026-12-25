@@ -33,6 +33,13 @@ import {
 	type TaskDispatchSpec,
 } from "../task-deps.js";
 import { bumpTaskStateRevision, readTaskLedger } from "../task-store.js";
+import {
+	isDepartmentWorktree,
+	isScratchWorktree,
+	isSnapshotWorktree,
+	listIndexedWorktrees,
+	type WorktreeRecord,
+} from "../worktree.js";
 import { resolveTaskLineageForHost, validateTaskDependencyLinks, type DependencyHistoryMap } from "./dispatch.js";
 import type { MutateAssignedTasksFn } from "./shared.js";
 
@@ -667,12 +674,13 @@ export async function handlePoolActionForHost(
 
 	let releaseNote = "";
 	if (params.releaseMembers === true && existingPool.temporary === true && prevMembers.length > 0) {
+		const worktrees = host.worktreeList();
 		const releasable = prevMembers.filter((mName) => {
 			if (!host.team.members[mName]) return false;
 			if (!isPoolMemberIdle(host, mName)) return false;
 			const hasOpen = [...host.assignedTasks.values()].some((t) => t.target === mName);
 			if (hasOpen) return false;
-			const hasWt = host.worktreeList().some((wt) => wt.owner === mName);
+			const hasWt = worktrees.some((wt) => isBlockingPoolMemberWorktree(wt, new Set([mName])));
 			if (hasWt) return false;
 			if (host.runningBgTasksOf(mName).length > 0) return false;
 			return true;
@@ -1158,6 +1166,21 @@ export function drainPoolQueueForHost(
 
 const sweepingTempPools = new Set<string>();
 
+/**
+ * Whether `wt` is an unmerged task/pipeline worktree that must hold back temporary-pool dissolution.
+ * Personal scratch worktrees are cleaned up automatically by `cleanupScratchWorktrees` after member archival,
+ * and snapshots/department branches do not belong to a temporary pool member's release gate.
+ */
+function isBlockingPoolMemberWorktree(wt: WorktreeRecord, memberSet: ReadonlySet<string>): boolean {
+	return Boolean(
+		wt.owner &&
+			memberSet.has(wt.owner) &&
+			!isScratchWorktree(wt) &&
+			!isSnapshotWorktree(wt) &&
+			!isDepartmentWorktree(wt),
+	);
+}
+
 /** True when a pool belongs to a temporary department (or nested inside one); such pools follow the temporary department lifecycle instead of dissolving between waves. */
 function isPoolInsideTemporaryDepartment(team: Team, pool: MemberPool): boolean {
 	const dept = (pool.department ?? "").trim();
@@ -1210,7 +1233,7 @@ export async function sweepTemporaryPoolsForHost(
 			if (hasOpenTask) continue;
 			const hasPending = [...host.pending.values()].some((j) => memberSet.has(j.target));
 			if (hasPending) continue;
-			const hasWorktree = host.worktreeList().some((wt) => wt.owner && memberSet.has(wt.owner));
+			const hasWorktree = host.worktreeList().some((wt) => isBlockingPoolMemberWorktree(wt, memberSet));
 			if (hasWorktree) continue;
 			const hasBg = currentPool.members.some((m) => host.runningBgTasksOf(m).length > 0);
 			if (hasBg) continue;
@@ -1300,7 +1323,8 @@ export async function sweepTemporaryPoolsForHost(
 					if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows, disk, liveMemberSet)) {
 						throw new Error(`temporary pool "${currentPool.name}" referenced by live workflow; auto-dissolve skipped`);
 					}
-					if (host.worktreeList().some((wt) => wt.owner && liveMemberSet.has(wt.owner))) {
+					// Never spawn `git worktree list` inside `withStateLock`; read persisted `worktree-index/*.json` directly.
+					if (listIndexedWorktrees(host.cwd, host.paths.teamName).some((wt) => isBlockingPoolMemberWorktree(wt, liveMemberSet))) {
 						throw new Error(`temporary pool "${currentPool.name}" member holds an unmerged worktree; auto-dissolve skipped`);
 					}
 					if (liveMembers.some((m) => host.runningBgTasksOf(m).length > 0)) {

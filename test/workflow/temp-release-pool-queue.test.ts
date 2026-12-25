@@ -332,4 +332,110 @@ describe("Temporary auto-release respects queued pool tasks", () => {
 		expect(finalTeam.members.race_exp).toBeUndefined();
 		expect(finalTeam.archived?.race_exp).toBeGreaterThan(0);
 	});
+
+	it("auto-dissolves a standalone temporary pool even when a member holds a personal scratch worktree without calling worktreeList inside state lock", async () => {
+		const dir = freshGitRepo("pool-scratch-dissolve");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hireWithExistingMoves(
+			[{ name: "scratch_w", codename: "ScratchW", role: "worker", department: "", temporary: true }],
+			[],
+			undefined,
+			undefined,
+			[{ name: "scratch_pool", role: "worker", temporary: true, hiredMembers: ["scratch_w"], existingMembers: [] }],
+		);
+		expect(hired.ok, hired.message).toBe(true);
+
+		const gates = installGatedRunner(rt, new Set(["scratch_w"]));
+		// Dispatch a non-isolated write task to `scratch_pool` so `scratch_w` can create a personal scratch worktree while active.
+		const task = await rt.createTask("scratch_pool", "Write task with scratch", "boss", undefined, { isolate: false });
+		await waitFor(() => gates.has(`scratch_w:${task.taskId}`));
+
+		const scratchRes = await rt.handleMemberRpc("scratch_w", {
+			kind: "worktree",
+			requestId: "req-scratch-create",
+			generation: loadTeam(rt.paths).members.scratch_w?.generation ?? 1,
+			action: "create",
+			tag: "exp",
+		});
+		expect(scratchRes.ok, scratchRes.text).toBe(true);
+		expect(rt.worktreeList().some((wt) => wt.owner === "scratch_w" && wt.kind === "scratch")).toBe(true);
+
+		// Spy on host.worktreeList to verify it is NOT invoked inside the synchronous state-lock commit path (beforeCommit).
+		const origList = rt.worktreeList.bind(rt);
+		let listCallsDuringCommit = 0;
+		let insideCommit = false;
+		const roster = (rt as unknown as { roster: { commitRosterChange: (...args: unknown[]) => unknown } }).roster;
+		const origCommit = roster.commitRosterChange.bind(roster);
+		roster.commitRosterChange = (...args: unknown[]) => {
+			insideCommit = true;
+			try {
+				return origCommit(...args);
+			} finally {
+				insideCommit = false;
+			}
+		};
+		rt.worktreeList = () => {
+			if (insideCommit) listCallsDuringCommit += 1;
+			return origList();
+		};
+
+		gates.get(`scratch_w:${task.taskId}`)?.();
+		await waitFor(() => readTaskLedger(rt.paths).get(task.taskId)?.state !== "active");
+		const fin = await rt.finishTask("boss", task.taskId, { outcome: "done" });
+		expect(fin.ok, fin.message).toBe(true);
+
+		// Pool & member must auto-dissolve cleanly (scratch worktree must NOT deadlock dissolution),
+		// and `worktreeList()` must never run inside `commitRosterChange`'s state lock.
+		const after = loadTeam(rt.paths);
+		expect(poolBy(after, "scratch_pool")).toBeUndefined();
+		expect(after.members.scratch_w).toBeUndefined();
+		expect(listCallsDuringCommit).toBe(0);
+	});
+
+	it("keeps a temporary pool member alive while a live workflow has a waiting node targeting pool:<name>", async () => {
+		const dir = freshGitRepo("temp-member-waiting-pool-wf");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "lead_w", codename: "LeadW", role: "worker" },
+			{ name: "temp_rev", codename: "TempRev", role: "reviewer", temporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		const pool = await rt.handlePoolAction("boss", {
+			action: "create",
+			name: "qa_pool",
+			role: "reviewer",
+			members: ["temp_rev"],
+		});
+		expect(pool.ok, pool.message).toBe(true);
+
+		const gates = installGatedRunner(rt, new Set(["lead_w", "temp_rev"]));
+
+		// Start a 2-step workflow where step1 (lead_w) runs first and step2 (waiting) targets `pool:qa_pool`.
+		const wf = await rt.createWf("boss", {
+			nodes: {
+				build: { target: "lead_w", goal: "Build change", readOnly: true },
+				verify: { target: "pool:qa_pool", goal: "Verify change", readOnly: true },
+			},
+			edges: ["build -> verify"],
+		});
+		expect(wf.ok, wf.message).toBe(true);
+		await waitFor(() => [...gates.keys()].some((k) => k.startsWith("lead_w:")));
+
+		// Meanwhile, finish a separate ad-hoc task for temp_rev: auto-release MUST see the waiting `pool:qa_pool` node
+		// in the live workflow and keep temp_rev on the roster until the workflow completes.
+		const sideTask = await rt.createTask("temp_rev", "Ad-hoc side check", "boss", undefined, { readOnly: true });
+		await waitFor(() => gates.has(`temp_rev:${sideTask.taskId}`));
+		gates.get(`temp_rev:${sideTask.taskId}`)?.();
+		await waitFor(() => readTaskLedger(rt.paths).get(sideTask.taskId)?.state !== "active");
+		const sideFin = await rt.finishTask("boss", sideTask.taskId, { outcome: "done" });
+		expect(sideFin.ok, sideFin.message).toBe(true);
+
+		expect(
+			loadTeam(rt.paths).members.temp_rev,
+			"temp member in pool referenced by waiting workflow node `pool:qa_pool` must NOT auto-release early",
+		).toBeDefined();
+
+		// Cancel the live workflow so runtime stops cleanly.
+		await rt.finishWf("boss", { wfId: wf.wfId!, outcome: "cancelled" });
+	});
 });
