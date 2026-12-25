@@ -31,6 +31,7 @@ const READ_ONLY_COMMANDS = new Set([
 	"git",
 	"echo", "printf", "date", "whoami", "uname", "printenv",
 	"pnpm", "npm", "yarn", "tsc", "jq", "yq",
+	"cargo", "go", "pytest", "ruff", "mypy", "vitest", "biome",
 ]);
 
 /* Blocked as soon as it appears (writes files, changes the repo, runs network installs). */
@@ -689,6 +690,162 @@ function isTscNoEmitCheck(args: readonly string[], cwd?: string): boolean {
 	return true;
 }
 
+const CARGO_READ_ONLY_SUBCOMMANDS = new Set(["test", "check", "clippy"]);
+const CARGO_SAFE_GLOBAL_BOOL_FLAGS = new Set(["-q", "--quiet", "-v", "-vv", "--verbose", "--offline", "--frozen", "--locked"]);
+const CARGO_UNSAFE_FLAGS = /^--(?:fix|allow-dirty|allow-staged|allow-no-vcs|config|target-dir|out-dir|artifact-dir|output)(?:=|$)/i;
+
+function isReadOnlyCargoArgs(args: readonly string[], cwd?: string): boolean {
+	let idx = 0;
+	while (idx < args.length && args[idx]!.startsWith("-")) {
+		const w = args[idx]!;
+		if (CARGO_SAFE_GLOBAL_BOOL_FLAGS.has(w)) {
+			idx += 1;
+			continue;
+		}
+		if (w === "--color") {
+			if (idx + 1 >= args.length) return false;
+			idx += 2;
+			continue;
+		}
+		if (w.startsWith("--color=")) {
+			idx += 1;
+			continue;
+		}
+		return false;
+	}
+	const sub = (args[idx] ?? "").toLowerCase();
+	if (!CARGO_READ_ONLY_SUBCOMMANDS.has(sub)) return false;
+	const rest = args.slice(idx + 1);
+	for (let i = 0; i < rest.length; i += 1) {
+		const w = rest[i]!;
+		if (w === "--") break;
+		if (CARGO_UNSAFE_FLAGS.test(w)) return false;
+		if (w === "-Z" || w.startsWith("-Z") || w === "-C" || w.startsWith("-C")) return false;
+		if (w === "--manifest-path" || w.startsWith("--manifest-path=")) {
+			const val = w.includes("=") ? w.slice(w.indexOf("=") + 1) : rest[i + 1];
+			if (!val || !isSafePackageManagerOptionValue("--dir", dirname(val), cwd)) return false;
+			if (!w.includes("=")) i += 1;
+		}
+	}
+	return true;
+}
+
+const GO_READ_ONLY_SUBCOMMANDS = new Set(["test", "vet"]);
+const GO_UNSAFE_FLAGS = /^-{1,2}(?:exec|toolexec|vettool|c|o|coverprofile|cpuprofile|memprofile|blockprofile|mutexprofile|trace|outputdir|overlay|modfile|C)(?:=|$)/;
+
+function isReadOnlyGoArgs(args: readonly string[]): boolean {
+	const sub = (args[0] ?? "").toLowerCase();
+	if (!GO_READ_ONLY_SUBCOMMANDS.has(sub)) return false;
+	for (let i = 1; i < args.length; i += 1) {
+		const w = args[i]!;
+		if (w === "--") break;
+		if (GO_UNSAFE_FLAGS.test(w)) return false;
+		if (w === "-mod" || w === "--mod") {
+			const val = (args[i + 1] ?? "").toLowerCase();
+			if (val !== "readonly" && val !== "vendor") return false;
+			i += 1;
+			continue;
+		}
+		if (/^-{1,2}mod=(.+)$/i.test(w)) {
+			const val = w.slice(w.indexOf("=") + 1).toLowerCase();
+			if (val !== "readonly" && val !== "vendor") return false;
+		}
+	}
+	return true;
+}
+
+const PYTEST_UNSAFE_LONG_FLAGS =
+	/^--(?:config-file|rootdir|override-ini|basetemp|cache-clear|junitxml|junit-xml|result-log|log-file|cov|cov-report|cov-config|html|self-contained-html|output|report|snapshot-update|update-snapshots|force-regen|regen-all|plugins?)(?:=|$)/i;
+
+function isReadOnlyPytestArgs(args: readonly string[]): boolean {
+	for (let i = 0; i < args.length; i += 1) {
+		const w = args[i]!;
+		if (w === "--") break;
+		if (PYTEST_UNSAFE_LONG_FLAGS.test(w)) return false;
+		if (hasShortFlag(w, "c") || hasShortFlag(w, "o") || hasShortFlag(w, "p")) return false;
+	}
+	return true;
+}
+
+const RUFF_UNSAFE_LONG_FLAGS =
+	/^--(?:fix|fix-only|unsafe-fixes|add-noqa|watch|config|output-file|cache-dir|show-fixes)(?:=|$)/i;
+
+function isReadOnlyRuffArgs(args: readonly string[]): boolean {
+	const sub = (args[0] ?? "").toLowerCase();
+	if (sub !== "check" && sub !== "format") return false;
+	let sawCheckOrDiff = false;
+	for (let i = 1; i < args.length; i += 1) {
+		const w = args[i]!;
+		if (w === "--") break;
+		if (w === "--check" || w === "--diff") {
+			sawCheckOrDiff = true;
+			continue;
+		}
+		if (RUFF_UNSAFE_LONG_FLAGS.test(w)) return false;
+		if (hasShortFlag(w, "w") || hasShortFlag(w, "c") || hasShortFlag(w, "o")) return false;
+	}
+	return sub === "check" || sawCheckOrDiff;
+}
+
+const MYPY_UNSAFE_LONG_FLAGS =
+	/^--(?:command|config-file|shadow-file|custom-typeshed-dir|cache-dir|sqlite-cache|install-types|junit-xml|junit-format|output|.*-report)(?:=|$)/i;
+
+function isReadOnlyMypyArgs(args: readonly string[]): boolean {
+	for (let i = 0; i < args.length; i += 1) {
+		const w = args[i]!;
+		if (w === "--") break;
+		if (MYPY_UNSAFE_LONG_FLAGS.test(w)) return false;
+		if (hasShortFlag(w, "c")) return false;
+	}
+	return true;
+}
+
+function isReadOnlyVitestArgs(args: readonly string[], cwd?: string): boolean {
+	const sub = (args[0] ?? "").toLowerCase();
+	const hasExplicitRunSub = sub === "run";
+	const hasRunFlag = args.some((w) => w === "--run" || w === "--run=true");
+	if (!hasExplicitRunSub && !hasRunFlag) return false;
+	const rest = hasExplicitRunSub ? args.slice(1) : args;
+	const hasPkgWriteShort = (w: string): boolean => PACKAGE_WRITE_SHORT_CHARS.some((c) => hasShortFlag(w, c));
+	for (let i = 0; i < rest.length; i += 1) {
+		const raw = rest[i]!;
+		if (raw === "--") break;
+		const name = raw.toLowerCase().split("=")[0] ?? raw.toLowerCase();
+		if (PACKAGE_WRITE_FLAGS.test(raw) || hasPkgWriteShort(raw) || hasShortFlag(raw, "c")) return false;
+		if (name === "--watch" || name === "--merge-reports" || name === "--standalone") return false;
+		if (name === "--root" || name === "--dir" || name === "-r") {
+			const val = raw.includes("=") ? raw.slice(raw.indexOf("=") + 1) : rest[i + 1];
+			if (!val || !isSafePackageManagerOptionValue("--dir", val, cwd)) return false;
+			if (!raw.includes("=")) i += 1;
+			continue;
+		}
+		const safeValues = PACKAGE_SAFE_OPTION_VALUES.get(name);
+		if (safeValues) {
+			const eq = raw.indexOf("=");
+			const value = eq >= 0 ? raw.slice(eq + 1) : rest[i + 1];
+			if (value === undefined || !safeValues.includes(value.toLowerCase())) return false;
+			if (eq < 0) i += 1;
+			continue;
+		}
+		if (PACKAGE_EXEC_OR_WRITE_FLAGS.test(raw)) return false;
+	}
+	return true;
+}
+
+const BIOME_READ_ONLY_SUBCOMMANDS = new Set(["lint", "check", "ci"]);
+const BIOME_UNSAFE_FLAGS = /^--(?:write|unsafe|apply|apply-unsafe|fix|suppress|config-path|reporter-output|log-path|log-file)(?:=|$)/i;
+
+function isReadOnlyBiomeArgs(args: readonly string[]): boolean {
+	const sub = (args[0] ?? "").toLowerCase();
+	if (!BIOME_READ_ONLY_SUBCOMMANDS.has(sub)) return false;
+	for (let i = 1; i < args.length; i += 1) {
+		const w = args[i]!;
+		if (w === "--") break;
+		if (BIOME_UNSAFE_FLAGS.test(w)) return false;
+	}
+	return true;
+}
+
 /* Whether a single subcommand is read-only (redirects/command substitutions outside quotes are already blocked in `scanCommands`). */
 function isReadOnlySegment(segment: string, cwd?: string): boolean {
 	const text = segment.trim();
@@ -872,6 +1029,13 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
 		if (hasTscEmitBypass(restArgs)) return false;
 		return true;
 	}
+	if (cmd === "cargo") return isReadOnlyCargoArgs(args, cwd);
+	if (cmd === "go") return isReadOnlyGoArgs(args);
+	if (cmd === "pytest") return isReadOnlyPytestArgs(args);
+	if (cmd === "ruff") return isReadOnlyRuffArgs(args);
+	if (cmd === "mypy") return isReadOnlyMypyArgs(args);
+	if (cmd === "vitest") return isReadOnlyVitestArgs(args, cwd);
+	if (cmd === "biome") return isReadOnlyBiomeArgs(args);
  // `node` / `npx` / `env` can execute anything: they are not on this allowlist and never pass.
 	if (["node", "npx", "env", "sudo", "xargs", "watch"].includes(cmd)) return false;
 	if (!READ_ONLY_COMMANDS.has(cmd)) return false;

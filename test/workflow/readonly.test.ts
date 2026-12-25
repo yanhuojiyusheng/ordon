@@ -192,3 +192,97 @@ it("blocks bash array-subscript arithmetic builtins that can execute single-quot
 		expect(isReadOnlyCommand(command), command).toBe(false);
 	}
 });
+
+it("allows safe read-only multi-language test/lint toolchains in degraded non-bwrap mode while rejecting write/exec bypasses", () => {
+	const allowed = [
+		// Rust / Cargo
+		"cargo test",
+		"cargo test --workspace -- --nocapture",
+		"cargo check --all-targets",
+		"cargo clippy --all-targets -- -D warnings",
+		"cargo -q check --offline",
+		// Go
+		"go test ./...",
+		"go test -v -race -run TestAuth ./pkg/...",
+		"go test -mod=readonly ./...",
+		"go vet ./...",
+		// Python
+		"pytest",
+		"pytest -q tests/test_auth.py -k 'login and not slow'",
+		"ruff check src tests",
+		"ruff format --check src",
+		"ruff format --diff src",
+		"mypy src --strict --no-incremental",
+		// JS / TS
+		"vitest run test/unit.test.ts",
+		"vitest run -t 'parses token' --reporter=verbose --configLoader native",
+		"biome lint src test scripts",
+		"biome check src",
+		"biome ci src",
+	];
+	for (const command of allowed) {
+		expect(isReadOnlyCommand(command), `expected read-only command to pass: ${command}`).toBe(true);
+	}
+
+	const blocked = [
+		// Cargo write/exec/config bypasses
+		"cargo build",
+		"cargo run",
+		"cargo fmt",
+		"cargo fix --allow-dirty",
+		"cargo clippy --fix --allow-dirty",
+		"cargo test --config 'build.rustc-wrapper=\"sh\"'",
+		"cargo check --target-dir /tmp/out",
+		"cargo test -Z unstable-options",
+		"cargo test --manifest-path /tmp/evil/Cargo.toml",
+		// Go write/exec bypasses
+		"go run main.go",
+		"go build ./...",
+		"go test -exec 'sh -c id' ./...",
+		"go test -toolexec=/tmp/evil ./...",
+		"go vet -vettool=/tmp/evil ./...",
+		"go test -coverprofile=cov.out ./...",
+		"go test -c -o /tmp/test.bin ./...",
+		"go test -mod=mod ./...",
+		// Pytest write/config/plugin bypasses
+		"pytest -c /tmp/evil.ini",
+		"pytest --config-file=/tmp/evil.ini",
+		"pytest -o addopts='--cov=src'",
+		"pytest -p evil_plugin",
+		"pytest --cov=src",
+		"pytest --junitxml=out.xml",
+		"pytest --basetemp=/tmp/x",
+		"pytest --snapshot-update",
+		// Ruff write/config bypasses
+		"ruff format src",
+		"ruff check --fix src",
+		"ruff check --unsafe-fixes src",
+		"ruff check -c /tmp/ruff.toml src",
+		"ruff check -o out.txt src",
+		"ruff check --watch src",
+		// Mypy exec/report/config bypasses
+		"mypy -c 'import os; os.system(\"id\")'",
+		"mypy --config-file /tmp/mypy.ini src",
+		"mypy --html-report /tmp/rep src",
+		"mypy --cache-dir /tmp/cache src",
+		"mypy --install-types src",
+		// Vitest watch/write/config bypasses
+		"vitest",
+		"vitest run -u",
+		"vitest run --update",
+		"vitest run --coverage",
+		"vitest run --config /tmp/vitest.config.ts",
+		"vitest run --outputFile out.json",
+		"vitest run --watch",
+		// Biome write/suppress/config bypasses
+		"biome format src",
+		"biome lint --write src",
+		"biome check --write --unsafe src",
+		"biome lint --suppress src",
+		"biome lint --config-path /tmp/biome.json src",
+		"biome check --apply src",
+	];
+	for (const command of blocked) {
+		expect(isReadOnlyCommand(command), `expected unsafe command to be blocked: ${command}`).toBe(false);
+	}
+});

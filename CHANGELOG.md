@@ -4,6 +4,7 @@
 
 ### Added
 
+- Expanded the degraded non-`bwrap` `isReadOnlyCommand` allowlist (`src/workflow/readonly.ts`) with safe read-only parameter subsets for `cargo test|check|clippy`, `go test|vet`, `pytest`, `ruff check|format --check`, `mypy`, `vitest run`, and `biome lint|check|ci` while strictly blocking write, auto-fix, report/output, config-override, and external-exec flags.
 - Added language-agnostic persistent per-member cache mounts (`<projectRoot>/.pi/steward/tmp/cache/<member>`, fail-closed against symlinks) in Linux `bwrap` read-only and worktree sandboxes (`XDG_CACHE_HOME`, `GOCACHE`, `MYPY_CACHE_DIR`, `RUFF_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `GRADLE_USER_HOME`, `npm_config_cache`, plus `CARGO_TARGET_DIR` in read-only sandboxes), and extended `rewriteWorktreeBashEnv` / `resolveWorktreeBinDirs` to project main-repo (or worktree-local) `.venv/bin` onto `PATH` alongside `node_modules/.bin`.
 - Added a syntax-highlighted `create_wf` code view toggle (`c`) inside `/steward view` `[5] Workflows` and its Global Running Workflows Overview (`a`), rendering the M13-redacted `create_wf({ name, nodes, edges, output })` definition with inline live/archived node and edge status annotations, selected-node markers, vertical scrolling (`↑`/`↓`/`PgUp`/`PgDn`/`g`/`G`/wheel), and clean `c`/`Esc` return to the graph or global overview.
 
