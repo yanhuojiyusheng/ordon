@@ -693,6 +693,7 @@ export function launchRun(
 						? worktreeSandboxCommand(cmd, dir, {
 								projectRoot: host.cwd,
 								...(ownerOwnWorktreesDir ? { ownWorktreesDir: ownerOwnWorktreesDir } : {}),
+								cacheKey: wf.owner,
 							})
 						: undefined
 			: undefined;

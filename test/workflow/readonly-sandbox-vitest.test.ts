@@ -7,6 +7,7 @@ import { guardReadOnlyTaskBashCall } from "../../src/rack/worktree-guard.js";
 import {
 	ephemeralNodeModulesMounts,
 	hostCredentialMaskMounts,
+	resolveSafeStewardCacheDir,
 	resolveSafeStewardTmpDir,
 	sandboxAvailable,
 	sandboxCommand,
@@ -271,6 +272,83 @@ it("bwrap hardening: adds --unshare-pid/--unshare-ipc, masks host credentials, a
 	} finally {
 		rmSync(fakeHome, { recursive: true, force: true });
 		rmSync(fakeAgent, { recursive: true, force: true });
+		rmSync(repo, { recursive: true, force: true });
+	}
+});
+
+it("sandboxCommand & worktreeSandboxCommand wire persistent per-member language-agnostic cache dirs fail-closed", () => {
+	const repo = mkdtempSync(join(tmpdir(), "steward-bwrap-cache-"));
+	const wt = join(repo, "wt");
+	mkdirSync(wt, { recursive: true });
+	try {
+		const cacheDir = resolveSafeStewardCacheDir(repo, "worker-1");
+		const realRepo = realpathSync(repo);
+		expect(cacheDir).toBe(join(realRepo, ".pi", "steward", "tmp", "cache", "worker-1"));
+		expect(existsSync(cacheDir!)).toBe(true);
+
+		// Path traversal characters in cacheKey are sanitized so cache never escapes `.pi/steward/tmp/cache/`.
+		const escaped = resolveSafeStewardCacheDir(repo, "../../escape/name");
+		expect(escaped?.startsWith(join(realRepo, ".pi", "steward", "tmp", "cache") + "/")).toBe(true);
+
+		// Symlinked cache entry fails closed.
+		const outside = mkdtempSync(join(tmpdir(), "steward-bwrap-cache-out-"));
+		try {
+			symlinkSync(outside, join(realRepo, ".pi", "steward", "tmp", "cache", "poisoned"));
+			expect(resolveSafeStewardCacheDir(repo, "poisoned")).toBeUndefined();
+		} finally {
+			rmSync(outside, { recursive: true, force: true });
+		}
+
+		const envVal = (argv: string[], key: string): string | undefined => {
+			for (let i = 0; i < argv.length - 2; i += 1) {
+				if (argv[i] === "--setenv" && argv[i + 1] === key) return argv[i + 2];
+			}
+			return undefined;
+		};
+
+		if (process.platform === "linux") {
+			const roArgv = sandboxCommand("true", wt, { projectRoot: repo, cacheKey: "reviewer-a" });
+			if (roArgv) {
+				const base = join(realRepo, ".pi", "steward", "tmp", "cache", "reviewer-a");
+				expect(envVal(roArgv, "XDG_CACHE_HOME")).toBe(`${base}/xdg`);
+				expect(envVal(roArgv, "GOCACHE")).toBe(`${base}/go-build`);
+				expect(envVal(roArgv, "CARGO_TARGET_DIR")).toBe(`${base}/cargo-target`);
+				expect(envVal(roArgv, "MYPY_CACHE_DIR")).toBe(`${base}/mypy`);
+				expect(envVal(roArgv, "RUFF_CACHE_DIR")).toBe(`${base}/ruff`);
+				expect(envVal(roArgv, "UV_CACHE_DIR")).toBe(`${base}/uv`);
+				expect(envVal(roArgv, "PIP_CACHE_DIR")).toBe(`${base}/pip`);
+				expect(envVal(roArgv, "GRADLE_USER_HOME")).toBe(`${base}/gradle`);
+				expect(envVal(roArgv, "npm_config_cache")).toBe(`${base}/npm`);
+			}
+
+			const wtArgv = worktreeSandboxCommand("true", wt, { projectRoot: repo, cacheKey: "worker-b" });
+			if (wtArgv) {
+				const base = join(realRepo, ".pi", "steward", "tmp", "cache", "worker-b");
+				expect(envVal(wtArgv, "XDG_CACHE_HOME")).toBe(`${base}/xdg`);
+				expect(envVal(wtArgv, "GOCACHE")).toBe(`${base}/go-build`);
+				expect(envVal(wtArgv, "UV_CACHE_DIR")).toBe(`${base}/uv`);
+				expect(envVal(wtArgv, "MYPY_CACHE_DIR")).toBe(`${base}/mypy`);
+				expect(envVal(wtArgv, "GRADLE_USER_HOME")).toBe(`${base}/gradle`);
+				// Writable worktrees keep default local `target/` layout (CARGO_TARGET_DIR only forced in read-only sandbox).
+				expect(envVal(wtArgv, "CARGO_TARGET_DIR")).toBeUndefined();
+			}
+
+			// Live bwrap persistence check: writes to $GOCACHE survive across consecutive worktree sandbox calls.
+			if (sandboxAvailable(wt)) {
+				const writeArgv = worktreeSandboxCommand('mkdir -p "$GOCACHE" && echo cached-go > "$GOCACHE/stamp"', wt, {
+					projectRoot: repo,
+					cacheKey: "worker-persist",
+				})!;
+				execFileSync(writeArgv[0]!, writeArgv.slice(1), { stdio: "pipe" });
+				const readArgv = worktreeSandboxCommand('cat "$GOCACHE/stamp"', wt, {
+					projectRoot: repo,
+					cacheKey: "worker-persist",
+				})!;
+				const out = execFileSync(readArgv[0]!, readArgv.slice(1), { encoding: "utf8" }).trim();
+				expect(out).toBe("cached-go");
+			}
+		}
+	} finally {
 		rmSync(repo, { recursive: true, force: true });
 	}
 });

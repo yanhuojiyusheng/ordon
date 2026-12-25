@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { checkWorktreeToolCall, findWriteScopeViolationPath, formatDeliveredFrozenBlockReason, isManagerRootRepoWritePath, isReadOnlyTaskAllowedWritePath, isWorktreeNodeModulesWritePath, isWorktreeOutOfBoundsWritePath, READONLY_TASK_WRITE_BLOCK_REASON, WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON, WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON, WORKTREE_OUTSIDE_WRITE_BLOCK_REASON } from "../../src/rack/worktree-guard.ts";
+import { checkWorktreeToolCall, findWriteScopeViolationPath, formatDeliveredFrozenBlockReason, isManagerRootRepoWritePath, isReadOnlyTaskAllowedWritePath, isWorktreeNodeModulesWritePath, isWorktreeOutOfBoundsWritePath, READONLY_TASK_WRITE_BLOCK_REASON, resolveWorktreeBinDirs, rewriteWorktreeBashEnv, WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON, WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON, WORKTREE_OUTSIDE_WRITE_BLOCK_REASON } from "../../src/rack/worktree-guard.ts";
 import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 describe("worktree-guard-dangling-symlink", () => {
@@ -658,6 +658,29 @@ describe("worktree-guard-root-artifact-paths", () => {
 			expect(findWriteScopeViolationPath(join(worktree, "src/x/.pi/steward/tmp/note.md"), worktree, ["README.md"], repo)).toBe(
 				"src/x/.pi/steward/tmp/note.md",
 			);
+		});
+	});
+
+	describe("worktree-guard: multi-language .venv/bin and node_modules/.bin PATH projection", () => {
+		it("projects main-repo .venv/bin alongside node_modules/.bin and prefers worktree-local overrides", () => {
+			const { repo, worktree } = createFixture();
+			const venvSub = process.platform === "win32" ? "Scripts" : "bin";
+			const mainNmBin = join(repo, "node_modules", ".bin");
+			const mainVenvBin = join(repo, ".venv", venvSub);
+			mkdirSync(mainNmBin, { recursive: true });
+			mkdirSync(mainVenvBin, { recursive: true });
+
+			expect(resolveWorktreeBinDirs(worktree, repo)).toEqual([mainNmBin, mainVenvBin]);
+
+			const rec = { toolName: "bash", input: { command: "pytest -q" } };
+			expect(rewriteWorktreeBashEnv(rec, worktree, { isolated: true, repoRoot: repo })).toBe(true);
+			expect(rec.input.command).toContain(mainNmBin);
+			expect(rec.input.command).toContain(mainVenvBin);
+
+			// A worktree-local `.venv/bin` overrides the main repo's `.venv/bin` while preserving `node_modules/.bin`.
+			const wtVenvBin = join(worktree, ".venv", venvSub);
+			mkdirSync(wtVenvBin, { recursive: true });
+			expect(resolveWorktreeBinDirs(worktree, repo)).toEqual([mainNmBin, wtVenvBin]);
 		});
 	});
 });

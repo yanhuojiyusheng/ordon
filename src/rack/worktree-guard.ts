@@ -34,6 +34,7 @@ export {
 	remapRelativeStewardTmpPath,
 	findWriteScopeViolationPath,
 	resolveWorktreeBinDir,
+	resolveWorktreeBinDirs,
 	rewriteWorktreeBashEnv,
 	containsGitStashCommand,
 	containsWorktreeDepInstallCommand,

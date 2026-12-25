@@ -1111,6 +1111,88 @@ export function stewardTmpMount(
 	return ["--bind", safeTmp, safeTmp];
 }
 
+function sanitizeSandboxCacheKey(raw: string | undefined): string {
+	const cleaned = (raw ?? "shared")
+		.trim()
+		.replace(/[^a-zA-Z0-9._-]+/g, "_")
+		.replace(/^\.+/, "")
+		.slice(0, 64);
+	return cleaned || "shared";
+}
+
+/**
+ * Safely resolves (and creates if absent) `<projectRoot>/.pi/steward/tmp/cache/<cacheKey>` for cross-command
+ * per-member build/test caches inside Linux `bwrap` sandboxes (Go, Cargo, mypy, ruff, uv, pip, Gradle, npm, XDG).
+ *
+ * Fail-closed: walks `cache/<cacheKey>` one segment at a time under the verified `resolveSafeStewardTmpDir`
+ * directory and refuses any symbolic link or non-directory.
+ */
+export function resolveSafeStewardCacheDir(projectRoot: string, cacheKey?: string): string | undefined {
+	const safeTmp = resolveSafeStewardTmpDir(projectRoot);
+	if (!safeTmp) return undefined;
+	const safeKey = sanitizeSandboxCacheKey(cacheKey);
+	let cur = safeTmp;
+	for (const seg of ["cache", safeKey] as const) {
+		const next = join(cur, seg);
+		try {
+			const st = lstatSync(next);
+			if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+			try {
+				mkdirSync(next);
+			} catch (mkErr) {
+				if ((mkErr as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
+			}
+			try {
+				const st = lstatSync(next);
+				if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
+			} catch {
+				return undefined;
+			}
+		}
+		cur = next;
+	}
+	try {
+		const finalStat = lstatSync(cur);
+		if (finalStat.isSymbolicLink() || !finalStat.isDirectory()) return undefined;
+		const finalReal = realpathSync(cur);
+		if (finalReal !== cur) return undefined;
+		return finalReal;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Build language-agnostic `--setenv` cache redirects for Linux `bwrap` sandboxes:
+ * - prefers the persistent per-member `<projectRoot>/.pi/steward/tmp/cache/<member>` directory (when mounted writable)
+ *   so Go/uv/mypy/ruff/pip/Gradle/npm caches survive across bash calls without polluting the repo or `$HOME`;
+ * - falls back to `/tmp/.steward-cache` when `/tmp` is tmpfs-mounted and no persistent steward tmp mount exists;
+ * - sets `CARGO_TARGET_DIR` in read-only sandboxes so `cargo check`/`cargo test`/`cargo clippy` do not hit `EROFS`.
+ */
+function buildSandboxCacheEnv(
+	cacheDir: string | undefined,
+	options: { mountTmpfs: boolean; includeCargoTargetDir: boolean },
+): string[] {
+	const base = cacheDir ?? (options.mountTmpfs ? "/tmp/.steward-cache" : undefined);
+	if (!base) return [];
+	const env: string[] = [
+		"--setenv", "XDG_CACHE_HOME", `${base}/xdg`,
+		"--setenv", "GOCACHE", `${base}/go-build`,
+		"--setenv", "MYPY_CACHE_DIR", `${base}/mypy`,
+		"--setenv", "RUFF_CACHE_DIR", `${base}/ruff`,
+		"--setenv", "UV_CACHE_DIR", `${base}/uv`,
+		"--setenv", "PIP_CACHE_DIR", `${base}/pip`,
+		"--setenv", "GRADLE_USER_HOME", `${base}/gradle`,
+		"--setenv", "npm_config_cache", `${base}/npm`,
+	];
+	if (options.includeCargoTargetDir) {
+		env.push("--setenv", "CARGO_TARGET_DIR", `${base}/cargo-target`);
+	}
+	return env;
+}
+
 const HOST_CREDENTIAL_MASK_DIRS = [
 	".ssh",
 	".aws",
@@ -1273,7 +1355,7 @@ function buildTmpAndRebindMounts(
 export function sandboxCommand(
 	command: string,
 	cwd?: string,
-	options?: { useTmpOverlay?: boolean; projectRoot?: string; homeDir?: string; agentDir?: string },
+	options?: { useTmpOverlay?: boolean; projectRoot?: string; homeDir?: string; agentDir?: string; cacheKey?: string },
 ): string[] | undefined {
 	if (process.platform !== "linux") return undefined;
 	const bwrap = findOnPath("bwrap");
@@ -1289,6 +1371,14 @@ export function sandboxCommand(
 				});
 	const tmpMounts = target === "/" ? [] : stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
 	const stewardTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
+	const cacheDir =
+		stewardTmpDir && options?.projectRoot
+			? resolveSafeStewardCacheDir(options.projectRoot, options.cacheKey)
+			: undefined;
+	const cacheEnv =
+		target === "/"
+			? []
+			: buildSandboxCacheEnv(cacheDir, { mountTmpfs, includeCargoTargetDir: true });
 	const credMasks =
 		target === "/"
 			? []
@@ -1316,6 +1406,7 @@ export function sandboxCommand(
 		...nmMounts,
 		...tmpMounts,
 		...(stewardTmpDir ? ["--setenv", "STEWARD_TMP_DIR", stewardTmpDir] : []),
+		...cacheEnv,
 		"--chdir", target,
 		"--die-with-parent",
 		"--",
@@ -1436,7 +1527,7 @@ export function shellJoin(argv: string[]): string {
 export function rewriteReadOnlyBashToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { enabled?: boolean; sandboxAvailable?: (dir: string) => boolean; projectRoot?: string } = {},
+	options: { enabled?: boolean; sandboxAvailable?: (dir: string) => boolean; projectRoot?: string; cacheKey?: string } = {},
 ): boolean {
 	if (options.enabled === false) return false;
 	if (record.toolName !== "bash") return false;
@@ -1445,7 +1536,10 @@ export function rewriteReadOnlyBashToolCall(
 	if (!args || !command?.trim()) return false;
 	const checkSandbox = options.sandboxAvailable ?? sandboxAvailable;
 	if (!checkSandbox(cwd)) return false;
-	const argv = sandboxCommand(command, cwd, options.projectRoot ? { projectRoot: options.projectRoot } : undefined);
+	const argv = sandboxCommand(command, cwd, {
+		...(options.projectRoot ? { projectRoot: options.projectRoot } : {}),
+		...(options.cacheKey ? { cacheKey: options.cacheKey } : {}),
+	});
 	if (!argv) return false;
 	args.command = shellJoin(argv);
 	return true;
@@ -1577,6 +1671,7 @@ export function worktreeSandboxCommand(
 		ownWorktreesDir?: string;
 		homeDir?: string;
 		agentDir?: string;
+		cacheKey?: string;
 	},
 ): string[] | undefined {
 	if (process.platform !== "linux") return undefined;
@@ -1598,6 +1693,11 @@ export function worktreeSandboxCommand(
 		useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
 	});
 	const tmpMounts = stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
+	const stewardTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
+	const cacheDir =
+		stewardTmpDir && options?.projectRoot
+			? resolveSafeStewardCacheDir(options.projectRoot, options.cacheKey)
+			: undefined;
 	const credMasks = hostCredentialMaskMounts({
 		...(options?.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
 		...(options?.agentDir !== undefined ? { agentDir: options.agentDir } : {}),
@@ -1619,9 +1719,7 @@ export function worktreeSandboxCommand(
 		addBind(scratch.wtDir);
 		addBind(scratch.gitDir);
 	}
-	const cacheEnv = mountTmpfs
-		? ["--setenv", "XDG_CACHE_HOME", "/tmp/.steward-cache", "--setenv", "npm_config_cache", "/tmp/.steward-npm"]
-		: [];
+	const cacheEnv = buildSandboxCacheEnv(cacheDir, { mountTmpfs, includeCargoTargetDir: false });
 
 	return [
 		bwrap,
@@ -1637,6 +1735,7 @@ export function worktreeSandboxCommand(
 		...extraBinds,
 		...nmMounts,
 		...tmpMounts,
+		...(stewardTmpDir ? ["--setenv", "STEWARD_TMP_DIR", stewardTmpDir] : []),
 		...cacheEnv,
 		"--chdir", realOwn,
 		"--die-with-parent",
@@ -1658,6 +1757,7 @@ export function rewriteWorktreeSandboxBashToolCall(
 		projectRoot?: string;
 		writableGitDir?: string;
 		ownWorktreesDir?: string;
+		cacheKey?: string;
 	} = {},
 ): boolean {
 	if (options.enabled === false) return false;
@@ -1671,6 +1771,7 @@ export function rewriteWorktreeSandboxBashToolCall(
 		...(options.projectRoot ? { projectRoot: options.projectRoot } : {}),
 		...(options.writableGitDir ? { writableGitDir: options.writableGitDir } : {}),
 		...(options.ownWorktreesDir ? { ownWorktreesDir: options.ownWorktreesDir } : {}),
+		...(options.cacheKey ? { cacheKey: options.cacheKey } : {}),
 	});
 	if (!argv) return false;
 	args.command = shellJoin(argv);

@@ -425,43 +425,65 @@ export function findWriteScopeViolationPath(
 }
 
 /**
- * Locate the project-local `node_modules/.bin` directory for a worktree shell command:
- * prefer `<cwd>/node_modules/.bin` (the isolated worktree's projected `.bin`, or main repo `.bin` when running from root),
- * falling back to `<mainRepo>/node_modules/.bin` when the worktree has no projection yet.
+ * Locate project-local toolchain binary directories (`node_modules/.bin` and `.venv/bin` / `.venv/Scripts`)
+ * for a worktree shell command, preferring worktree-local directories and falling back to the main repository
+ * so isolated worktrees inherit project JS and Python virtual-environment executables without symlinking `.venv`.
  */
-export function resolveWorktreeBinDir(cwd: string, repoRoot?: string): string | undefined {
-	const candidates: string[] = [];
+export function resolveWorktreeBinDirs(cwd: string, repoRoot?: string): string[] {
 	const trimmed = cwd.trim();
-	if (trimmed) candidates.push(join(resolve(trimmed), "node_modules", ".bin"));
 	const mainRoot = repoRoot?.trim() || (trimmed ? resolveWorktreeMainRoot(trimmed) : undefined);
+	const roots: string[] = [];
+	if (trimmed) roots.push(resolve(trimmed));
 	if (mainRoot) {
-		const mainBin = join(resolve(mainRoot), "node_modules", ".bin");
-		if (!candidates.includes(mainBin)) candidates.push(mainBin);
+		const absMain = resolve(mainRoot);
+		if (!roots.includes(absMain)) roots.push(absMain);
 	}
-	for (const candidate of candidates) {
-		try {
-			if (statSync(candidate).isDirectory()) return candidate;
-		} catch {
-			// Skip nonexistent or inaccessible directories.
+	const venvSub = process.platform === "win32" ? "Scripts" : "bin";
+	const groups: Array<readonly string[]> = [
+		roots.map((r) => join(r, "node_modules", ".bin")),
+		roots.map((r) => join(r, ".venv", venvSub)),
+	];
+	const dirs: string[] = [];
+	const seen = new Set<string>();
+	for (const group of groups) {
+		for (const candidate of group) {
+			try {
+				if (!statSync(candidate).isDirectory()) continue;
+				const key = canonicalExistingPath(candidate);
+				if (seen.has(key)) break;
+				seen.add(key);
+				dirs.push(candidate);
+				break;
+			} catch {
+				// Skip nonexistent or inaccessible directories.
+			}
 		}
 	}
-	return undefined;
+	return dirs;
 }
 
-function worktreePathEnvPrefix(toolName: "bash" | "powershell", binDir: string): string {
+/**
+ * Locate the primary project-local `node_modules/.bin` (or `.venv/bin`) directory for a worktree shell command.
+ */
+export function resolveWorktreeBinDir(cwd: string, repoRoot?: string): string | undefined {
+	return resolveWorktreeBinDirs(cwd, repoRoot)[0];
+}
+
+function worktreePathEnvPrefix(toolName: "bash" | "powershell", binDirs: readonly string[]): string {
+	if (binDirs.length === 0) return "";
 	if (toolName === "powershell") {
-		const escaped = binDir.replace(/'/g, "''");
-		return `$env:PATH = '${escaped};' + $env:PATH\n`;
+		const joined = binDirs.map((d) => d.replace(/'/g, "''")).join(";");
+		return `$env:PATH = '${joined};' + $env:PATH\n`;
 	}
-	const escaped = binDir.replace(/'/g, "'\\''");
-	return `export PATH='${escaped}':"$PATH"\n`;
+	const joined = binDirs.map((d) => `'${d.replace(/'/g, "'\\''")}'`).join(":");
+	return `export PATH=${joined}:"$PATH"\n`;
 }
 
 /**
  * When commands run inside an isolation worktree, target a steward worktree path, or run `pnpm` in a `/tmp` temp directory:
  * 1. inject `pnpm_config_verify_deps_before_run=false` so pnpm 12+ does not auto-trigger an implicit `install` that rewrites main-repo `.pnpm` links;
- * 2. prepend `<worktree>/node_modules/.bin` (falling back to `<mainRepo>/node_modules/.bin`) to `PATH` when present so local project binaries
- *    (`tsc`, `biome`, `vitest`, etc.) always win over broken or mismatched host/global shims.
+ * 2. prepend `<worktree>/node_modules/.bin` and `<worktree>/.venv/bin` (each falling back to the main repository)
+ *    to `PATH` when present so local project JS/Python executables always win over mismatched host/global shims.
  */
 export function rewriteWorktreeBashEnv(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
@@ -477,8 +499,8 @@ export function rewriteWorktreeBashEnv(
 	if (!isolated && !STEWARD_WORKTREE_PATH.test(command) && !scratchPnpm) return false;
 	const pnpmPrefix = record.toolName === "powershell" ? PWSH_PNPM_ENV_PREFIX : BASH_PNPM_ENV_PREFIX;
 	if (command.startsWith(pnpmPrefix)) return false;
-	const binDir = resolveWorktreeBinDir(cwd, options.repoRoot);
-	const pathPrefix = binDir ? worktreePathEnvPrefix(record.toolName, binDir) : "";
+	const binDirs = resolveWorktreeBinDirs(cwd, options.repoRoot);
+	const pathPrefix = worktreePathEnvPrefix(record.toolName, binDirs);
 	args.command = `${pnpmPrefix}${pathPrefix}${command}`;
 	return true;
 }

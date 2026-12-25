@@ -3978,7 +3978,7 @@ export class StewardRuntime {
 	shellGate(command: string | undefined, sandbox = sandboxAvailable(this.cwd)): { allow: boolean; argv?: string[] } {
 		if (!command?.trim()) return { allow: false };
 		if (sandbox) {
-			const argv = sandboxCommand(command, this.cwd, { projectRoot: this.cwd });
+			const argv = sandboxCommand(command, this.cwd, { projectRoot: this.cwd, cacheKey: "boss" });
 			if (argv) return { allow: true, argv };
 		}
 		if (isReadOnlyCommand(command)) return { allow: true };

@@ -29,6 +29,7 @@ export {
 	remapRelativeStewardTmpPath,
 	findWriteScopeViolationPath,
 	resolveWorktreeBinDir,
+	resolveWorktreeBinDirs,
 	rewriteWorktreeBashEnv,
 } from "./path-policy.ts";
 

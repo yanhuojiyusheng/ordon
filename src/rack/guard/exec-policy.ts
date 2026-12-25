@@ -320,6 +320,7 @@ export function authorizeExecutionToolCall(
 	if (blocked) return blocked;
 
 	if (record.toolName === "bash" || record.toolName === "powershell") {
+		const cacheKey = policy.actor.kind === "member" ? policy.actor.name : "boss";
 		const isReadOnlySurface = policy.readOnlyTask || policy.readOnlyRole || policy.deliveredFrozen;
 		const defaultTimeoutSeconds = isReadOnlySurface
 			? DEFAULT_READONLY_BASH_TIMEOUT_SECONDS
@@ -330,6 +331,7 @@ export function authorizeExecutionToolCall(
 				enableReadonlySandbox: policy.enableReadonlySandbox,
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
 				...(policy.repoRoot ? { repoRoot: policy.repoRoot } : {}),
+				cacheKey,
 			});
 			if (roBlocked) return roBlocked;
 			applyNonInteractiveShellGuard(record, { closeStdin: true, defaultTimeoutSeconds });
@@ -342,6 +344,7 @@ export function authorizeExecutionToolCall(
 				enableReadonlySandbox: policy.enableReadonlySandbox,
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
 				...(policy.repoRoot ? { repoRoot: policy.repoRoot } : {}),
+				cacheKey,
 			});
 			if (roleBlocked) return roleBlocked;
 			applyNonInteractiveShellGuard(record, { closeStdin: true, defaultTimeoutSeconds });
@@ -354,6 +357,7 @@ export function authorizeExecutionToolCall(
 				enabled: policy.enableReadonlySandbox,
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
 				...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
+				cacheKey,
 			});
 		} else if (policy.mode === "worktree_isolated" && policy.enableWorktreeSandbox && record.toolName === "bash") {
 			rewriteWorktreeSandboxBashToolCall(record, policy.cwd, {
@@ -361,6 +365,7 @@ export function authorizeExecutionToolCall(
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
 				...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
 				...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
+				cacheKey,
 			});
 		}
 		rewriteWorktreeBashEnv(record, policy.cwd, {
@@ -401,6 +406,7 @@ export function authorizeShellCommand(
 	if (blocked) {
 		return { allow: false, reason: blocked.reason };
 	}
+	const cacheKey = policy.actor.kind === "member" ? policy.actor.name : "boss";
 	const checkSandbox = policy.sandboxAvailable ?? sandboxAvailable;
 	const projectRoot = policy.repoRoot ?? resolveWorktreeMainRoot(policy.cwd) ?? findNearestGitRoot(policy.cwd) ?? policy.cwd;
 	if (policy.readOnlyTask || policy.readOnlyRole) {
@@ -414,7 +420,7 @@ export function authorizeShellCommand(
 		const canReadOnlySandbox =
 			policy.enableReadonlySandbox &&
 			checkSandbox(policy.cwd) &&
-			Boolean(sandboxCommand(command, policy.cwd, { projectRoot }));
+			Boolean(sandboxCommand(command, policy.cwd, { projectRoot, cacheKey }));
 		if (!canReadOnlySandbox && command.trim() && !isReadOnlyCommand(command, policy.cwd)) {
 			return { allow: false, reason: blockReason };
 		}
@@ -431,10 +437,12 @@ export function authorizeShellCommand(
 		sandboxArgv = worktreeSandboxCommand(nextCmd, policy.cwd, {
 			projectRoot,
 			...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
+			cacheKey,
 		});
 	} else if (policy.mode === "readonly_sandbox" && policy.enableReadonlySandbox && checkSandbox(policy.cwd)) {
 		sandboxArgv = sandboxCommand(nextCmd, policy.cwd, {
 			projectRoot,
+			cacheKey,
 		});
 	}
 	return { allow: true, command: nextCmd, ...(sandboxArgv ? { sandboxArgv } : {}) };
