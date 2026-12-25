@@ -410,4 +410,42 @@ describe("workflow graph drawing", () => {
 		}
 		expect(sawBackDot).toBe(true);
 	});
+
+	it("renders aligned external exit tails (─▶⇥) on both stacked terminal output nodes even when the upper output has a back-edge", () => {
+		const wf = sampleWorkflow({
+			nodes: [
+				wfNode("repair", { state: "running", label: "Min", isEntry: true }),
+				wfNode("checks", { kind: "run", state: "waiting", label: "$ pnpm typecheck" }),
+				wfNode("rows", { state: "waiting", readOnly: true, label: "Mira" }),
+				wfNode("cost", { state: "waiting", readOnly: true, label: "Felix" }),
+				wfNode("listingFinal", { state: "waiting", readOnly: true, label: "finalcheck", isOutput: true }),
+				wfNode("costFinal", { state: "waiting", readOnly: true, label: "finalcheck", isOutput: true }),
+			],
+			edges: [
+				wfEdge("repair", "checks"),
+				wfEdge("checks", "repair", { when: "fail", back: true, max: 3, runs: 0 }),
+				wfEdge("checks", "rows", { when: "pass" }),
+				wfEdge("checks", "cost", { when: "pass" }),
+				wfEdge("rows", "repair", { when: "fail", back: true, max: 5, runs: 0 }),
+				wfEdge("cost", "repair", { when: "fail", back: true, max: 5, runs: 0 }),
+				wfEdge("rows", "listingFinal", { when: "pass" }),
+				wfEdge("rows", "costFinal", { when: "pass" }),
+				wfEdge("cost", "listingFinal", { when: "pass" }),
+				wfEdge("cost", "costFinal", { when: "pass" }),
+				wfEdge("listingFinal", "repair", { when: "fail", back: true, max: 5, runs: 0 }),
+				wfEdge("costFinal", "repair", { when: "fail", back: true, max: 5, runs: 0 }),
+			],
+		});
+		const layout = layoutWorkflowGraph(wf, "card");
+		const canvas = new Canvas(layout.width + 2, layout.height + 2);
+		drawWorkflowGraph(canvas, wf, layout, { x: 1, y: 1, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+			palette: createPalette(fakeTheme(), false, "en"),
+			lang: "en",
+			now: NOW,
+			motion: false,
+		});
+		const rendered = canvas.toLines().map(strip).join("\n");
+		const tailMatches = rendered.match(/─▶⇥/g) ?? [];
+		expect(tailMatches.length, `both listingFinal and costFinal must render external ─▶⇥ exit tails:\n${rendered}`).toBe(2);
+	});
 });

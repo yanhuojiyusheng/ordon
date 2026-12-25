@@ -415,13 +415,38 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 			runs.push(outRun);
 		}
 		if (!bBottom) {
-			inRun = { gutter: b.layer, group: `bi:${i}`, lo: backRow(b), hi: lane, channel: 0 };
-			runs.push(inRun);
+			// Share one left-side return trunk per target node so multiple overflowing back-edges merge cleanly
+			// into a single vertical bus instead of stacking parallel vertical columns beside the target card.
+			const inGroup = `bi:${b.id}`;
+			const inGutter = b.layer;
+			inRun = runs.find((r) => r.gutter === inGutter && r.group === inGroup);
+			if (inRun) {
+				inRun.lo = Math.min(inRun.lo, backRow(b));
+				inRun.hi = Math.max(inRun.hi, lane);
+			} else {
+				inRun = { gutter: inGutter, group: inGroup, lo: backRow(b), hi: lane, channel: 0 };
+				runs.push(inRun);
+			}
 		}
 		backPlans.set(i, { aBottom, bBottom, ...(outRun ? { out: outRun } : {}), ...(inRun ? { in: inRun } : {}), lane });
 	}
 
-	// 5b. Interval colouring per gutter (forward runs first so trunks hug the source side).
+	// Order bottom ports to eliminate crossings between concentric loop arcs:
+	// - outgoing drops: shallower (shorter-span) lanes on the left, deeper lanes on the right;
+	// - incoming climbs: deeper (longer-span) lanes on the left, shallower lanes on the right.
+	for (const [nodeId, list] of bottomPorts) {
+		if (list.length <= 1) continue;
+		const sorted = [...list].sort((p, q) => {
+			if (p.kind !== q.kind) return p.kind === "out" ? -1 : 1;
+			const lp = backPlans.get(p.edge)?.lane ?? 0;
+			const lq = backPlans.get(q.edge)?.lane ?? 0;
+			return p.kind === "in" ? lq - lp || p.edge - q.edge : lp - lq || p.edge - q.edge;
+		});
+		bottomPorts.set(nodeId, sorted);
+	}
+
+	// 5b. Interval colouring per gutter (forward runs first so trunks hug the source side; leave a 1-column gap
+	// before back-edge drops in mixed intermediate gutters so fail labels never touch forward trunks).
 	const gutterCount = maxLayer + 2;
 	const channelsPerGutter: number[] = new Array(gutterCount).fill(0);
 	for (let g = 0; g < gutterCount; g += 1) {
@@ -432,14 +457,22 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 				const qb = q.group.startsWith("b") ? 1 : 0;
 				return pb - qb || p.lo - q.lo || p.hi - q.hi || (p.group < q.group ? -1 : 1);
 			});
-		const busy: Array<Array<[number, number]>> = [];
-		for (const r of mine) {
-			let c = 0;
-			while (busy[c]?.some(([lo, hi]) => !(r.hi < lo || r.lo > hi))) c += 1;
-			(busy[c] ??= []).push([r.lo, r.hi]);
-			r.channel = c;
-		}
-		channelsPerGutter[g] = busy.length;
+		const fwdRuns = mine.filter((r) => !r.group.startsWith("b"));
+		const backRuns = mine.filter((r) => r.group.startsWith("b"));
+		const assignBlock = (groupRuns: Run[], baseChannel: number): number => {
+			const busy: Array<Array<[number, number]>> = [];
+			for (const r of groupRuns) {
+				let c = 0;
+				while (busy[c]?.some(([lo, hi]) => !(r.hi < lo || r.lo > hi))) c += 1;
+				(busy[c] ??= []).push([r.lo, r.hi]);
+				r.channel = baseChannel + c;
+			}
+			return busy.length;
+		};
+		const fwdCount = assignBlock(fwdRuns, 0);
+		const mixedGap = g > 0 && g < gutterCount - 1 && fwdCount > 0 && backRuns.length > 0 ? 1 : 0;
+		const backCount = assignBlock(backRuns, fwdCount + mixedGap);
+		channelsPerGutter[g] = fwdCount + (backCount > 0 ? mixedGap + backCount : 0);
 	}
 
 	// 5c. Horizontal positions.
@@ -447,9 +480,12 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 	const hasRightExitTail =
 		density === "card" &&
 		(layers[maxLayer] ?? []).some((n) => n.real && byId.get(n.id)?.isOutput && !hasForwardOut.has(n.id));
+	// Reserve WF_EXIT_TAIL_W (`─▶⇥`) plus 1 column of clearance on the right edge before any back-edge drop channel
+	// so upper output nodes' back-edges never slice across a lower output node's external exit tail.
+	const rightGutterPadLeft = hasRightExitTail ? WF_EXIT_TAIL_W + 1 : gutterPadLeft[gutterCount - 1]!;
 	const gutterW = channelsPerGutter.map((c, g) => {
 		if (g === 0) return Math.max(hasLeftEntry ? 1 : 0, c > 0 ? c + 2 : 0);
-		if (g === gutterCount - 1) return Math.max(hasRightExitTail ? WF_EXIT_TAIL_W : 0, c > 0 ? c + gutterPadLeft[g]! + 1 : 0);
+		if (g === gutterCount - 1) return Math.max(hasRightExitTail ? WF_EXIT_TAIL_W : 0, c > 0 ? rightGutterPadLeft + c + 1 : 0);
 		if (c === 0) return gutterStraightMinW[g]!; // straight `──▶`, `─✓▶`, or `─ 0/3 ─✗▶`
 		const rightPad = Math.max(gutterHasLabel[g] ? 3 : 2, gutterPadRight[g]!);
 		return gutterPadLeft[g]! + c + rightPad; // `─╮` + channel(s) + (`─✓▶` or `─▶`)
@@ -464,6 +500,7 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 	const gutterX0 = (g: number): number => (g === 0 ? 0 : layerX[g - 1]! + colW[g - 1]!);
 	const channelX = (r: Run): number => {
 		if (r.gutter === 0) return gutterW[0]! - 3 - r.channel;
+		if (r.gutter === gutterCount - 1) return gutterX0(r.gutter) + rightGutterPadLeft + r.channel;
 		return gutterX0(r.gutter) + gutterPadLeft[r.gutter]! + r.channel;
 	};
 

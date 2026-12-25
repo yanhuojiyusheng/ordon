@@ -180,4 +180,66 @@ describe("workflow graph layout", () => {
 		expect(pill2).toBe(pill1);
 		expect(pill1).not.toBe(card1);
 	});
+
+	it("orders bottom loop ports concentrically (0 crossing), shares one left return trunk per target, separates mixed gutters, and clears right exit tails", () => {
+		const wf = sampleWorkflow({
+			nodes: [
+				wfNode("repair", { state: "running", label: "Min", isEntry: true }),
+				wfNode("checks", { kind: "run", state: "waiting", label: "$ pnpm typecheck" }),
+				wfNode("rows", { state: "waiting", readOnly: true, label: "Mira" }),
+				wfNode("cost", { state: "waiting", readOnly: true, label: "Felix" }),
+				wfNode("listingFinal", { state: "waiting", readOnly: true, label: "finalcheck", isOutput: true }),
+				wfNode("costFinal", { state: "waiting", readOnly: true, label: "finalcheck", isOutput: true }),
+			],
+			edges: [
+				wfEdge("repair", "checks"),
+				wfEdge("checks", "repair", { when: "fail", back: true, max: 3, runs: 0 }),
+				wfEdge("checks", "rows", { when: "pass" }),
+				wfEdge("checks", "cost", { when: "pass" }),
+				wfEdge("rows", "repair", { when: "fail", back: true, max: 5, runs: 0 }),
+				wfEdge("cost", "repair", { when: "fail", back: true, max: 5, runs: 0 }),
+				wfEdge("rows", "listingFinal", { when: "pass" }),
+				wfEdge("rows", "costFinal", { when: "pass" }),
+				wfEdge("cost", "listingFinal", { when: "pass" }),
+				wfEdge("cost", "costFinal", { when: "pass" }),
+				wfEdge("listingFinal", "repair", { when: "fail", back: true, max: 5, runs: 0 }),
+				wfEdge("costFinal", "repair", { when: "fail", back: true, max: 5, runs: 0 }),
+			],
+		});
+		const layout = layoutWorkflowGraph(wf, "card");
+		const routeOf = (from: string, to: string) =>
+			layout.routes.find((r) => wf.edges[r.edge]!.from === from && wf.edges[r.edge]!.to === to)!;
+
+		// 1) Bottom incoming ports on `repair`: deeper `rows -> repair` sits strictly left of shallower `checks -> repair` (0 crossing)
+		const checksBack = routeOf("checks", "repair");
+		const rowsBack = routeOf("rows", "repair");
+		expect(checksBack.arrow.dir).toBe("up");
+		expect(rowsBack.arrow.dir).toBe("up");
+		expect(rowsBack.loopLabel!.y).toBeGreaterThan(checksBack.loopLabel!.y);
+		expect(rowsBack.arrow.x).toBeLessThan(checksBack.arrow.x);
+
+		// 2) Overflowing left-side returns (`cost`, `listingFinal`, `costFinal` -> `repair`) share one single vertical trunk X
+		const costBack = routeOf("cost", "repair");
+		const listingBack = routeOf("listingFinal", "repair");
+		const costFinalBack = routeOf("costFinal", "repair");
+		expect(costBack.arrow.dir).toBe("right");
+		const leftTrunkXs = new Set([
+			costBack.points.find((p) => p.y === costBack.arrow.y)!.x,
+			listingBack.points.find((p) => p.y === listingBack.arrow.y)!.x,
+			costFinalBack.points.find((p) => p.y === costFinalBack.arrow.y)!.x,
+		]);
+		expect(leftTrunkXs.size).toBe(1);
+
+		// 3) `listingFinal -> repair` vertical drop clears `costFinal`'s 3-col external exit tail (`─▶⇥`)
+		const costFinalBox = layout.boxes.get("costFinal")!;
+		const listingDropX = listingBack.points[1]!.x;
+		expect(listingDropX).toBeGreaterThanOrEqual(costFinalBox.x + costFinalBox.w + 4);
+
+		// 4) `rows -> repair` drop channel in the mixed gutter sits at least 2 columns right of the rightmost forward trunk
+		const fwdRowsToCostFinal = routeOf("rows", "costFinal");
+		const fwdCostToListingFinal = routeOf("cost", "listingFinal");
+		const maxFwdTrunkX = Math.max(fwdRowsToCostFinal.points[1]!.x, fwdCostToListingFinal.points[1]!.x);
+		const rowsDropX = rowsBack.points[1]!.x;
+		expect(rowsDropX - maxFwdTrunkX).toBeGreaterThanOrEqual(2);
+	});
 });
