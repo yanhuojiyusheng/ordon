@@ -128,6 +128,7 @@ export interface BgTaskStartInput {
 export interface BgTaskActionResult {
 	ok: boolean;
 	text: string;
+	code?: "PAUSED" | "EMPTY_TEAM_BOOTSTRAP";
 	task?: BgTaskView;
 	runningIds?: string[];
 }

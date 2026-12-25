@@ -151,6 +151,7 @@ export interface CreateWfResult {
 	wfIds?: string[];
 	round?: number;
 	isBossRoot?: boolean;
+	code?: "PAUSED";
 	warnings?: string[];
 	parallelNotes?: string[];
 	message: string;
@@ -4356,7 +4357,7 @@ export async function createWfForHost(
 	}
 
 	if (host.isPaused && req.preview !== true) {
-		return { ok: false, message: "The team is paused; call resume (or /steward resume) before creating workflows." };
+		return { ok: false, code: "PAUSED", message: "The team is paused; call resume (or /steward resume) before creating workflows." };
 	}
 
 	// 1b) Topology-clone rework (`create_wf({ wfId, context?, ... })` without nodes/target):
@@ -5423,11 +5424,13 @@ function planInFlightGraphTransition(
 		const key = edgeSemanticKey(newEdge);
 		const prev = oldEdgeByKey.get(key);
 		if (prev) {
-			if (newEdge.max !== undefined && prev.state.runs > newEdge.max) {
+			const effMax = effectiveEdgeMax(newEdge, prev.state);
+			if (effMax !== undefined && prev.state.runs > effMax) {
+				const extraNote = (prev.state.extraMax ?? 0) > 0 ? ` (base ${newEdge.max} + ${prev.state.extraMax} extended)` : "";
 				return {
 					ok: false,
 					status: "blocked",
-					message: `Refused: edge "${formatGraphEdgeLabel(newEdge)}" already ran ${prev.state.runs} time(s), exceeding new max=${newEdge.max}.`,
+					message: `Refused: edge "${formatGraphEdgeLabel(newEdge)}" already ran ${prev.state.runs} time(s), exceeding effective max=${effMax}${extraNote}.`,
 				};
 			}
 			if (

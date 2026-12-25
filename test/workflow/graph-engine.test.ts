@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { parseWorkflowRef } from "../../src/workflow/wf-refs.ts";
@@ -2717,6 +2718,71 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect(h.rt.hasActiveWorkflowForOwner("boss")).toBe(true);
 		expect(h.rt.activeWorkflowIdsForOwner("boss")).toContain(wfId);
 
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("update_wf topology edit respects extendCycles extraMax and createCreateWfTool only tags real pause refusals with PAUSED", async () => {
+		const h = makeHarness("steward-extra-max-paused-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Cai", role: "reviewer" },
+		]);
+
+		const created = await h.rt.createWf("boss", {
+			name: "Loop with extraMax",
+			nodes: {
+				work: { target: "w1", goal: "Implement fix", writeScope: ["a.ts"] },
+				eval: { target: "r1", goal: "Review fix" },
+				final: { target: "r1", goal: "Final check" },
+			},
+			edges: ["work -> eval", "eval -> work (fail, max=1)", "eval -> final (pass)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		// Simulate an edge that had max=1, was extended by +1 (`extraMax: 1`), and already ran 2 times while work is running.
+		mutateWorkflowLedger(h.paths, (ledger, markDirty) => {
+			const wf = ledger.workflows[wfId]!;
+			const backEdge = wf.edges.find((e) => e.from === "eval" && e.to === "work")!;
+			wf.edgeStates[backEdge.id] = { token: "fired", runs: 2, extraMax: 1 };
+			markDirty();
+		});
+
+		// Topology edit keeping `eval -> work (fail, max=1)` (effective max 1 + 1 = 2) and adding a trailing check must SUCCEED.
+		const patchOk = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: {
+				after: { target: "r1", goal: "Post-final sanity check" },
+			},
+			edges: ["work -> eval", "eval -> work (fail, max=1)", "eval -> final (pass)", "final -> after (pass)"],
+		});
+		expect(patchOk.ok, patchOk.message).toBe(true);
+
+		// Pause the team: a schema/validation failure (preview: true with bad target) must NOT get code: "PAUSED",
+		// while a real paused launch MUST get code: "PAUSED".
+		await h.rt.pauseWork("manual pause");
+		const bossTool = createCreateWfTool(() => h.rt);
+		const validationErr = await bossTool.execute(
+			"c1",
+			{ target: "nonexistent-member", goal: "Nope", preview: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(validationErr.isError).toBe(true);
+		expect(validationErr.details?.code).toBeUndefined();
+
+		const pausedErr = await bossTool.execute(
+			"c2",
+			{ target: "w1", goal: "Launch while paused", readOnly: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(pausedErr.isError).toBe(true);
+		expect(pausedErr.details?.code).toBe("PAUSED");
+
+		await h.rt.resumeWork();
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
 });

@@ -57,7 +57,7 @@ export function createCreateWfTool(
 				}
 			}
 			const res = await runtime.createWf("boss", params);
-			const errorCode: StewardErrorCode | undefined = !res.ok && runtime.isPaused ? "PAUSED" : undefined;
+			const errorCode: StewardErrorCode | undefined = !res.ok ? res.code : undefined;
 			return {
 				content: [{ type: "text", text: res.message }],
 				details: {

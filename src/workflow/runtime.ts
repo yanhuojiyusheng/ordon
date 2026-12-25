@@ -844,19 +844,25 @@ export class StewardRuntime {
 					this.trackMemberCallbackPromise(
 						"runtime-member-event",
 						member,
-						this.createWf(actor.name, event).then((res) => this.delivery.replyToManager(actor, res.message)),
+						this.createWf(actor.name, event, { actorGeneration: actor.generation }).then((res) =>
+							this.delivery.replyToManager(actor, res.message),
+						),
 					);
 				} else if (event.kind === "update_wf") {
 					this.trackMemberCallbackPromise(
 						"runtime-member-event",
 						member,
-						this.updateWf(actor.name, event).then((res) => this.delivery.replyToManager(actor, res.message)),
+						this.updateWf(actor.name, event, { actorGeneration: actor.generation }).then((res) =>
+							this.delivery.replyToManager(actor, res.message),
+						),
 					);
 				} else if (event.kind === "finish_wf") {
 					this.trackMemberCallbackPromise(
 						"runtime-member-event",
 						member,
-						this.finishWf(actor.name, event).then((res) => this.delivery.replyToManager(actor, res.message)),
+						this.finishWf(actor.name, event, { actorGeneration: actor.generation }).then((res) =>
+							this.delivery.replyToManager(actor, res.message),
+						),
 					);
 				} else if (event.kind === "plan") {
 					this.delivery.handleMemberPlan(actor, event);

@@ -4,12 +4,12 @@
  * Zero non-`node:*` runtime dependencies so both host modules and strip-types rack modules can import it safely.
  */
 
-import { isPoolRole, USER_ORIGIN_LABELS, type Member, type MemberPool, type PoolRole, type Team } from "./types.ts";
+import { isPoolRole, RESERVED_TARGET_KEYWORDS, USER_ORIGIN_LABELS, type Member, type MemberPool, type PoolRole, type Team } from "./types.ts";
 
 /** Pool names: stable ASCII identifiers, up to 32 chars, no `:` or `#` (reserved by target/edge shorthands). */
 export const POOL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 
-const RESERVED_POOL_NAMES = new Set(["boss", "direct", "self", "auto", "all", "none", "default"]);
+const RESERVED_POOL_NAMES = new Set(["boss", "direct", "self", "me", "owner", "auto", "all", "none", "default"]);
 
 /** Strip optional `"pool:"` prefix from a target string and trim whitespace. */
 export function stripPoolPrefix(raw: string): { name: string; explicitPrefix: boolean } {
@@ -61,7 +61,7 @@ export function validateNewPoolName(team: Team, rawName: string): { ok: true; na
 		};
 	}
 	const lowered = name.toLowerCase();
-	if (RESERVED_POOL_NAMES.has(lowered) || USER_ORIGIN_LABELS.has(lowered)) {
+	if (RESERVED_POOL_NAMES.has(lowered) || RESERVED_TARGET_KEYWORDS.has(lowered) || USER_ORIGIN_LABELS.has(lowered)) {
 		return { ok: false, reason: `Pool name "${name}" is reserved; choose another name.` };
 	}
 	if (team.pools?.some((p) => p.name === name)) {

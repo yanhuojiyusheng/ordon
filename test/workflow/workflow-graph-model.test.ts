@@ -769,4 +769,27 @@ describe("v3 edge parser & connected component compiler", () => {
 		);
 		expect(nodeRequiresExplicitVerdict(terminalEval!, terminalEval!.nodes.review)).toBe(true);
 	});
+
+	it("preserves explicit empty arrays and readOnly: false on 1-node shortcut normalization", () => {
+		const req = normalizeCreateWfRequest(
+			{
+				wfId: "wf-1234",
+				target: "w1",
+				goal: "Round 2 without scope restrictions",
+				writeScope: [],
+				files: [],
+				refs: [],
+				readOnly: false,
+			},
+			{ allowBossRoot: true },
+		);
+		expect(req.mode).toBe("graph");
+		if (req.mode === "graph") {
+			expect(req.isSingleShortcut).toBe(true);
+			expect(req.nodes.step?.writeScope).toEqual([]);
+			expect(req.nodes.step?.files).toEqual([]);
+			expect(req.nodes.step?.refs).toEqual([]);
+			expect(req.nodes.step?.readOnly).toBe(false);
+		}
+	});
 });

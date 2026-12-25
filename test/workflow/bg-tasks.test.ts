@@ -1728,3 +1728,47 @@ it("readDiskRunningBgTaskIds and countDiskRunningBgTasks read live running bg_ta
 	expect(countDiskRunningBgTasks(paths.root, new Set(["lead", "boss"]))).toBe(3);
 	expect(countDiskRunningBgTasks(paths.root, new Set(["qa-lead"]))).toBe(1);
 });
+
+it("createBgTaskTool only emits PAUSED / EMPTY_TEAM_BOOTSTRAP error codes when those guards actually refused the call", async () => {
+	const dir = freshGitRepo("bg-tool-error-codes");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-tool-codes",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.insert = async () => "";
+	rt.start();
+
+	const tool = createBgTaskTool(() => rt);
+
+	// During empty-team bootstrap: status on missing id is a normal validation error (NO EMPTY_TEAM_BOOTSTRAP code),
+	// whereas a mutating start command blocked by bootstrap DOES carry EMPTY_TEAM_BOOTSTRAP.
+	const missingStatus = await tool.execute("b1", { action: "status", id: "bg-999" }, undefined, undefined, {} as never);
+	expect(missingStatus.isError).toBe(true);
+	expect((missingStatus.details as { code?: string })?.code).toBeUndefined();
+
+	const blockedStart = await tool.execute("b2", { command: "rm -rf src" }, undefined, undefined, {} as never);
+	expect(blockedStart.isError).toBe(true);
+	expect((blockedStart.details as { code?: string })?.code).toBe("EMPTY_TEAM_BOOTSTRAP");
+
+	// Hire a worker and pause: status on missing id must NOT carry PAUSED, while starting a new bg_task DOES carry PAUSED.
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+	const pauseRes = await rt.pauseWork("paused for check", { pauseBoss: true });
+	expect(pauseRes.ok, pauseRes.message).toBe(true);
+	expect(rt.isPaused).toBe(true);
+
+	const pausedStatusErr = await tool.execute("b3", { action: "status", id: "bg-999" }, undefined, undefined, {} as never);
+	expect(pausedStatusErr.isError).toBe(true);
+	expect((pausedStatusErr.details as { code?: string })?.code).toBeUndefined();
+
+	const pausedStartErr = await tool.execute("b4", { command: "echo hi" }, undefined, undefined, {} as never);
+	expect(pausedStartErr.isError).toBe(true);
+	expect((pausedStartErr.details as { code?: string })?.code).toBe("PAUSED");
+});

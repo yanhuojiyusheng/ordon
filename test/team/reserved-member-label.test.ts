@@ -1,6 +1,8 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { checkBossDirectCommandGate } from "../../src/team/authz.ts";
+import { assertDepartmentName } from "../../src/team/department.ts";
+import { validateNewPoolName } from "../../src/team/pool.ts";
 import { CodenameError, TeamError, assertCodename, loadTeam, restoreMember, validateHireMembers } from "../../src/team/team.ts";
 import type { RecallEntry } from "../../src/team/types.ts";
 import { isUserDirectDispatch, isUserOriginLabel } from "../../src/workflow/user-origin.ts";
@@ -124,4 +126,23 @@ it("reserved-member-label: recalling an archived user/you member is refused unti
 	const ordinary = archived("a2", "Max");
 	expect(() => restoreMember(team, ordinary), "an ordinary archive must still be recallable").not.toThrow();
 	expect(team.members.a2?.codename, "the recalled member keeps its codename").toBe("Max");
+});
+
+it("reserved-member-label: self / me / owner are uniformly reserved across member ids, codenames, pool names, and department names", () => {
+	const { dir, paths, team } = freshProject("reserved-target-keywords");
+	try {
+		for (const kw of ["self", "me", "owner", "SELF", "Me", "OWNER"]) {
+			expect(
+				() => validateHireMembers(team, paths, [{ name: kw, codename: "Ada", role: "worker" }]),
+				`member id "${kw}" must be rejected`,
+			).toThrow(/reserved workflow target keyword/i);
+			expect(() => assertCodename(kw, "w1"), `codename "${kw}" must be rejected`).toThrow(CodenameError);
+			const poolRes = validateNewPoolName(team, kw);
+			expect(poolRes.ok, `pool name "${kw}" must be rejected`).toBe(false);
+			expect(() => assertDepartmentName(kw), `department name "${kw}" must be rejected`).toThrow(/reserved workflow target keyword/i);
+		}
+		expect(() => assertDepartmentName("boss")).toThrow(/reserved workflow target keyword/i);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

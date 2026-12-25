@@ -11,6 +11,13 @@ export { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel };
 export const USER_ORIGIN_LABELS: ReadonlySet<string> = new Set(["user", "you", "\u4f60", "\u7528\u6237"]);
 
 /**
+ * Target keywords reserved by `create_wf` / workflow graph routing (`"self"` / `"me"` alias the boss root target; `"owner"` is
+ * forbidden as a node/endpoint). Blocking them uniformly across member ids/codenames, pool names, and department names ensures
+ * no roster entity can ever shadow or collide with workflow target keywords.
+ */
+export const RESERVED_TARGET_KEYWORDS: ReadonlySet<string> = new Set(["self", "me", "owner"]);
+
+/**
  * Role of a team member.
  *
  * - `boss`     — the foreground session itself, the only one answerable to the user

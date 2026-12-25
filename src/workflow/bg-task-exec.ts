@@ -138,7 +138,7 @@ export function runBgTaskForHost(
 	}
 
 	if (host.isPaused) {
-		return { ok: false, text: "The team is paused; call resume (or /steward resume) before starting a background task." };
+		return { ok: false, code: "PAUSED", text: "The team is paused; call resume (or /steward resume) before starting a background task." };
 	}
 	let command = params.command?.trim() ?? "";
 	if (!command) {
@@ -192,7 +192,7 @@ export function runBgTaskForHost(
 		if (blocked) {
 			const gate = host.shellGate(command, host.sandboxed);
 			if (!gate.allow) {
-				return { ok: false, text: blocked };
+				return { ok: false, code: "EMPTY_TEAM_BOOTSTRAP", text: blocked };
 			}
 			sandboxArgv = gate.argv;
 			if (dirLabel === "root") dirLabel = "root (read-only)";

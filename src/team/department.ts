@@ -3,7 +3,7 @@ import type { StewardPaths } from "../project/paths.js";
 import type { StewardLanguage } from "../i18n/index.js";
 import { actingSuperiorOfDepartmentLike, activeManagerOfDepartmentLike } from "./dept-tree.ts";
 import { poolsInScope } from "./pool.ts";
-import { DEFAULT_CONFIG, type Department, type Member, type Role, type Team } from "./types.ts";
+import { DEFAULT_CONFIG, RESERVED_TARGET_KEYWORDS, type Department, type Member, type Role, type Team } from "./types.ts";
 
 /**
  * Departments: who works where and who reports to whom.
@@ -471,6 +471,10 @@ export function assertDepartmentName(raw: string | undefined): string {
 		throw new TeamError(`department name cannot be a JavaScript prototype key: ${name}`, "");
 	}
 	if (name.length > 24) throw new TeamError(`department name too long (≤24 characters): ${name}`, "");
+	const lowered = name.toLowerCase();
+	if (lowered === "boss" || RESERVED_TARGET_KEYWORDS.has(lowered)) {
+		throw new TeamError(`"${name}" is a reserved workflow target keyword and cannot be a department name`, "");
+	}
 	if (RESERVED_DIRECT.has(name)) {
 		throw new TeamError(`"${name}" is reserved for boss direct reports: leave the department name blank for a boss direct report`, "");
 	}

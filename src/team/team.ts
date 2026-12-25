@@ -8,7 +8,7 @@ import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.ts";
 import { redactCommandSecrets } from "../workflow/report.ts";
 import { readRegularFileDetailedSync, readRegularFileSync } from "../workflow/safe-read-file.ts";
 import { isPoolRole, type MemberPool } from "./types.ts";
-import { isRole, isStaffRole, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.ts";
+import { isRole, isStaffRole, RESERVED_TARGET_KEYWORDS, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.ts";
 
 /** Thrown when the team.json structure is invalid. */
 export class TeamError extends Error {
@@ -1186,6 +1186,9 @@ export function validateHireMembers(
 		const name = assertSafeName(input.name, "member name");
 		const lowered = name.toLowerCase();
 		if (lowered === "boss") throw new TeamError("boss is the reserved name of the foreground session", paths.team);
+		if (RESERVED_TARGET_KEYWORDS.has(lowered)) {
+			throw new TeamError(`"${name}" is a reserved workflow target keyword and cannot be a team member id (use a stable id such as w1/r1)`, paths.team);
+		}
 		if (RESERVED_ROLE_NAMES.has(lowered)) {
 			throw new TeamError(`"${name}" is a reserved built-in role name and cannot be a team member id (use a stable id such as w1/r1)`, paths.team);
 		}
@@ -1670,6 +1673,11 @@ export function assertCodename(value: string | undefined, fallback: string): str
 	// A codename becomes the `assignerLabel` of the member's dispatches, and the ledger reads the user-origin labels off that
 	// label as "the user dispatched this directly": such a codename would exempt its tasks from the rebind sweep and the settlement
 	// guard. The id side is guarded separately in `validateHireMembers` (`assigner` carries the name).
+	if (RESERVED_TARGET_KEYWORDS.has(flat.toLowerCase())) {
+		throw new CodenameError(
+			`codename cannot be a reserved workflow target keyword (${raw}): pick a human-like name such as "Ada".`,
+		);
+	}
 	if (isUserOriginReserved(flat)) {
 		throw new CodenameError(
 			`codename cannot be a user-origin sender label (${raw}): it would make this member's dispatches look user-direct; pick a human-like name such as "Ada".`,
