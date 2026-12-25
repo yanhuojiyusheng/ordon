@@ -2434,4 +2434,107 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect((await h.rt.finishWf("boss", { wfId: wrId, outcome: "cancelled" })).ok).toBe(true);
 		expect((await h.rt.finishWf("boss", { wfId: blId, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("holds non-read-only manager workflows at awaiting_settlement for rework and delays temporary department dissolve until finish_wf", async () => {
+		const h = makeHarness("steward-mgr-settle-", [
+			{ name: "m1", codename: "Mina", role: "manager", department: "eng" },
+		]);
+		const tempHire = await h.rt.hire([
+			{
+				name: "tm1",
+				codename: "Tess",
+				role: "manager",
+				department: "taskforce",
+				temporary: true,
+				departmentTemporary: true,
+			},
+			{
+				name: "tw1",
+				codename: "Toby",
+				role: "worker",
+				department: "taskforce",
+				temporary: true,
+				departmentTemporary: true,
+			},
+		]);
+		expect(tempHire.ok, tempHire.message).toBe(true);
+
+		// Preview accurately reports manual settlement for a non-read-only manager workflow, vs automatic for readOnly: true.
+		const previewWrite = await h.rt.createWf("boss", { target: "m1", goal: "Coordinate design", preview: true });
+		expect(previewWrite.ok, previewWrite.message).toBe(true);
+		expect(previewWrite.message).toContain("Settlement: manual (requires finish_wf)");
+		const previewRo = await h.rt.createWf("boss", { target: "m1", goal: "Read-only summary", readOnly: true, preview: true });
+		expect(previewRo.ok, previewRo.message).toBe(true);
+		expect(previewRo.message).toContain("Settlement: automatic (auto-completes without finish_wf)");
+
+		// 1) Non-read-only temporary-department manager workflow: deliver() must NOT auto-archive or prematurely dissolve taskforce.
+		const tempWf = await h.rt.createWf("boss", {
+			target: "taskforce",
+			goal: "Produce architecture proposal for taskforce",
+		});
+		expect(tempWf.ok, tempWf.message).toBe(true);
+		const tempWfId = tempWf.wfId!;
+		await h.waitForMemberRunning("tm1");
+		const r1TaskId = readWorkflowLedger(h.paths).workflows[tempWfId]!.nodes.step!.taskId!;
+		expect(h.deliverAs("tm1", r1TaskId, "Draft architecture v1 ready for Boss review").ok).toBe(true);
+
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[tempWfId]?.status === "awaiting_settlement",
+			10_000,
+			"temp manager workflow settles to awaiting_settlement",
+		);
+		expect(
+			h.rt.reload().departments.some((d) => d.name === "taskforce"),
+			"temporary department must stay alive until Boss accepts via finish_wf",
+		).toBe(true);
+		expect(
+			h.bossReceipts.some(
+				(r) => r.includes(`[WF DONE] ${tempWfId}`) && r.includes(`finish_wf({ wfId: "${tempWfId}" })`),
+			),
+			"settlement card omits merge: true when there is no pipeline worktree",
+		).toBe(true);
+
+		// Boss can initiate round #2 rework on the same wfId while taskforce is still active.
+		const rework = await h.rt.createWf("boss", {
+			wfId: tempWfId,
+			goal: "Address Boss review comments in architecture v2",
+		});
+		expect(rework.ok, rework.message).toBe(true);
+		expect(rework.round).toBe(2);
+		await h.waitForMemberRunning("tm1");
+		const r2TaskId = readWorkflowLedger(h.paths).workflows[tempWfId]!.nodes.step!.taskId!;
+		expect(r2TaskId).not.toBe(r1TaskId);
+		expect(h.deliverAs("tm1", r2TaskId, "Final architecture v2 addressed all feedback").ok).toBe(true);
+
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[tempWfId]?.status === "awaiting_settlement",
+			10_000,
+			"round 2 settles to awaiting_settlement",
+		);
+		expect(h.rt.reload().departments.some((d) => d.name === "taskforce")).toBe(true);
+
+		// Once Boss accepts via finish_wf, the workflow archives and the temporary department dissolves cleanly.
+		const finished = await h.rt.finishWf("boss", { wfId: tempWfId });
+		expect(finished.ok, finished.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[tempWfId]).toBeUndefined();
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === tempWfId)?.status).toBe("completed");
+		expect(
+			h.rt.reload().departments.some((d) => d.name === "taskforce"),
+			"temporary department dissolves after Boss accepts via finish_wf",
+		).toBe(false);
+
+		// 2) Explicitly readOnly: true manager workflow still auto-completes without finish_wf.
+		const roWf = await h.rt.createWf("boss", {
+			target: "m1",
+			goal: "Read-only status digest",
+			readOnly: true,
+		});
+		expect(roWf.ok, roWf.message).toBe(true);
+		const roWfId = roWf.wfId!;
+		await h.waitForMemberRunning("m1");
+		const roTaskId = readWorkflowLedger(h.paths).workflows[roWfId]!.nodes.step!.taskId!;
+		expect(h.deliverAs("m1", roTaskId, "Status digest complete").ok).toBe(true);
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[roWfId], 10_000, "read-only manager workflow auto-completes");
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === roWfId)?.status).toBe("completed");
+	});
 });

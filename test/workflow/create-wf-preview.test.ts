@@ -322,7 +322,7 @@ it("separates Worktree, Access, and Settlement accurately for non-isolated write
 	expect(roRunText).toContain("Settlement: automatic (auto-completes without finish_wf)");
 	expect(roRunText).toContain("run (1 cmd, 0-token host gate, read-only)");
 
-	// 4) Writable manager target (no pipeline worktree, still writable)
+	// 4) Writable manager target (no pipeline worktree, still writable, manual settlement so rework/acceptance stays open)
 	const deptRes = await bossTool.execute(
 		"tc-preview-dept-writer",
 		{ preview: true, target: "eng", goal: "Deliver dept milestone" },
@@ -334,7 +334,7 @@ it("separates Worktree, Access, and Settlement accurately for non-isolated write
 	const deptText = textOf(deptRes);
 	expect(deptText).toContain("Worktree: none");
 	expect(deptText).toContain("Access: writable");
-	expect(deptText).toContain("Settlement: automatic (auto-completes without finish_wf)");
+	expect(deptText).toContain("Settlement: manual (requires finish_wf)");
 	expect(deptText).toContain("dept:eng -> Lead(mgr) (writer)");
 
 	// 5) Manager mutating `run` node via RPC: allocates lazy pipeline worktree + manual settlement

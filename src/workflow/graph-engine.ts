@@ -1438,6 +1438,12 @@ function nodeUsesPipelineWorktree(host: RuntimeHost, node: GraphNodeRecord): boo
 	return targetMember?.role !== "manager";
 }
 
+function nodeIsNonReadOnlyManager(host: RuntimeHost, node: GraphNodeRecord | undefined): boolean {
+	if (!node || node.kind !== "agent" || node.readOnly) return false;
+	const targetMember = findMember(host.team, node.assignedMember ?? node.target ?? "");
+	return targetMember?.role === "manager";
+}
+
 function runNodeIsReadOnly(node: GraphNodeRecord, baseCwd: string): boolean {
 	if (node.kind !== "run" || !node.run?.length) return false;
 	return node.run.every((command) => isReadOnlyCommand(command, baseCwd));
@@ -1639,8 +1645,11 @@ function formatCompletedOrSettlementCard(
 	}
 
 	if (awaitingSettlement) {
+		const settleCall = wf.worktreeId
+			? `finish_wf({ wfId: "${wf.id}", merge: true })`
+			: `finish_wf({ wfId: "${wf.id}" })`;
 		lines.push(
-			`[next] finish_wf({ wfId: "${wf.id}", merge: true }) | create_wf({ wfId: "${wf.id}", ... }) | finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`,
+			`[next] ${settleCall} | create_wf({ wfId: "${wf.id}", ... }) | finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`,
 		);
 	} else {
 		lines.push("(auto-completed; no finish_wf needed)");
@@ -2900,7 +2909,14 @@ function settleQuiescence(
 		// pipeline worktree record or directory is missing, stop at awaiting_settlement instead of treating the
 		// vanished worktree as "no worktree" and archiving the pipeline as completed.
 		const ownsPipelineWorktree = Boolean(wf.worktreeId);
-		if (hasLiveWt || ownsPipelineWorktree) {
+		// Non-read-only manager steps run on their standing `dept-*` branch (or non-Git workspace) rather than a
+		// pipeline worktree (`wf.worktreeId` is unset). Hold them in `awaiting_settlement` so the superior can
+		// accept, request rework round #2 via `create_wf({ wfId })`, or cancel via `finish_wf` before archiving
+		// or auto-dissolving a temporary department.
+		const hasExecutedNonReadOnlyManager = nodes.some(
+			(n) => n.state !== "skipped" && nodeIsNonReadOnlyManager(host, n),
+		);
+		if (hasLiveWt || ownsPipelineWorktree || hasExecutedNonReadOnlyManager) {
 			wf.status = "awaiting_settlement";
 			wf.notifiedSeq = wf.activitySeq;
 			wf.updatedAt = Date.now();
@@ -4021,12 +4037,19 @@ function formatWorkflowPreview(
 					: "lazy wt/<wfId> (for { run } gate)"
 				: "none";
 		const accessDesc = hasWritableAgent || hasWritableRun ? "writable" : "read-only";
+		const hasNonReadOnlyManager = comp.nodeOrder.some((id) => nodeIsNonReadOnlyManager(host, comp.nodes[id]));
+		const entryRequiresManual =
+			(needsWt && entryAllocatesWt) || comp.entryNodes.some((id) => nodeIsNonReadOnlyManager(host, comp.nodes[id]));
 		const settlementDesc =
-			reusesWt || (needsWt && entryAllocatesWt)
+			reusesWt || entryRequiresManual
 				? "manual (requires finish_wf)"
-				: needsWt
-					? "conditional (manual if a worktree is created, otherwise automatic)"
-					: "automatic (auto-completes without finish_wf)";
+				: needsWt && hasNonReadOnlyManager
+					? "conditional (manual if a worktree or non-read-only manager step runs, otherwise automatic)"
+					: needsWt
+						? "conditional (manual if a worktree is created, otherwise automatic)"
+						: hasNonReadOnlyManager
+							? "conditional (manual if a non-read-only manager step runs, otherwise automatic)"
+							: "automatic (auto-completes without finish_wf)";
 
 		lines.push(
 			"",
