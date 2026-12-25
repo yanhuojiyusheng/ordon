@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Permitted `write` / `edit` strictly inside `<projectRoot>/.pi/steward/tmp/**` (symlink-checked via `isReadOnlyTaskAllowedWritePath`) during Boss empty-team read-only bootstrap in `draftToolGate`, aligning Boss scratch-file behavior with `boss.md` and member read-only tasks across all platforms (including macOS and non-`bwrap` environments).
 - Updated the member `deliver` tool's success receipt to report accurate v3 closure behavior by task type (`workflow_step` auto-close & pipeline advance, `explorer` auto-close, `linked_review` auto-close, or standalone `pending_review`) instead of hardcoding v1 `"after which finish_wf closes it"` wording for non-explorer roles.
 - Anchored manager-dispatched `independent: true` blind-acceptance tasks to the manager's own delegated department contract (`parent`) rather than climbing past it to Boss's global root task, aligning runtime behavior with `org-axioms.md` (`goalScope: "parent"`) and preventing false failures on department branches missing sibling departments' work.
 - Attributed automatic temporary member, temporary department, and temporary pool releases (`roster_event`) to the system (`actor: "system"`, `⚙ steward`) with `auto-released` / `自动释放` wording in `/steward view` instead of attributing them to Boss, while keeping manual `pool dissolve` / `fire` actions attributed to their caller.

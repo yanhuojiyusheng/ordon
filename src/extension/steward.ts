@@ -25,6 +25,7 @@ import {
 	containsWorktreeNodeModulesSymlinkCommand,
 	isManagerRootRepoWritePath,
 	isPureSleepCommand,
+	isReadOnlyTaskAllowedWritePath,
 	WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
 	WORKTREE_PURE_SLEEP_BLOCK_REASON,
 } from "../rack/worktree-guard.js";
@@ -239,6 +240,8 @@ export interface ToolCallRecord {
 export interface DraftGateDeps {
 	/** Non-empty = currently in the draft period/after a cancel, so file writes must be blocked. */
 	blocked?: string;
+	/** Project working directory; when present, `write` / `edit` strictly inside `<cwd>/.pi/steward/tmp/**` is permitted for bootstrap scratch files. */
+	cwd?: string;
 	/** Whether this shell command may run (`runtime.shellGate()`); undefined means no runtime is wired. */
 	shellGate?: (command: string | undefined) => { allow: boolean; argv?: string[] };
 }
@@ -247,7 +250,7 @@ export interface DraftGateDeps {
  * `tool_call` gate for the first team build on an empty roster: return `{ block: true, reason }` to block, `undefined` to let it through.
  *
  * Three outcomes:
- * - `write` / `edit` → block (return block; once the model sees the reason it calls `hire` first to form the team);
+ * - `write` / `edit` → allow strictly inside `<cwd>/.pi/steward/tmp/**` (symlink-checked scratch area matching member read-only tasks), otherwise block;
  * - `bash` / `powershell` → handed to `shellGate()`: when a sandbox is available the command is rewritten into its sandboxed form (in place on
  *   `record.args.command`) and let through; when no sandbox is available only allowlisted commands pass;
  * - team already on the roster (or there is no task yet) → not blocked (stray self-edits are recorded by the caller via `shouldWarnSelfEdit()`).
@@ -285,6 +288,12 @@ export function draftToolGate(
 		return { block: true, code: "EMPTY_TEAM_BOOTSTRAP" as const, reason: deps.blocked };
 	}
 	if (SELF_EDIT_TOOLS.has(name)) {
+		if ((name === "write" || name === "edit") && deps.cwd) {
+			const targetPath = toolArgsPath(args);
+			if (targetPath && isReadOnlyTaskAllowedWritePath(targetPath, deps.cwd, deps.cwd)) {
+				return undefined;
+			}
+		}
 		return { block: true, code: "EMPTY_TEAM_BOOTSTRAP" as const, reason: deps.blocked };
 	}
 	return {
@@ -2105,6 +2114,7 @@ export default function (pi: ExtensionAPI) {
 			// which has neither bwrap nor a posix shell, so only the allowlist tier applies there.
 			const gate = draftToolGate(record, {
 				blocked,
+				cwd: runtime?.cwd,
 				shellGate: (command) => runtime?.shellGate(command, name === "bash" && runtime.sandboxed) ?? { allow: false },
 			});
 			if (gate) return gate;

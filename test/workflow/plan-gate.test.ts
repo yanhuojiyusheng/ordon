@@ -451,11 +451,45 @@ it("gate: tool_call hook decisions (draftToolGate) — writes blocked, shell goe
 	const { draftToolGate } = mod;
 	expect(typeof draftToolGate, "draftToolGate must be exported for unit tests").toBe("function");
 	const blocked = "The draft is not confirmed yet: investigate first, then submit a plan.";
-	// 1. write / edit: always blocked during the draft phase, with the reason passed back to the model unchanged.
-	for (const name of ["write", "edit"]) {
-		const gate = must(draftToolGate({ toolName: name, input: { path: "a.ts", content: "x" } }, { blocked }), `${name} must return a decision`);
-		expect(gate.block, `${name} must be blocked`).toBe(true);
-		expect(gate.reason, "the block reason must be handed to the model verbatim").toBe(blocked);
+	// 1. write / edit: blocked for repository & internal state files during bootstrap, while strictly allowing `<cwd>/.pi/steward/tmp/**` scratch files (matching member read-only tasks).
+	const scratchRoot = mkdtempSync(join(tmpdir(), "steward-draft-gate-tmp-"));
+	try {
+		mkdirSync(join(scratchRoot, ".pi", "steward", "tmp"), { recursive: true });
+		writeFileSync(join(scratchRoot, "a.ts"), "export const x = 1;\n", "utf8");
+		symlinkSync(join(scratchRoot, "a.ts"), join(scratchRoot, ".pi", "steward", "tmp", "escape.ts"));
+		for (const name of ["write", "edit"]) {
+			const gate = must(draftToolGate({ toolName: name, input: { path: "a.ts", content: "x" } }, { blocked, cwd: scratchRoot }), `${name} must return a decision`);
+			expect(gate.block, `${name} must be blocked on repo files`).toBe(true);
+			expect(gate.reason, "the block reason must be handed to the model verbatim").toBe(blocked);
+			expect(
+				draftToolGate({ toolName: name, input: { path: ".pi/steward/tmp/probe.md", content: "notes" } }, { blocked, cwd: scratchRoot }),
+				`${name} inside .pi/steward/tmp/ must be allowed during read-only bootstrap`,
+			).toBeUndefined();
+			expect(
+				draftToolGate({ toolName: name, input: { path: join(scratchRoot, ".pi", "steward", "tmp", "sub", "out.txt"), content: "notes" } }, { blocked, cwd: scratchRoot }),
+				`absolute ${name} inside <cwd>/.pi/steward/tmp/ must be allowed during read-only bootstrap`,
+			).toBeUndefined();
+			// Without cwd, stay fail-closed even for .pi/steward/tmp/.
+			expect(
+				draftToolGate({ toolName: name, input: { path: ".pi/steward/tmp/probe.md", content: "notes" } }, { blocked })?.block,
+				`${name} into .pi/steward/tmp/ must stay blocked when cwd is absent`,
+			).toBe(true);
+			for (const forbidden of [
+				".pi/steward/config.json",
+				".pi/steward/teams/default/team.json",
+				".pi/steward/tmp/../../../etc/passwd",
+				".pi/steward/tmp/../../a.ts",
+				"src/.pi/steward/tmp/nested.md",
+				".pi/steward/tmp/escape.ts",
+			]) {
+				expect(
+					draftToolGate({ toolName: name, input: { path: forbidden, content: "x" } }, { blocked, cwd: scratchRoot })?.block,
+					`${name} must remain blocked for ${forbidden}`,
+				).toBe(true);
+			}
+		}
+	} finally {
+		rmSync(scratchRoot, { recursive: true, force: true });
 	}
 	// 2. bash: sandbox available → rewrite args.command into the sandbox command and allow it (the command the model wrote is not lost).
 	const record = { toolName: "bash", input: { command: "git grep -O'touch PWNED' hi" } };
