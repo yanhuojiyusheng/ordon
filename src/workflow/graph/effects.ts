@@ -30,7 +30,7 @@ import {
 	ownWorkflow,
 	readWorkflowLedger,
 } from "../graph-store.js";
-import { sandboxAvailable, worktreeSandboxCommand } from "../readonly.js";
+import { sandboxAvailable, sandboxCommand, worktreeSandboxCommand } from "../readonly.js";
 import { clipText, makeTaskId, redactCommandSecrets } from "../report.js";
 import type { RuntimeHost } from "../runtime-types.js";
 import { clearPendingWorktreeMergeMarker } from "../task-history.js";
@@ -687,15 +687,25 @@ export function launchRun(
 
 	const ownerOwnWorktreesDir = wf.owner !== "boss" ? workflowOwnerOwnWorktreesDir(host, wf.owner) : undefined;
 	const nonBossSandboxWrap =
-		wf.owner !== "boss" && target.isolated && host.config.readonlySandbox !== false
-			? (cmd: string, dir: string): string[] | undefined =>
-					sandboxAvailable(dir)
-						? worktreeSandboxCommand(cmd, dir, {
-								projectRoot: host.cwd,
-								...(ownerOwnWorktreesDir ? { ownWorktreesDir: ownerOwnWorktreesDir } : {}),
-								cacheKey: wf.owner,
-							})
-						: undefined
+		wf.owner !== "boss" && host.config.readonlySandbox !== false
+			? target.isolated
+				? (cmd: string, dir: string): string[] | undefined =>
+						sandboxAvailable(dir)
+							? worktreeSandboxCommand(cmd, dir, {
+									projectRoot: host.cwd,
+									...(ownerOwnWorktreesDir ? { ownWorktreesDir: ownerOwnWorktreesDir } : {}),
+									cacheKey: wf.owner,
+								})
+							: undefined
+				: !allowNonGitFallback
+					? (cmd: string, dir: string): string[] | undefined =>
+							sandboxAvailable(dir)
+								? sandboxCommand(cmd, dir, {
+										projectRoot: host.cwd,
+										cacheKey: wf.owner,
+									})
+								: undefined
+					: undefined
 			: undefined;
 
 	void (async () => {

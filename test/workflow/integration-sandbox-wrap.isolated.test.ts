@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import {
@@ -14,9 +14,10 @@ import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/grap
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
-const { sandboxState, sandboxCalls } = vi.hoisted(() => ({
+const { sandboxState, sandboxCalls, readonlySandboxCalls } = vi.hoisted(() => ({
 	sandboxState: { available: true },
 	sandboxCalls: [] as Array<{ command: string; cwd: string }>,
+	readonlySandboxCalls: [] as Array<{ command: string; cwd: string; cacheKey?: string }>,
 }));
 
 // Deterministic sandbox capability: the real bwrap probe depends on the host machine, but the
@@ -27,6 +28,10 @@ vi.mock("../../src/workflow/readonly.js", async (importOriginal) => {
 	return {
 		...actual,
 		sandboxAvailable: () => sandboxState.available,
+		sandboxCommand: (command: string, cwd: string, options?: { cacheKey?: string }) => {
+			readonlySandboxCalls.push({ command, cwd, ...(options?.cacheKey ? { cacheKey: options.cacheKey } : {}) });
+			return ["bash", "-lc", command];
+		},
 		worktreeSandboxCommand: (command: string, cwd: string) => {
 			sandboxCalls.push({ command, cwd });
 			return ["bash", "-lc", command];
@@ -38,6 +43,7 @@ afterEach(() => {
 	vi.restoreAllMocks();
 	sandboxState.available = true;
 	sandboxCalls.length = 0;
+	readonlySandboxCalls.length = 0;
 });
 
 function gitIn(dir: string, ...args: string[]): string {
@@ -301,5 +307,135 @@ describe("integration candidate sandbox wrap", () => {
 		expect(gate!.sandboxWrap?.("echo probe", "/tmp/probe")).toBeUndefined();
 		expect(integration!.sandboxWrap?.("echo probe", "/tmp/probe")).toBeUndefined();
 		expect(sandboxCalls).toEqual([]);
+	});
+
+	it("wraps non-isolated non-boss read-only { run } gates in read-only sandboxCommand", async () => {
+		sandboxState.available = true;
+		const h = makeGraphHarness("steward-ro-run-sandbox-");
+		const init = h.rt.ensureDepartmentWorktree("dev", { owner: "m1", assigner: "boss" });
+		expect(init.ok, init.message).toBe(true);
+		const deptWt = h.rt.departmentWorktreeOf("dev")!;
+		const spy = vi.spyOn(AcceptanceRunner.prototype, "runChecks");
+
+		// Pure read-only workflow owned by manager m1 runs in the department worktree (`target.isolated === false`)
+		// and MUST still wrap its `{ run }` gate through read-only `sandboxCommand`.
+		const created = await h.rt.createWf("m1", {
+			nodes: { check: { run: ["ls"] } },
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await waitFor(
+			() =>
+				readWorkflowLedger(h.paths).workflows[wfId]?.nodes.check?.state === "passed" ||
+				readWorkflowHistory(h.paths).some((record) => record.id === wfId),
+			15_000,
+			"non-isolated read-only manager run node settled",
+		);
+
+		const calls = runCheckOptions(spy);
+		const gate = calls.find((o) => o.logTag === "gate");
+		expect(gate, "gate run must execute").toBeTruthy();
+		expect(typeof gate!.sandboxWrap).toBe("function");
+		expect(readonlySandboxCalls.some((c) => c.command === "ls" && c.cwd === deptWt.path && c.cacheKey === "m1")).toBe(true);
+		expect(sandboxCalls).toEqual([]);
+	});
+
+	it("prepends both node_modules/.bin and .venv/bin into AcceptanceRunner PATH", async () => {
+		const dir = freshGitRepo("steward-venv-bin-");
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const nmBin = join(dir, "node_modules", ".bin");
+		const venvBin = join(dir, ".venv", "bin");
+		mkdirSync(nmBin, { recursive: true });
+		mkdirSync(venvBin, { recursive: true });
+		const pyTool = join(venvBin, "fake-pytest-bin");
+		writeFileSync(pyTool, "#!/usr/bin/env bash\necho fake-pytest-ok\n", "utf8");
+		chmodSync(pyTool, 0o755);
+
+		const runner = new AcceptanceRunner();
+		const res = await runner.runChecks({
+			paths,
+			taskId: "t-venv-bin",
+			version: 1,
+			owner: "boss",
+			cwd: dir,
+			checks: ["fake-pytest-bin"],
+			logTag: "gate",
+		});
+		expect(res.ok, res.firstFailure?.errorSnippet).toBe(true);
+	});
+
+	it("sandboxes manager bg_task under frozen worktrees and active readOnly tasks, and applies PATH env prefix on writable worktrees", async () => {
+		sandboxState.available = true;
+		const h = makeGraphHarness("steward-bg-sandbox-wire-");
+		const nmBin = join(h.dir, "node_modules", ".bin");
+		const venvBin = join(h.dir, ".venv", "bin");
+		mkdirSync(nmBin, { recursive: true });
+		mkdirSync(venvBin, { recursive: true });
+
+		const init = h.rt.ensureDepartmentWorktree("dev", { owner: "m1", assigner: "boss" });
+		expect(init.ok, init.message).toBe(true);
+		const deptWt = h.rt.departmentWorktreeOf("dev")!;
+
+		// 1. Writable department worktree bg_task must get worktreeSandboxCommand AND applyEnvPrefix (PATH includes node_modules/.bin & .venv/bin).
+		sandboxCalls.length = 0;
+		readonlySandboxCalls.length = 0;
+		const writable = h.rt.runBgTask("m1", { action: "start", command: "ls" }, 1);
+		expect(writable.ok, writable.text).toBe(true);
+		expect(writable.task?.sandboxed).toBe(true);
+		expect(sandboxCalls.some((c) => c.cwd === deptWt.path && c.command.includes(nmBin) && c.command.includes(venvBin))).toBe(true);
+		if (writable.task?.id) {
+			await waitFor(() => h.rt.bgTasks.status("m1", writable.task!.id).task?.status !== "running");
+		}
+
+		// 2. Delivered pending_review worktree (frozen) bg_task must wrap read-only test commands in read-only sandboxCommand.
+		const task = await h.rt.createTask("w1", "Deliver frozen feature", "m1", undefined, { isolate: true });
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(task.taskId)!;
+		h.deliverAs("w1", task.taskId, "Done", () => {
+			writeFileSync(join(wt.path, "feat.ts"), "export const feat = 1;\n", "utf8");
+		});
+		sandboxCalls.length = 0;
+		readonlySandboxCalls.length = 0;
+		const frozen = h.rt.runBgTask("m1", { action: "start", taskId: task.taskId, command: "git status" }, 1);
+		expect(frozen.ok, frozen.text).toBe(true);
+		expect(frozen.task?.sandboxed).toBe(true);
+		expect(readonlySandboxCalls.some((c) => c.cwd === wt.path && c.command.includes("git status"))).toBe(true);
+		expect(sandboxCalls).toEqual([]);
+		if (frozen.task?.id) {
+			await waitFor(() => h.rt.bgTasks.status("m1", frozen.task!.id).task?.status !== "running");
+		}
+
+		// 3. Manager holding an active readOnly task must wrap bg_task in read-only sandboxCommand (not unsandboxed on host).
+		(h.rt as unknown as {
+			tasks: {
+				mutateAssignedTasks: (
+					mutate: (tasks: Map<string, Record<string, unknown>>, markDirty: () => void) => void,
+				) => unknown;
+			};
+		}).tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-ro-mgr", {
+				taskId: "t-ro-mgr",
+				target: "m1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "Goal: read-only audit",
+				state: "active",
+				reportPath: reportFile(h.paths, "t-ro-mgr"),
+				readOnly: true,
+				createdAt: Date.now(),
+			});
+			markDirty();
+		});
+		sandboxCalls.length = 0;
+		readonlySandboxCalls.length = 0;
+		const roBg = h.rt.runBgTask("m1", { action: "start", command: "ls" }, 1);
+		expect(roBg.ok, roBg.text).toBe(true);
+		expect(roBg.task?.sandboxed).toBe(true);
+		expect(readonlySandboxCalls.some((c) => c.cwd === deptWt.path && c.command.includes("ls"))).toBe(true);
+		expect(sandboxCalls).toEqual([]);
+		if (roBg.task?.id) {
+			await waitFor(() => h.rt.bgTasks.status("m1", roBg.task!.id).task?.status !== "running");
+		}
 	});
 });

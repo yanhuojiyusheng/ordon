@@ -4035,7 +4035,7 @@ export class StewardRuntime {
 	}
 
 	get sandboxed(): boolean {
-		return sandboxAvailable(this.cwd);
+		return this.config.readonlySandbox !== false && sandboxAvailable(this.cwd);
 	}
 
 	canEditFiles(): boolean {

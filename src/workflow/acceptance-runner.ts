@@ -22,7 +22,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import type { StewardPaths } from "../project/paths.js";
 import { markManagedTempDir } from "../project/tmp-owner.ts";
-import { resolveWorktreeBinDir, rewriteWorktreeBashEnv } from "../rack/guard/path-policy.js";
+import { resolveWorktreeBinDirs, rewriteWorktreeBashEnv } from "../rack/guard/path-policy.js";
 import type { Member } from "../team/types.js";
 import type { AcceptanceCheckResult } from "./acceptance.js";
 import { extractBgCheckSummary } from "./bg-tasks.js";
@@ -418,21 +418,22 @@ export class AcceptanceRunner {
 
 			const envRec = { toolName: "bash" as const, input: { command } };
 			const rewroteWorktree = rewriteWorktreeBashEnv(envRec, cwd, { repoRoot: projectRoot });
-			const binDir = resolveWorktreeBinDir(cwd, projectRoot);
-			if (!rewroteWorktree && binDir) {
+			const binDirs = resolveWorktreeBinDirs(cwd, projectRoot);
+			const binPathPrefix = binDirs.length > 0 ? binDirs.join(":") : undefined;
+			if (!rewroteWorktree && binPathPrefix) {
 				// Even when running from the main project root (non-isolated), prepend local `node_modules/.bin`
-				// so `{ run: ["vitest run"] }` / `{ run: ["tsc --noEmit"] }` resolve local project binaries reliably.
-				const escaped = binDir.replace(/'/g, "'\\''");
+				// and `.venv/bin` so `{ run: ["vitest run"] }` / `{ run: ["pytest"] }` resolve project binaries reliably.
+				const escaped = binPathPrefix.replace(/'/g, "'\\''");
 				envRec.input.command = `export PATH='${escaped}':"$PATH"\n${envRec.input.command}`;
 			}
 			const wrappedArgv = sandboxWrap?.(command, cwd);
 			const spawnBin = wrappedArgv && wrappedArgv.length > 0 ? wrappedArgv[0]! : "bash";
 			const spawnArgs = wrappedArgv && wrappedArgv.length > 0 ? wrappedArgv.slice(1) : ["-lc", envRec.input.command];
 			const inheritedPath = process.env.PATH ?? "";
-			const effectivePath = binDir
+			const effectivePath = binPathPrefix
 				? inheritedPath
-					? `${binDir}:${inheritedPath}`
-					: binDir
+					? `${binPathPrefix}:${inheritedPath}`
+					: binPathPrefix
 				: undefined;
 			const child = spawn(spawnBin, spawnArgs, {
 				cwd,

@@ -866,13 +866,33 @@ it("manager bg_task blocks writes under an active readOnly task while read-only 
 		markDirty();
 	});
 
+	// With readonlySandbox disabled (degraded non-bwrap path), mutating commands are synchronously refused.
+	rt.config.readonlySandbox = false;
 	const blocked = rt.runBgTask("lead", { action: "start", command: "echo PWNED > local.txt" }, 1);
 	expect(blocked.ok).toBe(false);
 	expect(blocked.text).toContain("read-only analysis ticket");
 	expect(existsSync(join(deptWt.path, "local.txt"))).toBe(false);
 
+	// With default readonlySandbox enabled, if bwrap is available the command executes inside the read-only sandbox
+	// (so local.txt still cannot be written); if bwrap is unavailable it falls back to static refusal.
+	rt.config.readonlySandbox = true;
+	const second = rt.runBgTask("lead", { action: "start", command: "echo PWNED > local.txt" }, 1);
+	if (rt.sandboxed) {
+		expect(second.ok, second.text).toBe(true);
+		expect(second.task?.sandboxed).toBe(true);
+		if (second.task?.id) {
+			await waitFor(() => rt.bgTasks.status("lead", second.task!.id).task?.status !== "running");
+			expect(rt.bgTasks.status("lead", second.task.id).task?.status).toBe("failed");
+		}
+	} else {
+		expect(second.ok).toBe(false);
+		expect(second.text).toContain("read-only analysis ticket");
+	}
+	expect(existsSync(join(deptWt.path, "local.txt"))).toBe(false);
+
 	const allowed = rt.runBgTask("lead", { action: "start", command: "ls" }, 1);
 	expect(allowed.ok, allowed.text).toBe(true);
+	if (rt.sandboxed) expect(allowed.task?.sandboxed).toBe(true);
 	if (allowed.task?.id) {
 		await waitFor(() => rt.bgTasks.status("lead", allowed.task!.id).task?.status !== "running");
 	}

@@ -270,18 +270,18 @@ export function runBgTaskForHost(
 			ownWorktreesDir,
 			openTasks: [...host.assignedTasks.values()],
 			forceReadOnlyRoot: dirLabel === "root (read-only)",
-			// When a manager without a department worktree was already approved through the read-only bwrap sandbox
-			// by `host.shellGate` above, keep `enableReadonlySandbox: host.sandboxed` aligned so the policy chokepoint
-			// does not downgrade back to the static allowlist and reject the command `host.shellGate` just allowed.
-			enableReadonlySandbox: dirLabel === "root (read-only)" ? host.sandboxed : false,
+			// Always honor `host.sandboxed` for read-only modes (pre-worktree root, active readOnly task, and
+			// delivered-frozen worktrees) so tests / read-only scripts run inside the kernel bwrap sandbox with
+			// credential masks instead of executing unsandboxed on the host.
+			enableReadonlySandbox: host.sandboxed,
 			enableWorktreeSandbox: host.sandboxed,
 		});
-		const auth = authorizeShellCommand(policy, command, { applyEnvPrefix: policy.readOnlyTask });
+		const auth = authorizeShellCommand(policy, command, { applyEnvPrefix: true });
 		if (!auth.allow) {
 			return { ok: false, text: auth.reason };
 		}
 		command = auth.command;
-		if (!sandboxArgv && auth.sandboxArgv) {
+		if (auth.sandboxArgv) {
 			sandboxArgv = auth.sandboxArgv;
 		}
 	}
