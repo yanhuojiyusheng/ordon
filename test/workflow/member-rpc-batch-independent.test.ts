@@ -65,11 +65,15 @@ it("member RPC batch create_wf: accepts empty-goal independent: true explorer it
 	const releasePool = stubGatedPool(rt);
 
 	try {
-		const root = await rt.createTask("boss", "Build reliable session recovery across restarts", "boss", "user", {
+		const root = await rt.createTask("boss", "Build reliable session recovery across restarts and redesign web dashboard", "boss", "user", {
 			title: "Session recovery",
 			verify: "pnpm vitest run test/workflow/member-rpc-batch-independent.test.ts",
 		});
-		await rt.createTask("m1", "Lead the engineering recovery wave");
+		const mgrTask = await rt.createTask("m1", "Lead the engineering recovery wave", "boss", undefined, {
+			context: "Backend recovery only; web dashboard belongs to another department",
+			verify: "pnpm vitest run test/workflow/member-rpc-batch-independent.test.ts",
+			boundaries: "Stay within src/workflow/",
+		});
 
 		const rpc = rpcCallerOf(rt);
 		const mgrCreate = createMemberCreateWfTool(1, () => true, (payload) => rpc("m1", payload));
@@ -80,7 +84,7 @@ it("member RPC batch create_wf: accepts empty-goal independent: true explorer it
 		expect(bad.isError, textOf(bad)).toBe(true);
 		expect(textOf(bad)).toContain("goal");
 
-		// Empty-goal independent: true explorer node succeeds via create_wf({ nodes })!
+		// Empty-goal independent: true explorer node succeeds via create_wf({ nodes }) and anchors to Manager's own department contract!
 		const okRes = await mgrCreate.execute(
 			"m-cw-independent",
 			{
@@ -107,7 +111,10 @@ it("member RPC batch create_wf: accepts empty-goal independent: true explorer it
 		}
 		const text = rec?.text ?? hist?.text ?? "";
 		expect(text).toContain("[Independent acceptance mode — clean-room verification]");
-		expect(text).toContain(`Original requirement (root ${root.taskId}): Build reliable session recovery across restarts`);
+		expect(text).toContain(`Original requirement (parent ${mgrTask.taskId}): Lead the engineering recovery wave`);
+		expect(text).toContain("Parent context: Backend recovery only; web dashboard belongs to another department");
+		expect(text).toContain("Constraints: Stay within src/workflow/");
+		expect(text).not.toContain("redesign web dashboard");
 		expect(text).toContain("no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited");
 		if (rec) {
 			expect(rec.target).toBe("qing");
@@ -118,6 +125,37 @@ it("member RPC batch create_wf: accepts empty-goal independent: true explorer it
 			expect(hist?.independent).toBe(true);
 		}
 		expect([...readTaskLedger(paths).values()].filter((t) => t.target === "w1")).toEqual([]);
+
+		// When a Manager holds a second department mission, explicit parentTaskId anchors clean-room verification to that department contract (not Boss's global root).
+		const mgrTask2 = await rt.createTask("m1", "Harden auth retry backoff", "boss", undefined, {
+			parentTaskId: root.taskId,
+			context: "Auth retry scope only",
+		});
+		const viaMgrTask2 = await rt.createTask("qing", "", "m1", undefined, {
+			independent: true,
+			parentTaskId: mgrTask2.taskId,
+		});
+		const viaMgrTask2Text =
+			readTaskLedger(paths).get(viaMgrTask2.taskId)?.text ??
+			readTaskHistory(paths).find((h) => h.taskId === viaMgrTask2.taskId)?.text ??
+			"";
+		expect(viaMgrTask2Text).toContain(`Original requirement (parent ${mgrTask2.taskId}): Harden auth retry backoff`);
+		expect(viaMgrTask2Text).toContain("Parent context: Auth retry scope only");
+		expect(viaMgrTask2Text).not.toContain("redesign web dashboard");
+
+		// Boss calling independent: true with a manager's task as parentTaskId still climbs all the way to Boss's global root.
+		const viaBossFromMgr = await rt.createTask("qing", "", "boss", undefined, {
+			independent: true,
+			parentTaskId: mgrTask.taskId,
+		});
+		const viaBossFromMgrText =
+			readTaskLedger(paths).get(viaBossFromMgr.taskId)?.text ??
+			readTaskHistory(paths).find((h) => h.taskId === viaBossFromMgr.taskId)?.text ??
+			"";
+		expect(viaBossFromMgrText).toContain(
+			`Original requirement (root ${root.taskId}): Build reliable session recovery across restarts and redesign web dashboard`,
+		);
+		expect(viaBossFromMgrText).not.toContain("Lead the engineering recovery wave");
 	} finally {
 		releasePool();
 		await rt.settlePending();

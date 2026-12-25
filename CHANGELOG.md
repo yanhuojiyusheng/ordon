@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Anchored manager-dispatched `independent: true` blind-acceptance tasks to the manager's own delegated department contract (`parent`) rather than climbing past it to Boss's global root task, aligning runtime behavior with `org-axioms.md` (`goalScope: "parent"`) and preventing false failures on department branches missing sibling departments' work.
 - Attributed automatic temporary member, temporary department, and temporary pool releases (`roster_event`) to the system (`actor: "system"`, `⚙ steward`) with `auto-released` / `自动释放` wording in `/steward view` instead of attributing them to Boss, while keeping manual `pool dissolve` / `fire` actions attributed to their caller.
 - Preserved `wait` states, remaining wait timers, and active wait barriers (including buffered receipts) for both Boss and waiting members across `/reload` via a non-waking `resume-wait` rack handoff instead of waking waiting roles with a `Resume task` LLM turn.
 - Preserved earlier task history across `steward-context-reset` / `steward-explorer-seed` boundaries in `/steward view` member & workflow-node transcript views, added progressive upward history loading past the initial 512 KB / 240-block tail window (up to 64 MB) with memoized row wrapping, and anchored scrolled-up transcript viewports so live streaming no longer pushes historical replies off screen.

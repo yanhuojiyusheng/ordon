@@ -210,11 +210,16 @@ export async function createTaskForHost(
 				);
 			}
 		}
-		// Walk up to the root requirement task (using explicit parentTaskId or the dispatcher's single active/queued parent)
+		// Walk up to the anchor requirement task (using explicit parentTaskId or the dispatcher's single active/queued parent)
 		// so only the original unbiased requirement, acceptance criteria, and constraints are inherited — never worker deliverables or review verdicts.
+		// - Boss (`assigner === "boss"`): climbs all the way to the root requirement task.
+		// - Manager (`assigner !== "boss"`): stops at the manager's own delegated department contract (`target === assignerId`)
+		//   by stepping via `parentTaskId` first so department-scoped blind acceptance on `dept-*` branches is not judged against
+		//   sibling departments' requirements from Boss's global root.
 		// Each hop resolves live assigned tasks first and the full task history second, so a historical parent or a live child whose
-		// recorded root already closed is traced to the real root instead of being mislabeled as the root itself.
+		// recorded anchor already closed is traced to the real anchor instead of being mislabeled as the anchor itself.
 		const assignerId = assigner ?? "boss";
+		const isManagerAssigner = assignerId !== "boss";
 		const explicitParent = brief?.parentTaskId?.trim() || undefined;
 		let historyById: Map<string, ReturnType<typeof readTaskHistoryAll>[number]> | undefined;
 		const lookupLineageNode = (id: string) => {
@@ -230,6 +235,7 @@ export async function createTaskForHost(
 						: "";
 				return {
 					taskId: live.taskId,
+					target: live.target,
 					title: live.title,
 					goal: liveGoal,
 					context: liveContract.context?.trim() ?? "",
@@ -251,6 +257,7 @@ export async function createTaskForHost(
 					: "";
 			return {
 				taskId: hist.taskId,
+				target: hist.target,
 				title: hist.title,
 				goal: (resolveTaskGoal(hist) || (hist.title ?? "").trim()).replace(/\s+/g, " "),
 				context: histContract?.context?.trim() ?? "",
@@ -270,56 +277,63 @@ export async function createTaskForHost(
 			const only = pool[0];
 			if (pool.length === 1 && only) startParentId = only.taskId;
 		}
-		let rootNode = startParentId ? lookupLineageNode(startParentId) : undefined;
-		let unresolvedRootId: string | undefined = startParentId && !rootNode ? startParentId : undefined;
+		let anchorNode = startParentId ? lookupLineageNode(startParentId) : undefined;
+		let unresolvedAnchorId: string | undefined = startParentId && !anchorNode ? startParentId : undefined;
 		const seenIds = new Set<string>();
-		while (rootNode && !seenIds.has(rootNode.taskId)) {
-			seenIds.add(rootNode.taskId);
+		while (anchorNode && !seenIds.has(anchorNode.taskId)) {
+			// Manager blind acceptance anchors at the manager's own delegated department contract rather than climbing past it to Boss's global root.
+			if (isManagerAssigner && anchorNode.target === assignerId) break;
+			seenIds.add(anchorNode.taskId);
 			const nextRootId =
-				rootNode.rootTaskId && rootNode.rootTaskId !== rootNode.taskId ? rootNode.rootTaskId : undefined;
-			const nextId = nextRootId ?? rootNode.parentTaskId;
+				anchorNode.rootTaskId && anchorNode.rootTaskId !== anchorNode.taskId ? anchorNode.rootTaskId : undefined;
+			// Managers step via `parentTaskId` first so a subordinate's task climbs to the manager's own contract instead of jumping straight over it to Boss's root.
+			const nextId = isManagerAssigner ? (anchorNode.parentTaskId ?? nextRootId) : (nextRootId ?? anchorNode.parentTaskId);
 			if (!nextId) break;
 			const nextNode = lookupLineageNode(nextId);
 			if (!nextNode || seenIds.has(nextId)) {
-				// Never impersonate an intermediate/live child as the root; record the unresolved id so the header states the gap.
-				unresolvedRootId = nextId;
-				rootNode = undefined;
+				// Never impersonate an intermediate/live child as the anchor; record the unresolved id so the header states the gap.
+				unresolvedAnchorId = nextId;
+				anchorNode = undefined;
 				break;
 			}
-			rootNode = nextNode;
+			anchorNode = nextNode;
 		}
-		const rootLabel = rootNode ? rootNode.title || rootNode.taskId : unresolvedRootId;
+		const anchorKind = isManagerAssigner && anchorNode?.target === assignerId ? "parent" : "root";
+		const unresolvedKind = isManagerAssigner ? "parent" : "root";
+		const anchorLabel = anchorNode ? anchorNode.title || anchorNode.taskId : unresolvedAnchorId;
 		if (!hasVisibleText(effectiveText)) {
-			effectiveText = rootLabel
-				? `Independent fresh-eyes acceptance of ${rootLabel}`
+			effectiveText = anchorLabel
+				? `Independent fresh-eyes acceptance of ${anchorLabel}`
 				: "Independent fresh-eyes acceptance";
 		}
 		const headerLines: string[] = ["[Independent acceptance mode — clean-room verification]"];
-		if (rootNode) {
+		if (anchorNode) {
 			headerLines.push(
-				rootNode.goal
-					? `Original requirement (root ${rootNode.taskId}): ${clipText(rootNode.goal, 1_200)}`
-					: `Original requirement (root ${rootNode.taskId}): (not recorded)`,
+				anchorNode.goal
+					? `Original requirement (${anchorKind} ${anchorNode.taskId}): ${clipText(anchorNode.goal, 1_200)}`
+					: `Original requirement (${anchorKind} ${anchorNode.taskId}): (not recorded)`,
 			);
-			if (rootNode.context) headerLines.push(`Root context: ${clipText(rootNode.context, 400)}`);
-			if (rootNode.verify) headerLines.push(`Acceptance criteria: ${clipText(rootNode.verify, 400)}`);
-			if (rootNode.boundaries) headerLines.push(`Constraints: ${clipText(rootNode.boundaries, 400)}`);
-		} else if (unresolvedRootId) {
+			if (anchorNode.context) {
+				headerLines.push(`${anchorKind === "parent" ? "Parent context" : "Root context"}: ${clipText(anchorNode.context, 400)}`);
+			}
+			if (anchorNode.verify) headerLines.push(`Acceptance criteria: ${clipText(anchorNode.verify, 400)}`);
+			if (anchorNode.boundaries) headerLines.push(`Constraints: ${clipText(anchorNode.boundaries, 400)}`);
+		} else if (unresolvedAnchorId) {
 			headerLines.push(
-				`Original requirement (root ${unresolvedRootId}): (unavailable — root task not found in the open ledger or task history)`,
+				`Original requirement (${unresolvedKind} ${unresolvedAnchorId}): (unavailable — ${unresolvedKind} task not found in the open ledger or task history)`,
 			);
 		} else {
-			headerLines.push("Original requirement: (not recorded — no root requirement task could be resolved)");
+			headerLines.push(`Original requirement: (not recorded — no ${unresolvedKind} requirement task could be resolved)`);
 		}
 		headerLines.push(
-			rootNode
+			anchorNode
 				? "Verify live code and behavior fresh from scratch against the requirement above; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited."
-				: "Verify live code and behavior fresh from scratch and report any missing root requirement above explicitly; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited.",
+				: `Verify live code and behavior fresh from scratch and report any missing ${unresolvedKind} requirement above explicitly; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited.`,
 		);
 		const mergedContext = [headerLines.join("\n"), brief?.context?.trim() ?? ""].filter(Boolean).join("\n\n");
 		effectiveBrief = {
 			...effectiveBrief,
-			title: effectiveBrief?.title ?? (rootLabel ? normalizeTaskTitle(`Accept ${rootLabel}`) : undefined),
+			title: effectiveBrief?.title ?? (anchorLabel ? normalizeTaskTitle(`Accept ${anchorLabel}`) : undefined),
 			readOnly: true,
 			independent: true,
 			context: mergedContext,
