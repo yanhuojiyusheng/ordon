@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Preserved earlier task history across `steward-context-reset` / `steward-explorer-seed` boundaries in `/steward view` member & workflow-node transcript views, added progressive upward history loading past the initial 512 KB / 240-block tail window (up to 64 MB) with memoized row wrapping, and anchored scrolled-up transcript viewports so live streaming no longer pushes historical replies off screen.
 - Preserved `worktreeId` (and explicit `isolate`) when reading stored tasks from `tasks.json`, looked up resumed pipeline worktrees by `pending.worktreeId ?? taskId` instead of `taskId`, and initialized resumed task `startedAt` from `pending.started.at` so pause/resume restores shared `wf-*` worktrees cleanly and workspace-preparation failures settle/block nodes instead of stranding zombie `running` workflow nodes with `idle` members.
 - Widened adjacent-layer workflow graph gutters in `/steward view` when single-hop forward edges carry a loop bound (`max=N`) so every bounded forward edge reliably displays its `runs/max` counter on the canvas.
 

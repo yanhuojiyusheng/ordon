@@ -20,12 +20,13 @@ import {
 	ViewFeed,
 	type RenderState,
 	type TranscriptEntry,
+	type ViewHostBridge,
 } from "../../src/tui/view/index.js";
 import { wrapLogLineDetailed } from "../../src/tui/view/render.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { describeTool } from "../../src/workflow/status.js";
 import type { TaskHistoryRecord, InFlightTaskRecord } from "../../src/workflow/task-history.js";
-import { fakeTheme, makeSnapshotSource, makeTeamFixture } from "./_view-helpers.js";
+import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture } from "./_view-helpers.js";
 
 const tmpDirs: string[] = [];
 
@@ -1220,4 +1221,163 @@ it("view/transcript: preserves reasoning/thinking blocks and keeps just-ended la
 	expect(rendered).toContain("THINKING");
 	expect(rendered).toContain("Checking the invalidation window");
 	expect(rendered).toContain("Final response tail before session flush.");
+});
+
+it("view/transcript: chains sequential root-reset task branches even after new tasks have messages, while skipping dead side forks", () => {
+	const entries = [
+		{ type: "session", version: 3, id: "s-multi", cwd: "/tmp/multi" },
+		// Task 1
+		{ type: "message", id: "t1-u", parentId: null, message: { role: "user", content: "Task 1 prompt" } },
+		{ type: "message", id: "t1-dead", parentId: "t1-u", message: { role: "assistant", content: [{ type: "text", text: "DEAD_MID_TREE_FORK" }] } },
+		{ type: "message", id: "t1-a", parentId: "t1-u", message: { role: "assistant", content: [{ type: "text", text: "TASK_1_HISTORICAL_REPLY" }] } },
+		// Context reset -> Task 2 (active messages present!)
+		{ type: "custom", id: "reset-2", parentId: null, customType: "steward-context-reset", data: { reason: "fresh" } },
+		{ type: "message", id: "t2-u", parentId: "reset-2", message: { role: "user", content: "Task 2 prompt" } },
+		{ type: "message", id: "t2-a", parentId: "t2-u", message: { role: "assistant", content: [{ type: "text", text: "TASK_2_HISTORICAL_REPLY" }] } },
+		// Context reset -> Task 3 (current task with messages)
+		{ type: "custom", id: "reset-3", parentId: null, customType: "steward-context-reset", data: { reason: "fresh" } },
+		{ type: "message", id: "t3-u", parentId: "reset-3", message: { role: "user", content: "Task 3 prompt" } },
+		{ type: "message", id: "t3-a", parentId: "t3-u", message: { role: "assistant", content: [{ type: "text", text: "TASK_3_LATEST_REPLY" }] } },
+	];
+
+	const transcript = buildTranscriptFromEntries(entries);
+	const allText = transcript.map((e) => e.lines.join("\n")).join("\n");
+	expect(allText).toContain("TASK_1_HISTORICAL_REPLY");
+	expect(allText).toContain("TASK_2_HISTORICAL_REPLY");
+	expect(allText).toContain("TASK_3_LATEST_REPLY");
+	expect(allText).not.toContain("DEAD_MID_TREE_FORK");
+	expect(allText.indexOf("TASK_1_HISTORICAL_REPLY")).toBeLessThan(allText.indexOf("TASK_2_HISTORICAL_REPLY"));
+	expect(allText.indexOf("TASK_2_HISTORICAL_REPLY")).toBeLessThan(allText.indexOf("TASK_3_LATEST_REPLY"));
+	expect(transcript.filter((e) => e.kind === "system" && e.label === "context-reset").length).toBe(2);
+});
+
+it("view/detail-scroll: progressively loads older history past 512KB when scrolling up and pins scrolled-up view during live streaming", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-view-scroll-history-"));
+	tmpDirs.push(dir);
+	const sessionPath = join(dir, "session.jsonl");
+
+	// Build a ~720 KB session where EARLY_HISTORICAL_REPLY sits well before the initial 512 KB tail window.
+	const lines: string[] = [
+		JSON.stringify({ type: "session", version: 3, id: "s-long", cwd: dir }),
+		JSON.stringify({
+			type: "message",
+			id: "e0",
+			parentId: null,
+			message: { role: "user", content: "Initial task prompt" },
+		}),
+		JSON.stringify({
+			type: "message",
+			id: "e1",
+			parentId: "e0",
+			message: { role: "assistant", content: [{ type: "text", text: "EARLY_HISTORICAL_REPLY_MARKER" }] },
+		}),
+	];
+	let prevId = "e1";
+	const padBody = "x".repeat(12_000);
+	for (let i = 2; i < 65; i++) {
+		const id = `e${i}`;
+		if (i % 2 === 0) {
+			lines.push(
+				JSON.stringify({
+					type: "message",
+					id,
+					parentId: prevId,
+					message: {
+						role: "assistant",
+						content: [{ type: "toolCall", id: `c${i}`, name: "read", arguments: { path: `src/mod${i}.ts` } }],
+					},
+				}),
+			);
+		} else {
+			lines.push(
+				JSON.stringify({
+					type: "message",
+					id,
+					parentId: prevId,
+					message: {
+						role: "toolResult",
+						toolCallId: `c${i - 1}`,
+						toolName: "read",
+						isError: false,
+						content: [{ type: "text", text: `CHUNK_${i}_${padBody}` }],
+					},
+				}),
+			);
+		}
+		prevId = id;
+	}
+	lines.push(
+		JSON.stringify({
+			type: "message",
+			id: "e-last",
+			parentId: prevId,
+			message: { role: "assistant", content: [{ type: "text", text: "LATEST_REPLY_MARKER" }] },
+		}),
+	);
+	writeFileSync(sessionPath, `${lines.join("\n")}\n`, "utf8");
+
+	const team = makeTeamFixture(1, 1);
+	const memberName = Object.keys(team.members)[0]!;
+	const baseSource = makeSnapshotSource(team);
+	let liveTail = "";
+	const source = {
+		...baseSource,
+		memberSessionPath: (name: string) => (name === memberName ? sessionPath : undefined),
+		statuses: () => {
+			const map = baseSource.statuses();
+			map.set(memberName, {
+				...(map.get(memberName) ?? { name: memberName, state: "running" as const, lastEventAt: Date.now() }),
+				state: "running",
+				...(liveTail ? { lastText: liveTail } : {}),
+			});
+			return map;
+		},
+	};
+	const feed = new ViewFeed();
+	const tui = dev<TUI>({ terminal: { rows: 32, columns: 100 }, requestRender: () => {} });
+	const bridge: ViewHostBridge = {
+		getCtx: () => undefined,
+		getSource: () => source,
+		isInMode: () => true,
+		getBossUsage: () => ({ cost: 0, tokens: 0 }),
+		getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
+	};
+	const comp = new StewardViewComponent(tui, fakeTheme("dark"), feed, bridge, [], () => {});
+	const plain = () => stripTerminalSequences(comp.render(100).join("\n"));
+
+	// Open member detail view -> latest reply is visible at bottom.
+	plain();
+	comp.handleInput("\t");
+	comp.handleInput("\t");
+	comp.handleInput("\r");
+	const bottomScreen = plain();
+	expect(bottomScreen).toContain("LATEST_REPLY_MARKER");
+	expect(bottomScreen).not.toContain("EARLY_HISTORICAL_REPLY_MARKER");
+
+	// Progressive upward scrolling (`PageUp`) seamlessly expands past the 512 KB Tier 0 ceiling and reaches the start of history!
+	let sawEarly = false;
+	for (let step = 0; step < 80; step++) {
+		comp.handleInput("\x1b[5~");
+		const screen = plain();
+		if (screen.includes("EARLY_HISTORICAL_REPLY_MARKER")) {
+			sawEarly = true;
+			break;
+		}
+	}
+	expect(sawEarly).toBe(true);
+
+	// Jump back to bottom (`G`), then `g` (Home) jumps straight to the true top in a single render.
+	comp.handleInput("G");
+	expect(plain()).toContain("LATEST_REPLY_MARKER");
+	comp.handleInput("g");
+	const topScreen = plain();
+	expect(topScreen).toContain("EARLY_HISTORICAL_REPLY_MARKER");
+
+	// While scrolled up viewing EARLY_HISTORICAL_REPLY_MARKER, live streaming appending many rows at the bottom must keep the viewport pinned!
+	liveTail = Array.from({ length: 20 }, (_, i) => `LIVE_STREAM_LINE_${i}`).join("\n");
+	const afterStreamScreen = plain();
+	expect(afterStreamScreen).toContain("EARLY_HISTORICAL_REPLY_MARKER");
+	expect(afterStreamScreen).not.toContain("LIVE_STREAM_LINE_19");
+
+	comp.dispose();
 });

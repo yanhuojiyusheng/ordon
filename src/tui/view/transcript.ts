@@ -179,8 +179,9 @@ export function formatToolCallArgs(args: unknown): string[] {
 }
 
 /**
- * Walk the active branch through `id`/`parentId` pointers (skipping abandoned `/tree` branches or
- * pre-reset branches) without discarding messages before a compaction marker.
+ * Walk the active branch through `id`/`parentId` pointers (skipping abandoned mid-tree `/tree` forks)
+ * while chaining sequential root-reset task segments (`parentId: null`, such as `steward-context-reset`
+ * or `steward-explorer-seed`) in chronological order so earlier tasks' replies remain scrollable in `/steward view`.
  */
 function resolveTranscriptBranch(entries: readonly unknown[]): Record<string, unknown>[] {
 	const records: Record<string, unknown>[] = [];
@@ -218,52 +219,78 @@ function resolveTranscriptBranch(entries: readonly unknown[]): Record<string, un
 		return reversed.reverse();
 	};
 
-	const activeBranch = walkBranchFrom(leaf);
-	if (activeBranch.some((rec) => rec.type === "message")) {
-		return activeBranch;
-	}
+	const segments: Record<string, unknown>[][] = [];
+	const usedIds = new Set<string>();
+	const markUsed = (branch: readonly Record<string, unknown>[]): void => {
+		for (const rec of branch) {
+			if (typeof rec.id === "string" && rec.id) usedIds.add(rec.id);
+		}
+	};
 
-	// Fresh root-branch reset (e.g. an `explorer` calling `resetLeaf()` after finishing a task, or an in-place role switch
-	// before its next turn starts): keep the most recent completed conversation branch visible above the new reset/seed block
-	// so inspecting a just-finished explorer in `/steward view` never wipes its task inputs, tool calls, and replies.
-	const rootEntry = activeBranch[0];
-	const rootIdx = rootEntry ? records.indexOf(rootEntry) : -1;
-	if (rootIdx > 0) {
+	let current = walkBranchFrom(leaf);
+	segments.push(current);
+	markUsed(current);
+
+	while (current.length > 0) {
+		const rootEntry = current[0]!;
+		// Only chain across explicit root resets (`parentId` absent or null). A non-null `parentId` means
+		// we hit the start of the current byte window, not a context reset.
+		if (typeof rootEntry.parentId === "string" && rootEntry.parentId.length > 0) break;
+		const rootIdx = records.indexOf(rootEntry);
+		if (rootIdx <= 0) break;
+
+		let priorBranch: Record<string, unknown>[] | undefined;
 		for (let i = rootIdx - 1; i >= 0; i--) {
 			const candidate = records[i]!;
 			if (candidate.type !== "message") continue;
-			const priorBranch =
+			if (typeof candidate.id === "string" && candidate.id && usedIds.has(candidate.id)) continue;
+			const walked =
 				typeof candidate.id === "string" && candidate.id
 					? walkBranchFrom(candidate)
 					: records.slice(0, i + 1);
-			if (priorBranch.some((rec) => rec.type === "message")) {
-				const hasVisibleResetNotice = activeBranch.some(
-					(rec) => (rec.type === "custom_message" && rec.display !== false) || rec.type === "compaction",
-				);
-				const resetSeparator: Record<string, unknown>[] = hasVisibleResetNotice
-					? []
-					: [
-							{
-								type: "custom_message",
-								customType: "context-reset",
-								display: true,
-								...(rootEntry?.timestamp !== undefined ? { timestamp: rootEntry.timestamp } : {}),
-								content: "(context reset for next task)",
-							},
-						];
-				return [...priorBranch, ...resetSeparator, ...activeBranch];
+			if (walked.some((rec) => rec.type === "message")) {
+				priorBranch = walked;
+				break;
 			}
 		}
+		if (!priorBranch) break;
+		markUsed(priorBranch);
+
+		const firstMsgIdx = current.findIndex((rec) => rec.type === "message");
+		const leading = firstMsgIdx >= 0 ? current.slice(0, firstMsgIdx) : current;
+		const hasVisibleResetNotice = leading.some(
+			(rec) => (rec.type === "custom_message" && rec.display !== false) || rec.type === "compaction",
+		);
+		if (!hasVisibleResetNotice) {
+			segments.push([
+				{
+					type: "custom_message",
+					customType: "context-reset",
+					display: true,
+					...(rootEntry.timestamp !== undefined ? { timestamp: rootEntry.timestamp } : {}),
+					content: "(context reset for next task)",
+				},
+			]);
+		}
+		segments.push(priorBranch);
+		current = priorBranch;
 	}
-	return activeBranch;
+
+	return segments.reverse().flat();
 }
 
-/** Convert Pi session entries (Boss in-memory entries or parsed `session.jsonl` lines) into displayable transcript blocks. */
-export function buildTranscriptFromEntries(
+export interface TranscriptWindowResult {
+	entries: TranscriptEntry[];
+	/** True when older session history exists before `entries[0]` (earlier file bytes or entry cap). */
+	hasMore: boolean;
+}
+
+/** Convert Pi session entries into displayable transcript blocks plus whether older blocks were clipped by `maxEntries`. */
+export function buildTranscriptWindowFromEntries(
 	entries: readonly unknown[] | undefined,
 	maxEntries = TRANSCRIPT_MAX_ENTRIES,
-): TranscriptEntry[] {
-	if (!entries || entries.length === 0) return [];
+): TranscriptWindowResult {
+	if (!entries || entries.length === 0) return { entries: [], hasMore: false };
 	const branch = resolveTranscriptBranch(entries);
 	const out: TranscriptEntry[] = [];
 	const callNameById = new Map<string, string>();
@@ -377,17 +404,28 @@ export function buildTranscriptFromEntries(
 		}
 	}
 
-	return out.length > maxEntries ? out.slice(-maxEntries) : out;
+	if (Number.isFinite(maxEntries) && out.length > maxEntries) {
+		return { entries: out.slice(-maxEntries), hasMore: true };
+	}
+	return { entries: out, hasMore: false };
+}
+
+/** Convert Pi session entries (Boss in-memory entries or parsed `session.jsonl` lines) into displayable transcript blocks. */
+export function buildTranscriptFromEntries(
+	entries: readonly unknown[] | undefined,
+	maxEntries = TRANSCRIPT_MAX_ENTRIES,
+): TranscriptEntry[] {
+	return buildTranscriptWindowFromEntries(entries, maxEntries).entries;
 }
 
 /** Hard upper bound when expanding the tail window to recover an oversized trailing JSONL line (e.g. a large toolResult). */
 const TRANSCRIPT_TAIL_HARD_CAP_BYTES = 8 * 1024 * 1024;
 
-function readTailUtf8(path: string, maxBytes: number): string {
+function readTailUtf8Window(path: string, maxBytes: number): { text: string; truncated: boolean } {
 	let fd: number | undefined;
 	try {
 		const size = statSync(path).size;
-		if (size <= 0) return "";
+		if (size <= 0) return { text: "", truncated: false };
 		fd = openSync(path, "r");
 		const hardCap = Math.min(size, Math.max(maxBytes, TRANSCRIPT_TAIL_HARD_CAP_BYTES));
 		let windowBytes = Math.min(size, Math.max(1, maxBytes));
@@ -397,11 +435,11 @@ function readTailUtf8(path: string, maxBytes: number): string {
 			const buf = Buffer.allocUnsafe(len);
 			const bytesRead = readSync(fd, buf, 0, len, start);
 			const text = buf.subarray(0, bytesRead).toString("utf8");
-			if (start === 0) return text;
+			if (start === 0) return { text, truncated: false };
 			const nl = text.indexOf("\n");
 			const sliced = nl >= 0 ? text.slice(nl + 1) : "";
-			if (sliced.trim().length > 0) return sliced;
-			if (windowBytes >= hardCap) return "";
+			if (sliced.trim().length > 0) return { text: sliced, truncated: true };
+			if (windowBytes >= hardCap) return { text: "", truncated: true };
 			windowBytes = Math.min(hardCap, windowBytes * 2);
 		}
 	} finally {
@@ -415,22 +453,26 @@ function readTailUtf8(path: string, maxBytes: number): string {
 	}
 }
 
-/** Parse the tail of an on-disk `session.jsonl` into structured transcript entries. */
-export function readSessionTranscriptFile(
+function readTailUtf8(path: string, maxBytes: number): string {
+	return readTailUtf8Window(path, maxBytes).text;
+}
+
+/** Parse a tail window of an on-disk `session.jsonl` and report whether earlier history exists before it. */
+export function readSessionTranscriptWindow(
 	sessionPath: string,
 	maxBytes = TRANSCRIPT_TAIL_MAX_BYTES,
 	maxEntries = TRANSCRIPT_MAX_ENTRIES,
-): TranscriptEntry[] {
-	if (!sessionPath || !existsSync(sessionPath)) return [];
-	let raw: string;
+): TranscriptWindowResult {
+	if (!sessionPath || !existsSync(sessionPath)) return { entries: [], hasMore: false };
+	let tail: { text: string; truncated: boolean };
 	try {
-		raw = readTailUtf8(sessionPath, maxBytes);
+		tail = readTailUtf8Window(sessionPath, maxBytes);
 	} catch {
-		return [];
+		return { entries: [], hasMore: false };
 	}
-	if (!raw) return [];
+	if (!tail.text) return { entries: [], hasMore: tail.truncated };
 	const parsed: unknown[] = [];
-	for (const line of raw.split(/\r?\n/)) {
+	for (const line of tail.text.split(/\r?\n/)) {
 		const trimmed = line.trim();
 		if (!trimmed) continue;
 		try {
@@ -439,48 +481,93 @@ export function readSessionTranscriptFile(
 			// Skip incomplete trailing line being written concurrently.
 		}
 	}
-	return buildTranscriptFromEntries(parsed, maxEntries);
+	const built = buildTranscriptWindowFromEntries(parsed, maxEntries);
+	return {
+		entries: built.entries,
+		hasMore: tail.truncated || built.hasMore,
+	};
+}
+
+/** Parse the tail of an on-disk `session.jsonl` into structured transcript entries. */
+export function readSessionTranscriptFile(
+	sessionPath: string,
+	maxBytes = TRANSCRIPT_TAIL_MAX_BYTES,
+	maxEntries = TRANSCRIPT_MAX_ENTRIES,
+): TranscriptEntry[] {
+	return readSessionTranscriptWindow(sessionPath, maxBytes, maxEntries).entries;
 }
 
 /**
  * Lightweight cache for `/steward view` detail-pane transcripts:
- * - On-disk member sessions are keyed by `(path, ino, size, mtimeMs)` so unchanged files do zero disk reads at 20fps.
- * - Boss in-memory entries are keyed by `(length, lastEntryRef)` so idle frames avoid re-parsing.
+ * - On-disk member sessions are keyed by `(path, ino, size, mtimeMs, maxBytes, maxEntries)` so unchanged files do zero disk reads at 20fps.
+ * - Boss in-memory entries are keyed by `(length, lastEntryRef, maxEntries)` so idle frames avoid re-parsing.
  */
 export class DetailTranscriptCache {
-	private fileCache = new Map<string, { sig: FileSig; entries: TranscriptEntry[] }>();
-	private bossCache: { len: number; lastRef: unknown; entries: TranscriptEntry[] } | undefined;
+	private fileCache = new Map<
+		string,
+		{ sig: FileSig; maxBytes: number; maxEntries: number; result: TranscriptWindowResult }
+	>();
+	private bossCache:
+		| { len: number; lastRef: unknown; maxEntries: number; result: TranscriptWindowResult }
+		| undefined;
 
-	readMember(sessionPath: string | undefined): TranscriptEntry[] {
-		if (!sessionPath) return [];
+	readMemberWindow(
+		sessionPath: string | undefined,
+		maxBytes = TRANSCRIPT_TAIL_MAX_BYTES,
+		maxEntries = TRANSCRIPT_MAX_ENTRIES,
+	): TranscriptWindowResult {
+		if (!sessionPath) return { entries: [], hasMore: false };
 		let st: ReturnType<typeof statSync>;
 		try {
 			st = statSync(sessionPath);
 		} catch {
 			this.fileCache.delete(sessionPath);
-			return [];
+			return { entries: [], hasMore: false };
 		}
-		if (!st.isFile()) return [];
+		if (!st.isFile()) return { entries: [], hasMore: false };
 		const sig: FileSig = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs };
 		const cached = this.fileCache.get(sessionPath);
-		if (cached && cached.sig.ino === sig.ino && cached.sig.size === sig.size && cached.sig.mtimeMs === sig.mtimeMs) {
-			return cached.entries;
+		if (
+			cached &&
+			cached.sig.ino === sig.ino &&
+			cached.sig.size === sig.size &&
+			cached.sig.mtimeMs === sig.mtimeMs &&
+			cached.maxBytes === maxBytes &&
+			cached.maxEntries === maxEntries
+		) {
+			return cached.result;
 		}
-		const entries = readSessionTranscriptFile(sessionPath);
+		const result = readSessionTranscriptWindow(sessionPath, maxBytes, maxEntries);
 		if (this.fileCache.size >= 32) this.fileCache.clear();
-		this.fileCache.set(sessionPath, { sig, entries });
-		return entries;
+		this.fileCache.set(sessionPath, { sig, maxBytes, maxEntries, result });
+		return result;
+	}
+
+	readMember(sessionPath: string | undefined): TranscriptEntry[] {
+		return this.readMemberWindow(sessionPath).entries;
+	}
+
+	readBossWindow(
+		rawEntries: readonly unknown[] | undefined,
+		maxEntries = TRANSCRIPT_MAX_ENTRIES,
+	): TranscriptWindowResult {
+		if (!rawEntries || rawEntries.length === 0) return { entries: [], hasMore: false };
+		const lastRef = rawEntries[rawEntries.length - 1];
+		if (
+			this.bossCache &&
+			this.bossCache.len === rawEntries.length &&
+			this.bossCache.lastRef === lastRef &&
+			this.bossCache.maxEntries === maxEntries
+		) {
+			return this.bossCache.result;
+		}
+		const result = buildTranscriptWindowFromEntries(rawEntries, maxEntries);
+		this.bossCache = { len: rawEntries.length, lastRef, maxEntries, result };
+		return result;
 	}
 
 	readBoss(rawEntries: readonly unknown[] | undefined): TranscriptEntry[] {
-		if (!rawEntries || rawEntries.length === 0) return [];
-		const lastRef = rawEntries[rawEntries.length - 1];
-		if (this.bossCache && this.bossCache.len === rawEntries.length && this.bossCache.lastRef === lastRef) {
-			return this.bossCache.entries;
-		}
-		const entries = buildTranscriptFromEntries(rawEntries);
-		this.bossCache = { len: rawEntries.length, lastRef, entries };
-		return entries;
+		return this.readBossWindow(rawEntries).entries;
 	}
 
 	clear(): void {

@@ -67,6 +67,10 @@ export interface RenderState {
 	detailTaskScroll?: number;
 	/** Full structured transcript entries for the open role detail pane (falls back to `recent` when absent). */
 	detailTranscript?: readonly TranscriptEntry[];
+	/** True when older session history exists before `detailTranscript[0]` and can still be loaded by scrolling up. */
+	detailHasMore?: boolean;
+	/** True when older session history exists before `detailTranscript[0]` but hit the 64 MB display safety cap. */
+	detailHistoryCapped?: boolean;
 	/** Whether long tool call arguments & tool results are expanded in the detail pane (`e` toggle). */
 	detailExpanded?: boolean;
 	/** Loaded deliverable / fallback report content for the currently opened task detail (either in `k` task pane or role task detail). */
@@ -1451,6 +1455,8 @@ function drawDetailPane(
 		snapshot,
 		member,
 		transcript: state.detailTranscript,
+		hasMore: Boolean(state.detailHasMore),
+		historyCapped: Boolean(state.detailHistoryCapped),
 		expanded: Boolean(state.detailExpanded),
 		innerW,
 		palette,
@@ -1628,22 +1634,40 @@ function wrapLogLine(text: string, width: number, maxRows = DETAIL_EXPANDED_BLOC
 	return wrapLogLineDetailed(text, width, maxRows, false).lines;
 }
 
+interface CachedTranscriptRows {
+	transcript: readonly TranscriptEntry[];
+	expanded: boolean;
+	innerW: number;
+	lang: StewardLanguage;
+	ascii: boolean;
+	palette: ViewPalette;
+	hasMore: boolean;
+	historyCapped: boolean;
+	rows: DetailVisualRow[];
+}
+
+let cachedTranscriptRows: CachedTranscriptRows | undefined;
+
 function buildDetailVisualRows(input: {
 	isBoss: boolean;
 	snapshot: ViewSnapshot;
 	member: MemberView | undefined;
 	transcript: readonly TranscriptEntry[] | undefined;
+	hasMore?: boolean;
+	historyCapped?: boolean;
 	expanded: boolean;
 	innerW: number;
 	palette: ViewPalette;
 	lang: StewardLanguage;
 }): DetailVisualRow[] {
 	const { isBoss, snapshot, member, transcript, expanded, innerW, palette, lang } = input;
+	const hasMore = Boolean(input.hasMore);
+	const historyCapped = Boolean(input.historyCapped);
 	const ascii = palette.ascii;
 	const bodyW = Math.max(1, innerW - 2);
-	const rows: DetailVisualRow[] = [];
 
-	const pushWrappedBlock = (
+	const appendWrappedBlock = (
+		target: DetailVisualRow[],
 		lines: readonly string[],
 		style: CellStyle,
 		indent: string,
@@ -1662,21 +1686,21 @@ function buildDetailVisualRows(input: {
 		}
 		if (collapsedFold && total > foldLimit) {
 			for (let i = 0; i < foldLimit; i++) {
-				rows.push({ text: `${indent}${wrapped[i]!}`, style });
+				target.push({ text: `${indent}${wrapped[i]!}`, style });
 			}
-			rows.push({
+			target.push({
 				text: `${indent}${fill(lang, TXT.detail.foldHint, { n: total - foldLimit })}`,
 				style: palette.style("muted"),
 			});
 			return;
 		}
 		for (const line of wrapped) {
-			rows.push({ text: `${indent}${line}`, style });
+			target.push({ text: `${indent}${line}`, style });
 		}
 		if (total > storeLimit) {
 			// Expanded/plain blocks keep the hard row cap; say so explicitly instead of silently dropping the rest.
 			const extra = total - storeLimit;
-			rows.push({
+			target.push({
 				text: `${indent}${pickLang(lang, {
 					en: `… (+${extra} ${extra === 1 ? "line" : "lines"} truncated · ${storeLimit}-row cap)`,
 					zh: `…（另有 ${extra} 行已截断 · 上限 ${storeLimit} 行）`,
@@ -1686,19 +1710,118 @@ function buildDetailVisualRows(input: {
 		}
 	};
 
+	const formatTime = (ts: number | undefined): string => (ts ? ` · ${formatClock(ts)}` : "");
+
+	const appendEntryRows = (target: DetailVisualRow[], entry: TranscriptEntry, addSpacer: boolean): void => {
+		if (addSpacer) target.push({ text: "", style: palette.style("dim") });
+		const timePart = formatTime(entry.ts);
+		if (entry.kind === "input") {
+			const icon = ascii ? ">" : "▶";
+			target.push({
+				text: `${icon} ${pickLang(lang, TXT.detail.roleInput)}${timePart}`,
+				style: palette.style("accent", { bold: true }),
+			});
+			appendWrappedBlock(target, entry.lines, palette.style("text"), "  ", undefined);
+		} else if (entry.kind === "thinking") {
+			const icon = ascii ? "~" : "◇";
+			target.push({
+				text: `${icon} ${pickLang(lang, TXT.detail.roleThinking)}${timePart}`,
+				style: palette.style("muted", { bold: true }),
+			});
+			appendWrappedBlock(target, entry.lines, palette.style("muted"), "  ", DETAIL_FOLD_THINKING_LINES);
+		} else if (entry.kind === "reply") {
+			const icon = ascii ? "*" : "◆";
+			const tag = entry.label ? ` · ${entry.label}` : "";
+			target.push({
+				text: `${icon} ${pickLang(lang, TXT.detail.roleReply)}${tag}${timePart}`,
+				style: palette.style("success", { bold: true }),
+			});
+			appendWrappedBlock(target, entry.lines, palette.style("text"), "  ", undefined);
+		} else if (entry.kind === "tool_call") {
+			const icon = ascii ? ">" : "▸";
+			const name = entry.label ? ` ${entry.label}` : "";
+			target.push({
+				text: `${icon} ${pickLang(lang, TXT.detail.roleTool)}${name}${timePart}`,
+				style: palette.style("warning", { bold: true }),
+			});
+			if (entry.lines.length > 0) {
+				appendWrappedBlock(target, entry.lines, palette.style("accent"), "  ", DETAIL_FOLD_TOOL_ARG_LINES);
+			}
+		} else if (entry.kind === "tool_result") {
+			const icon = entry.isError ? (ascii ? "x" : "✗") : ascii ? "+" : "✓";
+			const roleLbl = pickLang(lang, entry.isError ? TXT.detail.roleError : TXT.detail.roleResult);
+			const name = entry.label ? ` ${entry.label}` : "";
+			target.push({
+				text: `${icon} ${roleLbl}${name}${timePart}`,
+				style: palette.style(entry.isError ? "error" : "muted", { bold: true }),
+			});
+			appendWrappedBlock(
+				target,
+				entry.lines,
+				palette.style(entry.isError ? "error" : "dim"),
+				"  ",
+				DETAIL_FOLD_TOOL_RESULT_LINES,
+			);
+		} else {
+			const icon = ascii ? "*" : "⚙";
+			const name = entry.label || pickLang(lang, TXT.detail.roleSystem);
+			target.push({
+				text: `${icon} ${name}${timePart}`,
+				style: palette.style("dim"),
+			});
+			appendWrappedBlock(target, entry.lines, palette.style("dim"), "  ", DETAIL_FOLD_TOOL_RESULT_LINES);
+		}
+	};
+
 	if (transcript && transcript.length > 0) {
-		const formatTime = (ts: number | undefined): string => (ts ? ` · ${formatClock(ts)}` : "");
-		const entries: TranscriptEntry[] = [...transcript];
+		let baseRows: DetailVisualRow[];
+		if (
+			cachedTranscriptRows &&
+			cachedTranscriptRows.transcript === transcript &&
+			cachedTranscriptRows.expanded === expanded &&
+			cachedTranscriptRows.innerW === innerW &&
+			cachedTranscriptRows.lang === lang &&
+			cachedTranscriptRows.ascii === ascii &&
+			cachedTranscriptRows.palette === palette &&
+			cachedTranscriptRows.hasMore === hasMore &&
+			cachedTranscriptRows.historyCapped === historyCapped
+		) {
+			baseRows = cachedTranscriptRows.rows;
+		} else {
+			baseRows = [];
+			if (historyCapped || hasMore) {
+				baseRows.push({
+					text: pickLang(lang, historyCapped ? TXT.detail.historyCapHint : TXT.detail.historyMoreHint),
+					style: palette.style("dim"),
+				});
+				baseRows.push({ text: "", style: palette.style("dim") });
+			}
+			for (let idx = 0; idx < transcript.length; idx++) {
+				appendEntryRows(baseRows, transcript[idx]!, idx > 0);
+			}
+			cachedTranscriptRows = {
+				transcript,
+				expanded,
+				innerW,
+				lang,
+				ascii,
+				palette,
+				hasMore,
+				historyCapped,
+				rows: baseRows,
+			};
+		}
 
 		// Supplement live in-flight streaming output (or a just-ended tail not yet flushed into session.jsonl).
+		const liveExtra: TranscriptEntry[] = [];
 		const isRunning = isBoss ? snapshot.boss.state === "running" : member?.state === "running";
 		const rawLiveText = (isBoss ? snapshot.boss.liveTail : member?.lastText)?.trim();
 		const liveText = rawLiveText ? redactCommandSecrets(rawLiveText) : undefined;
 		if (liveText) {
-			const lastTextBlock = [...entries].reverse().find((e) => e.kind === "reply" || e.kind === "thinking");
+			const lastTextBlock = [...transcript].reverse().find((e) => e.kind === "reply" || e.kind === "thinking");
 			const liveLines = liveText.split(/\r?\n/);
 			if (!lastTextBlock || !replyEndsWithLiveText(lastTextBlock.lines, liveLines)) {
-				entries.push({
+				liveExtra.push({
 					kind: "reply",
 					...(isRunning ? { label: pickLang(lang, TXT.detail.liveTag) } : {}),
 					lines: liveLines,
@@ -1707,11 +1830,11 @@ function buildDetailVisualRows(input: {
 		}
 		const runningTool = isBoss ? snapshot.boss.currentTool : member?.currentTool;
 		if (runningTool) {
-			const lastEntry = entries.at(-1);
+			const lastEntry = liveExtra.at(-1) ?? transcript.at(-1);
 			const runningName = runningTool.split(/\s+/)[0] ?? runningTool;
 			const alreadyShowing = lastEntry?.kind === "tool_call" && lastEntry.label === runningName;
 			if (!alreadyShowing) {
-				entries.push({
+				liveExtra.push({
 					kind: "tool_call",
 					label: `${runningName} · ${pickLang(lang, TXT.detail.liveTag)}`,
 					lines: runningTool.length > runningName.length ? [runningTool.slice(runningName.length).trim()] : [],
@@ -1719,68 +1842,15 @@ function buildDetailVisualRows(input: {
 			}
 		}
 
-		for (let idx = 0; idx < entries.length; idx++) {
-			const entry = entries[idx]!;
-			if (idx > 0) rows.push({ text: "", style: palette.style("dim") });
-			const timePart = formatTime(entry.ts);
-			if (entry.kind === "input") {
-				const icon = ascii ? ">" : "▶";
-				rows.push({
-					text: `${icon} ${pickLang(lang, TXT.detail.roleInput)}${timePart}`,
-					style: palette.style("accent", { bold: true }),
-				});
-				pushWrappedBlock(entry.lines, palette.style("text"), "  ", undefined);
-			} else if (entry.kind === "thinking") {
-				const icon = ascii ? "~" : "◇";
-				rows.push({
-					text: `${icon} ${pickLang(lang, TXT.detail.roleThinking)}${timePart}`,
-					style: palette.style("muted", { bold: true }),
-				});
-				pushWrappedBlock(entry.lines, palette.style("muted"), "  ", DETAIL_FOLD_THINKING_LINES);
-			} else if (entry.kind === "reply") {
-				const icon = ascii ? "*" : "◆";
-				const tag = entry.label ? ` · ${entry.label}` : "";
-				rows.push({
-					text: `${icon} ${pickLang(lang, TXT.detail.roleReply)}${tag}${timePart}`,
-					style: palette.style("success", { bold: true }),
-				});
-				pushWrappedBlock(entry.lines, palette.style("text"), "  ", undefined);
-			} else if (entry.kind === "tool_call") {
-				const icon = ascii ? ">" : "▸";
-				const name = entry.label ? ` ${entry.label}` : "";
-				rows.push({
-					text: `${icon} ${pickLang(lang, TXT.detail.roleTool)}${name}${timePart}`,
-					style: palette.style("warning", { bold: true }),
-				});
-				if (entry.lines.length > 0) {
-					pushWrappedBlock(entry.lines, palette.style("accent"), "  ", DETAIL_FOLD_TOOL_ARG_LINES);
-				}
-			} else if (entry.kind === "tool_result") {
-				const icon = entry.isError ? (ascii ? "x" : "✗") : ascii ? "+" : "✓";
-				const roleLbl = pickLang(lang, entry.isError ? TXT.detail.roleError : TXT.detail.roleResult);
-				const name = entry.label ? ` ${entry.label}` : "";
-				rows.push({
-					text: `${icon} ${roleLbl}${name}${timePart}`,
-					style: palette.style(entry.isError ? "error" : "muted", { bold: true }),
-				});
-				pushWrappedBlock(
-					entry.lines,
-					palette.style(entry.isError ? "error" : "dim"),
-					"  ",
-					DETAIL_FOLD_TOOL_RESULT_LINES,
-				);
-			} else {
-				const icon = ascii ? "*" : "⚙";
-				const name = entry.label || pickLang(lang, TXT.detail.roleSystem);
-				rows.push({
-					text: `${icon} ${name}${timePart}`,
-					style: palette.style("dim"),
-				});
-				pushWrappedBlock(entry.lines, palette.style("dim"), "  ", DETAIL_FOLD_TOOL_RESULT_LINES);
-			}
+		if (liveExtra.length === 0) return baseRows;
+		const rows = baseRows.slice();
+		for (const entry of liveExtra) {
+			appendEntryRows(rows, entry, true);
 		}
 		return rows;
 	}
+
+	const rows: DetailVisualRow[] = [];
 
 	// Fallback when no session transcript is available (e.g. brand-new member before first persisted turn, or unit-test snapshot stubs):
 	// wrap every line cleanly to `innerW` instead of right-clipping at the border.
@@ -1988,12 +2058,14 @@ function drawWorkflowNodeOutputContent(input: {
 	wf: ViewWorkflow;
 	node: ViewWfNode;
 	transcript: readonly TranscriptEntry[] | undefined;
+	hasMore?: boolean;
+	historyCapped?: boolean;
 	expanded: boolean;
 	gateOutput: GateOutputView | undefined;
 	scroll: number;
 	now: number;
 }): number {
-	const { canvas, innerX, startY, maxY, innerW, palette, lang, snapshot, wf, node, transcript, expanded, gateOutput, scroll, now } = input;
+	const { canvas, innerX, startY, maxY, innerW, palette, lang, snapshot, wf, node, transcript, hasMore, historyCapped, expanded, gateOutput, scroll, now } = input;
 	const ascii = palette.ascii;
 	const hLineChar = ascii ? "-" : "─";
 	let curY = startY;
@@ -2251,6 +2323,8 @@ function drawWorkflowNodeOutputContent(input: {
 		snapshot,
 		member,
 		transcript,
+		hasMore,
+		historyCapped,
 		expanded,
 		innerW,
 		palette,
@@ -2820,6 +2894,8 @@ function drawTasksPane(
 					wf: wfSel.wf,
 					node: wfSel.node,
 					transcript: state.detailTranscript,
+					hasMore: Boolean(state.detailHasMore),
+					historyCapped: Boolean(state.detailHistoryCapped),
 					expanded: Boolean(state.wfDetailExpanded),
 					gateOutput: state.gateOutput,
 					scroll: state.tasksDetailScroll ?? 0,

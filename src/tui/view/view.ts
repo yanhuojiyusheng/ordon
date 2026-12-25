@@ -23,7 +23,14 @@ import { buildHistoryTaskTreeRows, buildInflightTaskTreeRows, buildWaitingTreeRo
 import { layoutWorkflowGraph, wfNavigate } from "./wf-layout.js";
 import { defaultWfNode, type WfPaneGeometry, type WfPaneState, workflowSelectedNode, workflowSelectedTaskId } from "./wf-pane.js";
 import { fill, pickLang, type StewardLanguage, TXT } from "./text.js";
-import { DeliverableContentCache, DetailTranscriptCache, GateLogCache } from "./transcript.js";
+import {
+	DeliverableContentCache,
+	DetailTranscriptCache,
+	GateLogCache,
+	TRANSCRIPT_MAX_ENTRIES,
+	TRANSCRIPT_TAIL_MAX_BYTES,
+	type TranscriptWindowResult,
+} from "./transcript.js";
 import type {
 	DetailMode,
 	GateOutputView,
@@ -41,6 +48,15 @@ const ANIM_FRAME_MS = 50; // const ANIM_FRAME_MS = 50; // ~20fps (while animatin
 const IDLE_THROTTLE_MS = 100; // const IDLE_THROTTLE_MS = 100; // ~10fps (refresh cap for event-driven redraws while idle)
 const ERROR_RETRY_INITIAL_MS = 500; // const ERROR_RETRY_INITIAL_MS = 500; // first automatic retry interval after a failed disk read
 const ERROR_RETRY_MAX_MS = 2000; // const ERROR_RETRY_MAX_MS = 2000; // retry interval cap under persistent failure (rate limited to avoid spinning on disk reads)
+/** Progressive transcript load tiers: fast 512 KB initial open, auto-expanding upward on scroll up to 64 MB. */
+const DETAIL_HISTORY_TIERS: ReadonlyArray<{ maxBytes: number; maxEntries: number }> = [
+	{ maxBytes: TRANSCRIPT_TAIL_MAX_BYTES, maxEntries: TRANSCRIPT_MAX_ENTRIES },
+	{ maxBytes: 2 * 1024 * 1024, maxEntries: 960 },
+	{ maxBytes: 8 * 1024 * 1024, maxEntries: 3_840 },
+	{ maxBytes: 32 * 1024 * 1024, maxEntries: 16_000 },
+	{ maxBytes: 64 * 1024 * 1024, maxEntries: Number.POSITIVE_INFINITY },
+];
+const MAX_DETAIL_HISTORY_TIER = DETAIL_HISTORY_TIERS.length - 1;
 
 export interface ViewHostBridge {
 	getCtx(): ExtensionContext | undefined;
@@ -223,6 +239,12 @@ export class StewardViewComponent implements Component {
 	private readonly wfOut: { geometry?: WfPaneGeometry } = {};
 	/** Scroll bound written back during rendering; key handlers use it to clamp detail scrolling back into range. */
 	private readonly scrollLimits = { detail: 0, tasksDetail: 0, detailTask: 0 };
+	/** Progressive upward-history loading state for the active transcript pane (role detail or Workflows agent output). */
+	private historyTargetKey: string | undefined;
+	private historyTier = 0;
+	private jumpToTopPending = false;
+	/** Last rendered transcript scroll bound, used to keep scrolled-up views pinned when live streaming appends rows below. */
+	private lastScrollAnchor: { key: string; tier: number; maxOffset: number } | undefined;
 	private lastLayout: ViewLayout | undefined;
 	private lastSnapshot: ViewSnapshot | undefined;
 
@@ -295,6 +317,44 @@ export class StewardViewComponent implements Component {
 		this.detailTaskCursor = 0;
 		this.detailTaskScroll = 0;
 		this.detailExpanded = false;
+		this.historyTargetKey = undefined;
+		this.historyTier = 0;
+		this.jumpToTopPending = false;
+		this.lastScrollAnchor = undefined;
+	}
+
+	private readTranscriptProgressive(
+		targetKey: string,
+		readWindow: (maxBytes: number, maxEntries: number) => TranscriptWindowResult,
+		scroll: number,
+		prevLimit: number,
+		nearTopMargin: number,
+	): { entries: TranscriptEntry[]; hasMore: boolean; historyCapped: boolean } {
+		if (this.historyTargetKey !== targetKey) {
+			this.historyTargetKey = targetKey;
+			this.historyTier = 0;
+			this.lastScrollAnchor = undefined;
+		}
+		if (this.jumpToTopPending) {
+			this.historyTier = MAX_DETAIL_HISTORY_TIER;
+		}
+		let spec = DETAIL_HISTORY_TIERS[this.historyTier]!;
+		let res = readWindow(spec.maxBytes, spec.maxEntries);
+		const nearTop = scroll > 0 && scroll >= Math.max(0, prevLimit - nearTopMargin);
+		let expandedForScroll = false;
+		while (res.hasMore && this.historyTier < MAX_DETAIL_HISTORY_TIER) {
+			const tooSparse = res.entries.length < 12;
+			if (!tooSparse && (!nearTop || expandedForScroll)) break;
+			this.historyTier += 1;
+			if (!tooSparse) expandedForScroll = true;
+			spec = DETAIL_HISTORY_TIERS[this.historyTier]!;
+			res = readWindow(spec.maxBytes, spec.maxEntries);
+		}
+		return {
+			entries: res.entries,
+			hasMore: res.hasMore && this.historyTier < MAX_DETAIL_HISTORY_TIER,
+			historyCapped: res.hasMore && this.historyTier >= MAX_DETAIL_HISTORY_TIER,
+		};
 	}
 
 	openTasksTab(tab: TasksTab): void {
@@ -406,20 +466,42 @@ export class StewardViewComponent implements Component {
 		const pendingMessages = this.animator.pendingMessages();
 		const palette = createPalette(this.theme, ascii, lang);
 		let detailTranscript: TranscriptEntry[] | undefined;
+		let detailHasMore = false;
+		let detailHistoryCapped = false;
+		let activeTranscriptPane:
+			| { kind: "detail" | "wf"; targetKey: string; expanded: boolean }
+			| undefined;
 		let taskDeliverable: TaskDeliverableView | undefined;
 		let gateOutput: GateOutputView | undefined;
+		const nearTopMargin = Math.max(12, Math.floor((layout.deptArea.h || 20) / 2));
 		if (this.tasksOpen && this.tasksDetailOpen && this.tasksTab === "workflows") {
 			const sel = workflowSelectedNode(snapshot.workflows ?? [], this.wfState);
 			if (sel) {
 				if (this.wfDetailMode === "output") {
 					if (sel.node.kind === "agent" && sel.node.executor) {
-						if (sel.node.executor === "boss") {
-							const sm = this.bridge.getCtx?.()?.sessionManager;
-							const rawEntries = sm?.getBranch?.() ?? sm?.getEntries?.();
-							detailTranscript = this.transcriptCache.readBoss(rawEntries);
-						} else {
-							detailTranscript = this.transcriptCache.readMember(source.memberSessionPath?.(sel.node.executor));
-						}
+						const targetKey = `wf:${sel.wf.id}:${sel.node.id}:${sel.node.executor}`;
+						const win = this.readTranscriptProgressive(
+							targetKey,
+							(maxBytes, maxEntries) => {
+								if (sel.node.executor === "boss") {
+									const sm = this.bridge.getCtx?.()?.sessionManager;
+									const rawEntries = sm?.getBranch?.() ?? sm?.getEntries?.();
+									return this.transcriptCache.readBossWindow(rawEntries, maxEntries);
+								}
+								return this.transcriptCache.readMemberWindow(
+									source.memberSessionPath?.(sel.node.executor!),
+									maxBytes,
+									maxEntries,
+								);
+							},
+							this.tasksDetailScroll,
+							this.scrollLimits.tasksDetail,
+							nearTopMargin,
+						);
+						detailTranscript = win.entries;
+						detailHasMore = win.hasMore;
+						detailHistoryCapped = win.historyCapped;
+						activeTranscriptPane = { kind: "wf", targetKey, expanded: this.wfDetailExpanded };
 					} else if (sel.node.kind === "run") {
 						gateOutput = this.gateLogCache.read(sel.wf, sel.node, source.cwd, source.teamRoot);
 					}
@@ -443,17 +525,35 @@ export class StewardViewComponent implements Component {
 					taskDeliverable = this.deliverableCache.read(entry.inflight ?? entry.history, source.cwd, source.teamRoot);
 				}
 			} else if (this.detailMode === "log") {
-				if (this.detailId === "boss") {
-					const sm = this.bridge.getCtx?.()?.sessionManager;
-					const rawEntries = sm?.getBranch?.() ?? sm?.getEntries?.();
-					detailTranscript = this.transcriptCache.readBoss(rawEntries);
-				} else {
-					detailTranscript = this.transcriptCache.readMember(source.memberSessionPath?.(this.detailId));
-				}
+				const targetKey = `detail:${this.detailId}`;
+				const win = this.readTranscriptProgressive(
+					targetKey,
+					(maxBytes, maxEntries) => {
+						if (this.detailId === "boss") {
+							const sm = this.bridge.getCtx?.()?.sessionManager;
+							const rawEntries = sm?.getBranch?.() ?? sm?.getEntries?.();
+							return this.transcriptCache.readBossWindow(rawEntries, maxEntries);
+						}
+						return this.transcriptCache.readMemberWindow(
+							source.memberSessionPath?.(this.detailId!),
+							maxBytes,
+							maxEntries,
+						);
+					},
+					this.detailScroll,
+					this.scrollLimits.detail,
+					nearTopMargin,
+				);
+				detailTranscript = win.entries;
+				detailHasMore = win.hasMore;
+				detailHistoryCapped = win.historyCapped;
+				activeTranscriptPane = { kind: "detail", targetKey, expanded: this.detailExpanded };
 			}
 		}
-		this.wfOut.geometry = undefined;
-		const lines = renderViewLines(snapshot, layout, palette, {
+		if (!activeTranscriptPane) {
+			this.lastScrollAnchor = undefined;
+		}
+		const buildRenderState = () => ({
 			now,
 			selectedId: this.feed.prefs.selectedId,
 			detailId: this.detailId,
@@ -462,6 +562,8 @@ export class StewardViewComponent implements Component {
 			detailTaskCursor: this.detailTaskCursor,
 			detailTaskScroll: this.detailTaskScroll,
 			...(detailTranscript?.length ? { detailTranscript } : {}),
+			...(detailHasMore ? { detailHasMore: true } : {}),
+			...(detailHistoryCapped ? { detailHistoryCapped: true } : {}),
 			detailExpanded: this.detailExpanded,
 			...(taskDeliverable ? { taskDeliverable } : {}),
 			showHelp: this.showHelp,
@@ -485,6 +587,34 @@ export class StewardViewComponent implements Component {
 			lang,
 			scrollLimits: this.scrollLimits,
 		});
+		this.wfOut.geometry = undefined;
+		let lines = renderViewLines(snapshot, layout, palette, buildRenderState());
+
+		// Keep scrolled-up transcript viewports pinned to the historical lines being read when live streaming appends new rows at the bottom.
+		if (activeTranscriptPane) {
+			const anchorKey = `${activeTranscriptPane.targetKey}|${activeTranscriptPane.expanded ? 1 : 0}|${width}`;
+			const newMax = activeTranscriptPane.kind === "wf" ? this.scrollLimits.tasksDetail : this.scrollLimits.detail;
+			const curScroll = activeTranscriptPane.kind === "wf" ? this.tasksDetailScroll : this.detailScroll;
+			const prev = this.lastScrollAnchor;
+			if (
+				!this.jumpToTopPending &&
+				prev &&
+				prev.key === anchorKey &&
+				prev.tier === this.historyTier &&
+				curScroll > 0 &&
+				newMax > prev.maxOffset
+			) {
+				const delta = newMax - prev.maxOffset;
+				if (activeTranscriptPane.kind === "wf") {
+					this.tasksDetailScroll = Math.min(newMax, this.tasksDetailScroll + delta);
+				} else {
+					this.detailScroll = Math.min(newMax, this.detailScroll + delta);
+				}
+				lines = renderViewLines(snapshot, layout, palette, buildRenderState());
+			}
+			this.lastScrollAnchor = { key: anchorKey, tier: this.historyTier, maxOffset: newMax };
+		}
+		this.jumpToTopPending = false;
 
 		// Clamp detail scroll state back to the bound after overscrolling, otherwise it takes a dozen key presses to see the content move back.
 		this.detailScroll = Math.min(this.detailScroll, this.scrollLimits.detail);
@@ -996,7 +1126,8 @@ export class StewardViewComponent implements Component {
 			this.detailScroll = Math.max(0, this.detailScroll - pageStep);
 			this.tui.requestRender();
 		} else if (matchesKey(data, "home") || data === "g") {
-			this.detailScroll = this.scrollLimits.detail;
+			this.jumpToTopPending = true;
+			this.detailScroll = Number.MAX_SAFE_INTEGER;
 			this.tui.requestRender();
 		} else if (matchesKey(data, "end") || data === "G") {
 			this.detailScroll = 0;
@@ -1064,7 +1195,8 @@ export class StewardViewComponent implements Component {
 						this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll - pageStep);
 						this.tui.requestRender();
 					} else if (matchesKey(data, "home") || data === "g") {
-						this.tasksDetailScroll = this.scrollLimits.tasksDetail;
+						this.jumpToTopPending = true;
+						this.tasksDetailScroll = Number.MAX_SAFE_INTEGER;
 						this.tui.requestRender();
 					} else if (matchesKey(data, "end") || data === "G") {
 						this.tasksDetailScroll = 0;
