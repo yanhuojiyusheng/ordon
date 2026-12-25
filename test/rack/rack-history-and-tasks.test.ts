@@ -1,0 +1,370 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { RackPool, RackProcess } from "../../src/rack/host.ts";
+import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
+import { ensureDirs } from "../../src/team/team.ts";
+import { type CapacityTaskView, formatDecisionsQueue } from "../../src/workflow/capacity.ts";
+import { freshProject, trackTempDir } from "../helpers/fixture.ts";
+import { poolState } from "./_rack-internals.ts";
+
+describe("member-tasks-history-resilience", () => {
+	/**
+	 * `findParentInHistory`'s history-log scan must tolerate line by line:
+	 * when `task-history.jsonl` holds a truncated or half-written bad JSON line at the end or in the middle (common at a crash site),
+	 * only that line's evidence may be dropped — a closed parent task's lookup and its own detail's "supervisor task" title must never vanish wholesale.
+	 */
+	const PARENT = {
+		taskId: "t-parent",
+		target: "m_fix",
+		assigner: "boss",
+		assignerLabel: "boss",
+		title: "Cache refactor plan",
+		text: "Coordinate cache eviction refactor and complete unit-test verification",
+		outcome: "done",
+		summary: "Coordination phase closed",
+	};
+	const CHILD = {
+		taskId: "t-child",
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		parentTaskId: "t-parent",
+		state: "active",
+		title: "Sharded LRU eviction",
+		text: "Implement segmented-lock LRU eviction and concurrency tests",
+	};
+
+	/** Build a minimal team directory with only the ledger and the history log (without team.json the authorization helpers fall back to an empty set). */
+	function buildLedgerDir(historyLines: readonly string[]): { root: string; cleanup: () => void } {
+		const dir = mkdtempSync(join(tmpdir(), "steward-history-resilience-"));
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [CHILD] }), "utf8");
+		mkdirSync(join(paths.root, "logs"), { recursive: true });
+		writeFileSync(join(paths.root, "logs", "task-history.jsonl"), `${historyLines.join("\n")}\n`, "utf8");
+		return { root: paths.root, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+	}
+
+	it("member-tasks: a truncated bad line at the end of the history log still yields the valid parent task and title", () => {
+		const { root, cleanup } = buildLedgerDir([
+			JSON.stringify(PARENT),
+			// Simulate a half-written crash: the whole line's JSON is incomplete (truncated at the end).
+			'{"taskId":"t-half","title":"half-written record',
+		]);
+		try {
+			const ownDetail = readMemberTasksFromDisk(root, "w1", "worker", "t-child");
+			expect(
+				ownDetail.includes(`Parent task: ${PARENT.taskId} · ${PARENT.title}`),
+				`a bad last line must not hide the valid parent task title (actual receipt:\n${ownDetail})`,
+			).toBeTruthy();
+			const parentDetail = readMemberTasksFromDisk(root, "w1", "worker", PARENT.taskId);
+			expect(
+				parentDetail.includes(`[PARENT TASK ${PARENT.taskId}]`) &&
+					parentDetail.includes("finished done") &&
+					parentDetail.includes(PARENT.summary),
+				`a bad last line must not block get_task(parentId) from hitting the historical parent task (actual receipt:\n${parentDetail})`,
+			).toBeTruthy();
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("member-tasks: a bad line in the middle of the history log does not stop the reverse scan from reaching the valid parent task", () => {
+		const { root, cleanup } = buildLedgerDir([
+			JSON.stringify(PARENT),
+			"not-json-at-all{{{",
+			// Another valid record sits at the end (reverse scanning meets it first, then crosses the bad line to read the parent task).
+			JSON.stringify({ ...PARENT, taskId: "t-later", title: "a later closure" }),
+		]);
+		try {
+			const parentDetail = readMemberTasksFromDisk(root, "w1", "worker", PARENT.taskId);
+			expect(
+				parentDetail.includes(`[PARENT TASK ${PARENT.taskId}]`) && parentDetail.includes("finished done"),
+				`a bad line in the middle must not block a historical parent task lookup (actual receipt:\n${parentDetail})`,
+			).toBeTruthy();
+			const laterDetail = readMemberTasksFromDisk(root, "w1", "worker", "t-later");
+			expect(laterDetail.includes("No unclosed tasks you can view"), "a non-direct parent task (no task of its own has it as parent) must not be readable here").toBeTruthy();
+		} finally {
+			cleanup();
+		}
+	});
+});
+
+describe("rack-history-parent-normalization", () => {
+	/**
+	 * Regression test: legacy task-history.jsonl rows may carry padded taskId values (e.g. " t-parent ").
+	 * `findParentInHistory` in the rack subprocess compared raw taskId without trimming (unlike the foreground
+	 * task-history reader), so a padded historical parent record was never found: child task detail lost its
+	 * "Parent task" title and get_task({ taskId: parentId }) reported not-found instead of the finished parent.
+	 */
+
+	const PARENT = {
+		taskId: "t-parent",
+		target: "w9",
+		assigner: "boss",
+		assignerLabel: "boss",
+		title: "History parent plan",
+		text: "Coordinate history parent lookup refactor",
+		outcome: "done",
+		summary: "Parent coordination closed",
+	};
+	const CHILD = {
+		taskId: "t-child",
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		parentTaskId: "t-parent",
+		state: "active",
+		title: "Child follow-up",
+		text: "Implement the child task relying on the historical parent",
+	};
+
+	function buildLedgerDir(tag: string, historyTaskId: string): { root: string; cleanup: () => void } {
+		const dir = mkdtempSync(join(tmpdir(), `steward-history-parent-${tag}-`));
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [CHILD] }), "utf8");
+		mkdirSync(join(paths.root, "logs"), { recursive: true });
+		writeFileSync(
+			join(paths.root, "logs", "task-history.jsonl"),
+			`${JSON.stringify({ ...PARENT, taskId: historyTaskId })}\n`,
+			"utf8",
+		);
+		return { root: paths.root, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+	}
+
+	it("findParentInHistory trims padded legacy history taskId for parent detail and child Parent task title", () => {
+		const padded = buildLedgerDir("padded", " t-parent ");
+		const canonical = buildLedgerDir("canonical", "t-parent");
+		try {
+			const paddedParentDetail = readMemberTasksFromDisk(padded.root, "w1", "worker", "t-parent");
+			const canonicalParentDetail = readMemberTasksFromDisk(canonical.root, "w1", "worker", "t-parent");
+			expect(paddedParentDetail).toContain("[PARENT TASK t-parent]");
+			expect(paddedParentDetail).toContain("finished done");
+			expect(paddedParentDetail).toContain("Title: History parent plan");
+			expect(paddedParentDetail).toContain("Parent coordination closed");
+			expect(paddedParentDetail).not.toContain("No unclosed tasks you can view");
+			expect(paddedParentDetail).toBe(canonicalParentDetail);
+
+			const paddedChildDetail = readMemberTasksFromDisk(padded.root, "w1", "worker", "t-child");
+			const canonicalChildDetail = readMemberTasksFromDisk(canonical.root, "w1", "worker", "t-child");
+			expect(paddedChildDetail).toContain("Parent task: t-parent · History parent plan");
+			expect(paddedChildDetail).toBe(canonicalChildDetail);
+		} finally {
+			padded.cleanup();
+			canonical.cleanup();
+		}
+	});
+});
+
+describe("rack-decisions-failed-review", () => {
+	/**
+	 * Regression test: failed linked `reviewOf` tasks (`metricStatus=failed` or a pending review with
+	 * `reportedDone=false` and a `Failed:` report) must surface in the member-side
+	 * `get_task({ section: "decisions" })` queue under NEEDS DECISION and in `section: "ready"` under
+	 * BLOCKED, matching the foreground capacity decisions view. Healthy in-progress and auto-closing
+	 * delivered linked reviews stay excluded from the queues.
+	 */
+
+	interface FixtureTask {
+		taskId: string;
+		target: string;
+		assigner: string;
+		assignerLabel: string;
+		title: string;
+		text: string;
+		state: "active" | "queued" | "pending_review";
+		reviewOf?: string;
+		reportedDone?: boolean;
+		metricStatus?: "failed";
+		lastReportText?: string;
+		deliverableVersion?: number;
+		createdAt: number;
+	}
+
+	it("disk decisions and ready surface failed linked review tasks and match foreground grouping and text", () => {
+		const { paths, team } = freshProject("rack-decisions-failed-review");
+		const now = 1_700_000_000_000;
+		const tasks: FixtureTask[] = [
+			{
+				taskId: "t-subject",
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				title: "Subject task",
+				text: "Subject task",
+				state: "pending_review",
+				deliverableVersion: 1,
+				createdAt: now - 6_000,
+			},
+			{
+				taskId: "r-failed-metric",
+				target: "rev",
+				assigner: "boss",
+				assignerLabel: "boss",
+				title: "Failed metric",
+				text: "Failed metric",
+				state: "pending_review",
+				reviewOf: "t-subject",
+				metricStatus: "failed",
+				lastReportText: "Failed: reviewer process crashed",
+				createdAt: now - 5_000,
+			},
+			{
+				taskId: "r-failed-text",
+				target: "rev",
+				assigner: "boss",
+				assignerLabel: "boss",
+				title: "Failed text",
+				text: "Failed text",
+				state: "pending_review",
+				reviewOf: "t-subject",
+				reportedDone: false,
+				lastReportText: "Failed: turn aborted before verdict",
+				createdAt: now - 4_000,
+			},
+			{
+				taskId: "r-active",
+				target: "rev",
+				assigner: "boss",
+				assignerLabel: "boss",
+				title: "Active review",
+				text: "Active review",
+				state: "active",
+				reviewOf: "t-subject",
+				createdAt: now - 3_000,
+			},
+			{
+				taskId: "r-delivered",
+				target: "rev",
+				assigner: "boss",
+				assignerLabel: "boss",
+				title: "Delivered rev",
+				text: "Delivered rev",
+				state: "pending_review",
+				reviewOf: "t-subject",
+				reportedDone: true,
+				createdAt: now - 2_000,
+			},
+		];
+		writeFileSync(join(paths.root, "tasks.json"), JSON.stringify({ version: 2, tasks }), "utf8");
+
+		const diskDecisions = readMemberTasksFromDisk(paths.root, "boss", "manager", undefined, 1, "decisions");
+		const foregroundTasks: CapacityTaskView[] = tasks.map((t) => ({
+			taskId: t.taskId,
+			target: t.target,
+			assigner: t.assigner,
+			state: t.state,
+			title: t.title,
+			goal: t.text,
+			...(t.reviewOf ? { reviewOf: t.reviewOf } : {}),
+			...(t.reportedDone !== undefined ? { reportedDone: t.reportedDone } : {}),
+			...(t.metricStatus ? { metricStatus: t.metricStatus } : {}),
+			...(t.lastReportText ? { lastReportText: t.lastReportText } : {}),
+			...(t.deliverableVersion !== undefined ? { deliverableVersion: t.deliverableVersion } : {}),
+			createdAt: t.createdAt,
+		}));
+		const foregroundDecisions = formatDecisionsQueue(
+			{ owner: "boss", team, tasks: foregroundTasks, now },
+			{ includeCapacity: false },
+		);
+
+		expect(diskDecisions).toBe(foregroundDecisions);
+		expect(diskDecisions).toContain("NEEDS DECISION (2)");
+		expect(diskDecisions).toContain("  r-failed-metric  rev  Failed metric  Failed: reviewer process crashed");
+		expect(diskDecisions).toContain("  r-failed-text  rev  Failed text  Failed: turn aborted before verdict");
+		expect(diskDecisions).toContain("IN PROGRESS  1 (1 reviewing)");
+		expect(diskDecisions).not.toContain("r-active");
+		expect(diskDecisions).not.toContain("r-delivered");
+
+		const diskReady = readMemberTasksFromDisk(paths.root, "boss", "manager", undefined, 1, "ready");
+		expect(diskReady).toContain("BLOCKED (2)");
+		expect(diskReady).toContain("  r-failed-metric  rev  Failed metric  Failed: reviewer process crashed");
+		expect(diskReady).toContain("  r-failed-text  rev  Failed text  Failed: turn aborted before verdict");
+		expect(diskReady).toContain("REVIEWING (1)");
+		expect(diskReady).toContain("t-subject");
+		expect(diskReady).not.toContain("r-active");
+		expect(diskReady).not.toContain("r-delivered");
+	});
+});
+
+describe("task-readonly-sync", () => {
+	/**
+	 * Regression: the task read-only guard must sync in both directions.
+	 *
+	 * The defect: `setMemberTaskReadOnly(member, false)` swallowed a failed push while the rack was respawning, leaving the
+	 * rack-side `memberReadOnlyTasks` stuck at `true`; `ensureBoundMember` only replayed `true` and `spawnFrame` omitted the
+	 * field when false, so the next write task stayed blocked by a stale read-only guard.
+	 */
+	it("task-readonly-sync: ensureMember replays the latest false state after a lost push, so the next write task is not blocked", async () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-readonly-sync-")));
+		const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
+		const pushes: Array<{ member: string; readOnly: boolean }> = [];
+		let failNextFalse = false;
+		const fakeRack = {
+			name: "rack-1",
+			dirOf: () => dir,
+			hasMember: () => true,
+			rememberSession: () => {},
+			rememberRole: () => {},
+			rememberGeneration: () => {},
+			setPendingRoleDistill: () => {},
+			spawnMember: async () => {},
+			setDir: async () => {},
+			shutdown: async () => {},
+			pushTaskReadOnly: async (member: string, readOnly: boolean) => {
+				pushes.push({ member, readOnly });
+				if (!readOnly && failNextFalse) {
+					failNextFalse = false;
+					throw new Error("rack rack-1 is respawning");
+				}
+			},
+		};
+		poolState(pool).racks.set("rack-1", fakeRack as unknown as RackProcess);
+		poolState(pool).memberRack.set("w1", "rack-1");
+		try {
+			// 1) Both directions are recorded in the pool, and ensureMember replays the current true state.
+			await pool.setMemberTaskReadOnly("w1", true);
+			const afterEnable = pushes.length;
+			await pool.ensureMember("w1");
+			expect(pushes.slice(afterEnable), "true must be replayed by ensureMember").toEqual([{ member: "w1", readOnly: true }]);
+
+			// 2) The read-only task ends; its false push fails mid-respawn and is swallowed (no throw), leaving the rack stale-true.
+			failNextFalse = true;
+			await expect(pool.setMemberTaskReadOnly("w1", false)).resolves.toBeUndefined();
+			expect(pushes.at(-1), "the false push itself was attempted").toEqual({ member: "w1", readOnly: false });
+			expect(failNextFalse, "the failed false push must not escape setMemberTaskReadOnly").toBe(false);
+
+			// 3) A later write task re-ensures the member: the pool's false must be replayed instead of being skipped.
+			const afterLostPush = pushes.length;
+			await pool.ensureMember("w1");
+			expect(pushes.slice(afterLostPush), "a lost false push must be replayed by the next ensureMember").toEqual([
+				{ member: "w1", readOnly: false },
+			]);
+		} finally {
+			await pool.shutdownAndWait().catch(() => {});
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("task-readonly-sync: the spawn/rebind frame always carries an explicit readOnlyTask flag, including false", async () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-readonly-frame-")));
+		const rack = new RackProcess("rack-frame", dir);
+		const spawnFrame = (rack as unknown as { spawnFrame(name: string): Record<string, unknown> }).spawnFrame.bind(rack);
+		try {
+			await rack.pushTaskReadOnly("w1", true);
+			expect(spawnFrame("w1").readOnlyTask, "a read-only member must spawn with readOnlyTask: true").toBe(true);
+
+			// Releasing the guard must also be visible in the frame: an omitted field keeps the child side's stale `true`.
+			await rack.pushTaskReadOnly("w1", false);
+			const frame = spawnFrame("w1");
+			expect("readOnlyTask" in frame, "the false state must be present, not omitted").toBe(true);
+			expect(frame.readOnlyTask, "a released member must spawn with readOnlyTask: false").toBe(false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});

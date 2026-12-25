@@ -1,0 +1,355 @@
+import type { ChildProcess } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import * as hostModule from "../../src/rack/host.ts";
+import { RackPool, RackProcess } from "../../src/rack/host.ts";
+import { type ClosingTurnSeal, MAX_PROTOCOL_FRAME_CHARS, sealDeliveredTurn, shouldDeferAndSealDoneReport } from "../../src/rack/rack-protocol.ts";
+import { extractAssistantAction } from "../../src/rack/trace-extract.ts";
+import { trackTempDir } from "../helpers/fixture.ts";
+import { isProcessAlive } from "../helpers/process-tree.ts";
+import { poolState, rackState } from "./_rack-internals.ts";
+
+describe("host-setdir-registration", () => {
+	const TIMEOUT = "timeout on setDir(cwd) after 30s";
+
+	/** Private `send`/`dirs` handles of `RackProcess` this case drives (the receiver timeout cannot be produced without stubbing the writer). */
+	interface RackProbe {
+		send(frame: unknown, timeoutMs?: number, label?: string): Promise<unknown>;
+		dirs: Map<string, { cwd: string; worktreeLock?: string }>;
+	}
+
+	it("setDir: registers the wanted directory before the cwd frame, so a timeout keeps the ghost traceable", async () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-setdir-register-")));
+		const rack = new RackProcess("rack-1", dir);
+		const probe = rack as unknown as RackProbe;
+		const wanted = join(dir, "worktrees", "t-ghost");
+		const lockFile = join(dir, "worktrees", "t-ghost.json");
+		rackState(rack).spawned.add("w1");
+		let frames = 0;
+		probe.send = async () => {
+			frames += 1;
+			throw new Error(TIMEOUT);
+		};
+		try {
+			await expect(rack.setDir("w1", wanted, lockFile)).rejects.toThrow(TIMEOUT);
+			expect(frames, "the cwd frame must actually be attempted").toBe(1);
+			expect(probe.dirs.get("w1"), "a timed-out switch must still leave the wanted directory registered").toEqual({
+				cwd: wanted,
+				worktreeLock: lockFile,
+			});
+		} finally {
+			rack.shutdown();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("setMemberDir: keeps the member registration across a timed-out cwd frame and releaseMemberDir clears it", async () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-memberdir-register-")));
+		const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
+		const wanted = join(dir, "worktrees", "t-ghost");
+		let releaseDirCalls = 0;
+		const fakeRack = {
+			name: "rack-1",
+			isUp: true,
+			setDir: async () => {
+				throw new Error(TIMEOUT);
+			},
+			releaseDir: async () => {
+				releaseDirCalls += 1;
+			},
+			forgetDir: () => {},
+			reportCrashBeforeDeath: async () => {},
+		};
+		poolState(pool).racks.set("rack-1", fakeRack as unknown as RackProcess);
+		poolState(pool).memberRack.set("w1", "rack-1");
+		try {
+			await expect(pool.setMemberDir("w1", wanted, join(dir, "worktrees", "t-ghost.json"))).rejects.toThrow(TIMEOUT);
+			expect(pool.memberDir("w1"), "a timed-out cwd switch must stay registered so a later merge can release the ghost lock").toBe(wanted);
+			expect([...pool.memberDirRegistrations()], "the registration must be enumerable for the worktree coordinator").toContainEqual([
+				"w1",
+				wanted,
+			]);
+
+			const released = await pool.releaseMemberDir("w1", wanted);
+			expect(released?.confirmed, `the fake child confirms the release: ${JSON.stringify(released)}`).toBe(true);
+			expect(releaseDirCalls, "releaseMemberDir must actually send release-dir").toBe(1);
+			expect(pool.memberDir("w1"), "a confirmed release clears the registration").toBeUndefined();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("host-settled-removed", () => {
+	/**
+	 * #21: `Host.settled()` was a text-only wrapper (it collapsed "turn finished silently" into "", read the session's last
+	 * assistant text and had no production caller), so it is removed rather than kept as a second, conflicting contract.
+	 * The surviving text-only wrapper is `insertAndWait`, which stays honest by throwing on `failed` and never inventing
+	 * text for `unknown`.
+	 */
+	it("Host.settled is removed and insertAndWait stays aligned with the TaskOutcome contract", async () => {
+		expect("settled" in RackPool.prototype, "the dead text-only settled() wrapper must not come back").toBe(false);
+		expect(typeof RackPool.prototype.runTask, "runTask remains the single outcome-bearing entry").toBe("function");
+		expect(typeof RackPool.prototype.insertAndWait, "insertAndWait remains the text-only convenience wrapper").toBe("function");
+
+		const insertAndWait = RackPool.prototype.insertAndWait;
+		const fake = (outcomes: Array<{ status: "done" | "unknown" | "failed"; text: string; error?: string }>): RackPool =>
+			({
+				runTask: async () => outcomes.shift()!,
+			}) as unknown as RackPool;
+
+		await expect(insertAndWait.call(fake([{ status: "done", text: "real body" }]), "w1", "go")).resolves.toBe("real body");
+		await expect(insertAndWait.call(fake([{ status: "unknown", text: "" }]), "w1", "go"), "a silent turn must not be reported as text").resolves.toBe("");
+		await expect(
+			insertAndWait.call(fake([{ status: "failed", text: "", error: "rack exploded" }]), "w1", "go"),
+			"a failed turn must throw instead of collapsing into an empty string",
+		).rejects.toThrow("rack exploded");
+	});
+});
+
+describe("rack-frame-cap-shared", () => {
+	const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+	async function until(predicate: () => boolean, timeoutMs: number, stepMs = 20): Promise<boolean> {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			if (predicate()) return true;
+			await sleep(stepMs);
+		}
+		return predicate();
+	}
+
+	it("rack frame cap: host re-exports the same single-frame limit the rack uses", () => {
+		expect(hostModule.MAX_PROTOCOL_FRAME_CHARS).toBe(MAX_PROTOCOL_FRAME_CHARS);
+	});
+
+	it("rack frame cap: host rejects an over-cap outbound frame without writing it, leaving the rack and another member session alive", async () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-cap-shared-")));
+		const agentDir = join(dir, "agent");
+		mkdirSync(agentDir);
+		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		const sessionsDir = join(dir, "sessions");
+		// Two members share one rack process (rackSize 2), so a killed rack would take both sessions down.
+		const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir });
+		pool.bindSession("w1", join(sessionsDir, "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { codename: "Ari" });
+		pool.bindSession("w2", join(sessionsDir, "w2.jsonl"));
+		pool.bindRole("w2", "worker", undefined, { codename: "Bo" });
+		let pid: number | undefined;
+		try {
+			const rack1 = await pool.ensureMember("w1");
+			const rack2 = await pool.ensureMember("w2");
+			expect(rack2, "both members must be hosted by the same rack process").toBe(rack1);
+			pid = rackState(rack1).child?.pid;
+			expect(typeof pid, "the rack child process must be up with a pid").toBe("number");
+
+			const before = await rack1.send({ type: "status", name: "w1" }, 15_000);
+			expect(before.busy, "the member starts idle").toBe(false);
+
+			const rejected = await rack1
+				.send(
+					{
+						type: "say",
+						name: "w1",
+						text: "x".repeat(MAX_PROTOCOL_FRAME_CHARS + 1_024),
+					},
+					20_000,
+				)
+				.then(
+					() => null,
+					(error: Error) => error,
+				);
+			expect(rejected, "the over-cap frame must be rejected explicitly").toBeInstanceOf(Error);
+			expect(
+				rejected?.message,
+				`the rejection must name the shared cap: ${rejected?.message}`,
+			).toContain(String(MAX_PROTOCOL_FRAME_CHARS));
+			expect(
+				rejected?.message,
+				`the rejection must say the frame was not sent: ${rejected?.message}`,
+			).toMatch(/not sent/);
+
+			// The pipe must not have received the offending frame, so the same child process stays up and no crash is reported.
+			expect(rack1.isUp, "the rack process must stay alive").toBe(true);
+			expect(rackState(rack1).child?.pid, "the rack process must not be restarted").toBe(pid);
+			expect(rackState(rack1).spawned.has("w1") && rackState(rack1).spawned.has("w2"), "both member sessions must stay spawned").toBe(true);
+
+			// Another member session in the same rack still works normally.
+			const other = await rack1.send({ type: "status", name: "w2" }, 15_000);
+			expect(other.busy, "the other member session is unaffected").toBe(false);
+			const receipt = await rack1.send({ type: "say", name: "w2", text: "[steward-receipt] still alive" }, 15_000);
+			expect(receipt.appended, "the other member session still accepts RPCs").toBe(true);
+			const status = await rack1.send({ type: "status", name: "w1" }, 15_000);
+			expect(status.busy, "the original member session is still idle and usable").toBe(false);
+		} finally {
+			await pool.abort("w1").catch(() => undefined);
+			await pool.abort("w2").catch(() => undefined);
+			await pool.shutdownAndWait().catch(() => undefined);
+			if (pid !== undefined) {
+				const childPid = pid;
+				expect(await until(() => !isProcessAlive(childPid), 5_000), `the rack child ${childPid} must not outlive the case`).toBe(true);
+			}
+			if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+			rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+		}
+	});
+});
+
+describe("rack-protocol-seal", () => {
+	it("rack-protocol seal: an active delivery still seals when a queued rework is waiting for activation", () => {
+		const openTasks = [
+			{ taskId: "t-active", state: "active" },
+			{ taskId: "t-queued", state: "queued" },
+		];
+		expect(
+			shouldDeferAndSealDoneReport({ busy: true, escalate: false, taskId: "t-active", openTasks }),
+			"a queued rework is only activated after the turn settles, so report(done) must still defer and seal",
+		).toBe(true);
+
+		const seal: ClosingTurnSeal = { generation: 1 };
+		expect(
+			sealDeliveredTurn(seal, 1, "t-active", { busy: true, openTasks }),
+			"a queued rework must not prevent the RPC deliver from sealing the closing turn",
+		).toBe(true);
+		expect(seal.doneSealedTaskId).toBe("t-active");
+	});
+
+	it("rack-protocol seal: another active or unstated-state task keeps the turn open", () => {
+		expect(
+			shouldDeferAndSealDoneReport({
+				busy: true,
+				escalate: false,
+				taskId: "t-1",
+				openTasks: [
+					{ taskId: "t-1", state: "active" },
+					{ taskId: "t-2", state: "active" },
+				],
+			}),
+		).toBe(false);
+
+		const seal: ClosingTurnSeal = { generation: 1 };
+		expect(
+			sealDeliveredTurn(seal, 1, "t-1", {
+				busy: true,
+				openTasks: [
+					{ taskId: "t-1", state: "active" },
+					{ taskId: "t-2" },
+				],
+			}),
+		).toBe(false);
+		expect(seal.doneSealedTaskId).toBeUndefined();
+	});
+});
+
+describe("rack-stale-stdout", () => {
+	const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+	async function until(predicate: () => boolean, timeoutMs: number, stepMs = 20): Promise<boolean> {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			if (predicate()) return true;
+			await sleep(stepMs);
+		}
+		return predicate();
+	}
+
+	it("rack-host: late stdout bytes from a dead generation cannot pollute the respawned generation's first frame", async () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-stale-stdout-")));
+		const savedCrashLog = process.env.PI_STEWARD_CRASH_LOG;
+		process.env.PI_STEWARD_CRASH_LOG = join(dir, "crash.log");
+		const rack = new RackProcess("rack-stale-stdout", dir);
+		let firstPid: number | undefined;
+		let secondPid: number | undefined;
+		try {
+			const hello = await rack.send({ type: "hello" }, 20_000);
+			expect(typeof hello.pid, `the first generation must start: ${JSON.stringify(hello)}`).toBe("number");
+			const firstChild = rackState(rack).child as unknown as ChildProcess;
+			firstPid = firstChild.pid;
+			const oldStdout = firstChild.stdout;
+			expect(oldStdout, "a real rack child must expose stdout").toBeTruthy();
+			if (!oldStdout) throw new Error("the rack child has no stdout stream");
+
+			// The first generation leaves an unterminated frame in the host buffer before dying.
+			oldStdout.emit("data", '{"id":"stale","type":"reply","ok":true,"data":');
+			expect(rackState(rack).buffer).toBe('{"id":"stale","type":"reply","ok":true,"data":');
+
+			await rack.reportCrashBeforeDeath(rack.name);
+			expect(rackState(rack).buffer, "reportCrashBeforeDeath must clear the old buffer").toBe("");
+			expect(
+				await until(() => {
+					const child = rackState(rack).child;
+					return child !== undefined && typeof child.pid === "number" && child.pid !== firstPid;
+				}, 20_000),
+				"the rack must respawn after reportCrashBeforeDeath",
+			).toBe(true);
+			const secondChild = rackState(rack).child as unknown as ChildProcess;
+			secondPid = secondChild.pid;
+
+			// A late data event from the dead generation's old pipe arrives after the new generation is already running.
+			oldStdout.emit("data", '{"id":"late-stale","type":"reply"');
+			expect(rackState(rack).buffer, "old-generation stdout bytes must not enter the new generation's buffer").toBe("");
+
+			// The respawned generation is a fresh `node --experimental-strip-types rack.ts` cold start, exactly like the first hello above
+			// (measured 1.5-2.0s idle and 4-5s+ with concurrent forks under load). Use the same 20s handshake budget as the first hello
+			// and the other respawn cases (`_rack-routing-fixture.ts` RACK_HANDSHAKE_MS, `rack-protocol-bounds.test.ts`), so a loaded host cannot fake a hang.
+			const next = await rack.send({ type: "hello" }, 20_000);
+			expect(typeof next.pid, `the new generation must answer hello: ${JSON.stringify(next)}`).toBe("number");
+			expect(next.pid, "hello must come from the new generation").toBe(secondPid);
+			expect(next.pid).not.toBe(firstPid);
+		} finally {
+			await rack.shutdown().catch(() => undefined);
+			for (const pid of [firstPid, secondPid]) {
+				if (typeof pid === "number") {
+					expect(await until(() => !isProcessAlive(pid), 5_000), `the rack child ${pid} must not outlive the case`).toBe(true);
+				}
+			}
+			if (savedCrashLog === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
+			else process.env.PI_STEWARD_CRASH_LOG = savedCrashLog;
+			rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+		}
+	});
+});
+
+describe("trace-extract-batch-task-id", () => {
+	it("rack/trace-extract batch finish calls: finish_wf items, legacy finish_task items, and legacy id arrays all keep taskId", () => {
+		const action = extractAssistantAction({
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					name: "finish_wf",
+					arguments: { items: [{ wfId: "wf-1", summary: "secret-summary" }, { wfId: "wf-2", merge: true }], merge: true },
+				},
+				{
+					type: "toolCall",
+					name: "finish_task",
+					arguments: { items: [{ taskId: "t-1", summary: "secret-legacy-body" }, { taskId: "t-2" }] },
+				},
+				{
+					type: "toolCall",
+					name: "finish_task",
+					arguments: { items: [{ taskId: "t-3", merge: true }] },
+				},
+				{ type: "toolCall", name: "finish_task", arguments: { taskIds: ["t-4", "t-5"] } },
+				{ type: "toolCall", name: "finish_wf", arguments: { wfIds: ["wf-3", "wf-4"] } },
+				{ type: "toolCall", name: "finish_task", arguments: { taskId: "t-6" } },
+			],
+		});
+
+		expect(action.toolCalls[0]).toMatchObject({ name: "finish_wf", subAction: "merge", taskId: "wf-1,wf-2" });
+		expect(action.toolCalls[1]).toMatchObject({ name: "finish_task", subAction: "batch", taskId: "t-1,t-2" });
+		expect(action.toolCalls[2]).toMatchObject({ name: "finish_task", subAction: "batch_merge", taskId: "t-3" });
+		expect(action.toolCalls[3]).toMatchObject({ name: "finish_task", subAction: "batch", taskId: "t-4,t-5" });
+		expect(action.toolCalls[4]).toMatchObject({ name: "finish_wf", subAction: "batch", taskId: "wf-3,wf-4" });
+		expect(action.toolCalls[5]).toMatchObject({ name: "finish_task", taskId: "t-6" });
+
+		// Only redacted ids/labels may be persisted: raw summaries and item payloads never leak into the trace.
+		const serialized = JSON.stringify(action);
+		expect(serialized).not.toContain("secret-summary");
+		expect(serialized).not.toContain("secret-legacy-body");
+	});
+});
