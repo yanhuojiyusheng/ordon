@@ -444,6 +444,8 @@ export interface GraphWorkflowRecord {
 	nodeOrder: string[];
 	edges: GraphEdge[];
 	edgeStates: Record<string, GraphEdgeState>;
+	/** Loop runs already spent in this round on back/bounded edges later deleted via `update_wf` (prevents delete+re-add bypass of `MAX_TOTAL_LOOP_RUNS`). */
+	retiredLoopRuns?: number;
 	/** Deferred loop re-entries waiting for in-flight parallel siblings to finish before re-entering `targetNodeId` once with merged feedback. */
 	pendingLoopReentries?: Record<string, GraphPendingLoopReentry>;
 	edgeSeq: number;
@@ -2066,6 +2068,9 @@ export function sanitizeStoredWorkflow(
 			nodeOrder,
 			edges,
 			edgeStates,
+			...(typeof rec.retiredLoopRuns === "number" && Number.isFinite(rec.retiredLoopRuns) && rec.retiredLoopRuns > 0
+				? { retiredLoopRuns: Math.floor(rec.retiredLoopRuns) }
+				: {}),
 			...(pendingLoopReentries ? { pendingLoopReentries } : {}),
 			edgeSeq: storedFiniteOr(rec.edgeSeq, edges.length),
 			activitySeq: storedFiniteOr(rec.activitySeq, 0),

@@ -268,15 +268,17 @@ function resolveExtendCyclesPlan(
 	}
 
 	const plan = [...planByEdgeId.values()];
+	const retiredRuns = wf.retiredLoopRuns ?? 0;
 	for (const { edge, delta } of plan) {
 		const st = ownEdgeStateOf(wf, edge.id);
 		const currentEff = effectiveEdgeMax(edge, st)!;
 		const nextEff = currentEff + delta;
-		if (nextEff > MAX_TOTAL_LOOP_RUNS) {
+		if (nextEff > MAX_TOTAL_LOOP_RUNS || retiredRuns + nextEff > MAX_TOTAL_LOOP_RUNS) {
+			const effectiveTotal = Math.max(nextEff, retiredRuns + nextEff);
 			return {
 				ok: false,
 				status: "blocked",
-				message: `Refused: extending "${edge.from} -> ${edge.to}" by +${delta} would reach ${nextEff} total loop runs (hard per-round ceiling is ${MAX_TOTAL_LOOP_RUNS}). Stop to redesign or start round #${wf.round + 1} via create_wf({ wfId: "${wf.id}", ... }).`,
+				message: `Refused: extending "${edge.from} -> ${edge.to}" by +${delta} would reach ${effectiveTotal} total loop runs (hard per-round ceiling is ${MAX_TOTAL_LOOP_RUNS}). Stop to redesign or start round #${wf.round + 1} via create_wf({ wfId: "${wf.id}", ... }).`,
 			};
 		}
 	}
@@ -464,6 +466,7 @@ function formatGraphEdgeLabel(
 export interface InFlightGraphTransitionPlan {
 	mergedNodes: Record<string, GraphNodeRecord>;
 	nextEdgeStates: Record<string, GraphEdgeState>;
+	nextRetiredLoopRuns?: number;
 	nextPendingLoopReentries?: Record<string, GraphPendingLoopReentry>;
 	addedEdges: string[];
 	removedEdges: string[];
@@ -556,6 +559,20 @@ export function planInFlightGraphTransition(
 		const prev = oldEdgeByKey.get(key);
 		if (prev) {
 			oldEdgeIdToNewEdgeId.set(prev.edge.id, newEdge.id);
+			if (prev.edge.back !== newEdge.back) {
+				const fromNode = ownNode(liveWf, newEdge.from);
+				const toNode = ownNode(liveWf, newEdge.to);
+				const fromActiveOrDone = Boolean(fromNode && fromNode.state !== "waiting");
+				const toActiveOrDone = Boolean(toNode && toNode.state !== "waiting");
+				const alreadyTraversed = prev.state.runs > 0 || prev.state.token !== "none";
+				if (fromActiveOrDone || toActiveOrDone || alreadyTraversed) {
+					return {
+						ok: false,
+						status: "blocked",
+						message: `Refused: topology edit flips edge "${formatGraphEdgeLabel(newEdge)}" between ${prev.edge.back ? "back-edge" : "forward-edge"} and ${newEdge.back ? "back-edge" : "forward-edge"} while its endpoints are active/finished or already traversed.`,
+					};
+				}
+			}
 			const effMax = effectiveEdgeMax(newEdge, prev.state);
 			if (effMax !== undefined && prev.state.runs > effMax) {
 				const extraNote = (prev.state.extraMax ?? 0) > 0 ? ` (base ${newEdge.max} + ${prev.state.extraMax} extended)` : "";
@@ -619,9 +636,33 @@ export function planInFlightGraphTransition(
 	}
 
 	const removedEdges: string[] = [];
-	for (const [key, { edge }] of oldEdgeByKey) {
+	let removedLoopRuns = 0;
+	for (const [key, { edge, state }] of oldEdgeByKey) {
 		if (!newEdgeByKey.has(key)) {
 			removedEdges.push(formatGraphEdgeLabel(edge));
+			if ((edge.back || edge.max !== undefined) && state.runs > 0) {
+				removedLoopRuns += state.runs;
+			}
+		}
+	}
+
+	const nextRetiredLoopRuns = (liveWf.retiredLoopRuns ?? 0) + removedLoopRuns;
+	let spentRoundLoopRuns = nextRetiredLoopRuns;
+	for (const newEdge of compiled.edges) {
+		if (!newEdge.back && newEdge.max === undefined) continue;
+		const st = nextEdgeStates[newEdge.id];
+		spentRoundLoopRuns += st?.runs ?? 0;
+	}
+	for (const newEdge of compiled.edges) {
+		if (oldEdgeByKey.has(edgeSemanticKey(newEdge))) continue;
+		if (!newEdge.back && newEdge.max === undefined) continue;
+		const addedCap = newEdge.max ?? 1;
+		if (spentRoundLoopRuns >= MAX_TOTAL_LOOP_RUNS || (nextRetiredLoopRuns > 0 && spentRoundLoopRuns + addedCap > MAX_TOTAL_LOOP_RUNS)) {
+			return {
+				ok: false,
+				status: "blocked",
+				message: `Refused: adding loop edge "${formatGraphEdgeLabel(newEdge)}" after ${spentRoundLoopRuns} loop run(s) already spent in round #${liveWf.round} would exceed the per-round ceiling of ${MAX_TOTAL_LOOP_RUNS}. Start round #${liveWf.round + 1} via create_wf({ wfId: "${liveWf.id}", ... }).`,
+			};
 		}
 	}
 
@@ -687,6 +728,46 @@ export function planInFlightGraphTransition(
 		if (hasPending) nextPendingLoopReentries = remapped;
 	}
 
+	// 5) Enforce strict serial writes across active + waiting write nodes on the shared worktree:
+	// every waiting write node MUST be forward-downstream of every already-running write node so an in-flight
+	// topology rewrite can never launch a second concurrent writer into `wt/<wfId>`.
+	const runningWriters = Object.values(mergedNodes).filter(
+		(n) => n.kind === "agent" && n.readOnly !== true && n.state === "running",
+	);
+	const waitingWriters = Object.values(mergedNodes).filter(
+		(n) => n.kind === "agent" && n.readOnly !== true && n.state === "waiting",
+	);
+	if (runningWriters.length > 0 && waitingWriters.length > 0) {
+		const fwdAdj = new Map<string, string[]>();
+		for (const e of compiled.edges) {
+			if (e.back || e.from === e.to) continue;
+			const list = fwdAdj.get(e.from);
+			if (list) list.push(e.to);
+			else fwdAdj.set(e.from, [e.to]);
+		}
+		for (const rw of runningWriters) {
+			const reachable = new Set<string>();
+			const stack = [rw.id];
+			while (stack.length > 0) {
+				const cur = stack.pop()!;
+				for (const nxt of fwdAdj.get(cur) ?? []) {
+					if (reachable.has(nxt)) continue;
+					reachable.add(nxt);
+					stack.push(nxt);
+				}
+			}
+			for (const ww of waitingWriters) {
+				if (!reachable.has(ww.id)) {
+					return {
+						ok: false,
+						status: "blocked",
+						message: `Refused: topology edit would leave waiting write node "${ww.id}" able to run concurrently with running write node "${rw.id}" on the same worktree.`,
+					};
+				}
+			}
+		}
+	}
+
 	const outputChanged =
 		liveWf.outputNodes.length !== compiled.outputNodes.length ||
 		liveWf.outputNodes.some((id, idx) => compiled.outputNodes[idx] !== id);
@@ -704,6 +785,7 @@ export function planInFlightGraphTransition(
 		plan: {
 			mergedNodes,
 			nextEdgeStates,
+			...(nextRetiredLoopRuns > 0 ? { nextRetiredLoopRuns } : {}),
 			...(nextPendingLoopReentries ? { nextPendingLoopReentries } : {}),
 			addedEdges,
 			removedEdges,
@@ -893,9 +975,10 @@ export async function applyInFlightGraphPatchForHost(
 		if (Object.hasOwn(canon.nodes, id)) {
 			combinedInputs[id] = canon.nodes[id]!;
 		} else {
+			// Untouched nodes already preserve their own `def.readOnly` flag via `cloneLiveWorkflowDefinitionNodes`;
+			// never add `orig.target` into `readOnlyTargets` or a single-step `readOnly: true` worker probe would
+			// poison newly added write nodes assigned to that same writable worker.
 			combinedInputs[id] = def;
-			const orig = ownNode(wf, id);
-			if (orig?.readOnly === true && orig.target) readOnlyTargets.add(orig.target);
 		}
 	}
 
@@ -1067,6 +1150,9 @@ export async function applyInFlightGraphPatchForHost(
 		liveWf.outputNodes = [...compiled.outputNodes];
 		liveWf.edges = compiled.edges.map((e) => ({ ...e }));
 		liveWf.edgeStates = livePlan.plan.nextEdgeStates;
+		if (livePlan.plan.nextRetiredLoopRuns && livePlan.plan.nextRetiredLoopRuns > 0) {
+			liveWf.retiredLoopRuns = livePlan.plan.nextRetiredLoopRuns;
+		}
 		if (livePlan.plan.nextPendingLoopReentries) {
 			liveWf.pendingLoopReentries = livePlan.plan.nextPendingLoopReentries;
 		} else {

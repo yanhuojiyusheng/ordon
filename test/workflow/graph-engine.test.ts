@@ -3084,4 +3084,117 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		await waitFor(() => h.runPrompts.filter((p) => p.member === "w1").length === 3, 10_000, "repair #3 after extendCycles");
 		expect(wf().status).toBe("running");
 	});
+
+	it("blocks update_wf back-edge polarity flips, delete+re-add loop budget resets past MAX_TOTAL_LOOP_RUNS, and worker readOnly target pollution", async () => {
+		const h = makeHarness("steward-graph-update-safety-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Ben", role: "worker" },
+			{ name: "r1", codename: "Lin", role: "reviewer" },
+		]);
+
+		// Case 1: Back-edge polarity flip during active loop re-entry must be refused (prevents concurrent double-write on wt/<wfId>).
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				a: { target: "r1", goal: "Scout", readOnly: true },
+				b: { target: "w1", goal: "Edit A", writeScope: ["a.ts"] },
+				c: { target: "w2", goal: "Verify & patch", writeScope: ["b.ts"] },
+			},
+			edges: ["a -> b", "b -> c", "c -> b (fail, max=2)"],
+			output: ["c"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		await h.waitForMemberRunning("r1");
+		const dA = h.deliverAs("r1", wf().nodes.a!.taskId!, "Scout ok", { verdict: "pass" });
+		expect(dA.ok, dA.text).toBe(true);
+		await h.waitForMemberRunning("w1");
+		// Now a=done, b=running (write), c=waiting (write). Attempting to rewire `a -> c` and `c -> b (fail)` (flipping c -> b from back-edge to forward-edge) must be refused!
+		const flipRes = await h.rt.updateWf("boss", {
+			wfId,
+			edges: ["a -> c", "c -> b (fail)"],
+			output: ["b"],
+		});
+		expect(flipRes.ok).toBe(false);
+		expect(flipRes.message).toMatch(/flips edge|concurrently/i);
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+
+		// Case 2: Deleting a traversed back-edge retains its runs in `retiredLoopRuns` so delete + re-add cannot bypass MAX_TOTAL_LOOP_RUNS (20).
+		const w1BeforeCase2 = h.runPrompts.filter((p) => p.member === "w1").length;
+		const loopWfRes = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w1", goal: "Fix", writeScope: ["a.ts"] },
+				check: { target: "r1", goal: "Check", readOnly: true },
+			},
+			edges: ["fix -> check", "check -> fix (fail, max=1)"],
+			output: ["check"],
+		});
+		expect(loopWfRes.ok, loopWfRes.message).toBe(true);
+		const loopWfId = loopWfRes.wfId!;
+		const loopWf = () => readWorkflowLedger(h.paths).workflows[loopWfId]!;
+		await h.waitForMemberRunning("w1");
+		expect(h.deliverAs("w1", loopWf().nodes.fix!.taskId!, "fix 1").ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+		expect(h.deliverAs("r1", loopWf().nodes.check!.taskId!, "fail 1", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => h.runPrompts.filter((p) => p.member === "w1").length >= w1BeforeCase2 + 2, 10_000, "fix #2");
+		// Simulate 19 prior retired loop runs + 1 active run (= 20 spent in this round), then remove `check -> fix` and try adding a fresh back-edge.
+		mutateWorkflowLedger(h.paths, (ledger, markDirty) => {
+			ledger.workflows[loopWfId]!.retiredLoopRuns = 19;
+			markDirty();
+		});
+		const removeBack = await h.rt.updateWf("boss", {
+			wfId: loopWfId,
+			edges: ["fix -> check"],
+			output: ["check"],
+		});
+		expect(removeBack.ok, removeBack.message).toBe(true);
+		expect(loopWf().retiredLoopRuns).toBe(20);
+		const readdBack = await h.rt.updateWf("boss", {
+			wfId: loopWfId,
+			edges: ["fix -> check", "check -> fix (fail, max=3)"],
+			output: ["check"],
+		});
+		expect(readdBack.ok).toBe(false);
+		expect(readdBack.message).toContain("20");
+		expect((await h.rt.finishWf("boss", { wfId: loopWfId, outcome: "cancelled" })).ok).toBe(true);
+
+		// Case 3: An untouched `readOnly: true` probe step assigned to writable worker `w1` inside a write pipeline
+		// must NOT poison `w1` as a read-only target when adding a new write node for `w1`!
+		const probeWfRes = await h.rt.createWf("boss", {
+			nodes: {
+				setup: { target: "w2", goal: "Initial edit", writeScope: ["b.ts"] },
+				probe: { target: "w1", goal: "Read-only probe", readOnly: true },
+				review: { target: "r1", goal: "Review", readOnly: true },
+			},
+			edges: ["setup -> probe", "probe -> review"],
+			output: ["review"],
+		});
+		expect(probeWfRes.ok, probeWfRes.message).toBe(true);
+		const probeWfId = probeWfRes.wfId!;
+		const probeWf = () => readWorkflowLedger(h.paths).workflows[probeWfId]!;
+		await waitFor(() => Boolean(probeWf().nodes.setup?.taskId) && probeWf().nodes.setup?.state === "running", 10_000, "setup running");
+		const dSetup = h.deliverAs("w2", probeWf().nodes.setup!.taskId!, "setup done");
+		expect(dSetup.ok, dSetup.text).toBe(true);
+		await waitFor(() => Boolean(probeWf().nodes.probe?.taskId) && probeWf().nodes.probe?.state === "running", 10_000, "probe running");
+		const dProbe = h.deliverAs("w1", probeWf().nodes.probe!.taskId!, "probe findings", { verdict: "pass" });
+		expect(dProbe.ok, dProbe.text).toBe(true);
+		await waitFor(() => Boolean(probeWf().nodes.review?.taskId) && probeWf().nodes.review?.state === "running", 10_000, "review running");
+		await h.waitForMemberRunning("r1");
+
+		// Adding a writable step for `w1` with `writeScope` must succeed AND compile as writable (`readOnly !== true`), NOT be rejected or silently turned readOnly!
+		const addWrite = await h.rt.updateWf("boss", {
+			wfId: probeWfId,
+			nodes: {
+				apply: { target: "w1", goal: "Apply patch", writeScope: ["a.ts"] },
+			},
+			edges: ["setup -> probe", "probe -> review", "review -> apply (pass)"],
+			output: ["apply"],
+		});
+		expect(addWrite.ok, addWrite.message).toBe(true);
+		expect(probeWf().nodes.apply?.readOnly).not.toBe(true);
+		expect(probeWf().nodes.apply?.writeScope).toEqual(["a.ts"]);
+		const fin3 = await h.rt.finishWf("boss", { wfId: probeWfId, outcome: "cancelled" });
+		expect(fin3.ok, fin3.message).toBe(true);
+	});
 });

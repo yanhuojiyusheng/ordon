@@ -16,6 +16,7 @@ import {
 	isVerdictNode,
 	isWorkflowQuiescent,
 	loopBody,
+	MAX_TOTAL_LOOP_RUNS,
 	nodeRequiresExplicitVerdict,
 	recordWorkflowContentRevision,
 	workflowHasMutableContent,
@@ -637,6 +638,16 @@ export function reenterLoop(
  * - If any queued entry exhausted its `max` budget, blocks the exhausted node(s) cleanly with a combined
  *   reason summarizing all sibling failures (without charging phantom runs to non-exhausted siblings).
  */
+function totalRoundLoopRuns(wf: Pick<GraphWorkflowRecord, "edges" | "edgeStates" | "retiredLoopRuns">): number {
+	let sum = wf.retiredLoopRuns ?? 0;
+	for (const e of wf.edges) {
+		if (!e.back && e.max === undefined) continue;
+		const st = ownRecordValue(wf.edgeStates, e.id);
+		sum += st?.runs ?? 0;
+	}
+	return sum;
+}
+
 export function flushPendingLoopReentries(ctx: TransitionCtx, wf: GraphWorkflowRecord, fx: Effects): boolean {
 	if (!wf.pendingLoopReentries) return false;
 	const { fwd, rev } = buildForwardAdjacency(wf);
@@ -678,6 +689,7 @@ export function flushPendingLoopReentries(ctx: TransitionCtx, wf: GraphWorkflowR
 		delete pendingMap[targetId];
 		if (Object.keys(pendingMap).length === 0) delete wf.pendingLoopReentries;
 
+		const roundSpent = totalRoundLoopRuns(wf);
 		const exhaustedItems: Array<{ entry: GraphPendingLoopEntry; edge: GraphEdge; runs: number; effMax: number }> = [];
 		for (const item of validEntries) {
 			const st = edgeState(wf, item.edge);
@@ -687,6 +699,17 @@ export function flushPendingLoopReentries(ctx: TransitionCtx, wf: GraphWorkflowR
 					...item,
 					runs: st.runs,
 					effMax: effMax ?? st.runs,
+				});
+			} else if (roundSpent >= MAX_TOTAL_LOOP_RUNS) {
+				exhaustedItems.push({
+					...item,
+					entry: {
+						...item.entry,
+						exhausted: true,
+						exhaustedReason: `round loop ceiling reached (${roundSpent}/${MAX_TOTAL_LOOP_RUNS}) on ${item.edge.from} -> ${item.edge.to}`,
+					},
+					runs: roundSpent,
+					effMax: MAX_TOTAL_LOOP_RUNS,
 				});
 			}
 		}
@@ -762,11 +785,16 @@ export function routeCompletion(
 	if (back) {
 		const st = edgeState(wf, back);
 		const effMax = effectiveEdgeMax(back, st);
-		const isExhausted = effMax !== undefined && st.runs >= effMax;
+		const roundSpent = totalRoundLoopRuns(wf);
+		const edgeExhausted = effMax !== undefined && st.runs >= effMax;
+		const roundExhausted = roundSpent >= MAX_TOTAL_LOOP_RUNS;
+		const isExhausted = edgeExhausted || roundExhausted;
 		const detail = redactCommandSecrets(failReason ?? node.outputSummary ?? "").trim();
-		const exhaustedReason = isExhausted
+		const exhaustedReason = edgeExhausted
 			? `loop limit reached on ${back.from} -> ${back.to} (${st.runs}/${effMax})${detail ? `: ${detail}` : ""}`
-			: undefined;
+			: roundExhausted
+				? `round loop ceiling reached on ${back.from} -> ${back.to} (${roundSpent}/${MAX_TOTAL_LOOP_RUNS})${detail ? `: ${detail}` : ""}`
+				: undefined;
 
 		const { fwd, rev } = buildForwardAdjacency(wf);
 		const existingPending = wf.pendingLoopReentries ? ownRecordValue(wf.pendingLoopReentries, back.to) : undefined;
@@ -1361,6 +1389,7 @@ export function applyReworkRoundInLock(
 	const edgeStates = Object.create(null) as Record<string, GraphEdgeState>;
 	for (const edge of component.edges) edgeStates[edge.id] = { token: "none", runs: 0 };
 	wf.edgeStates = edgeStates;
+	delete wf.retiredLoopRuns;
 	delete wf.pendingLoopReentries;
 	wf.edgeSeq = component.edgeSeq;
 	wf.entryNodes = [...component.entryNodes];
