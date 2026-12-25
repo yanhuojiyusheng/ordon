@@ -11,30 +11,14 @@ const verbose = process.env.PI_UNIT_VERBOSE === "1";
 /**
  * Test files that require strict file-level module isolation (`isolate: true`):
  * - any file using `vi.mock(...)` or `process.chdir(...)` (enforced by `test/scripts/vitest-config-budget.test.ts`),
- * - heavy multi-process / global-mode-lifecycle integration suites,
- * - any future test explicitly named `*.isolated.test.ts`.
+ * - heavy multi-process / global-mode-lifecycle integration suites.
  *
- * Every other test file runs in the `fast` project (`pool: "forks"`, `isolate: false`) so each fork worker loads
- * the `src/` and Pi dependency graph once per worker instead of hundreds of times per suite run.
+ * Every isolated test uses the uniform `*.isolated.test.ts` suffix; every other test file runs in the `fast` project
+ * (`pool: "forks"`, `isolate: false`) so each fork worker loads the `src/` and Pi dependency graph once per worker
+ * instead of hundreds of times per suite run.
  */
 export const ISOLATED_TEST_PATTERNS: readonly string[] = [
 	"test/**/*.isolated.test.ts",
-	"test/helpers/process-tree.test.ts",
-	"test/extension/mode-lifecycle*.test.ts",
-	"test/extension/init-template.test.ts",
-	"test/project/atomic-file-owner-toctou.test.ts",
-	"test/project/project-state-a.test.ts",
-	"test/project/project-state-b.test.ts",
-	"test/project/tmp-cleanup-lstat-failure.test.ts",
-	"test/team/approval-unreadable-write.test.ts",
-	"test/team/lifecycle-status.test.ts",
-	"test/team/roster-hire-recall.test.ts",
-	"test/workflow/cancel-releases-temp-participants.test.ts",
-	"test/workflow/integration-sandbox-wrap.test.ts",
-	"test/workflow/lock-order-task-history.test.ts",
-	"test/workflow/task-model-tree.test.ts",
-	"test/workflow/workflow-terminal-archive-atomicity.test.ts",
-	"test/workflow/worktree-scratch-lock-release.test.ts",
 ];
 
 /**

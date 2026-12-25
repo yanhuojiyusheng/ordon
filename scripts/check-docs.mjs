@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 
 import { fileURLToPath } from "node:url";
+import { discoverStripTypesModules, STRIP_TYPES_MODULES } from "./check-strip-types.mjs";
 import { syncVersion } from "./sync-version.mjs";
 
 import {
@@ -1979,7 +1980,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/extension/command-help-i18n.test.ts",
 		"test/extension/dept-dissolve-semantics.test.ts",
 		"test/extension/dept-settings-clear.test.ts",
-		"test/extension/init-template.test.ts",
+		"test/extension/init-template.isolated.test.ts",
 		"test/extension/helpers/make-command-deps.ts",
 		"test/extension/lang-hot-switch.test.ts",
 		"test/extension/pause-target.test.ts",
@@ -2005,7 +2006,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/team/department-label-lang.test.ts",
 		"test/team/department-name-normalization.test.ts",
 		"test/team/department-roster.test.ts",
-		"test/team/roster-hire-recall.test.ts",
+		"test/team/roster-hire-recall.isolated.test.ts",
 		"test/team/roster-hire.test.ts",
 		"test/team/roster-message-zh.test.ts",
 		"test/team/suspend-recall.test.ts",
@@ -2038,7 +2039,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/workflow/rework-generation-guard.test.ts",
 		"test/workflow/rework-marker.test.ts",
 		"test/workflow/scheduling-cost.test.ts",
-		"test/workflow/task-model-tree.test.ts",
+		"test/workflow/task-model-tree.isolated.test.ts",
 		"test/workflow/task-store-legacy-migration.test.ts",
 		"test/workflow/task-store-ownership-cancel-barrier.test.ts",
 		"test/workflow/worktree-a-class-english.test.ts",
@@ -2393,10 +2394,12 @@ check("strip-types: package.json's check:strip-types list matches rack.ts's real
 		command === "node --experimental-strip-types scripts/check-strip-types.mjs",
 		`check:strip-types must run scripts/check-strip-types.mjs under --experimental-strip-types (got: ${command})`,
 	);
-	const runnerSource = read("scripts/check-strip-types.mjs");
-	const listed = [...runnerSource.matchAll(/^\s*"(src\/[^"]+\.ts)",?\s*$/gm)].map((hit) => hit[1]);
-	assert(listed.length > 0, "scripts/check-strip-types.mjs must keep a non-empty static STRIP_TYPES_MODULES list");
-	assert(listed.length === new Set(listed).size, `check-strip-types.mjs lists a file twice: ${listed.join(", ")}`);
+	const discovered = discoverStripTypesModules(root);
+	assert(discovered.suffixViolations.length === 0, `check-strip-types discovered .ts suffix violations: ${discovered.suffixViolations.join(", ")}`);
+	assert(discovered.missingFiles.length === 0, `check-strip-types discovered missing files: ${discovered.missingFiles.join(", ")}`);
+	const listed = STRIP_TYPES_MODULES;
+	assert(listed.length > 0, "scripts/check-strip-types.mjs must discover a non-empty STRIP_TYPES_MODULES closure");
+	assert(listed.length === new Set(listed).size, `check-strip-types.mjs discovered a file twice: ${listed.join(", ")}`);
 
 	const suffixViolations = [];
 	const unreachable = [];

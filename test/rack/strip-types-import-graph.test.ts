@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+// @ts-expect-error ESM script without .d.ts declaration
+import { discoverStripTypesModules, STRIP_TYPES_MODULES } from "../../scripts/check-strip-types.mjs";
 
 /** Project root (this file lives in `<root>/test/rack/`). */
 const root = fileURLToPath(new URL("../..", import.meta.url));
@@ -61,10 +63,16 @@ it("strip-types: the check:strip-types list equals rack.ts's whole value-import 
 	const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { scripts: Record<string, string> };
 	const command = pkg.scripts["check:strip-types"] ?? "";
 	expect(command).toBe("node --experimental-strip-types scripts/check-strip-types.mjs");
-	const runnerSource = readFileSync(join(root, "scripts/check-strip-types.mjs"), "utf8");
-	const listed = [...runnerSource.matchAll(/^\s*"(src\/[^"]+\.ts)",?\s*$/gm)].map((hit) => hit[1] as string);
-	expect(listed.length, "scripts/check-strip-types.mjs must keep a static import list").toBeGreaterThan(0);
-	expect(new Set(listed).size, `check-strip-types.mjs lists a file twice: ${listed.join(", ")}`).toBe(listed.length);
+	const discovered = discoverStripTypesModules(root) as {
+		modules: string[];
+		suffixViolations: string[];
+		missingFiles: string[];
+	};
+	expect(discovered.suffixViolations).toEqual([]);
+	expect(discovered.missingFiles).toEqual([]);
+	const listed = STRIP_TYPES_MODULES as string[];
+	expect(listed.length, "scripts/check-strip-types.mjs must discover rack.ts's value-import closure").toBeGreaterThan(0);
+	expect(new Set(listed).size, `check-strip-types.mjs returned a file twice: ${listed.join(", ")}`).toBe(listed.length);
 
 	const stale = listed.filter((file) => !closure.includes(file));
 	const absent = closure.filter((file) => !listed.includes(file));
