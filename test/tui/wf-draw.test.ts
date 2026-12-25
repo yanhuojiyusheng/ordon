@@ -448,4 +448,102 @@ describe("workflow graph drawing", () => {
 		const tailMatches = rendered.match(/─▶⇥/g) ?? [];
 		expect(tailMatches.length, `both listingFinal and costFinal must render external ─▶⇥ exit tails:\n${rendered}`).toBe(2);
 	});
+
+	it("renders pool nodes with distinct double-line frames (╔═╗/║/╚═╝), ⊞ pool badges, double-border edge joints, queued timers, and pill markers", () => {
+		const wf = sampleWorkflow({
+			nodes: [
+				wfNode("work", { state: "done", label: "Min", isEntry: true }),
+				wfNode("queuedPool", {
+					state: "running",
+					label: "finalcheck",
+					pool: "finalcheck",
+					poolQueued: true,
+					poolQueuedAt: NOW - 45_000,
+					readOnly: true,
+				}),
+				wfNode("claimedPool", {
+					state: "running",
+					label: "Evan",
+					pool: "finalcheck",
+					executor: "exp1",
+					startedAt: NOW - 70_000,
+					readOnly: true,
+					isOutput: true,
+				}),
+				wfNode("waitPool", {
+					state: "waiting",
+					label: "finalcheck",
+					pool: "finalcheck",
+					readOnly: true,
+					isOutput: true,
+				}),
+			],
+			edges: [
+				wfEdge("work", "queuedPool", { token: "fired", runs: 1 }),
+				wfEdge("work", "claimedPool", { token: "fired", runs: 1 }),
+				wfEdge("queuedPool", "waitPool", { when: "pass" }),
+				wfEdge("waitPool", "work", { when: "fail", back: true, max: 3, runs: 0 }),
+			],
+		});
+
+		// All pool states use the distinct `double` border (never collapsing into ordinary rounded/dashed/heavy cards).
+		expect(wfNodeVisual(wf.nodes[1]!)).toEqual({ color: "warning", bold: true, dim: false, border: "double" });
+		expect(wfNodeVisual(wf.nodes[2]!)).toEqual({ color: "accent", bold: true, dim: false, border: "double" });
+		expect(wfNodeVisual(wf.nodes[3]!)).toEqual({ color: "muted", bold: false, dim: false, border: "double" });
+
+		const layout = layoutWorkflowGraph(wf, "card");
+		const canvasZh = new Canvas(layout.width + 2, layout.height + 2);
+		drawWorkflowGraph(canvasZh, wf, layout, { x: 1, y: 1, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+			palette: createPalette(fakeTheme(), false, "zh"),
+			lang: "zh",
+			now: NOW,
+			motion: false,
+		});
+		const zhRendered = canvasZh.toLines().map(strip).join("\n");
+		// Double-line corners & sides distinguish pool nodes from single-member `╭─╮` cards.
+		expect(zhRendered).toContain("╔");
+		expect(zhRendered).toContain("╗");
+		expect(zhRendered).toContain("╚");
+		expect(zhRendered).toContain("╝");
+		expect(zhRendered).toContain("║");
+		// Double-line right/bottom edge joints (`╟` on exit / forward edge, `╤` on bottom back-edge).
+		expect(zhRendered).toContain("╟─▶⇥");
+		expect(zhRendered).toContain("╤");
+		// Pool icon `⊞` appears on both unclaimed (`finalcheck`) and claimed (`Evan`) pool cards.
+		expect(zhRendered).toContain("⊞ finalcheck");
+		expect(zhRendered).toContain("⊞ Evan");
+		// Queued pool shows amber queued icon + live wait clock; claimed pool shows execution clock.
+		expect(zhRendered).toContain("◌ queuedPool");
+		expect(zhRendered).toContain("排队 00:45");
+		expect(zhRendered).toContain("01:10");
+
+		// Pill density prefixes pool nodes with `⊞` (`[◌⊞queuedPool]`, `[●⊞claimedPool⇥]`, `[○⊞waitPool⇥]`).
+		const pillLayout = layoutWorkflowGraph(wf, "pill");
+		const pillCanvas = new Canvas(pillLayout.width + 2, pillLayout.height + 2);
+		drawWorkflowGraph(pillCanvas, wf, pillLayout, { x: 1, y: 1, w: pillLayout.width, h: pillLayout.height }, { x: 0, y: 0 }, {
+			palette: createPalette(fakeTheme(), false, "en"),
+			lang: "en",
+			now: NOW,
+			motion: false,
+		});
+		const pillRendered = pillCanvas.toLines().map(strip).join("\n");
+		expect(pillRendered).toContain("[◌⊞queuedPool]");
+		expect(pillRendered).toContain("[●⊞claimedPool⇥]");
+		expect(pillRendered).toContain("[○⊞waitPool⇥]");
+
+		// ASCII mode stays strictly pure ASCII with `[P]` pool badge.
+		const asciiCanvas = new Canvas(layout.width + 2, layout.height + 2);
+		drawWorkflowGraph(asciiCanvas, wf, layout, { x: 1, y: 1, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+			palette: createPalette(fakeTheme(), true, "en"),
+			lang: "en",
+			now: NOW,
+			motion: false,
+		});
+		const asciiLines = asciiCanvas.toLines().map(strip);
+		expect(asciiLines.join("\n")).toContain("[P] finalch.");
+		expect(asciiLines.join("\n")).toContain("[P] Evan");
+		for (const line of asciiLines) {
+			expect(line).toMatch(/^[\x20-\x7e]*$/);
+		}
+	});
 });

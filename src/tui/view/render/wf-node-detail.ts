@@ -58,16 +58,21 @@ export function drawWorkflowNodeOutputContent(input: {
 
 	const vis = wfNodeVisual(node);
 	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
-	const runSince = node.state === "running" && !isQueuedGate ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
-	const stateIcon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+	const isQueuedPool = node.state === "running" && node.poolQueued === true;
+	const runSince = node.state === "running" && !isQueuedGate && !isQueuedPool ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
+	const stateIcon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
 	const stateText = isQueuedGate
 		? fill(lang, TXT.wf.gateQueuedInspector, {
 				pos: node.gateQueuePos!,
 				dur: wfClock(now - (node.gateQueuedAt ?? node.updatedAt ?? now)),
 			})
-		: runSince !== undefined
-			? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
-			: wfStateWord(node, lang);
+		: isQueuedPool
+			? fill(lang, TXT.wf.poolQueuedInspector, {
+					dur: wfClock(now - (node.poolQueuedAt ?? node.updatedAt ?? now)),
+				})
+			: runSince !== undefined
+				? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
+				: wfStateWord(node, lang);
 
 	if (node.kind === "run") {
 		// Gate header metadata
@@ -233,16 +238,47 @@ export function drawWorkflowNodeOutputContent(input: {
 		return maxOffset;
 	}
 
-	// Agent node: mirror the main-view role detail pane (member output/transcript + live streaming tail).
+	// Agent / pool node: mirror the main-view role detail pane (member output/transcript + live streaming tail,
+	// or live pool queue/member summary while a pool-targeted step is waiting to be claimed).
 	const executor = node.executor;
 	const isBoss = executor === "boss";
 	const member =
 		!isBoss && executor ? snapshot.departments.flatMap((d) => d.members).find((m) => m.name === executor) : undefined;
-	const whoPart = `${node.label}${node.role ? ` (${roleLabel(node.role, lang)})` : ""}`;
+	const poolDept = node.pool
+		? snapshot.departments.find((d) => d.kind === "pool" && (d.name === `pool:${node.pool}` || d.label === node.pool))
+		: undefined;
+	const roleSuffix = node.role ? ` (${roleLabel(node.role, lang)})` : "";
+	const whoPart = node.pool
+		? executor
+			? `${palette.icons.pool} ${node.pool} ${ascii ? "->" : "→"} ${node.label}${roleSuffix}`
+			: `${palette.icons.pool} ${node.pool}${roleSuffix}`
+		: `${node.label}${roleSuffix}`;
 	const taskPart = node.taskId ? ` · ${node.taskId}` : "";
 	const headLine = `${stateIcon} ${node.id} · ${stateText} · ${whoPart}${taskPart}`;
 	if (curY <= maxY) {
 		canvas.drawText(innerX, curY++, headLine, palette.style(vis.color, { bold: true }), innerW, true, ascii);
+	}
+	if (poolDept && !executor && curY <= maxY) {
+		const queuedCount = poolDept.queuedCount ?? 0;
+		const membersSummary =
+			poolDept.members.length > 0
+				? poolDept.members
+						.map((m) => `${m.codename}(${palette.stateVisual(m.state).label})`)
+						.join(" · ")
+				: pickLang(lang, TXT.dept.emptyPool);
+		const poolSummary =
+			queuedCount > 0
+				? fill(lang, TXT.detail.poolQueueSummary, { n: queuedCount, members: membersSummary })
+				: fill(lang, TXT.detail.poolNoQueueSummary, { members: membersSummary });
+		canvas.drawText(
+			innerX,
+			curY++,
+			poolSummary,
+			queuedCount > 0 ? palette.style("warning") : palette.style("muted"),
+			innerW,
+			true,
+			ascii,
+		);
 	}
 	if (member && curY <= maxY) {
 		const stVis = palette.stateVisual(member.state);
@@ -287,7 +323,18 @@ export function drawWorkflowNodeOutputContent(input: {
 	if (logRows <= 0) return 0;
 
 	if (!executor) {
-		canvas.drawText(innerX, curY, pickLang(lang, TXT.wf.noExecutor), palette.style("dim"), innerW, true, ascii);
+		const msg = node.pool
+			? fill(lang, TXT.wf.poolUnclaimed, { pool: node.pool })
+			: pickLang(lang, TXT.wf.noExecutor);
+		canvas.drawText(
+			innerX,
+			curY,
+			msg,
+			isQueuedPool ? palette.style("warning", { bold: true }) : palette.style("dim"),
+			innerW,
+			true,
+			ascii,
+		);
 		return 0;
 	}
 

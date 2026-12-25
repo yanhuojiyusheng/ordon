@@ -866,16 +866,26 @@ function drawOverviewSelectedStrip(
 	const vis = wfNodeVisual(node);
 	const dot: Segment = [" · ", palette.style("dim")];
 	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
-	const runSince = node.state === "running" && !isQueuedGate ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
-	const icon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+	const isQueuedPool = node.state === "running" && node.poolQueued === true;
+	const runSince = node.state === "running" && !isQueuedGate && !isQueuedPool ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
+	const icon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
 	const stateLabel = isQueuedGate
 		? fill(lang, TXT.wf.gateQueuedInspector, {
 				pos: node.gateQueuePos!,
 				dur: wfClock(now - (node.gateQueuedAt ?? node.updatedAt ?? now)),
 			})
-		: runSince !== undefined
-			? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
-			: wfStateWord(node, lang);
+		: isQueuedPool
+			? fill(lang, TXT.wf.poolQueuedInspector, {
+					dur: wfClock(now - (node.poolQueuedAt ?? node.updatedAt ?? now)),
+				})
+			: runSince !== undefined
+				? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
+				: wfStateWord(node, lang);
+	const whoLabel = node.pool
+		? node.executor
+			? `${palette.icons.pool} ${node.pool} ${ascii ? "->" : "→"} ${node.label}`
+			: `${palette.icons.pool} ${node.pool}`
+		: node.label;
 	const segs: Segment[] = [
 		[`${ascii ? ">" : "▸"} `, palette.style("accent", { bold: true })],
 		[`${icon} ${node.id}`, palette.style(vis.color, { bold: true })],
@@ -884,7 +894,7 @@ function drawOverviewSelectedStrip(
 		dot,
 		[stateLabel, palette.style(vis.color)],
 		dot,
-		[node.label, palette.style("text")],
+		[whoLabel, palette.style(node.pool ? "mdLink" : "text")],
 	];
 	const summary = node.kind === "run" && node.run?.length ? node.run.join(" ; ") : (node.goal ?? node.title);
 	if (summary) segs.push(dot, [summary, palette.style("muted")]);

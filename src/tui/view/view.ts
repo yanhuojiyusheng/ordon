@@ -675,8 +675,8 @@ export class StewardViewComponent implements Component {
 				!this.tasksDetailOpen &&
 				!this.showHelp &&
 				(this.wfState.overview
-					? workflows.some((w) => w.live && w.status === "running" && w.nodes.some((n) => n.state === "running" && n.gateQueuePos === undefined))
-					: Boolean(selectedWf?.live && selectedWf.nodes.some((n) => n.state === "running" && n.gateQueuePos === undefined)));
+					? workflows.some((w) => w.live && w.status === "running" && w.nodes.some((n) => n.state === "running" && n.gateQueuePos === undefined && !n.poolQueued))
+					: Boolean(selectedWf?.live && selectedWf.nodes.some((n) => n.state === "running" && n.gateQueuePos === undefined && !n.poolQueued)));
 			const delay = visibleMainAnimation
 				? ANIM_FRAME_MS
 				: flowing

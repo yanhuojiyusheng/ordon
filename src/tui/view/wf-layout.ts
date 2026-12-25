@@ -95,11 +95,19 @@ export function wfStateIcon(state: ViewWfNode["state"], ascii = false): string {
 	}
 }
 
-/** Pill text for a node (`[✓plan ×2⇥]` or `[◌$test #1]`). */
+/** Pill text for a node (`[✓plan ×2⇥]`, `[◌$test #1]`, or `[○⊞final]`). */
 export function wfPillText(node: ViewWfNode, ascii = false): string {
 	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
-	const icon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
-	const name = node.kind === "run" ? `$${node.id}` : node.kind === "external" ? node.label : node.id;
+	const isQueuedPool = node.state === "running" && node.poolQueued === true;
+	const icon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+	const name =
+		node.kind === "run"
+			? `$${node.id}`
+			: node.kind === "external"
+				? node.label
+				: node.pool
+					? `${ascii ? "[P]" : "⊞"}${node.id}`
+					: node.id;
 	const queueTag = isQueuedGate ? ` #${node.gateQueuePos}` : "";
 	const times = node.activations > 1 ? ` ${ascii ? "x" : "×"}${node.activations}` : "";
 	const exit = node.isOutput ? (ascii ? "#" : "⇥") : "";
@@ -109,9 +117,19 @@ export function wfPillText(node: ViewWfNode, ascii = false): string {
 /** Tight natural card width for one node (per-layer clamping keeps columns aligned without bloating the whole graph). */
 function naturalCardWidth(node: ViewWfNode): number {
 	const markerW = node.kind === "agent" ? (node.readOnly ? 2 : 1) : 0;
-	const title = visibleWidth(node.id) + 6; // `╭ ● id ╮`
-	const middle = visibleWidth(node.label) + 4 + (markerW > 0 ? markerW + 1 : 0); // `│ label ro │`
-	const queuedMin = node.state === "running" && node.gateQueuePos !== undefined ? (node.activations > 1 ? 21 : 18) : 0; // room for queued `#N mm:ss` label in zh/en
+	const poolPrefixW = node.pool ? 2 : 0; // `⊞ ` badge before the pool / assignee label
+	const title = visibleWidth(node.id) + 6; // `╭ ● id ╮` / `╔ ● id ╗`
+	const middle = visibleWidth(node.label) + poolPrefixW + 4 + (markerW > 0 ? markerW + 1 : 0); // `║ ⊞ label ro ║`
+	const queuedMin =
+		node.state === "running" && node.gateQueuePos !== undefined
+			? node.activations > 1
+				? 21
+				: 18
+			: node.state === "running" && node.poolQueued
+				? node.activations > 1
+					? 18
+					: 16
+				: 0;
 	return Math.max(WF_CARD_MIN_W, Math.min(WF_CARD_MAX_W, Math.max(title, middle, queuedMin)));
 }
 

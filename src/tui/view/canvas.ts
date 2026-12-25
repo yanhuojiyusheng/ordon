@@ -18,7 +18,7 @@ export interface CellStyle {
 	inverse?: boolean;
 }
 
-export type BorderStyle = "single" | "rounded" | "heavy" | "dashed" | "ascii";
+export type BorderStyle = "single" | "rounded" | "heavy" | "double" | "dashed" | "ascii";
 
 interface BoxChars {
 	tl: string;
@@ -33,6 +33,7 @@ const BOX_CHARS: Record<BorderStyle, BoxChars> = {
 	single: { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "─", v: "│" },
 	rounded: { tl: "╭", tr: "╮", bl: "╰", br: "╯", h: "─", v: "│" },
 	heavy: { tl: "┏", tr: "┓", bl: "┗", br: "┛", h: "━", v: "┃" },
+	double: { tl: "╔", tr: "╗", bl: "╚", br: "╝", h: "═", v: "║" },
 	dashed: { tl: "┌", tr: "┐", bl: "└", br: "┘", h: "┄", v: "┆" },
 	ascii: { tl: "+", tr: "+", bl: "+", br: "+", h: "-", v: "|" },
 };

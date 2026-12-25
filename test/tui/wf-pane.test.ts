@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripTerminalSequences, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
+import type { Team } from "../../src/team/types.js";
 import {
 	buildViewSnapshot,
 	Canvas,
@@ -1230,5 +1231,128 @@ describe("k pane [5] Workflows tab", () => {
 		for (const line of asciiLines) {
 			expect(line).toMatch(/^[\x20-\x7e]*$/);
 		}
+	});
+
+	it("renders pool nodes with distinct pool kind/assignee labels in graph inspector, global overview, code view, and unclaimed node detail", () => {
+		const baseTeam = makeTeamFixture(1, 2);
+		const team: Team = {
+			...baseTeam,
+			pools: [
+				{
+					name: "finalcheck",
+					role: "explorer",
+					department: "",
+					members: ["m1", "m2"],
+					createdAt: "2026-01-01T00:00:00.000Z",
+				},
+			],
+			members: {
+				...baseTeam.members,
+				m1: { ...baseTeam.members.m1!, codename: "Evan", role: "explorer", department: "", pool: "finalcheck" },
+				m2: { ...baseTeam.members.m2!, codename: "Ken", role: "explorer", department: "", pool: "finalcheck" },
+			},
+		};
+		const wfPool: GraphWorkflowRecord = {
+			version: 3,
+			id: "wf-pool-ui",
+			name: "pool-verify",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			entryNodes: ["checkWait", "checkClaimed"],
+			outputNodes: ["checkWait", "checkClaimed"],
+			status: "running",
+			nodes: {
+				checkWait: {
+					id: "checkWait",
+					kind: "agent",
+					state: "waiting",
+					pipe: "none",
+					target: "finalcheck",
+					readOnly: true,
+					goal: "Blind verify billing snapshot",
+					activations: 0,
+					updatedAt: NOW - 10_000,
+				},
+				checkClaimed: {
+					id: "checkClaimed",
+					kind: "agent",
+					state: "running",
+					pipe: "none",
+					target: "finalcheck",
+					assignedMember: "m1",
+					readOnly: true,
+					goal: "Blind verify listing rows",
+					taskId: "t-claimed",
+					activations: 1,
+					updatedAt: NOW - 5_000,
+				},
+			},
+			nodeOrder: ["checkWait", "checkClaimed"],
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+			activitySeq: 1,
+			createdAt: NOW - 20_000,
+			roundStartedAt: NOW - 20_000,
+			updatedAt: NOW - 5_000,
+		};
+
+		const source: SnapshotSource = {
+			...makeSnapshotSource(team),
+			workflows: () => ({ live: [wfPool], history: [] }),
+		};
+		const feed = new ViewFeed();
+		const tui = dev<TUI>({ terminal: { rows: 34, columns: 132 }, requestRender: () => {} });
+		const bridge: ViewHostBridge = {
+			getCtx: () => undefined,
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
+		};
+		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		const plain = (w = 132) => comp.render(w).map((l) => stripTerminalSequences(l)).join("\n");
+
+		comp.handleInput("w");
+		const graphText = plain();
+		// Legend documents `⊞ pool`, double-line borders render for both pool nodes, default selected running node shows `⊞ finalcheck → Evan`.
+		expect(graphText).toContain("⊞ pool");
+		expect(graphText).toContain("╔");
+		expect(graphText).toContain("⊞ Evan");
+		expect(graphText).toContain("⊞ finalcheck");
+		expect(graphText).toContain("⊞ finalcheck → Evan (explorer)");
+
+		// Code view inline comments distinguish pool target and claimed member.
+		comp.handleInput("c");
+		const codeText = plain();
+		expect(codeText).toContain("⊞ finalcheck (explorer)");
+		expect(codeText).toContain("⊞ finalcheck → Evan (explorer)");
+		comp.handleInput("c");
+
+		// Global overview selected strip also displays `⊞ finalcheck → Evan`.
+		comp.handleInput("a");
+		const overviewText = plain();
+		expect(overviewText).toContain("╔");
+		expect(overviewText).toContain("⊞ finalcheck → Evan");
+		comp.handleInput("\x1b");
+
+		// Exiting global overview returns to graph view on `checkClaimed`; Enter opens the claimed member's detail with pool provenance.
+		comp.handleInput("\r");
+		expect(plain()).toContain("⊞ finalcheck → Evan (Explorer) · t-claimed");
+		comp.handleInput("\x1b");
+
+		// Move up to unclaimed pool node `checkWait` and press Enter to open its detail view:
+		// must show live pool queue/member summary + unclaimed hint (never trying to open a nonexistent `finalcheck` session).
+		comp.handleInput("\x1b[A");
+		expect(plain()).toContain("⊞ finalcheck (explorer)");
+		comp.handleInput("\r");
+		const detailText = plain();
+		expect(detailText).toContain("⊞ finalcheck (Explorer)");
+		expect(detailText).toContain("Members: Evan");
+		expect(detailText).toContain("Waiting for an idle member in pool finalcheck to claim this step");
+		comp.dispose();
 	});
 });

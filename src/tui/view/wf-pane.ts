@@ -386,16 +386,21 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 	const vis = wfNodeVisual(node);
 	const dot = [" · ", palette.style("dim")] as Segment;
 	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
-	const runSince = node.state === "running" && !isQueuedGate ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
-	const stateIcon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+	const isQueuedPool = node.state === "running" && node.poolQueued === true;
+	const runSince = node.state === "running" && !isQueuedGate && !isQueuedPool ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
+	const stateIcon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
 	const stateLabel = isQueuedGate
 		? fill(lang, TXT.wf.gateQueuedInspector, {
 				pos: node.gateQueuePos!,
 				dur: wfClock(opts.now - (node.gateQueuedAt ?? node.updatedAt ?? opts.now)),
 			})
-		: runSince !== undefined
-			? `${wfStateWord(node, lang)} ${wfClock(opts.now - runSince)}`
-			: wfStateWord(node, lang);
+		: isQueuedPool
+			? fill(lang, TXT.wf.poolQueuedInspector, {
+					dur: wfClock(opts.now - (node.poolQueuedAt ?? node.updatedAt ?? opts.now)),
+				})
+			: runSince !== undefined
+				? `${wfStateWord(node, lang)} ${wfClock(opts.now - runSince)}`
+				: wfStateWord(node, lang);
 	const head: Segment[] = [
 		[`${ascii ? ">" : "▸"} `, palette.style("accent", { bold: true })],
 		[`${stateIcon} ${node.id}`, palette.style(vis.color, { bold: true })],
@@ -429,14 +434,26 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 	}
 	head.push(
 		dot,
-		[node.kind === "external" ? pickLang(lang, TXT.wfState.external) : node.kind, palette.style("muted")],
+		[
+			node.kind === "external"
+				? pickLang(lang, TXT.wfState.external)
+				: node.pool
+					? `${palette.icons.pool} pool`
+					: node.kind,
+			palette.style(node.pool ? "mdLink" : "muted"),
+		],
 	);
 	if (node.kind === "agent") {
 		const scope = node.readOnly
 			? pickLang(lang, TXT.wf.readOnly)
 			: `${ascii ? "w" : "✎"} ${node.writeScope?.join(", ") || pickLang(lang, TXT.wf.write)}`;
 		head.push(dot, [scope, palette.style(node.readOnly ? "dim" : "warning")]);
-		head.push(dot, [`${node.label}${node.role ? ` (${node.role})` : ""}`, palette.style("text", { bold: true })]);
+		const whoText = node.pool
+			? node.executor
+				? `${palette.icons.pool} ${node.pool} ${ascii ? "->" : "→"} ${node.label}${node.role ? ` (${node.role})` : ""}`
+				: `${palette.icons.pool} ${node.pool}${node.role ? ` (${node.role})` : ""}`
+			: `${node.label}${node.role ? ` (${node.role})` : ""}`;
+		head.push(dot, [whoText, palette.style("text", { bold: true })]);
 	}
 	if (node.taskId) head.push(dot, [node.taskId, palette.style("dim")]);
 	if (node.activations > 1) head.push(dot, [`${ascii ? "x" : "×"}${node.activations}`, palette.style("warning")]);
@@ -482,13 +499,21 @@ function drawTextTopology(
 		const vis = wfNodeVisual(n);
 		const sel = state.focus === "graph" && id === selectedNode;
 		const isQueuedGate = n.state === "running" && n.gateQueuePos !== undefined;
-		const runSince = n.state === "running" && !isQueuedGate ? (n.startedAt ?? (n.kind === "run" ? n.updatedAt : undefined)) : undefined;
-		const icon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(n.state, ascii);
+		const isQueuedPool = n.state === "running" && n.poolQueued === true;
+		const runSince = n.state === "running" && !isQueuedGate && !isQueuedPool ? (n.startedAt ?? (n.kind === "run" ? n.updatedAt : undefined)) : undefined;
+		const icon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : wfStateIcon(n.state, ascii);
 		const timerBadge = isQueuedGate
 			? ` ${fill(lang, TXT.wf.gateQueuedCard, { pos: n.gateQueuePos!, dur: wfClock(now - (n.gateQueuedAt ?? n.updatedAt ?? now)) })}`
-			: runSince !== undefined
-				? ` ${wfClock(now - runSince)}`
-				: "";
+			: isQueuedPool
+				? ` ${fill(lang, TXT.wf.poolQueuedCard, { dur: wfClock(now - (n.poolQueuedAt ?? n.updatedAt ?? now)) })}`
+				: runSince !== undefined
+					? ` ${wfClock(now - runSince)}`
+					: "";
+		const labelText = n.pool
+			? n.executor
+				? `${palette.icons.pool} ${n.pool}${ascii ? "->" : "→"}${n.label}`
+				: `${palette.icons.pool} ${n.pool}`
+			: n.label;
 		lines.push({
 			nodeId: id,
 			segs: [
@@ -496,7 +521,7 @@ function drawTextTopology(
 				[`${icon} `, palette.style(vis.color, { bold: vis.bold })],
 				[n.id, palette.style(vis.color, { bold: true, ...(sel ? { inverse: true } : {}) })],
 				...(timerBadge ? [[timerBadge, palette.style(vis.color)] as Segment] : []),
-				[`  ${n.label}${n.activations > 1 ? ` ${ascii ? "x" : "×"}${n.activations}` : ""}`, palette.style("muted")],
+				[`  ${labelText}${n.activations > 1 ? ` ${ascii ? "x" : "×"}${n.activations}` : ""}`, palette.style("muted")],
 			],
 		});
 		const outs = wf.edges.filter((e) => e.from === id);

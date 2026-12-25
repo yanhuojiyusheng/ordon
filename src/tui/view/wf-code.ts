@@ -77,19 +77,29 @@ function nodeComment(node: ViewWfNode | undefined, opts: WfCodeOpts): Segment[] 
 	const ascii = palette.ascii;
 	const vis = wfNodeVisual(node);
 	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
-	const runSince = node.state === "running" && !isQueuedGate ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
-	const icon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+	const isQueuedPool = node.state === "running" && node.poolQueued === true;
+	const runSince = node.state === "running" && !isQueuedGate && !isQueuedPool ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
+	const icon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
 	const stateText = isQueuedGate
 		? fill(lang, TXT.wf.gateQueuedCard, {
 				pos: node.gateQueuePos!,
 				dur: wfClock(now - (node.gateQueuedAt ?? node.updatedAt ?? now)),
 			})
-		: runSince !== undefined
-			? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
-			: wfStateWord(node, lang);
+		: isQueuedPool
+			? fill(lang, TXT.wf.poolQueuedCard, {
+					dur: wfClock(now - (node.poolQueuedAt ?? node.updatedAt ?? now)),
+				})
+			: runSince !== undefined
+				? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
+				: wfStateWord(node, lang);
 	const parts: string[] = [];
 	if (node.kind === "agent") {
-		parts.push(`${node.label}${node.role ? ` (${node.role})` : ""}`);
+		const who = node.pool
+			? node.executor
+				? `${palette.icons.pool} ${node.pool} ${ascii ? "->" : "→"} ${node.label}`
+				: `${palette.icons.pool} ${node.pool}`
+			: node.label;
+		parts.push(`${who}${node.role ? ` (${node.role})` : ""}`);
 	}
 	parts.push(`${icon} ${stateText}`);
 	if (node.activations > 1) parts.push(`${ascii ? "x" : "×"}${node.activations}`);

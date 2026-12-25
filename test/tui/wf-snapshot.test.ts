@@ -332,4 +332,88 @@ describe("buildViewWorkflows", () => {
 		expect(gate2?.gateQueuedAt).toBeUndefined();
 		expect(gate2?.startedAt).toBe(3_500);
 	});
+
+	it("identifies both bare-name and pool:-prefixed pool targets, clears concrete executor while unclaimed, and tracks pool FIFO queue state", () => {
+		const poolTeam = {
+			members: {
+				...TEAM.members,
+				exp1: { codename: "Evan", role: "explorer" as const, name: "exp1", department: "", hiredAt: "2026-01-01T00:00:00.000Z", sessionFile: "exp1.jsonl", generation: 1, pool: "finalcheck" },
+				exp2: { codename: "Ken", role: "explorer" as const, name: "exp2", department: "", hiredAt: "2026-01-01T00:00:00.000Z", sessionFile: "exp2.jsonl", generation: 1, pool: "finalcheck" },
+			},
+			pools: [
+				{ name: "finalcheck", role: "explorer" as const, department: "", members: ["exp1", "exp2"], createdAt: "2026-01-01T00:00:00.000Z" },
+			],
+		};
+		const live = [
+			makeLive("wf-pool-nodes", {
+				nodes: {
+					waitBare: { id: "waitBare", kind: "agent", state: "waiting", pipe: "none", target: "finalcheck", readOnly: true, activations: 0, updatedAt: 1_000 },
+					queuedBare: { id: "queuedBare", kind: "agent", state: "running", pipe: "none", target: "finalcheck", readOnly: true, taskId: "t-q", activations: 1, updatedAt: 2_000 },
+					claimedPrefixed: { id: "claimedPrefixed", kind: "agent", state: "running", pipe: "none", target: "pool:finalcheck", assignedMember: "exp1", readOnly: true, taskId: "t-run", activations: 1, updatedAt: 3_000 },
+				},
+				nodeOrder: ["waitBare", "queuedBare", "claimedPrefixed"],
+				edges: [],
+				edgeStates: {},
+			}),
+		];
+		const tasks = [
+			{ taskId: "t-q", createdAt: 1_800, waitingPool: true, poolName: "finalcheck" },
+			{ taskId: "t-run", createdAt: 2_500, startedAt: 2_600, poolName: "finalcheck" },
+		];
+		const [wf] = buildViewWorkflows({ live, history: [] }, poolTeam, tasks);
+
+		// Bare-name waiting pool node is recognized as pool (never mistaken for a concrete member executor).
+		const waitNode = wf?.nodes.find((n) => n.id === "waitBare");
+		expect(waitNode?.pool).toBe("finalcheck");
+		expect(waitNode?.label).toBe("finalcheck");
+		expect(waitNode?.executor).toBeUndefined();
+		expect(waitNode?.role).toBe("explorer");
+		expect(waitNode?.poolQueued).toBeUndefined();
+
+		// Running but still waiting in pool FIFO queue marks `poolQueued` and omits `startedAt` in favor of `poolQueuedAt`.
+		const queuedNode = wf?.nodes.find((n) => n.id === "queuedBare");
+		expect(queuedNode?.pool).toBe("finalcheck");
+		expect(queuedNode?.executor).toBeUndefined();
+		expect(queuedNode?.poolQueued).toBe(true);
+		expect(queuedNode?.poolQueuedAt).toBe(1_800);
+		expect(queuedNode?.startedAt).toBeUndefined();
+
+		// Claimed pool node keeps `pool: "finalcheck"` while surfacing the concrete member codename & executor.
+		const claimedNode = wf?.nodes.find((n) => n.id === "claimedPrefixed");
+		expect(claimedNode?.pool).toBe("finalcheck");
+		expect(claimedNode?.label).toBe("Evan");
+		expect(claimedNode?.executor).toBe("exp1");
+		expect(claimedNode?.role).toBe("explorer");
+		expect(claimedNode?.poolQueued).toBeUndefined();
+		expect(claimedNode?.startedAt).toBe(2_600);
+
+		// Archived workflow whose temporary pool was later dissolved still detects the pool via target != assignedMember.
+		const archivedDissolved: GraphWorkflowHistoryRecord = {
+			version: 3,
+			id: "wf-pool-arch",
+			name: "dissolved-pool",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			status: "completed",
+			nodeCount: 1,
+			edgeCount: 0,
+			createdAt: 10,
+			finishedAt: 20,
+			nodeSummary: [{ id: "audit", kind: "agent", state: "done", assignedMember: "exp1", activations: 1 }],
+			topology: {
+				entryNodes: ["audit"],
+				outputNodes: ["audit"],
+				nodes: { audit: { target: "ephemeral-audit", readOnly: true } },
+				edges: [],
+			},
+		};
+		const [archWf] = buildViewWorkflows({ live: [], history: [archivedDissolved] }, { members: poolTeam.members }, []);
+		const archNode = archWf?.nodes.find((n) => n.id === "audit");
+		expect(archNode?.pool).toBe("ephemeral-audit");
+		expect(archNode?.label).toBe("Evan");
+		expect(archNode?.executor).toBe("exp1");
+	});
 });

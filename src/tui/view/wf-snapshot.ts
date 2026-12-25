@@ -53,12 +53,49 @@ function runLabel(run: readonly string[] | undefined): string {
 interface Labeler {
 	codename(id: string | undefined): string | undefined;
 	role(id: string | undefined): string | undefined;
+	poolOf(
+		target: string | undefined,
+		assignedMember: string | undefined,
+		nodeId: string,
+		poolRoutes?: Readonly<Record<string, string>>,
+	): { name: string; role?: string } | undefined;
 }
 
-function makeLabeler(team: Pick<Team, "members">): Labeler {
+type WorkflowTeamView = Pick<Team, "members"> & { pools?: Team["pools"] };
+
+function makeLabeler(team: WorkflowTeamView): Labeler {
+	const poolsByExact = new Map<string, NonNullable<Team["pools"]>[number]>();
+	const poolsByLower = new Map<string, NonNullable<Team["pools"]>[number]>();
+	for (const pool of team.pools ?? []) {
+		poolsByExact.set(pool.name, pool);
+		poolsByLower.set(pool.name.toLowerCase(), pool);
+	}
+	const findPool = (name: string) => poolsByExact.get(name) ?? poolsByLower.get(name.toLowerCase());
 	return {
 		codename: (id) => (id ? (id === "boss" ? "boss" : team.members[id]?.codename || id) : undefined),
 		role: (id) => (id && id !== "boss" ? team.members[id]?.role : undefined),
+		poolOf: (target, assignedMember, nodeId, poolRoutes) => {
+			if (!target) return undefined;
+			const trimmed = target.trim();
+			if (!trimmed) return undefined;
+			if (trimmed.toLowerCase().startsWith("pool:")) {
+				const rawName = trimmed.slice(5).trim();
+				if (!rawName) return undefined;
+				const matched = findPool(rawName);
+				return { name: matched?.name ?? rawName, ...(matched?.role ? { role: matched.role } : {}) };
+			}
+			const matched = findPool(trimmed);
+			if (matched && (!team.members[trimmed] || (assignedMember !== undefined && assignedMember !== trimmed))) {
+				return { name: matched.name, ...(matched.role ? { role: matched.role } : {}) };
+			}
+			if (poolRoutes && (Object.hasOwn(poolRoutes, trimmed) || Object.hasOwn(poolRoutes, `${trimmed}:${nodeId}`))) {
+				return { name: trimmed };
+			}
+			if (assignedMember && assignedMember !== trimmed && !team.members[trimmed]) {
+				return { name: trimmed };
+			}
+			return undefined;
+		},
 	};
 }
 
@@ -73,10 +110,16 @@ function withExternalNodes(nodes: ViewWfNode[], edges: ViewWfEdge[]): ViewWfNode
 	return [...extra, ...nodes];
 }
 
+interface TaskTimingInfo {
+	startedAt: number;
+	createdAt: number;
+	waitingPool?: boolean;
+}
+
 function liveWorkflow(
 	wf: GraphWorkflowRecord,
 	L: Labeler,
-	startedAt: ReadonlyMap<string, number>,
+	taskTimings: ReadonlyMap<string, TaskTimingInfo>,
 	gateStates?: ReadonlyMap<string, GateQueueEntryInfo>,
 ): ViewWorkflow {
 	const entry = new Set(wf.entryNodes);
@@ -115,16 +158,25 @@ function liveWorkflow(
 	for (const id of wf.nodeOrder) {
 		const n = wf.nodes[id];
 		if (!n) continue;
+		const poolInfo = n.kind === "agent" ? L.poolOf(n.target, n.assignedMember, id, wf.poolRoutes) : undefined;
 		const executor = n.assignedMember ?? n.target;
 		const concreteExecutor =
 			n.kind === "agent"
-				? n.assignedMember ?? (n.target && !n.target.startsWith("pool:") ? n.target : undefined)
+				? n.assignedMember ?? (!poolInfo && n.target ? n.target : undefined)
 				: undefined;
-		const started = n.taskId ? startedAt.get(n.taskId) : undefined;
+		const taskTiming = n.taskId ? taskTimings.get(n.taskId) : undefined;
+		const poolQueued = Boolean(poolInfo && n.state === "running" && !n.assignedMember && taskTiming?.waitingPool);
+		const started = poolQueued ? undefined : taskTiming?.startedAt;
 		const gateInfo = n.kind === "run" && n.state === "running" ? gateStates?.get(`wf:${wf.id}:${id}`) : undefined;
 		const gateQueued = gateInfo?.status === "queued";
 		const runStartedAt = n.kind === "run" && n.state === "running" && !gateQueued ? (gateInfo?.sinceAt ?? n.updatedAt) : undefined;
 		const effectiveStartedAt = n.kind === "run" ? runStartedAt : started;
+		const agentLabel = poolInfo
+			? n.assignedMember
+				? (L.codename(n.assignedMember) ?? n.assignedMember)
+				: poolInfo.name
+			: (L.codename(executor) ?? "?");
+		const resolvedRole = L.role(concreteExecutor) ?? poolInfo?.role;
 		const viaList = n.enteredViaEdges?.length
 			? n.enteredViaEdges.map((eid) => edgeById.get(eid)?.from).filter((s): s is string => Boolean(s))
 			: [];
@@ -149,10 +201,12 @@ function liveWorkflow(
 			id,
 			kind: n.kind,
 			state: n.state,
-			label: n.kind === "run" ? runLabel(n.run) : (L.codename(executor) ?? "?"),
-			...(n.target ? { target: n.target, targetLabel: L.codename(executor) } : {}),
+			label: n.kind === "run" ? runLabel(n.run) : agentLabel,
+			...(n.target ? { target: n.target, targetLabel: poolInfo ? poolInfo.name : L.codename(executor) } : {}),
+			...(poolInfo ? { pool: poolInfo.name } : {}),
+			...(poolQueued ? { poolQueued: true, poolQueuedAt: taskTiming?.createdAt ?? n.updatedAt } : {}),
 			...(concreteExecutor ? { executor: concreteExecutor } : {}),
-			...(L.role(executor) ? { role: L.role(executor) } : {}),
+			...(resolvedRole ? { role: resolvedRole } : {}),
 			...(flat(n.title) ? { title: flat(n.title) } : {}),
 			...(flat(n.goal) ? { goal: flat(n.goal) } : {}),
 			...(n.readOnly ? { readOnly: true } : {}),
@@ -216,11 +270,18 @@ function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWork
 	});
 	const nodes: ViewWfNode[] = rec.nodeSummary.map((n: GraphRoundNodeSummary) => {
 		const desc = topo?.nodes[n.id];
+		const poolInfo = n.kind === "agent" ? L.poolOf(desc?.target, n.assignedMember, n.id) : undefined;
 		const executor = n.assignedMember ?? desc?.target;
 		const concreteExecutor =
 			n.kind === "agent"
-				? n.assignedMember ?? (desc?.target && !desc.target.startsWith("pool:") ? desc.target : undefined)
+				? n.assignedMember ?? (!poolInfo && desc?.target ? desc.target : undefined)
 				: undefined;
+		const agentLabel = poolInfo
+			? n.assignedMember
+				? (L.codename(n.assignedMember) ?? n.assignedMember)
+				: poolInfo.name
+			: (L.codename(executor) ?? "?");
+		const resolvedRole = L.role(concreteExecutor) ?? poolInfo?.role;
 		// The archived topology persists the static node descriptor (`goal`, `writeScope` shorthand strings, ...), so the archived
 		// node must carry the same fields the live node does: dropping them blanked the goal and write scope in the k-pane/detail view.
 		const scope = desc?.writeScope?.map((s) => s.trim()).filter(Boolean);
@@ -228,10 +289,11 @@ function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWork
 			id: n.id,
 			kind: n.kind,
 			state: n.state,
-			label: n.kind === "run" ? runLabel(desc?.run) : (L.codename(executor) ?? "?"),
-			...(desc?.target ? { target: desc.target, targetLabel: L.codename(executor) } : {}),
+			label: n.kind === "run" ? runLabel(desc?.run) : agentLabel,
+			...(desc?.target ? { target: desc.target, targetLabel: poolInfo ? poolInfo.name : L.codename(executor) } : {}),
+			...(poolInfo ? { pool: poolInfo.name } : {}),
 			...(concreteExecutor ? { executor: concreteExecutor } : {}),
-			...(L.role(executor) ? { role: L.role(executor) } : {}),
+			...(resolvedRole ? { role: resolvedRole } : {}),
 			...(flat(desc?.title) ? { title: flat(desc?.title) } : {}),
 			...(flat(desc?.goal) ? { goal: flat(desc?.goal) } : {}),
 			...(desc?.readOnly ? { readOnly: true } : {}),
@@ -286,18 +348,21 @@ interface CachedViewWorkflows {
 const archivedWorkflowCache = new WeakMap<GraphWorkflowHistoryRecord, CachedArchivedWorkflow>();
 const viewWorkflowsCache = new WeakMap<readonly GraphWorkflowRecord[], CachedViewWorkflows>();
 
-function memberLabelsStamp(members: Pick<Team, "members">["members"]): string {
+function memberLabelsStamp(team: WorkflowTeamView): string {
 	let out = "";
-	for (const id of Object.keys(members)) {
-		const m = members[id];
+	for (const id of Object.keys(team.members)) {
+		const m = team.members[id];
 		if (m) out += `${id}=${m.codename}|${m.role}\0`;
+	}
+	for (const pool of team.pools ?? []) {
+		out += `pool:${pool.name}=${pool.role}|${pool.members.length}\0`;
 	}
 	return out;
 }
 
 function runningTaskStartsStamp(
 	live: readonly GraphWorkflowRecord[],
-	startedAt: ReadonlyMap<string, number>,
+	taskTimings: ReadonlyMap<string, TaskTimingInfo>,
 ): string {
 	if (live.length === 0) return "";
 	let out = "";
@@ -305,7 +370,8 @@ function runningTaskStartsStamp(
 		for (const id of wf.nodeOrder) {
 			const n = wf.nodes[id];
 			if (n && n.state === "running" && n.taskId) {
-				out += `${wf.id}/${id}:${n.taskId}=${startedAt.get(n.taskId) ?? ""}\0`;
+				const info = taskTimings.get(n.taskId);
+				out += `${wf.id}/${id}:${n.taskId}=${info?.startedAt ?? ""}|${info?.waitingPool ? 1 : 0}|${info?.createdAt ?? ""}\0`;
 			}
 		}
 	}
@@ -340,16 +406,22 @@ function cachedArchivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler, lab
 /** Build the ordered `ViewSnapshot.workflows` list (memoized across unchanged frames). */
 export function buildViewWorkflows(
 	raw: RawWorkflows,
-	team: Pick<Team, "members">,
-	tasks: readonly Pick<ViewTaskItem, "taskId" | "startedAt" | "createdAt">[],
+	team: WorkflowTeamView,
+	tasks: readonly Pick<ViewTaskItem, "taskId" | "startedAt" | "createdAt" | "waitingPool" | "poolName">[],
 	gateStates?: ReadonlyMap<string, GateQueueEntryInfo>,
 ): ViewWorkflow[] {
-	const labelsStamp = memberLabelsStamp(team.members);
-	const startedAt = new Map<string, number>();
+	const labelsStamp = memberLabelsStamp(team);
+	const taskTimings = new Map<string, TaskTimingInfo>();
 	if (raw.live.length > 0) {
-		for (const t of tasks) startedAt.set(t.taskId, t.startedAt ?? t.createdAt);
+		for (const t of tasks) {
+			taskTimings.set(t.taskId, {
+				startedAt: t.startedAt ?? t.createdAt,
+				createdAt: t.createdAt,
+				...(t.waitingPool ? { waitingPool: true } : {}),
+			});
+		}
 	}
-	const startedStamp = runningTaskStartsStamp(raw.live, startedAt);
+	const startedStamp = runningTaskStartsStamp(raw.live, taskTimings);
 	const gateStamp = runningGateStatesStamp(raw.live, gateStates);
 	const cached = viewWorkflowsCache.get(raw.live);
 	if (
@@ -365,7 +437,7 @@ export function buildViewWorkflows(
 	}
 	const L = makeLabeler(team);
 	const live = raw.live
-		.map((wf) => liveWorkflow(wf, L, startedAt, gateStates))
+		.map((wf) => liveWorkflow(wf, L, taskTimings, gateStates))
 		.sort((a, b) => (LIVE_RANK[a.status] ?? 3) - (LIVE_RANK[b.status] ?? 3) || b.updatedAt - a.updatedAt);
 	const liveIds = new Set(live.map((w) => w.id));
 	const seen = new Set<string>();

@@ -77,10 +77,31 @@ export interface WfNodeVisual {
 	color: string;
 	bold: boolean;
 	dim: boolean;
-	border: "rounded" | "single" | "heavy" | "dashed";
+	border: "rounded" | "single" | "heavy" | "double" | "dashed";
 }
 
 export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
+	if (node.pool) {
+		switch (node.state) {
+			case "running":
+				if (node.poolQueued) {
+					return { color: "warning", bold: true, dim: false, border: "double" };
+				}
+				return { color: "accent", bold: true, dim: false, border: "double" };
+			case "passed":
+			case "done":
+				return { color: node.verdict === "fail" ? "error" : "success", bold: false, dim: false, border: "double" };
+			case "failed":
+				return { color: "error", bold: false, dim: false, border: "double" };
+			case "blocked":
+				return { color: "error", bold: true, dim: false, border: "double" };
+			case "skipped":
+			case "cancelled":
+				return { color: "dim", bold: false, dim: true, border: "double" };
+			default:
+				return { color: "muted", bold: false, dim: false, border: "double" };
+		}
+	}
 	const base = node.kind === "run" ? "single" : "rounded";
 	switch (node.state) {
 		case "running":
@@ -109,7 +130,7 @@ export function wfStateWord(node: ViewWfNode, lang: StewardLanguage): string {
 	const T = TXT.wfState;
 	switch (node.state) {
 		case "running":
-			return node.gateQueuePos !== undefined ? pickLang(lang, T.queued) : pickLang(lang, T.running);
+			return node.gateQueuePos !== undefined || node.poolQueued ? pickLang(lang, T.queued) : pickLang(lang, T.running);
 		case "passed":
 			return pickLang(lang, T.passed);
 		case "failed":
@@ -166,7 +187,7 @@ const FLOW_PULSE_STRIDE = 24;
  * stay quiet so the visual flow matches the real propagation direction.
  */
 function isFlowEdgeActive(edge: ViewWfEdge, route: WfEdgeRoute, target: ViewWfNode | undefined): boolean {
-	if (!target || target.state !== "running" || target.gateQueuePos !== undefined) return false;
+	if (!target || target.state !== "running" || target.gateQueuePos !== undefined || target.poolQueued) return false;
 	if (edge.token !== "fired") return false;
 	const viaEdgeIds = target.enteredViaEdgeIds;
 	const viaEdgeId = target.enteredViaEdgeId;
@@ -279,11 +300,13 @@ export function drawWorkflowGraph(
 			const vis = wfNodeVisual(node);
 			const selected = node.id === opts.selectedId;
 			const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
-			// Queued gates pulse at a distinct 900ms cadence in amber (`warning`), vs 600ms magenta (`accent`) for actively executing nodes.
+			const isQueuedPool = node.state === "running" && node.poolQueued === true;
+			const isQueued = isQueuedGate || isQueuedPool;
+			// Queued gates / pool tasks pulse at a distinct 900ms cadence in amber (`warning`), vs 600ms magenta (`accent`) for actively executing nodes.
 			const breathe =
 				opts.motion &&
 				node.state === "running" &&
-				Math.floor(opts.now / (isQueuedGate ? 900 : 600)) % 2 === 1;
+				Math.floor(opts.now / (isQueued ? 900 : 600)) % 2 === 1;
 			const color: CellStyle = palette.style(vis.color, {
 				bold: vis.bold || selected,
 				...(vis.dim || breathe ? { dim: true } : {}),
@@ -297,36 +320,52 @@ export function drawWorkflowGraph(
 				continue;
 			}
 			canvas.drawBox(x, y, box.w, box.h, color, { kind: vis.border, fill: true, ascii });
-			// Keep rounded corners on dashed agent/external cards so `agent` (rounded) vs `run` (square) holds in every state.
-			if (!ascii && vis.border === "dashed" && node.kind !== "run") {
+			// Keep rounded corners on dashed single-agent/external cards so `agent` (rounded), `pool` (double), and `run` (square) hold in every state.
+			if (!ascii && vis.border === "dashed" && node.kind !== "run" && !node.pool) {
 				canvas.setCell(x, y, "╭", color);
 				canvas.setCell(x + box.w - 1, y, "╮", color);
 				canvas.setCell(x, y + box.h - 1, "╰", color);
 				canvas.setCell(x + box.w - 1, y + box.h - 1, "╯", color);
 			}
-			const titleIcon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+			const titleIcon = isQueued ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
 			const title = ` ${titleIcon} ${node.id} `;
 			canvas.drawText(x + 1, y, title, selected ? { ...color, inverse: true, bold: true } : color, box.w - 2, true, ascii);
-			// Middle row: executor / command + write marker.
+			// Middle row: executor / pool / command + write marker.
 			const marker = node.kind === "agent" ? (node.readOnly ? "ro" : ascii ? "w" : "✎") : "";
 			const innerW = box.w - 4;
 			const labelW = Math.max(1, innerW - (marker ? marker.length + 1 : 0));
 			const labelStyle = node.state === "skipped" || node.state === "cancelled" ? palette.style("dim") : palette.style("text");
-			canvas.drawText(x + 2, y + 1, node.label, labelStyle, labelW, true, ascii);
+			if (node.pool) {
+				const poolPrefix = `${palette.icons.pool} `;
+				const poolBadgeStyle =
+					node.state === "skipped" || node.state === "cancelled"
+						? palette.style("dim")
+						: palette.style("mdLink", { bold: node.state === "running" });
+				const used = canvas.drawText(x + 2, y + 1, poolPrefix, poolBadgeStyle, labelW, false, ascii);
+				if (labelW > used) {
+					canvas.drawText(x + 2 + used, y + 1, node.label, labelStyle, labelW - used, true, ascii);
+				}
+			} else {
+				canvas.drawText(x + 2, y + 1, node.label, labelStyle, labelW, true, ascii);
+			}
 			if (marker) {
 				const ms = node.readOnly ? palette.style("dim") : palette.style("warning", { bold: true });
 				canvas.drawText(x + box.w - 2 - marker.length, y + 1, marker, ms, marker.length, false, ascii);
 			}
 			// Bottom border: state word / clock · ×N; terminal output nodes draw an external `─▶⇥` tail when room is free.
-			const runSince = node.state === "running" && !isQueuedGate ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
+			const runSince = node.state === "running" && !isQueued ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
 			let status = isQueuedGate
 				? fill(lang, TXT.wf.gateQueuedCard, {
 						pos: node.gateQueuePos!,
 						dur: wfClock(opts.now - (node.gateQueuedAt ?? node.updatedAt ?? opts.now)),
 					})
-				: runSince !== undefined
-					? wfClock(opts.now - runSince)
-					: wfStateWord(node, lang);
+				: isQueuedPool
+					? fill(lang, TXT.wf.poolQueuedCard, {
+							dur: wfClock(opts.now - (node.poolQueuedAt ?? node.updatedAt ?? opts.now)),
+						})
+					: runSince !== undefined
+						? wfClock(opts.now - runSince)
+						: wfStateWord(node, lang);
 			if (node.activations > 1) status += ` ${ascii ? "x" : "×"}${node.activations}`;
 			const tailFree =
 				Boolean(node.isOutput) &&
@@ -342,7 +381,7 @@ export function drawWorkflowGraph(
 				const finished = node.state === "passed" || node.state === "done";
 				const tailStyle = finished ? palette.style("success", { bold: true }) : palette.style("muted");
 				const rj = canvas.getChar(x + box.w - 1, y + 1);
-				const rightJoint = ascii ? "+" : rj === "┃" ? "┣" : rj === "│" || rj === "┆" ? "├" : undefined;
+				const rightJoint = ascii ? "+" : rj === "┃" ? "┣" : rj === "║" ? "╟" : rj === "│" || rj === "┆" ? "├" : undefined;
 				if (rightJoint) canvas.setCell(x + box.w - 1, y + 1, rightJoint, color);
 				canvas.setCell(x + box.w, y + 1, ascii ? "-" : "─", tailStyle);
 				canvas.setCell(x + box.w + 1, y + 1, palette.icons.arrow.right, tailStyle);
@@ -361,13 +400,25 @@ export function drawWorkflowGraph(
 					const jx = ox + start.x;
 					const jy = oy + start.y - 1;
 					const cur = canvas.getChar(jx, jy);
-					const joint = ascii ? "+" : cur === "━" ? "┳" : cur === "─" || cur === "┄" ? "┬" : undefined;
+					const joint = ascii ? "+" : cur === "━" ? "┳" : cur === "═" ? "╤" : cur === "─" || cur === "┄" ? "┬" : undefined;
 					if (joint) canvas.setCell(jx, jy, joint, canvas.getStyle(jx, jy));
 				} else {
 					const jx = ox + start.x - 1;
 					const jy = oy + start.y;
 					const cur = canvas.getChar(jx, jy);
-					const joint = ascii ? "+" : cur === "┃" ? "┣" : cur === "╯" || cur === "┘" || cur === "┛" ? "┴" : cur === "│" || cur === "┆" ? "├" : undefined;
+					const joint = ascii
+						? "+"
+						: cur === "┃"
+							? "┣"
+							: cur === "║"
+								? "╟"
+								: cur === "╝"
+									? "╧"
+									: cur === "╯" || cur === "┘" || cur === "┛"
+										? "┴"
+										: cur === "│" || cur === "┆"
+											? "├"
+											: undefined;
 					if (joint) canvas.setCell(jx, jy, joint, canvas.getStyle(jx, jy));
 				}
 			}

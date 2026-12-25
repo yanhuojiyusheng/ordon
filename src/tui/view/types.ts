@@ -351,6 +351,12 @@ export interface ViewWfNode {
 	/** Short middle-row label: executor codename (agent), `$ first command` (run), or upstream wf id (external). */
 	label: string;
 	target?: string;
+	/** Homogeneous pool name when this agent node dispatches through a `MemberPool` (`pool:<name>` or bare pool name). */
+	pool?: string;
+	/** True while this pool-targeted node's step task is waiting in the pool FIFO queue before a member claims it. */
+	poolQueued?: boolean;
+	/** Epoch ms when the step task entered the pool FIFO queue (for live wait timing). */
+	poolQueuedAt?: number;
 	/** Concrete executing member id (`assignedMember`, or non-pool `target`), used to open member output logs. */
 	executor?: string;
 	targetLabel?: string;
