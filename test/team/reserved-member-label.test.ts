@@ -141,7 +141,6 @@ it("reserved-member-label: self / me / owner are uniformly reserved across membe
 			expect(poolRes.ok, `pool name "${kw}" must be rejected`).toBe(false);
 			expect(() => assertDepartmentName(kw), `department name "${kw}" must be rejected`).toThrow(/reserved workflow target keyword/i);
 		}
-		expect(() => assertDepartmentName("boss")).toThrow(/reserved workflow target keyword/i);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

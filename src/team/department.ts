@@ -472,7 +472,7 @@ export function assertDepartmentName(raw: string | undefined): string {
 	}
 	if (name.length > 24) throw new TeamError(`department name too long (≤24 characters): ${name}`, "");
 	const lowered = name.toLowerCase();
-	if (lowered === "boss" || RESERVED_TARGET_KEYWORDS.has(lowered)) {
+	if (RESERVED_TARGET_KEYWORDS.has(lowered)) {
 		throw new TeamError(`"${name}" is a reserved workflow target keyword and cannot be a department name`, "");
 	}
 	if (RESERVED_DIRECT.has(name)) {
