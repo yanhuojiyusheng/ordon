@@ -82,6 +82,19 @@ function liveWorkflow(
 	const entry = new Set(wf.entryNodes);
 	const output = new Set(wf.outputNodes);
 	const edgeById = new Map(wf.edges.map((e) => [e.id, e]));
+	const pendingEdgeIds = new Set<string>();
+	const pendingFromByTarget = new Map<string, string[]>();
+	if (wf.pendingLoopReentries) {
+		for (const [targetId, bucket] of Object.entries(wf.pendingLoopReentries)) {
+			if (!Object.hasOwn(wf.pendingLoopReentries, targetId) || !bucket) continue;
+			const froms: string[] = [];
+			for (const entryItem of bucket.entries) {
+				pendingEdgeIds.add(entryItem.edgeId);
+				if (!froms.includes(entryItem.fromNodeId)) froms.push(entryItem.fromNodeId);
+			}
+			if (froms.length > 0) pendingFromByTarget.set(targetId, froms);
+		}
+	}
 	const edges: ViewWfEdge[] = wf.edges.map((e) => {
 		const st = wf.edgeStates[e.id];
 		const effMax = effectiveEdgeMax(e, st);
@@ -95,6 +108,7 @@ function liveWorkflow(
 			...(e.ref ? { ref: flat(e.ref) } : {}),
 			token: st?.token ?? "none",
 			runs: st?.runs ?? 0,
+			...(pendingEdgeIds.has(e.id) ? { pendingReentry: true } : {}),
 		};
 	});
 	const nodes: ViewWfNode[] = [];
@@ -111,7 +125,11 @@ function liveWorkflow(
 		const gateQueued = gateInfo?.status === "queued";
 		const runStartedAt = n.kind === "run" && n.state === "running" && !gateQueued ? (gateInfo?.sinceAt ?? n.updatedAt) : undefined;
 		const effectiveStartedAt = n.kind === "run" ? runStartedAt : started;
-		const via = n.enteredVia ? edgeById.get(n.enteredVia)?.from : undefined;
+		const viaList = n.enteredViaEdges?.length
+			? n.enteredViaEdges.map((eid) => edgeById.get(eid)?.from).filter((s): s is string => Boolean(s))
+			: [];
+		const via = viaList.length > 1 ? viaList.join(" + ") : (n.enteredVia ? edgeById.get(n.enteredVia)?.from : undefined);
+		const pendingFrom = pendingFromByTarget.get(id);
 		const scope = n.writeScope?.map(scopeText).filter(Boolean);
 		const gateResults: ViewWfGateResult[] | undefined = n.gateResults?.length
 			? n.gateResults.map((r) => ({
@@ -148,6 +166,8 @@ function liveWorkflow(
 			...(flat(n.blockReason) ? { blockReason: flat(n.blockReason) } : {}),
 			...(via ? { enteredVia: via } : {}),
 			...(n.enteredVia ? { enteredViaEdgeId: n.enteredVia } : {}),
+			...(n.enteredViaEdges?.length ? { enteredViaEdgeIds: [...n.enteredViaEdges] } : {}),
+			...(pendingFrom?.length ? { pendingReentryFrom: pendingFrom } : {}),
 			...(effectiveStartedAt !== undefined && n.state === "running" ? { startedAt: effectiveStartedAt } : {}),
 			...(gateQueued ? { gateQueuePos: gateInfo.position ?? 1, gateQueuedAt: gateInfo.sinceAt } : {}),
 			updatedAt: n.updatedAt,

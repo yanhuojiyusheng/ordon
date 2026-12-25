@@ -180,6 +180,8 @@ export interface GraphNodeRecord {
 	blockedLoopEdges?: string[];
 	/** Edge id that triggered the current loop activation (for piping feedback). */
 	enteredVia?: string;
+	/** All back-edge ids that jointly triggered the current loop activation (when parallel sibling failures merged). */
+	enteredViaEdges?: string[];
 	/** Content digest observed when this node completed (write: post-checkpoint; run/readOnly: start===end). */
 	artifactDigest?: string;
 	/** Monotonic readable content revision number corresponding to `artifactDigest` (e.g. 4 -> `"c4"`). */
@@ -375,6 +377,32 @@ export interface GraphTopologyRevision {
 	removedEdges?: string[];
 }
 
+export interface GraphPendingLoopEntry {
+	/** Back-edge ID (`e.id`) that triggered. */
+	edgeId: string;
+	/** Source node ID (`e.from`) that failed/triggered the back-edge. */
+	fromNodeId: string;
+	/** Redacted, bounded trigger feedback block (header + detail). */
+	feedback: string;
+	/** Actual member who triggered this entry (if agent node). */
+	triggerSender?: string;
+	/** True when this trigger hit its `effectiveEdgeMax` loop budget (flushed as `blocked` once siblings finish). */
+	exhausted?: boolean;
+	/** Exhaustion reason when `exhausted === true`. */
+	exhaustedReason?: string;
+	/** Timestamp when queued. */
+	at: number;
+}
+
+export interface GraphPendingLoopReentry {
+	/** Target node ID (`back.to`) waiting to be re-entered once running parallel siblings settle. */
+	targetNodeId: string;
+	/** Accumulated triggers in arrival order (1 per failed parallel sibling targeting `targetNodeId`). */
+	entries: GraphPendingLoopEntry[];
+	/** Timestamp when the first trigger entered pending state. */
+	sinceAt: number;
+}
+
 export interface GraphWorkflowRecord {
 	version: 3;
 	id: string;
@@ -416,6 +444,8 @@ export interface GraphWorkflowRecord {
 	nodeOrder: string[];
 	edges: GraphEdge[];
 	edgeStates: Record<string, GraphEdgeState>;
+	/** Deferred loop re-entries waiting for in-flight parallel siblings to finish before re-entering `targetNodeId` once with merged feedback. */
+	pendingLoopReentries?: Record<string, GraphPendingLoopReentry>;
 	edgeSeq: number;
 	activitySeq: number;
 	notifiedSeq?: number;
@@ -1681,6 +1711,8 @@ function sanitizeStoredNode(
 	if (historyTaskIds) node.historyTaskIds = historyTaskIds;
 	const blockedLoopEdges = stringList(n.blockedLoopEdges);
 	if (blockedLoopEdges) node.blockedLoopEdges = blockedLoopEdges;
+	const enteredViaEdges = stringList(n.enteredViaEdges);
+	if (enteredViaEdges) node.enteredViaEdges = enteredViaEdges;
 	const run = stringList(n.run);
 	if (run) node.run = run;
 	const writeScope = sanitizeStoredWriteScope(n.writeScope);
@@ -1965,6 +1997,46 @@ export function sanitizeStoredWorkflow(
 			? Math.floor(rec.topologyVersion)
 			: topologyHistory?.reduce((m, r) => Math.max(m, r.version), 0) || undefined;
 
+	const edgeIdSet = new Set(edges.map((e) => e.id));
+	let pendingLoopReentries: Record<string, GraphPendingLoopReentry> | undefined;
+	if (storedIsPlainObject(rec.pendingLoopReentries)) {
+		const cleanPending = Object.create(null) as Record<string, GraphPendingLoopReentry>;
+		let hasPending = false;
+		for (const [targetId, rawEntry] of Object.entries(rec.pendingLoopReentries)) {
+			if (storedPrototypeUnsafe(targetId) || !Object.hasOwn(rec.pendingLoopReentries, targetId)) continue;
+			if (!Object.hasOwn(nodes, targetId) || !storedIsPlainObject(rawEntry)) continue;
+			const rawList = Array.isArray(rawEntry.entries) ? rawEntry.entries : [];
+			const cleanEntries: GraphPendingLoopEntry[] = [];
+			for (const item of rawList) {
+				if (!storedIsPlainObject(item)) continue;
+				const edgeId = typeof item.edgeId === "string" ? item.edgeId : "";
+				const fromNodeId = typeof item.fromNodeId === "string" ? item.fromNodeId : "";
+				const feedback = typeof item.feedback === "string" ? item.feedback : "";
+				if (!edgeId || !edgeIdSet.has(edgeId) || !fromNodeId || !Object.hasOwn(nodes, fromNodeId)) continue;
+				cleanEntries.push({
+					edgeId,
+					fromNodeId,
+					feedback,
+					...(typeof item.triggerSender === "string" && item.triggerSender.trim() ? { triggerSender: item.triggerSender } : {}),
+					...(item.exhausted === true ? { exhausted: true } : {}),
+					...(typeof item.exhaustedReason === "string" && item.exhaustedReason.trim()
+						? { exhaustedReason: item.exhaustedReason }
+						: {}),
+					at: storedFiniteOr(item.at, now),
+				});
+			}
+			if (cleanEntries.length > 0) {
+				cleanPending[targetId] = {
+					targetNodeId: targetId,
+					entries: cleanEntries,
+					sinceAt: storedFiniteOr(rawEntry.sinceAt, cleanEntries[0]!.at),
+				};
+				hasPending = true;
+			}
+		}
+		if (hasPending) pendingLoopReentries = cleanPending;
+	}
+
 	return {
 		ok: true,
 		workflow: {
@@ -1994,6 +2066,7 @@ export function sanitizeStoredWorkflow(
 			nodeOrder,
 			edges,
 			edgeStates,
+			...(pendingLoopReentries ? { pendingLoopReentries } : {}),
 			edgeSeq: storedFiniteOr(rec.edgeSeq, edges.length),
 			activitySeq: storedFiniteOr(rec.activitySeq, 0),
 			...(typeof rec.notifiedSeq === "number" && Number.isFinite(rec.notifiedSeq) ? { notifiedSeq: rec.notifiedSeq } : {}),

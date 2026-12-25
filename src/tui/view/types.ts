@@ -370,6 +370,10 @@ export interface ViewWfNode {
 	enteredVia?: string;
 	/** Exact id of the loop back-edge (`GraphNodeRecord.enteredVia`) that triggered the current activation. */
 	enteredViaEdgeId?: string;
+	/** All loop back-edge ids that jointly triggered the current activation (merged parallel sibling failures). */
+	enteredViaEdgeIds?: string[];
+	/** Source node ids queued in a deferred loop re-entry targeting this node while parallel siblings finish. */
+	pendingReentryFrom?: string[];
 	/** Epoch ms when the bound in-flight step task or running gate started (live running nodes only). */
 	startedAt?: number;
 	/** 1-based FIFO position when a live `run` gate is waiting in the host GateQueue. */
@@ -393,6 +397,8 @@ export interface ViewWfEdge {
 	ref?: string;
 	token: "none" | "fired" | "skipped";
 	runs: number;
+	/** True while this back-edge is queued in `pendingLoopReentries` waiting for running parallel siblings to finish. */
+	pendingReentry?: boolean;
 }
 
 /** Normalized live or archived workflow shown in the `k` pane Workflows tab. */

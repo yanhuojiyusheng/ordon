@@ -93,16 +93,24 @@ function nodeComment(node: ViewWfNode | undefined, opts: WfCodeOpts): Segment[] 
 	}
 	parts.push(`${icon} ${stateText}`);
 	if (node.activations > 1) parts.push(`${ascii ? "x" : "×"}${node.activations}`);
+	if (node.pendingReentryFrom?.length) {
+		parts.push(`${ascii ? "~" : "⏳"} ${pickLang(lang, TXT.wf.pendingSiblings)}`);
+	}
 	const dot = ascii ? " | " : " · ";
 	return [
 		["  // ", palette.style("dim")],
-		[parts.join(dot), palette.style(vis.color, { dim: node.state === "waiting" || node.state === "skipped" || node.state === "cancelled" })],
+		[
+			parts.join(dot),
+			palette.style(node.pendingReentryFrom?.length ? "warning" : vis.color, {
+				dim: !node.pendingReentryFrom?.length && (node.state === "waiting" || node.state === "skipped" || node.state === "cancelled"),
+			}),
+		],
 	];
 }
 
 function edgeComment(edge: ViewWfEdge | undefined, opts: WfCodeOpts): Segment[] {
 	if (!edge) return [];
-	const { palette } = opts;
+	const { palette, lang } = opts;
 	const ascii = palette.ascii;
 	const parts: string[] = [];
 	let tone: "success" | "error" | "warning" | "dim" = "dim";
@@ -111,7 +119,10 @@ function edgeComment(edge: ViewWfEdge | undefined, opts: WfCodeOpts): Segment[] 
 		parts.push(edge.max !== undefined ? `${loopIcon} ${edge.runs}/${edge.max}` : `${loopIcon} ${ascii ? "x" : "×"}${edge.runs}`);
 		if (edge.runs > 0) tone = edge.when === "fail" ? "error" : "warning";
 	}
-	if (edge.token === "fired") {
+	if (edge.pendingReentry) {
+		parts.push(`${ascii ? "~" : "⏳"} ${pickLang(lang, TXT.wf.pendingSiblings)}`);
+		tone = "warning";
+	} else if (edge.token === "fired") {
 		parts.push(`${ascii ? "v" : "✓"} fired`);
 		if (tone === "dim") tone = edge.when === "fail" ? "error" : "success";
 	} else if (edge.token === "skipped") {

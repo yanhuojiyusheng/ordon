@@ -6,6 +6,7 @@
  * Everything goes through `Canvas` clipping; nothing here writes raw ANSI.
  */
 
+import { visibleWidth } from "@earendil-works/pi-tui";
 import type { Canvas, CellStyle } from "./canvas.js";
 import type { ViewPalette } from "./palette.js";
 import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
@@ -52,12 +53,13 @@ function maskGlyph(mask: number, pattern: LinePattern, ascii: boolean): string {
 
 /** Visual priority so a fired path is never hidden under an idle one at a shared cell. */
 function edgeRank(edge: ViewWfEdge): number {
-	if (edge.token === "fired") return 3;
+	if (edge.token === "fired" || edge.pendingReentry) return 3;
 	if (edge.token === "none") return 2;
 	return 1;
 }
 
 export function wfEdgeStyle(edge: ViewWfEdge, palette: ViewPalette): CellStyle {
+	if (edge.pendingReentry) return palette.style("warning", { bold: true });
 	if (edge.token === "skipped") return palette.style("dim");
 	const fired = edge.token === "fired";
 	if (edge.when === "pass") return palette.style("success", fired ? { bold: true } : { dim: true });
@@ -166,10 +168,12 @@ const FLOW_PULSE_STRIDE = 24;
 function isFlowEdgeActive(edge: ViewWfEdge, route: WfEdgeRoute, target: ViewWfNode | undefined): boolean {
 	if (!target || target.state !== "running" || target.gateQueuePos !== undefined) return false;
 	if (edge.token !== "fired") return false;
+	const viaEdgeIds = target.enteredViaEdgeIds;
 	const viaEdgeId = target.enteredViaEdgeId;
 	const viaNodeId = target.enteredVia;
-	if (viaEdgeId || viaNodeId) {
+	if (viaEdgeIds?.length || viaEdgeId || viaNodeId) {
 		if (!route.back) return false;
+		if (viaEdgeIds?.length && edge.id) return viaEdgeIds.includes(edge.id);
 		if (viaEdgeId && edge.id) return edge.id === viaEdgeId;
 		return viaNodeId !== undefined && edge.from === viaNodeId;
 	}
@@ -376,15 +380,17 @@ export function drawWorkflowGraph(
 			let textSpan: { y: number; x0: number; x1: number } | undefined;
 			if (route.loopLabel) {
 				const bound = edge.max !== undefined ? `${edge.runs}/${edge.max}` : `${ascii ? "x" : "×"}${edge.runs}`;
+				const pendingMark = edge.pendingReentry ? (ascii ? " ~" : " ⏳") : "";
 				const lanePts = route.points.filter((p) => p.y === route.loopLabel!.y);
 				const span = lanePts.length >= 2 ? Math.abs(lanePts[0]!.x - lanePts[lanePts.length - 1]!.x) - 1 : 99;
-				const full = ` ${ascii ? "@" : "↺"} ${bound} `;
-				const tight = `${ascii ? "@" : "↺"}${bound}`;
-				const text = full.length <= span ? full : tight.length <= span ? tight : "";
+				const full = ` ${ascii ? "@" : "↺"} ${bound}${pendingMark} `;
+				const tight = `${ascii ? "@" : "↺"}${bound}${edge.pendingReentry ? (ascii ? "~" : "⏳") : ""}`;
+				const text = visibleWidth(full) <= span ? full : visibleWidth(tight) <= span ? tight : "";
 				if (text) {
-					const x0 = route.loopLabel.x - Math.floor(text.length / 2);
-					canvas.drawText(ox + x0, oy + route.loopLabel.y, text, style, text.length, false, ascii);
-					textSpan = { y: route.loopLabel.y, x0, x1: x0 + text.length - 1 };
+					const tw = visibleWidth(text);
+					const x0 = route.loopLabel.x - Math.floor(tw / 2);
+					canvas.drawText(ox + x0, oy + route.loopLabel.y, text, style, tw, false, ascii);
+					textSpan = { y: route.loopLabel.y, x0, x1: x0 + tw - 1 };
 				}
 			} else if (!route.back && edge.max !== undefined) {
 				// Forward bounded edges (e.g. `verify -> fix (fail, max=2)` closing an overlapping loop whose back edge

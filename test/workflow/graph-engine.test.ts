@@ -2899,4 +2899,189 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect(finished.ok, finished.message).toBe(true);
 		expect(readFileSync(join(h.dir, "app.ts"), "utf8")).toBe("export const v = 2;\n");
 	});
+
+	it("drains parallel siblings with live notices, merges sibling failures into one re-entry, and clears stale back-edge fired tokens", async () => {
+		const h = makeHarness("steward-graph-parallel-backedge-drain-", [
+			{ name: "w1", codename: "Min", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+			{ name: "e1", codename: "FinA", role: "explorer" },
+			{ name: "e2", codename: "FinB", role: "explorer" },
+		]);
+		const sayCalls: Array<{ name: string; text: string }> = [];
+		h.rt.pool.say = async (name, text) => {
+			sayCalls.push({ name, text });
+		};
+
+		const created = await h.rt.createWf("boss", {
+			name: "parallel-backedge-drain",
+			nodes: {
+				repair: { target: "w1", goal: "Repair listing and billing", writeScope: ["a.ts"] },
+				rows: { target: "r1", goal: "Verify listing rows", readOnly: true },
+				cost: { target: "r2", goal: "Verify billing cost", readOnly: true },
+				listingFinal: { target: "e1", goal: "Blind verify listing", readOnly: true, independent: true, pipe: "none" },
+				costFinal: { target: "e2", goal: "Blind verify billing", readOnly: true, independent: true, pipe: "none" },
+			},
+			edges: [
+				"repair -> rows",
+				"repair -> cost",
+				"rows -> repair (fail, max=3)",
+				"cost -> repair (fail, max=3)",
+				"rows -> listingFinal (pass)",
+				"cost -> listingFinal (pass)",
+				"rows -> costFinal (pass)",
+				"cost -> costFinal (pass)",
+				"listingFinal -> repair (fail, max=3, pipe=full)",
+				"costFinal -> repair (fail, max=3, pipe=full)",
+			],
+			output: ["listingFinal", "costFinal"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+		const repairPrompts = () => h.runPrompts.filter((p) => p.member === "w1");
+		const edgeBy = (from: string, to: string) => wf().edges.find((e) => e.from === from && e.to === to)!;
+
+		// Round 1: repair delivers -> rows and cost start in parallel.
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId)!;
+		expect(
+			h.deliverAs("w1", wf().nodes.repair!.taskId!, "Repair v1", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "a.ts"), "export const a = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+
+		// rows fails FIRST while cost is still running: must defer repair re-entry, keep cost running, and notify cost!
+		expect(h.deliverAs("r1", wf().nodes.rows!.taskId!, "Row sorting regression", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(
+			() => sayCalls.some((c) => c.name === "r2" && c.text.includes("PARALLEL SIBLING FAILED")),
+			10_000,
+			"cost sibling notice delivered",
+		);
+		expect(repairPrompts().length).toBe(1);
+		expect(wf().nodes.cost!.state).toBe("running");
+		expect(wf().pendingLoopReentries?.repair?.entries.map((e) => e.fromNodeId)).toEqual(["rows"]);
+		expect(wf().edgeStates[edgeBy("rows", "repair").id]?.runs).toBe(0);
+		expect(sayCalls.find((c) => c.name === "r2")?.text).toContain("Row sorting regression");
+
+		// cost finishes with pass: listingFinal/costFinal must NOT launch on doomed code; repair launches ONCE (#2)!
+		expect(h.deliverAs("r2", wf().nodes.cost!.taskId!, "Billing looks clean", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => repairPrompts().length === 2, 10_000, "repair #2 dispatched after cost finished");
+		expect(wf().pendingLoopReentries).toBeUndefined();
+		expect(wf().nodes.listingFinal!.state).toBe("waiting");
+		expect(wf().nodes.costFinal!.state).toBe("waiting");
+		expect(wf().edgeStates[edgeBy("rows", "repair").id]).toEqual({ token: "fired", runs: 1 });
+		expect(wf().edgeStates[edgeBy("cost", "repair").id]).toEqual({ token: "none", runs: 0 });
+		const repairTask2Text = h.rt.assignedTasks.get(wf().nodes.repair!.taskId!)?.text ?? "";
+		expect(repairTask2Text).toContain("Row sorting regression");
+
+		// Round 2: repair #2 delivers -> rows & cost both pass -> stale `rows -> repair` fired token clears!
+		expect(
+			h.deliverAs("w1", wf().nodes.repair!.taskId!, "Repair v2", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "a.ts"), "export const a = 3;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		expect(h.deliverAs("r1", wf().nodes.rows!.taskId!, "Rows pass v2", { verdict: "pass" }).ok).toBe(true);
+		expect(h.deliverAs("r2", wf().nodes.cost!.taskId!, "Cost pass v2", { verdict: "pass" }).ok).toBe(true);
+		await h.waitForMemberRunning("e1");
+		await h.waitForMemberRunning("e2");
+		expect(wf().edgeStates[edgeBy("rows", "repair").id]).toEqual({ token: "none", runs: 1 });
+
+		// Both independent blind verifiers are running in parallel.
+		// listingFinal fails FIRST -> must NOT start repair #3 yet, must NOT cancel costFinal, and MUST notify costFinal!
+		sayCalls.length = 0;
+		expect(h.deliverAs("e1", wf().nodes.listingFinal!.taskId!, "Listing bug A", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(
+			() => sayCalls.some((c) => c.name === "e2" && c.text.includes("Listing bug A")),
+			10_000,
+			"independent sibling costFinal notified",
+		);
+		expect(repairPrompts().length).toBe(2);
+		expect(wf().nodes.costFinal!.state).toBe("running");
+		expect(wf().pendingLoopReentries?.repair?.entries.map((e) => e.fromNodeId)).toEqual(["listingFinal"]);
+
+		// costFinal finishes with fail -> BOTH failures merge into ONE single repair #3 launch (never killing repair mid-flight)!
+		expect(h.deliverAs("e2", wf().nodes.costFinal!.taskId!, "Billing bug B", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => repairPrompts().length === 3, 10_000, "merged repair #3 dispatched once");
+		expect(wf().pendingLoopReentries).toBeUndefined();
+		expect(repairPrompts().length).toBe(3);
+		const mergedTaskText = h.rt.assignedTasks.get(wf().nodes.repair!.taskId!)?.text ?? "";
+		expect(mergedTaskText).toContain("Listing bug A");
+		expect(mergedTaskText).toContain("Billing bug B");
+		const lfEdge = edgeBy("listingFinal", "repair");
+		const cfEdge = edgeBy("costFinal", "repair");
+		expect(wf().edgeStates[lfEdge.id]).toEqual({ token: "fired", runs: 1 });
+		expect(wf().edgeStates[cfEdge.id]).toEqual({ token: "fired", runs: 1 });
+		expect(wf().edgeStates[edgeBy("rows", "repair").id]).toEqual({ token: "none", runs: 1 });
+		expect(wf().nodes.repair!.enteredViaEdges).toEqual([lfEdge.id, cfEdge.id]);
+	});
+
+	it("waits for parallel siblings before blocking when one sibling exhausts max budget, merges reasons, and unlocks via extendCycles", async () => {
+		const h = makeHarness("steward-graph-parallel-backedge-budget-", [
+			{ name: "w1", codename: "Min", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+		]);
+		const sayCalls: Array<{ name: string; text: string }> = [];
+		h.rt.pool.say = async (name, text) => {
+			sayCalls.push({ name, text });
+		};
+
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				repair: { target: "w1", goal: "Fix bugs", writeScope: ["a.ts"] },
+				a: { target: "r1", goal: "Check A", readOnly: true },
+				b: { target: "r2", goal: "Check B", readOnly: true },
+			},
+			edges: ["repair -> a", "repair -> b", "a -> repair (fail, max=1)", "b -> repair (fail, max=2)"],
+			output: ["a", "b"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+		const edgeBy = (from: string, to: string) => wf().edges.find((e) => e.from === from && e.to === to)!;
+
+		// Cycle 1: a fails (uses 1/1), b passes -> repair #2 runs.
+		await h.waitForMemberRunning("w1");
+		expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "Fix 1").ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		expect(h.deliverAs("r1", wf().nodes.a!.taskId!, "A fail round 1", { verdict: "fail" }).ok).toBe(true);
+		expect(h.deliverAs("r2", wf().nodes.b!.taskId!, "B pass round 1", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => h.runPrompts.filter((p) => p.member === "w1").length === 2, 10_000, "repair #2");
+
+		// Cycle 2: a fails FIRST (reaches max=1) while b is still running!
+		expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "Fix 2").ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		sayCalls.length = 0;
+		expect(h.deliverAs("r1", wf().nodes.a!.taskId!, "A still broken", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(
+			() => sayCalls.some((c) => c.name === "r2" && c.text.includes("loop budget reached")),
+			10_000,
+			"b notified of exhausted sibling",
+		);
+		// Workflow stays running until b finishes!
+		expect(wf().status).toBe("running");
+		expect(wf().nodes.b!.state).toBe("running");
+
+		// b finishes with fail -> workflow now blocks with BOTH failures combined, without charging b a phantom run!
+		expect(h.deliverAs("r2", wf().nodes.b!.taskId!, "Secondary issue from B", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => wf().status === "blocked", 10_000, "workflow blocked after b settles");
+		expect(wf().nodes.a!.state).toBe("blocked");
+		expect(wf().nodes.a!.blockReason).toContain("loop limit reached on a -> repair (1/1)");
+		expect(wf().nodes.a!.blockReason).toContain("A still broken");
+		expect(wf().nodes.a!.blockReason).toContain("Secondary issue from B");
+		expect(wf().edgeStates[edgeBy("b", "repair").id]?.runs).toBe(0);
+
+		// Extending cycle budget unlocks cleanly and dispatches repair #3.
+		const ext = await h.rt.updateWf("boss", { wfId, extendCycles: 1 });
+		expect(ext.ok, ext.message).toBe(true);
+		await waitFor(() => h.runPrompts.filter((p) => p.member === "w1").length === 3, 10_000, "repair #3 after extendCycles");
+		expect(wf().status).toBe("running");
+	});
 });

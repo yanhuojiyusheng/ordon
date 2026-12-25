@@ -299,6 +299,8 @@ export const TXT = {
 		labelBlocked: { en: "blocked", zh: "阻塞" },
 		labelReason: { en: "reason", zh: "原因" },
 		via: { en: "via {from}", zh: "由 {from} 回环触发" },
+		pendingSiblings: { en: "waiting siblings", zh: "等待并行收尾" },
+		pendingReentryInspector: { en: "waiting siblings ({from})", zh: "等待并行收尾（{from}）" },
 		write: { en: "write", zh: "写入" },
 		readOnly: { en: "read-only", zh: "只读" },
 		legend: {

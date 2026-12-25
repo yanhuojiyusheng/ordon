@@ -1157,4 +1157,78 @@ describe("k pane [5] Workflows tab", () => {
 
 		ovComp.dispose();
 	});
+
+	it("renders pendingLoopReentries waiting-siblings annotations in Code View, Graph, and Inspector (Unicode and ASCII)", () => {
+		const raw = makeRawWorkflows();
+		const wfPending: GraphWorkflowRecord = {
+			...raw.live[0]!,
+			id: "wf-drain",
+			name: "parallel-drain",
+			nodes: {
+				repair: { id: "repair", kind: "agent", state: "done", pipe: "summary", target: "m1", activations: 1, updatedAt: NOW - 30_000 },
+				a: { id: "a", kind: "agent", state: "failed", verdict: "fail", pipe: "summary", target: "m2", readOnly: true, activations: 1, updatedAt: NOW - 5_000 },
+				b: { id: "b", kind: "agent", state: "running", pipe: "summary", target: "m3", readOnly: true, activations: 1, taskId: "t-b", updatedAt: NOW - 10_000 },
+			},
+			nodeOrder: ["repair", "a", "b"],
+			entryNodes: ["repair"],
+			outputNodes: ["a", "b"],
+			edges: [
+				{ id: "e1", from: "repair", to: "a", when: "always", back: false },
+				{ id: "e2", from: "repair", to: "b", when: "always", back: false },
+				{ id: "e3", from: "a", to: "repair", when: "fail", max: 3, back: true },
+				{ id: "e4", from: "b", to: "repair", when: "fail", max: 3, back: true },
+			],
+			edgeStates: {
+				e1: { token: "fired", runs: 1 },
+				e2: { token: "fired", runs: 1 },
+				e3: { token: "none", runs: 0 },
+				e4: { token: "none", runs: 0 },
+			},
+			pendingLoopReentries: {
+				repair: {
+					targetNodeId: "repair",
+					sinceAt: NOW - 5_000,
+					entries: [{ edgeId: "e3", fromNodeId: "a", feedback: "A failed", at: NOW - 5_000 }],
+				},
+			},
+		};
+		const { comp, plain } = makeComponent({ raw: { live: [wfPending], history: [] }, rows: 32 });
+		comp.handleInput("w");
+		const graphText = plain(130);
+		expect(graphText).toContain("↺ 0/3 ⏳");
+
+		// Select `repair` node in graph to verify the inspector shows queued re-entry waiting on siblings.
+		comp.handleInput("\r");
+		comp.handleInput("\x1b[D");
+		expect(plain(130)).toContain("⏳ waiting siblings (a)");
+
+		// Toggle Code View (`c`): verify inline `⏳ waiting siblings` on both `repair` and `a -> repair`.
+		comp.handleInput("c");
+		const codeTop = plain(130);
+		expect(codeTop).toContain("⏳ waiting siblings");
+		comp.handleInput("G");
+		const codeBottom = plain(130);
+		expect(codeBottom).toContain('"a -> repair (fail, max=3)"');
+		expect(codeBottom).toContain("↺ 0/3 · ⏳ waiting siblings");
+		comp.dispose();
+
+		// Verify ASCII Code View stays strictly pure ASCII.
+		const snap = buildViewSnapshot(
+			{ ...makeSnapshotSource(makeTeamFixture(2, 2)), workflows: () => ({ live: [wfPending], history: [] }) },
+			new ViewFeed(),
+			{ inMode: true, bossCost: 0, bossTokens: 0, now: NOW },
+		);
+		const asciiCanvas = new Canvas(100, 32);
+		drawWorkflowCodePane(asciiCanvas, snap.workflows![0]!, { x: 0, y: 0, w: 100, h: 32 }, {
+			palette: createPalette(fakeTheme(), true, "en"),
+			lang: "en",
+			now: NOW,
+			scroll: 0,
+		});
+		const asciiLines = asciiCanvas.toLines().map((l) => stripTerminalSequences(l));
+		expect(asciiLines.join("\n")).toContain("@ 0/3 | ~ waiting siblings");
+		for (const line of asciiLines) {
+			expect(line).toMatch(/^[\x20-\x7e]*$/);
+		}
+	});
 });

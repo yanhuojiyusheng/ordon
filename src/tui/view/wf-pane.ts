@@ -402,6 +402,12 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 		dot,
 		[stateLabel, palette.style(vis.color)],
 	];
+	if (node.pendingReentryFrom?.length) {
+		head.push(dot, [
+			`${ascii ? "~" : "⏳"} ${fill(lang, TXT.wf.pendingReentryInspector, { from: node.pendingReentryFrom.join(", ") })}`,
+			palette.style("warning", { bold: true }),
+		]);
+	}
 	// Surface bounded edges (`max` defined) right after the node state so long `writeScope` lists never clip
 	// forward-edge loop limits (e.g. `verify -> fix (fail, max=2)` paired with an unbounded `fix -> verify` back edge).
 	const boundedEdges = wf.edges.filter((e) => e.max !== undefined && (e.from === node.id || e.to === node.id));

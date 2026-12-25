@@ -78,6 +78,8 @@ import {
 	type GraphEdgeToken,
 	type GraphNodeInput,
 	type GraphNodeRecord,
+	type GraphPendingLoopEntry,
+	type GraphPendingLoopReentry,
 	type GraphRoundArchive,
 	type GraphRoundNodeSummary,
 	type GraphTopologyRevision,
@@ -320,6 +322,17 @@ export interface WorkflowDeliveryOutcome {
 	suppressDefaultReceipt: boolean;
 }
 
+interface SiblingFailureNotice {
+	nodeId: string;
+	member: string;
+	taskId?: string;
+	fromNodeId: string;
+	fromLabel: string;
+	targetNodeId: string;
+	summary: string;
+	exhausted?: boolean;
+}
+
 /** Side effects collected under the ledger lock and executed after it is released. */
 interface Effects {
 	dispatch: Array<{ nodeId: string; feedback?: string }>;
@@ -327,9 +340,17 @@ interface Effects {
 	abortRuns: string[];
 	cancelTasks: Array<{ nodeId: string; taskId: string }>;
 	blocked: Array<{ nodeId: string; reason: string }>;
+	siblingNotices: SiblingFailureNotice[];
 }
 
-const newEffects = (): Effects => ({ dispatch: [], runs: [], abortRuns: [], cancelTasks: [], blocked: [] });
+const newEffects = (): Effects => ({
+	dispatch: [],
+	runs: [],
+	abortRuns: [],
+	cancelTasks: [],
+	blocked: [],
+	siblingNotices: [],
+});
 
 interface EngineCtx {
 	host: RuntimeHost;
@@ -928,63 +949,202 @@ function activateNode(
 	return true;
 }
 
-/**
- * Re-enter the cycle closed by back-edge `back` (`back.from -> back.to`).
- *
- * Preserves `runs` counters on `back` and on any edge incident to `back.to` (such as an outer loop bound
- * like `audit -> fix (fail, max=2)`), while resetting strictly nested inner-loop counters so inner loops
- * start fresh on each outer iteration.
- */
-function reenterLoop(
-	ctx: EngineCtx,
-	wf: GraphWorkflowRecord,
-	back: GraphEdge,
-	fx: Effects,
-	feedback: string,
-): void {
-	const body = loopBody(wf, back.to, back.from);
-	const forwardAdj = new Map<string, string[]>();
+function buildForwardAdjacency(wf: GraphWorkflowRecord): {
+	fwd: Map<string, string[]>;
+	rev: Map<string, string[]>;
+} {
+	const fwd = new Map<string, string[]>();
+	const rev = new Map<string, string[]>();
 	for (const e of wf.edges) {
 		if (e.back) continue;
-		const list = forwardAdj.get(e.from);
-		if (list) list.push(e.to);
-		else forwardAdj.set(e.from, [e.to]);
+		const fList = fwd.get(e.from);
+		if (fList) fList.push(e.to);
+		else fwd.set(e.from, [e.to]);
+		const rList = rev.get(e.to);
+		if (rList) rList.push(e.from);
+		else rev.set(e.to, [e.from]);
 	}
-	const forwardClosure = (seeds: Iterable<string>): Set<string> => {
-		const set = new Set(seeds);
-		const queue = [...set];
-		while (queue.length > 0) {
-			const cur = queue.shift()!;
-			for (const next of forwardAdj.get(cur) ?? []) {
-				if (set.has(next)) continue;
-				set.add(next);
-				queue.push(next);
-			}
+	return { fwd, rev };
+}
+
+function reachableFrom(adj: ReadonlyMap<string, readonly string[]>, seeds: Iterable<string>): Set<string> {
+	const set = new Set(seeds);
+	const queue = [...set];
+	while (queue.length > 0) {
+		const cur = queue.shift()!;
+		for (const next of adj.get(cur) ?? []) {
+			if (set.has(next)) continue;
+			set.add(next);
+			queue.push(next);
 		}
-		return set;
-	};
-	const currentClosure = forwardClosure(body);
-	// Nodes owned by an enclosing (outer) loop: re-entering a nested inner loop must not reset
+	}
+	return set;
+}
+
+/**
+ * Compute the loop body, strictly enclosing outer-loop exclusions, and reset scope for re-entering
+ * `targetNodeId` via one or more triggering back-edges `backs` (all having `b.to === targetNodeId`).
+ *
+ * Only strictly enclosing outer loops (`e.to !== targetNodeId`) are added to `outerOwned`: sibling
+ * back-edges sharing the same header (`e.to === targetNodeId`) belong to the SAME header cycle and
+ * must never be treated as enclosing outer loops.
+ */
+function computeLoopResetScope(
+	wf: GraphWorkflowRecord,
+	targetNodeId: string,
+	backs: readonly GraphEdge[],
+	fwd: ReadonlyMap<string, readonly string[]>,
+): {
+	body: Set<string>;
+	currentClosure: Set<string>;
+	outerOwned: Set<string>;
+	resetSet: Set<string>;
+} {
+	const body = new Set<string>([targetNodeId]);
+	for (const b of backs) {
+		for (const id of loopBody(wf, targetNodeId, b.from)) body.add(id);
+	}
+	const currentClosure = reachableFrom(fwd, body);
+	const backIdSet = new Set(backs.map((b) => b.id));
+	// Nodes owned by a strictly enclosing (outer) loop: re-entering a nested inner loop must not reset
 	// outer-loop progress that is still in flight or already finished for this outer iteration.
 	const outerOwned = new Set<string>();
 	for (const e of wf.edges) {
-		if (!e.back || e.id === back.id || !ownNode(wf, e.from) || !ownNode(wf, e.to)) continue;
-		const outerClosure = forwardClosure(loopBody(wf, e.to, e.from));
-		if (!outerClosure.has(back.to) || !currentClosure.has(e.from)) continue;
+		if (
+			!e.back ||
+			backIdSet.has(e.id) ||
+			e.to === targetNodeId ||
+			!ownNode(wf, e.from) ||
+			!ownNode(wf, e.to)
+		) {
+			continue;
+		}
+		const outerClosure = reachableFrom(fwd, loopBody(wf, e.to, e.from));
+		if (!outerClosure.has(targetNodeId) || !currentClosure.has(e.from)) continue;
 		for (const id of outerClosure) {
 			if (!body.has(id)) outerOwned.add(id);
 		}
 	}
 	// Nodes the new round can reach again: the forward path body plus any parallel side branches or
-	// downstream chains reachable from it (excluding enclosing-loop nodes). Already-completed side
-	// branches (e.g. `b -> d` next to the loop gate `b -> c`) would otherwise stay terminal and
-	// silently drop the next round's token.
+	// downstream chains reachable from it (excluding strictly enclosing-loop nodes).
 	const resetSet = new Set(body);
 	for (const id of currentClosure) {
 		if (resetSet.has(id) || outerOwned.has(id)) continue;
 		resetSet.add(id);
 	}
-	// Adjacency restricted to the loop body and excluding the header `back.to`: an edge whose return path stays
+	return { body, currentClosure, outerOwned, resetSet };
+}
+
+/**
+ * Find parallel sibling nodes inside `resetSet` relative to the triggering source node(s) `fromNodeIds`:
+ * nodes that are strictly incomparable in the forward DAG (neither ancestor nor descendant of any trigger).
+ * Upstream inner-loop nodes (e.g. `x` when outer `v -> a` rejects) remain ancestors of `v` and are excluded
+ * so outer rejection still cancels them immediately.
+ */
+function findParallelSiblingsInResetSet(
+	wf: GraphWorkflowRecord,
+	targetNodeId: string,
+	fromNodeIds: readonly string[],
+	resetSet: ReadonlySet<string>,
+	fwd: ReadonlyMap<string, readonly string[]>,
+	rev: ReadonlyMap<string, readonly string[]>,
+): { running: GraphNodeRecord[]; halted: GraphNodeRecord[] } {
+	const related = new Set<string>([targetNodeId]);
+	for (const srcId of fromNodeIds) {
+		for (const id of reachableFrom(fwd, [srcId])) related.add(id);
+		for (const id of reachableFrom(rev, [srcId])) related.add(id);
+	}
+	// Only parallel siblings that can themselves trigger a back-edge into `targetNodeId` (directly or via
+	// their forward chain) are drained for merged feedback; plain side-branches without any back-edge to
+	// `targetNodeId` (e.g. `x -> z` beside `x -> y -> x`) are cancelled immediately on loop re-entry.
+	const peerBackSources = wf.edges
+		.filter((e) => e.back && e.to === targetNodeId && ownNode(wf, e.from))
+		.map((e) => e.from);
+	const feedsTargetLoop = reachableFrom(rev, peerBackSources);
+	const running: GraphNodeRecord[] = [];
+	const halted: GraphNodeRecord[] = [];
+	for (const id of wf.nodeOrder) {
+		if (!resetSet.has(id) || related.has(id) || !feedsTargetLoop.has(id)) continue;
+		const n = ownNode(wf, id);
+		if (!n) continue;
+		if (n.state === "running") running.push(n);
+		else if (n.state === "blocked" || n.state === "cancelled") halted.push(n);
+	}
+	return { running, halted };
+}
+
+/**
+ * Nodes whose forward activation is frozen while a deferred loop re-entry waits for parallel siblings
+ * to finish (prevents launching brand-new downstream stages on stale code that is already queued for rework).
+ */
+function computePendingReentryFrozenNodes(
+	wf: GraphWorkflowRecord,
+	fwd: ReadonlyMap<string, readonly string[]>,
+): Set<string> {
+	const frozen = new Set<string>();
+	if (!wf.pendingLoopReentries) return frozen;
+	const edgeById = new Map(wf.edges.map((e) => [e.id, e]));
+	for (const [targetId, pending] of Object.entries(wf.pendingLoopReentries)) {
+		if (!Object.hasOwn(wf.pendingLoopReentries, targetId) || !pending) continue;
+		const backs = pending.entries
+			.map((entry) => edgeById.get(entry.edgeId))
+			.filter((e): e is GraphEdge => Boolean(e && e.back && e.to === targetId));
+		if (backs.length === 0) continue;
+		const { resetSet } = computeLoopResetScope(wf, targetId, backs, fwd);
+		for (const id of resetSet) {
+			if (id !== targetId) frozen.add(id);
+		}
+	}
+	return frozen;
+}
+
+function formatLoopFeedbackBlock(wfId: string, back: GraphEdge, st: GraphEdgeState, detail: string): string {
+	const effMax = effectiveEdgeMax(back, st);
+	const bound = effMax !== undefined ? `${st.runs}/${effMax}` : `#${st.runs}`;
+	const header = `[workflow ${wfId} · loop ${back.from} → ${back.to} ${bound}]`;
+	const clean = redactCommandSecrets(detail).trim();
+	return clean ? `${header}\n${clean}` : header;
+}
+
+function formatSiblingFailureNotice(wfId: string, item: SiblingFailureNotice): string {
+	const budgetNote = item.exhausted ? " (loop budget reached)" : "";
+	const summary = clipText(redactCommandSecrets(item.summary || "failed"), 400, "…");
+	return [
+		`[PARALLEL SIBLING FAILED · ${wfId}/${item.fromNodeId}]`,
+		`Parallel branch "${item.fromNodeId}" (${item.fromLabel}) already reported fail on this round${budgetNote}; re-entry to "${item.targetNodeId}" is waiting for in-flight parallel branches to finish so findings are merged cleanly.`,
+		`Already reported: ${summary}`,
+		`Do not duplicate the findings above; finish checking your remaining scope and call deliver() when done.`,
+	].join("\n");
+}
+
+function nodeDisplayLabel(host: RuntimeHost, node: GraphNodeRecord): string {
+	if (node.kind === "run") return "run gate";
+	const who = node.assignedMember ?? node.target;
+	return who ? host.codenameOf(who) : node.id;
+}
+
+/**
+ * Re-enter the cycle closed by one or more triggering back-edges `backs` (all targeting `targetNodeId`).
+ *
+ * Preserves `runs` counters on `backs` and on any edge incident to `targetNodeId` (such as an outer loop bound
+ * like `audit -> fix (fail, max=2)`), while resetting strictly nested inner-loop counters so inner loops
+ * start fresh on each outer iteration, and clearing stale `fired` tokens on all non-triggering edges leaving
+ * `resetSet` so prior-round back-edges never linger as `✓ fired`.
+ */
+function reenterLoop(
+	ctx: EngineCtx,
+	wf: GraphWorkflowRecord,
+	targetNodeId: string,
+	backs: readonly GraphEdge[],
+	fx: Effects,
+	feedback: string,
+	triggerSender?: string,
+): void {
+	if (backs.length === 0) return;
+	const { fwd } = buildForwardAdjacency(wf);
+	const { body, resetSet } = computeLoopResetScope(wf, targetNodeId, backs, fwd);
+	const backIdSet = new Set(backs.map((b) => b.id));
+	// Adjacency restricted to the loop body and excluding the header `targetNodeId`: an edge whose return path stays
 	// inside this region belongs to a cycle strictly inside the current loop.
 	const innerAdj = new Map<string, string[]>();
 	// Full internal adjacency, used to detect edges that also lie on a cycle closed through the header.
@@ -993,7 +1153,7 @@ function reenterLoop(
 		const all = graphAdj.get(e.from) ?? [];
 		all.push(e.to);
 		graphAdj.set(e.from, all);
-		if (e.from === back.to || e.to === back.to) continue;
+		if (e.from === targetNodeId || e.to === targetNodeId) continue;
 		if (!body.has(e.from) || !body.has(e.to)) continue;
 		const list = innerAdj.get(e.from) ?? [];
 		list.push(e.to);
@@ -1021,21 +1181,19 @@ function reenterLoop(
 		}
 		return false;
 	};
-	// True when `e` also lies on a cycle closed through the header `back.to`: an overlapping loop that shares
+	// True when `e` also lies on a cycle closed through the header `targetNodeId`: an overlapping loop that shares
 	// this edge with the re-entered outer cycle (e.g. `y -> z` on both `h -> x -> y -> z -> h` and
 	// `y -> z -> w -> y`). Such a shared edge must keep its `runs` counter because its bound spans the outer
 	// loop too; resetting it on outer re-entry would let the outer cycle run without bound. Conservative: it
 	// requires both a path from `e.to` back to the header avoiding `e.from` and a path from the header to
 	// `e.from` avoiding `e.to` (a cycle through the header needs internally vertex-disjoint such paths).
 	const liesOnHeaderCycle = (e: GraphEdge): boolean => {
-		if (!reachable(graphAdj, e.to, back.to, new Set([e.from]))) return false;
-		return reachable(graphAdj, back.to, e.from, new Set([e.to]));
+		if (!reachable(graphAdj, e.to, targetNodeId, new Set([e.from]))) return false;
+		return reachable(graphAdj, targetNodeId, e.from, new Set([e.to]));
 	};
-	const triggerSource = ownNode(wf, back.from);
-	const triggerSender = triggerSource?.kind === "agent" ? triggerSource.assignedMember : undefined;
 	for (const id of resetSet) {
 		const n = ownNode(wf, id);
-		if (!n || id === back.to) continue;
+		if (!n || id === targetNodeId) continue;
 		if (n.state === "running" && n.kind === "run") {
 			fx.abortRuns.push(id);
 		}
@@ -1047,23 +1205,34 @@ function reenterLoop(
 		}
 		n.state = "waiting";
 		clearRoundOutcome(n);
+		delete n.enteredVia;
+		delete n.enteredViaEdges;
 		n.updatedAt = ctx.now;
 	}
+	if (wf.pendingLoopReentries) {
+		for (const pendingTarget of Object.keys(wf.pendingLoopReentries)) {
+			if (pendingTarget !== targetNodeId && resetSet.has(pendingTarget)) {
+				delete wf.pendingLoopReentries[pendingTarget];
+			}
+		}
+		if (Object.keys(wf.pendingLoopReentries).length === 0) delete wf.pendingLoopReentries;
+	}
 	for (const e of wf.edges) {
-		if (e.id === back.id) continue;
+		if (backIdSet.has(e.id)) continue;
 		const st = edgeState(wf, e);
-		// Reset tokens on forward edges inside/leaving the reset set so they re-fire cleanly.
-		if (!e.back && resetSet.has(e.from)) {
+		// Reset tokens on ALL non-triggering edges (forward AND prior-round back-edges) leaving `resetSet`
+		// so stale `✓ fired` indicators never linger into later rounds (outer/shared-header `runs` stay intact).
+		if (resetSet.has(e.from)) {
 			st.token = "none";
 		}
 		// Reset run counters ONLY on strictly inner cycles: the edge must remain on a cycle inside the body
-		// with `back.to` removed (so outer-loop bound edges, even when not adjacent to `back.to`, keep their
+		// with `targetNodeId` removed (so outer-loop bound edges, even when not adjacent to `targetNodeId`, keep their
 		// count), and must not also lie on a cycle through the header (overlapping loops sharing the edge).
 		if (
 			body.has(e.from) &&
 			body.has(e.to) &&
-			e.from !== back.to &&
-			e.to !== back.to &&
+			e.from !== targetNodeId &&
+			e.to !== targetNodeId &&
 			reachable(innerAdj, e.to, e.from) &&
 			!liesOnHeaderCycle(e)
 		) {
@@ -1071,7 +1240,7 @@ function reenterLoop(
 			delete st.extraMax;
 		}
 	}
-	const target = ownNode(wf, back.to);
+	const target = ownNode(wf, targetNodeId);
 	if (!target) return;
 	if (target.state === "running" && target.kind === "run") {
 		fx.abortRuns.push(target.id);
@@ -1080,8 +1249,119 @@ function reenterLoop(
 		fx.cancelTasks.push({ nodeId: target.id, taskId: target.taskId });
 	}
 	target.state = "waiting";
-	target.enteredVia = back.id;
+	target.enteredVia = backs[backs.length - 1]!.id;
+	if (backs.length > 1) target.enteredViaEdges = backs.map((b) => b.id);
+	else delete target.enteredViaEdges;
 	activateNode(ctx, wf, target, fx, feedback, triggerSender);
+}
+
+/**
+ * Flush any deferred loop re-entry whose parallel siblings have finished cleanly:
+ * - If all queued entries remain within budget, increments `runs` and fires `reenterLoop` ONCE with merged
+ *   feedback (and `enteredViaEdges` piping every failed sibling's deliverable).
+ * - If any queued entry exhausted its `max` budget, blocks the exhausted node(s) cleanly with a combined
+ *   reason summarizing all sibling failures (without charging phantom runs to non-exhausted siblings).
+ */
+function flushPendingLoopReentries(ctx: EngineCtx, wf: GraphWorkflowRecord, fx: Effects): boolean {
+	if (!wf.pendingLoopReentries) return false;
+	const { fwd, rev } = buildForwardAdjacency(wf);
+	const edgeById = new Map(wf.edges.map((e) => [e.id, e]));
+	let dirty = false;
+
+	for (const targetId of Object.keys(wf.pendingLoopReentries)) {
+		const pendingMap = wf.pendingLoopReentries;
+		const pending = pendingMap ? ownRecordValue(pendingMap, targetId) : undefined;
+		if (!pendingMap || !pending) continue;
+		const validEntries: Array<{ entry: GraphPendingLoopEntry; edge: GraphEdge }> = [];
+		for (const entry of pending.entries) {
+			const edge = edgeById.get(entry.edgeId);
+			if (edge && edge.back && edge.to === targetId && ownNode(wf, entry.fromNodeId)) {
+				validEntries.push({ entry, edge });
+			}
+		}
+		if (validEntries.length === 0) {
+			delete pendingMap[targetId];
+			if (Object.keys(pendingMap).length === 0) delete wf.pendingLoopReentries;
+			dirty = true;
+			continue;
+		}
+		const backs = validEntries.map((v) => v.edge);
+		const { resetSet } = computeLoopResetScope(wf, targetId, backs, fwd);
+		const siblings = findParallelSiblingsInResetSet(
+			wf,
+			targetId,
+			validEntries.map((v) => v.entry.fromNodeId),
+			resetSet,
+			fwd,
+			rev,
+		);
+		if (siblings.running.length > 0) continue;
+		// If an unrelated parallel sibling crashed or was explicitly cancelled, preserve its halted state so
+		// `settleQuiescence` surfaces the failure/cancellation instead of wiping it via a loop reset.
+		if (siblings.halted.length > 0) continue;
+
+		delete pendingMap[targetId];
+		if (Object.keys(pendingMap).length === 0) delete wf.pendingLoopReentries;
+
+		const exhaustedItems: Array<{ entry: GraphPendingLoopEntry; edge: GraphEdge; runs: number; effMax: number }> = [];
+		for (const item of validEntries) {
+			const st = edgeState(wf, item.edge);
+			const effMax = effectiveEdgeMax(item.edge, st);
+			if (item.entry.exhausted === true || (effMax !== undefined && st.runs >= effMax)) {
+				exhaustedItems.push({
+					...item,
+					runs: st.runs,
+					effMax: effMax ?? st.runs,
+				});
+			}
+		}
+
+		if (exhaustedItems.length > 0) {
+			const first = exhaustedItems[0]!;
+			const extraExhausted =
+				exhaustedItems.length > 1
+					? ` (+ ${exhaustedItems
+							.slice(1)
+							.map((x) => `${x.edge.from} -> ${x.edge.to} (${x.runs}/${x.effMax})`)
+							.join(", ")})`
+					: "";
+			const detailParts = validEntries
+				.map((v) => {
+					const text = redactCommandSecrets(v.entry.feedback).trim();
+					return text ? `[${v.entry.fromNodeId}] ${text}` : undefined;
+				})
+				.filter((s): s is string => Boolean(s));
+			const combinedReason =
+				detailParts.length > 0
+					? `loop limit reached on ${first.edge.from} -> ${first.edge.to} (${first.runs}/${first.effMax})${extraExhausted}: ${detailParts.join(" | ")}`
+					: first.entry.exhaustedReason ??
+						`loop limit reached on ${first.edge.from} -> ${first.edge.to} (${first.runs}/${first.effMax})${extraExhausted}`;
+			for (const ex of exhaustedItems) {
+				const src = ownNode(wf, ex.entry.fromNodeId);
+				if (!src) continue;
+				src.state = "blocked";
+				src.blockReason = combinedReason;
+				src.blockedLoopEdges = [ex.edge.id];
+				src.updatedAt = ctx.now;
+			}
+			fx.blocked.push({ nodeId: first.entry.fromNodeId, reason: combinedReason });
+			dirty = true;
+			continue;
+		}
+
+		const blocks: string[] = [];
+		let triggerSender: string | undefined;
+		for (const item of validEntries) {
+			const st = edgeState(wf, item.edge);
+			st.runs += 1;
+			st.token = "fired";
+			blocks.push(formatLoopFeedbackBlock(wf.id, item.edge, st, item.entry.feedback));
+			if (item.entry.triggerSender) triggerSender = item.entry.triggerSender;
+		}
+		reenterLoop(ctx, wf, targetId, backs, fx, blocks.join("\n\n"), triggerSender);
+		dirty = true;
+	}
+	return dirty;
 }
 
 /**
@@ -1089,6 +1369,9 @@ function reenterLoop(
  *
  * Checks `max=N` budget on ANY matched edge (whether forward or back-edge!), so `audit -> fix (fail, max=2)`
  * stops cleanly after 2 failed fix rounds without launching a wasted 3rd fix.
+ * When a back-edge fires while parallel sibling nodes in the loop reset scope are still running, defers
+ * re-entry until those siblings finish, sends them a live non-disruptive notice of what already failed,
+ * and merges all collected sibling failure reports into a single re-entry of `back.to`.
  */
 function routeCompletion(
 	ctx: EngineCtx,
@@ -1100,7 +1383,98 @@ function routeCompletion(
 	const outs = wf.edges.filter((e) => e.from === node.id);
 	const matched = outs.filter((e) => edgeMatchesOutcome(e, node));
 
-	// Check cycle budget on EVERY matched edge that carries `max=N` (forward OR back!).
+	const back = matched.find((e) => e.back);
+	if (back) {
+		const st = edgeState(wf, back);
+		const effMax = effectiveEdgeMax(back, st);
+		const isExhausted = effMax !== undefined && st.runs >= effMax;
+		const detail = redactCommandSecrets(failReason ?? node.outputSummary ?? "").trim();
+		const exhaustedReason = isExhausted
+			? `loop limit reached on ${back.from} -> ${back.to} (${st.runs}/${effMax})${detail ? `: ${detail}` : ""}`
+			: undefined;
+
+		const { fwd, rev } = buildForwardAdjacency(wf);
+		const existingPending = wf.pendingLoopReentries ? ownRecordValue(wf.pendingLoopReentries, back.to) : undefined;
+		const edgeById = new Map(wf.edges.map((e) => [e.id, e]));
+		const combinedBacks: GraphEdge[] = [];
+		const combinedFromIds: string[] = [];
+		if (existingPending) {
+			for (const pe of existingPending.entries) {
+				const prevEdge = edgeById.get(pe.edgeId);
+				if (prevEdge && prevEdge.back && prevEdge.to === back.to && !combinedBacks.some((b) => b.id === prevEdge.id)) {
+					combinedBacks.push(prevEdge);
+					combinedFromIds.push(pe.fromNodeId);
+				}
+			}
+		}
+		if (!combinedBacks.some((b) => b.id === back.id)) {
+			combinedBacks.push(back);
+			combinedFromIds.push(node.id);
+		}
+		const { resetSet } = computeLoopResetScope(wf, back.to, combinedBacks, fwd);
+		const siblings = findParallelSiblingsInResetSet(wf, back.to, combinedFromIds, resetSet, fwd, rev);
+
+		const triggerSender = node.kind === "agent" ? node.assignedMember : undefined;
+		if (siblings.running.length > 0 || existingPending) {
+			const entry: GraphPendingLoopEntry = {
+				edgeId: back.id,
+				fromNodeId: node.id,
+				feedback: detail,
+				...(triggerSender ? { triggerSender } : {}),
+				...(isExhausted ? { exhausted: true, exhaustedReason } : {}),
+				at: ctx.now,
+			};
+			if (!wf.pendingLoopReentries) {
+				wf.pendingLoopReentries = Object.create(null) as Record<string, GraphPendingLoopReentry>;
+			}
+			const bucket = ownRecordValue(wf.pendingLoopReentries, back.to);
+			if (bucket) {
+				const idx = bucket.entries.findIndex((e) => e.edgeId === back.id);
+				if (idx >= 0) bucket.entries[idx] = entry;
+				else bucket.entries.push(entry);
+			} else {
+				wf.pendingLoopReentries[back.to] = {
+					targetNodeId: back.to,
+					entries: [entry],
+					sinceAt: ctx.now,
+				};
+			}
+			if (siblings.running.length > 0) {
+				const fromLabel = nodeDisplayLabel(ctx.host, node);
+				for (const sib of siblings.running) {
+					if (sib.kind !== "agent" || !sib.assignedMember) continue;
+					fx.siblingNotices.push({
+						nodeId: sib.id,
+						member: sib.assignedMember,
+						...(sib.taskId ? { taskId: sib.taskId } : {}),
+						fromNodeId: node.id,
+						fromLabel,
+						targetNodeId: back.to,
+						summary: detail || `${node.id} returned fail`,
+						...(isExhausted ? { exhausted: true } : {}),
+					});
+				}
+			}
+			return;
+		}
+
+		if (isExhausted) {
+			const reason = exhaustedReason!;
+			node.state = "blocked";
+			node.blockReason = reason;
+			node.blockedLoopEdges = [back.id];
+			fx.blocked.push({ nodeId: node.id, reason });
+			return;
+		}
+
+		st.runs += 1;
+		st.token = "fired";
+		const feedback = formatLoopFeedbackBlock(wf.id, back, st, detail);
+		reenterLoop(ctx, wf, back.to, [back], fx, feedback, triggerSender);
+		return;
+	}
+
+	// Check cycle budget on EVERY matched forward edge that carries `max=N` (e.g. `audit -> fix (fail, max=2)`).
 	const exhausted: Array<{ edge: GraphEdge; runs: number; effMax: number }> = [];
 	for (const e of matched) {
 		const st = edgeState(wf, e);
@@ -1124,19 +1498,6 @@ function routeCompletion(
 		return;
 	}
 
-	const back = matched.find((e) => e.back);
-	if (back) {
-		const st = edgeState(wf, back);
-		st.runs += 1;
-		st.token = "fired";
-		const effMax = effectiveEdgeMax(back, st);
-		const bound = effMax !== undefined ? `${st.runs}/${effMax}` : `#${st.runs}`;
-		const header = `[workflow ${wf.id} · loop ${back.from} → ${back.to} ${bound}]`;
-		const detail = failReason ?? node.outputSummary ?? "";
-		reenterLoop(ctx, wf, back, fx, `${header}\n${redactCommandSecrets(detail)}`.trim());
-		return;
-	}
-
 	const isStandaloneReadOnlyEval =
 		wf.nodeOrder.length === 1 && outs.length === 0 && node.kind === "agent" && node.readOnly === true && !wf.worktreeId;
 	// A writable agent node with explicit pass/fail edges routes by verdict just like a verdict node
@@ -1152,8 +1513,13 @@ function routeCompletion(
 	}
 
 	for (const e of outs) {
-		if (e.back) continue;
 		const st = edgeState(wf, e);
+		if (e.back) {
+			// Node completed without taking this back-edge (e.g. passed on a later round): clear any stale
+			// `fired` token from an earlier round while preserving its historical `runs` counter.
+			st.token = "none";
+			continue;
+		}
 		if (matched.includes(e)) {
 			st.token = "fired";
 			st.runs += 1;
@@ -1184,6 +1550,12 @@ function advanceInLock(ctx: EngineCtx, wf: GraphWorkflowRecord, fx: Effects, act
 	let changed = true;
 	while (changed) {
 		changed = false;
+		if (flushPendingLoopReentries(ctx, wf, fx)) {
+			changed = true;
+			dirty = true;
+		}
+		const { fwd } = buildForwardAdjacency(wf);
+		const frozenByPending = computePendingReentryFrozenNodes(wf, fwd);
 		for (const e of wf.edges) {
 			if (ownNode(wf, e.from)) continue;
 			const st = edgeState(wf, e);
@@ -1198,6 +1570,7 @@ function advanceInLock(ctx: EngineCtx, wf: GraphWorkflowRecord, fx: Effects, act
 		for (const id of wf.nodeOrder) {
 			const node = ownNode(wf, id);
 			if (!node || node.state !== "waiting") continue;
+			if (frozenByPending.has(id)) continue;
 			const fwdIn = wf.edges.filter((e) => e.to === id && !e.back);
 			if (fwdIn.length === 0) continue;
 			const tokens = fwdIn.map((e) => edgeState(wf, e).token);
@@ -1211,6 +1584,7 @@ function advanceInLock(ctx: EngineCtx, wf: GraphWorkflowRecord, fx: Effects, act
 				continue;
 			}
 			delete node.enteredVia;
+			delete node.enteredViaEdges;
 			if (activateNode(ctx, wf, node, fx)) {
 				changed = true;
 				dirty = true;
@@ -1241,7 +1615,7 @@ function buildUpstreamPipeBlock(
 		(e) =>
 			e.to === node.id &&
 			ownEdgeStateOf(wf, e.id)?.token === "fired" &&
-			(!e.back || e.id === node.enteredVia),
+			(!e.back || e.id === node.enteredVia || Boolean(node.enteredViaEdges?.includes(e.id))),
 	);
 	const entries: string[] = [];
 	const seen = new Set<string>();
@@ -2744,6 +3118,16 @@ async function executeEffects(
 			if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
 			if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
 		}
+		for (const item of fx.siblingNotices) {
+			const liveWf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+			const liveSib = liveWf ? ownNode(liveWf, item.nodeId) : undefined;
+			if (!liveWf || liveWf.status !== "running" || !liveSib || liveSib.state !== "running") continue;
+			if (item.taskId && liveSib.taskId && liveSib.taskId !== item.taskId) continue;
+			const recipient = liveSib.assignedMember ?? item.member;
+			if (!recipient) continue;
+			const notice = formatSiblingFailureNotice(wfId, item);
+			void host.pool.say(recipient, notice, { spawn: false }).catch(() => {});
+		}
 	}
 	const inlineNotes: string[] = [];
 	if (warnings.length > 0) {
@@ -2917,6 +3301,7 @@ function settleQuiescence(
 		const cancelledNodes = nodes.filter((n) => n.state === "cancelled");
 		if (cancelledNodes.length > 0) {
 			wf.status = "cancelled";
+			delete wf.pendingLoopReentries;
 			wf.notifiedSeq = wf.activitySeq;
 			wf.updatedAt = Date.now();
 			markDirty();
@@ -4743,6 +5128,7 @@ export async function createWfForHost(
 			const edgeStates = Object.create(null) as Record<string, GraphEdgeState>;
 			for (const edge of component.edges) edgeStates[edge.id] = { token: "none", runs: 0 };
 			wf.edgeStates = edgeStates;
+			delete wf.pendingLoopReentries;
 			wf.edgeSeq = component.edgeSeq;
 			wf.entryNodes = [...component.entryNodes];
 			wf.outputNodes = [...component.outputNodes];
@@ -5319,6 +5705,7 @@ function formatGraphEdgeLabel(
 interface InFlightGraphTransitionPlan {
 	mergedNodes: Record<string, GraphNodeRecord>;
 	nextEdgeStates: Record<string, GraphEdgeState>;
+	nextPendingLoopReentries?: Record<string, GraphPendingLoopReentry>;
 	addedEdges: string[];
 	removedEdges: string[];
 	hasStructuralDiff: boolean;
@@ -5496,6 +5883,13 @@ function planInFlightGraphTransition(
 					if (remapped) clonedNode.enteredVia = remapped;
 					else delete clonedNode.enteredVia;
 				}
+				if (clonedNode.enteredViaEdges?.length) {
+					const remapped = clonedNode.enteredViaEdges
+						.map((oldId) => oldEdgeIdToNewEdgeId.get(oldId))
+						.filter((newId): newId is string => Boolean(newId));
+					if (remapped.length > 0) clonedNode.enteredViaEdges = remapped;
+					else delete clonedNode.enteredViaEdges;
+				}
 				if (clonedNode.blockedLoopEdges?.length) {
 					const remapped = clonedNode.blockedLoopEdges
 						.map((oldId) => oldEdgeIdToNewEdgeId.get(oldId))
@@ -5506,6 +5900,32 @@ function planInFlightGraphTransition(
 				mergedNodes[id] = clonedNode;
 			}
 		}
+	}
+
+	let nextPendingLoopReentries: Record<string, GraphPendingLoopReentry> | undefined;
+	if (liveWf.pendingLoopReentries) {
+		const newEdgeById = new Map(compiled.edges.map((e) => [e.id, e]));
+		const remapped = Object.create(null) as Record<string, GraphPendingLoopReentry>;
+		let hasPending = false;
+		for (const [targetId, bucket] of Object.entries(liveWf.pendingLoopReentries)) {
+			if (!Object.hasOwn(liveWf.pendingLoopReentries, targetId) || !bucket || !Object.hasOwn(mergedNodes, targetId)) {
+				continue;
+			}
+			const entries: GraphPendingLoopEntry[] = [];
+			for (const entry of bucket.entries) {
+				const newEdgeId = oldEdgeIdToNewEdgeId.get(entry.edgeId);
+				const newEdge = newEdgeId ? newEdgeById.get(newEdgeId) : undefined;
+				if (!newEdge || !newEdge.back || newEdge.to !== targetId || !Object.hasOwn(mergedNodes, entry.fromNodeId)) {
+					continue;
+				}
+				entries.push({ ...entry, edgeId: newEdge.id });
+			}
+			if (entries.length > 0) {
+				remapped[targetId] = { targetNodeId: targetId, entries, sinceAt: bucket.sinceAt };
+				hasPending = true;
+			}
+		}
+		if (hasPending) nextPendingLoopReentries = remapped;
 	}
 
 	const outputChanged =
@@ -5525,6 +5945,7 @@ function planInFlightGraphTransition(
 		plan: {
 			mergedNodes,
 			nextEdgeStates,
+			...(nextPendingLoopReentries ? { nextPendingLoopReentries } : {}),
 			addedEdges,
 			removedEdges,
 			hasStructuralDiff,
@@ -5888,6 +6309,11 @@ async function applyInFlightGraphPatchForHost(
 		liveWf.outputNodes = [...compiled.outputNodes];
 		liveWf.edges = compiled.edges.map((e) => ({ ...e }));
 		liveWf.edgeStates = livePlan.plan.nextEdgeStates;
+		if (livePlan.plan.nextPendingLoopReentries) {
+			liveWf.pendingLoopReentries = livePlan.plan.nextPendingLoopReentries;
+		} else {
+			delete liveWf.pendingLoopReentries;
+		}
 		liveWf.edgeSeq = Math.max(liveWf.edgeSeq, compiled.edges.length);
 		liveWf.isSingleShortcut = false;
 		liveWf.topologyVersion = ver;
@@ -6400,6 +6826,7 @@ async function updateSingleWfForHost(
 			}
 
 			for (const bn of liveBlockedNodes) {
+				if (bn.state !== "blocked") continue;
 				const failReason = extractBlockedFailReason(bn);
 				bn.state = bn.verdict === "fail" ? "failed" : bn.verdict === "pass" ? "passed" : "done";
 				delete bn.blockReason;
@@ -6998,6 +7425,7 @@ export async function finishWfForHost(
 						}
 					}
 					live.status = "cancelled";
+					delete live.pendingLoopReentries;
 					live.updatedAt = Date.now();
 					const snap = structuredClone(live);
 					markDirty();
