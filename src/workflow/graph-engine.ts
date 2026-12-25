@@ -752,16 +752,30 @@ function verdictMatches(when: string, verdict: string | undefined): boolean {
 	return false;
 }
 
+function evaluateExternalRefNode(
+	e: GraphEdge,
+	refNode: { state?: string; verdict?: string } | undefined,
+): GraphEdgeToken {
+	if (!refNode) return "skipped";
+	if (
+		refNode.state === "waiting" ||
+		refNode.state === "running" ||
+		refNode.state === "skipped" ||
+		refNode.state === "cancelled"
+	) {
+		return "skipped";
+	}
+	const verdict =
+		refNode.state === "blocked" || refNode.state === "failed" || refNode.verdict === "fail" ? "fail" : "pass";
+	return verdictMatches(e.when, verdict) ? "fired" : "skipped";
+}
+
 function evaluateExternalEdge(ctx: EngineCtx, e: GraphEdge): GraphEdgeToken {
 	const ext = lookupExternalSource(ctx.host, e.from, ctx.wfHistoryMap, ctx.taskHistoryMap);
 	if (ext.liveWf) {
 		if (ext.liveWf.status === "running") return "none";
 		if (ext.liveWf.status === "cancelled") return "skipped";
-		const refNode = e.ref ? ownNode(ext.liveWf, e.ref) : undefined;
-		if (refNode) {
-			const verdict = refNode.state === "blocked" || refNode.state === "failed" || refNode.verdict === "fail" ? "fail" : "pass";
-			return verdictMatches(e.when, verdict) ? "fired" : "skipped";
-		}
+		if (e.ref) return evaluateExternalRefNode(e, ownNode(ext.liveWf, e.ref));
 		const singleNode =
 			ext.liveWf.nodeOrder.length === 1 ? ownNode(ext.liveWf, ext.liveWf.nodeOrder[0]!) : undefined;
 		const verdict = ext.liveWf.status === "blocked" || singleNode?.verdict === "fail" ? "fail" : "pass";
@@ -769,11 +783,7 @@ function evaluateExternalEdge(ctx: EngineCtx, e: GraphEdge): GraphEdgeToken {
 	}
 	if (ext.histWf) {
 		if (ext.histWf.status !== "completed") return "skipped";
-		const refSummary = e.ref ? ext.histWf.nodeSummary.find((n) => n.id === e.ref) : undefined;
-		if (refSummary) {
-			const verdict = refSummary.state === "blocked" || refSummary.state === "failed" || refSummary.verdict === "fail" ? "fail" : "pass";
-			return verdictMatches(e.when, verdict) ? "fired" : "skipped";
-		}
+		if (e.ref) return evaluateExternalRefNode(e, ext.histWf.nodeSummary.find((n) => n.id === e.ref));
 		const singleFailed =
 			ext.histWf.nodeCount === 1 &&
 			ext.histWf.nodeSummary.length === 1 &&

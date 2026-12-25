@@ -2267,4 +2267,101 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect(readWorkflowLedger(h.paths).workflows[clone.wfId!]!.nodes.ot!.kind).toBe("run");
 		expect((await h.rt.finishWf("boss", { wfId: clone.wfId!, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("skips external <wfId>/<nodeId> edges when the referenced node was skipped, left waiting on upstream block, or deleted by update_wf", async () => {
+		const h = makeHarness("steward-ext-ref-skip-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+			{ name: "r1", codename: "Cai", role: "reviewer" },
+		]);
+
+		// Case 1: Upstream conditional branch `onPass` is skipped (r1 returns fail -> `onFail` runs instead) and archives completed.
+		const up1 = await h.rt.createWf("boss", {
+			name: "Branching upstream",
+			nodes: {
+				check: { target: "r1", goal: "Check condition", readOnly: true },
+				onPass: { target: "w1", goal: "Pass branch", readOnly: true },
+				onFail: { target: "w1", goal: "Fail branch", readOnly: true },
+			},
+			edges: ["check -> onPass (pass)", "check -> onFail (fail)"],
+		});
+		expect(up1.ok, up1.message).toBe(true);
+		const up1Id = up1.wfId!;
+		await h.waitForMemberRunning("r1");
+
+		// Downstream depends specifically on the `onPass` node (which will be skipped).
+		const down1 = await h.rt.createWf("boss", {
+			name: "Depends on skipped branch",
+			nodes: { after: { target: "w2", goal: "Run only if onPass ran", readOnly: true } },
+			edges: [`${up1Id}/onPass -> after (pass)`],
+		});
+		expect(down1.ok, down1.message).toBe(true);
+		const down1Id = down1.wfId!;
+
+		const checkTaskId = readWorkflowLedger(h.paths).workflows[up1Id]!.nodes.check!.taskId!;
+		expect(h.deliverAs("r1", checkTaskId, "Condition failed", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("w1");
+		const onFailTaskId = readWorkflowLedger(h.paths).workflows[up1Id]!.nodes.onFail!.taskId!;
+		await waitFor(() => h.rt.assignedTasks.has(onFailTaskId), 5_000, "onFail task in ledger");
+		const onFailDeliver = h.deliverAs("w1", onFailTaskId, "Handled failure", { verdict: "pass" });
+		expect(onFailDeliver.ok, onFailDeliver.text).toBe(true);
+
+		// Downstream must skip `after` and archive without ever dispatching `w2`.
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[down1Id], 10_000, "down1 settled without running w2");
+		expect(h.runPrompts.filter((p) => p.member === "w2")).toEqual([]);
+		const down1Hist = readWorkflowHistory(h.paths).find((r) => r.id === down1Id);
+		expect(down1Hist?.nodeSummary.find((n) => n.id === "after")?.state).toBe("skipped");
+
+		// Case 2: Upstream blocks at `first` leaving `second` in `waiting`, and a second downstream targets `deleted` removed via update_wf.
+		const up2 = await h.rt.createWf("boss", {
+			name: "Blocking upstream",
+			nodes: {
+				first: { target: "r1", goal: "First gate", readOnly: true },
+				second: { target: "w1", goal: "Second step", readOnly: true },
+				removed: { target: "w1", goal: "Removable step", readOnly: true },
+			},
+			edges: ["first -> second (pass)", "second -> removed (pass)"],
+		});
+		expect(up2.ok, up2.message).toBe(true);
+		const up2Id = up2.wfId!;
+		await h.waitForMemberRunning("r1");
+
+		const downWaiting = await h.rt.createWf("boss", {
+			name: "Depends on waiting node",
+			nodes: { after: { target: "w2", goal: "Should skip on waiting", readOnly: true } },
+			edges: [`${up2Id}/second -> after (pass)`],
+		});
+		expect(downWaiting.ok, downWaiting.message).toBe(true);
+		const downRemoved = await h.rt.createWf("boss", {
+			name: "Depends on removed node",
+			nodes: { after: { target: "w2", goal: "Should skip on deleted ref", readOnly: true } },
+			edges: [`${up2Id}/removed -> after (pass)`],
+		});
+		expect(downRemoved.ok, downRemoved.message).toBe(true);
+
+		// Remove `removed` in-flight, then block `first` (fail with no outgoing fail edge) leaving `second` in `waiting`.
+		expect(
+			(
+				await h.rt.updateWf("boss", {
+					wfId: up2Id,
+					nodes: { removed: null },
+					edges: ["first -> second (pass)"],
+				})
+			).ok,
+		).toBe(true);
+		const firstTaskId = readWorkflowLedger(h.paths).workflows[up2Id]!.nodes.first!.taskId!;
+		expect(h.deliverAs("r1", firstTaskId, "Blocked before second", { verdict: "fail" }).ok).toBe(true);
+
+		await waitFor(
+			() =>
+				!readWorkflowLedger(h.paths).workflows[downWaiting.wfId!] &&
+				!readWorkflowLedger(h.paths).workflows[downRemoved.wfId!],
+			10_000,
+			"both downstreams skip without firing w2",
+		);
+		expect(h.runPrompts.filter((p) => p.member === "w2")).toEqual([]);
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === downWaiting.wfId!)?.nodeSummary[0]?.state).toBe("skipped");
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === downRemoved.wfId!)?.nodeSummary[0]?.state).toBe("skipped");
+		expect((await h.rt.finishWf("boss", { wfId: up2Id, outcome: "cancelled" })).ok).toBe(true);
+	});
 });
