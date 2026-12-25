@@ -43,6 +43,9 @@ function makeRuntime(dir: string): StewardRuntime {
 	rt.pool.setMemberDir = async () => {};
 	rt.pool.releaseMemberDir = async () => {};
 	rt.pool.abort = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+	rt.pool.runTask = async () => ({ status: "done", text: "done" });
 	return rt;
 }
 
@@ -216,5 +219,132 @@ describe("Temporary auto-release respects queued pool tasks", () => {
 		gates.get(`perm_bob:${bobTaskId}`)?.();
 		await rt.settlePending(5_000);
 		expect((await rt.finishTask("boss", bobTaskId, { outcome: "done" })).ok).toBe(true);
+	});
+
+	it("keeps a temporary pool inside an active temporary department warm across multiple waves until the department dissolves", async () => {
+		const dir = freshGitRepo("pool-temp-dept-waves");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "wave_mgr", codename: "WaveMgr", role: "manager", department: "wave-tf", temporary: true, departmentTemporary: true },
+			{ name: "wave_exp", codename: "WaveExp", role: "explorer", department: "wave-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		const createdPool = await rt.handlePoolAction("wave_mgr", {
+			action: "create",
+			name: "probes",
+			role: "explorer",
+			members: ["wave_exp"],
+		});
+		expect(createdPool.ok, createdPool.message).toBe(true);
+		expect(poolBy(loadTeam(rt.paths), "probes")?.temporary).toBe(true);
+
+		// Keep the temporary manager's mission active across multiple waves of pool work.
+		const gates = installGatedRunner(rt, new Set(["wave_mgr"]));
+		const mgrWf = await rt.createWf("boss", { target: "wave-tf", goal: "Run two-wave audit" });
+		expect(mgrWf.ok, mgrWf.message).toBe(true);
+		const mgrTaskId = [...readTaskLedger(rt.paths).values()].find((r) => r.target === "wave_mgr")?.taskId;
+		expect(mgrTaskId).toBeTruthy();
+		await waitFor(() => gates.has(`wave_mgr:${mgrTaskId}`));
+
+		// Wave 1 finishes completely (zero queued/active pool tasks remain): the pool & member must stay warm!
+		const wave1 = await rt.createWf("wave_mgr", { target: "probes", goal: "Wave 1 probe", readOnly: true });
+		expect(wave1.ok, wave1.message).toBe(true);
+		await waitFor(() => ![...readTaskLedger(rt.paths).values()].some((r) => r.target === "wave_exp"));
+		await rt.onPoolTaskSettled("probes");
+
+		const afterWave1 = loadTeam(rt.paths);
+		expect(poolBy(afterWave1, "probes"), "temp-dept pool must NOT auto-dissolve after wave 1").toBeDefined();
+		expect(poolBy(afterWave1, "probes")?.autoReleasePending).toBeUndefined();
+		expect(afterWave1.members.wave_exp, "temp-dept pool member must stay on roster for wave 2").toBeDefined();
+
+		// Wave 2 dispatches cleanly to the same surviving pool without re-hiring.
+		const wave2 = await rt.createWf("wave_mgr", { target: "probes", goal: "Wave 2 probe", readOnly: true });
+		expect(wave2.ok, wave2.message).toBe(true);
+		await waitFor(() => ![...readTaskLedger(rt.paths).values()].some((r) => r.target === "wave_exp"));
+		expect(poolBy(loadTeam(rt.paths), "probes")).toBeDefined();
+
+		// Once the temporary manager delivers, its workflow settles to awaiting_settlement; department + pool survive until Boss accepts via finish_wf.
+		const mgrDeliver = await rt.handleMemberRpc("wave_mgr", {
+			kind: "deliver",
+			requestId: "req-wave-mgr-deliver",
+			generation: loadTeam(rt.paths).members.wave_mgr?.generation ?? 1,
+			taskId: mgrTaskId!,
+			fields: { summary: "Two-wave audit complete" },
+			body: "### Summary\nTwo-wave audit complete",
+			expectedVersion: 1,
+		});
+		expect(mgrDeliver.ok, mgrDeliver.text).toBe(true);
+		gates.get(`wave_mgr:${mgrTaskId}`)?.();
+		await waitFor(() => rt.getWfText("boss", { wfId: mgrWf.wfId! }).includes("awaiting_settlement"));
+		expect(departmentBy(loadTeam(rt.paths), "wave-tf")).toBeDefined();
+		expect(poolBy(loadTeam(rt.paths), "probes")).toBeDefined();
+
+		const fin = await rt.finishWf("boss", { wfId: mgrWf.wfId! });
+		expect(fin.ok, fin.message).toBe(true);
+		const afterDept = loadTeam(rt.paths);
+		expect(departmentBy(afterDept, "wave-tf")).toBeUndefined();
+		expect(poolBy(afterDept, "probes")).toBeUndefined();
+		expect(afterDept.members.wave_exp).toBeUndefined();
+	});
+
+	it("aborts standalone temporary pool dissolution atomically if the pool receives concurrent work during stop", async () => {
+		const dir = freshGitRepo("pool-atomic-dissolve-race");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hireWithExistingMoves(
+			[{ name: "race_exp", codename: "RaceExp", role: "explorer", department: "", temporary: true }],
+			[],
+			undefined,
+			undefined,
+			[{ name: "race_pool", role: "explorer", temporary: true, hiredMembers: ["race_exp"], existingMembers: [] }],
+		);
+		expect(hired.ok, hired.message).toBe(true);
+
+		// Simulate a concurrent dispatch to `race_pool` landing right inside `pool.abort()` during auto-dissolve:
+		// because pool record removal runs inside the same commitRosterChange transaction as member firing,
+		// detecting the new queued pool task inside `beforeCommit` aborts the transaction cleanly so NEITHER
+		// the pool record NOR its member is deleted, and the concurrent task is immediately drained and completed.
+		let runCount = 0;
+		let releaseSecondRun: (() => void) | undefined;
+		rt.pool.runTask = async (member) => {
+			if (member === "race_exp") {
+				runCount += 1;
+				if (runCount === 2) {
+					await new Promise<void>((resolve) => {
+						releaseSecondRun = resolve;
+					});
+				}
+			}
+			return { status: "done", text: "done" };
+		};
+		const origAbort = rt.pool.abort.bind(rt.pool);
+		let tripped = false;
+		let concurrentTaskId = "";
+		rt.pool.abort = async (member: string) => {
+			if (member === "race_exp" && !tripped) {
+				tripped = true;
+				const queued = await rt.createTask("race_pool", "Concurrent wave 2 probe", "boss", undefined, { readOnly: true });
+				concurrentTaskId = queued.taskId;
+			}
+			await origAbort(member);
+		};
+
+		const w = await rt.createWf("boss", { target: "race_pool", goal: "Quick probe", readOnly: true });
+		expect(w.ok, w.message).toBe(true);
+		// Wait until the aborted dissolve drains the concurrent task onto the surviving pool member.
+		await waitFor(() => tripped && Boolean(concurrentTaskId) && releaseSecondRun !== undefined, 5_000);
+
+		const midTeam = loadTeam(rt.paths);
+		expect(poolBy(midTeam, "race_pool"), "aborted atomic dissolve must NOT delete the pool record").toBeDefined();
+		expect(midTeam.members.race_exp, "aborted atomic dissolve must NOT orphan or fire the member").toBeDefined();
+		expect(readTaskLedger(rt.paths).get(concurrentTaskId)?.target).toBe("race_exp");
+
+		// Finish the concurrent task -> now the standalone temporary pool dissolves and archives atomically.
+		releaseSecondRun?.();
+		await waitFor(() => !poolBy(loadTeam(rt.paths), "race_pool"), 5_000);
+		const finalTeam = loadTeam(rt.paths);
+		expect(poolBy(finalTeam, "race_pool")).toBeUndefined();
+		expect(finalTeam.members.race_exp).toBeUndefined();
+		expect(finalTeam.archived?.race_exp).toBeGreaterThan(0);
 	});
 });

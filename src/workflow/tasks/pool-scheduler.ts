@@ -59,7 +59,7 @@ export interface PoolSchedulerHooks {
 	queueTask(taskId: string, pending: QueuedTask, reportPath?: string): Promise<void>;
 	fireMembers(
 		names: string[],
-		options?: { actor?: string; archive?: boolean; note?: string },
+		options?: { actor?: string; archive?: boolean; note?: string; beforeCommit?: (disk: Team) => void },
 	): Promise<{ ok: boolean; message: string }>;
 	syncMemberContext(member: string, force?: boolean): Promise<void>;
 	onChange(): void;
@@ -1156,9 +1156,24 @@ export function drainPoolQueueForHost(
 	return { claimed };
 }
 
+const sweepingTempPools = new Set<string>();
+
+/** True when a pool belongs to a temporary department (or nested inside one); such pools follow the temporary department lifecycle instead of dissolving between waves. */
+function isPoolInsideTemporaryDepartment(team: Team, pool: MemberPool): boolean {
+	const dept = (pool.department ?? "").trim();
+	if (!dept) return false;
+	if (departmentBy(team, dept)?.temporary === true) return true;
+	return departmentAncestors(team, dept).some((anc) => anc.temporary === true);
+}
+
 /**
- * Auto-dissolve temporary pools once all their tasks are settled, zero waiting tasks remain,
+ * Auto-dissolve standalone temporary pools once all their tasks are settled, zero waiting tasks remain,
  * and no pool member holds an unmerged worktree or running background command.
+ *
+ * Pools inside a temporary department stay warm across waves and dissolve atomically with their temporary
+ * department when its mission finishes. Standalone temporary pools dissolve their pool record and archive/fire
+ * their members inside a single `commitRosterChange` transaction so crashes or concurrent dispatches can never
+ * orphan members or kill newly assigned work.
  */
 export async function sweepTemporaryPoolsForHost(
 	host: RuntimeHost,
@@ -1168,76 +1183,161 @@ export async function sweepTemporaryPoolsForHost(
 	if (host.closing || host.stopped || host.isPaused) return { dissolved };
 	const team = host.reload();
 	hooks.reloadAssignedTasks();
-	const tempPools = (team.pools ?? []).filter((p) => p.temporary === true && p.autoReleasePending === true);
+	const tempPools = (team.pools ?? []).filter(
+		(p) => p.temporary === true && p.autoReleasePending === true && !isPoolInsideTemporaryDepartment(team, p),
+	);
 	if (tempPools.length === 0) return { dissolved };
 
 	for (const pool of tempPools) {
-		if (countWaitingPoolTasks(host.assignedTasks, pool.name) > 0) continue;
-		const memberSet = new Set(pool.members);
-		const hasOpenTask = [...host.assignedTasks.values()].some((t) => memberSet.has(t.target));
-		if (hasOpenTask) continue;
-		const hasPending = [...host.pending.values()].some((j) => memberSet.has(j.target));
-		if (hasPending) continue;
-		const hasWorktree = host.worktreeList().some((wt) => wt.owner && memberSet.has(wt.owner));
-		if (hasWorktree) continue;
-		const hasBg = pool.members.some((m) => host.runningBgTasksOf(m).length > 0);
-		if (hasBg) continue;
-		const poolInLiveWorkflow = (
-			wfList: ReturnType<typeof readWorkflowLedger>["workflows"],
-			checkTeam: typeof team,
-			checkMemberSet: ReadonlySet<string>,
-		): boolean =>
-			Object.values(wfList).some((wf) => {
-				if (wf.status !== "running" && wf.status !== "awaiting_settlement" && wf.status !== "blocked") return false;
-				if (checkMemberSet.has(wf.owner)) return true;
-				if (wf.contributors.some((c) => checkMemberSet.has(c))) return true;
-				return Object.values(wf.nodes).some(
-					(n) =>
-						(n.assignedMember && checkMemberSet.has(n.assignedMember)) ||
-						(n.kind === "agent" && n.target && (poolBy(checkTeam, n.target)?.name === pool.name || checkMemberSet.has(n.target))),
-				);
-			});
-		if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows, team, memberSet)) continue;
+		const sweepKey = `${host.paths.root}\0${pool.name}`;
+		if (sweepingTempPools.has(sweepKey)) continue;
+		sweepingTempPools.add(sweepKey);
+		try {
+			const freshTeam = host.reload();
+			hooks.reloadAssignedTasks();
+			const currentPool = poolBy(freshTeam, pool.name);
+			if (
+				!currentPool ||
+				currentPool.temporary !== true ||
+				currentPool.autoReleasePending !== true ||
+				isPoolInsideTemporaryDepartment(freshTeam, currentPool)
+			) {
+				continue;
+			}
+			if (countWaitingPoolTasks(host.assignedTasks, currentPool.name) > 0) continue;
+			const memberSet = new Set(currentPool.members);
+			const hasOpenTask = [...host.assignedTasks.values()].some((t) => memberSet.has(t.target));
+			if (hasOpenTask) continue;
+			const hasPending = [...host.pending.values()].some((j) => memberSet.has(j.target));
+			if (hasPending) continue;
+			const hasWorktree = host.worktreeList().some((wt) => wt.owner && memberSet.has(wt.owner));
+			if (hasWorktree) continue;
+			const hasBg = currentPool.members.some((m) => host.runningBgTasksOf(m).length > 0);
+			if (hasBg) continue;
+			const poolInLiveWorkflow = (
+				wfList: ReturnType<typeof readWorkflowLedger>["workflows"],
+				checkTeam: typeof team,
+				checkMemberSet: ReadonlySet<string>,
+			): boolean =>
+				Object.values(wfList).some((wf) => {
+					if (wf.status !== "running" && wf.status !== "awaiting_settlement" && wf.status !== "blocked") return false;
+					if (checkMemberSet.has(wf.owner)) return true;
+					if (wf.contributors.some((c) => checkMemberSet.has(c))) return true;
+					return Object.values(wf.nodes).some(
+						(n) =>
+							(n.assignedMember && checkMemberSet.has(n.assignedMember)) ||
+							(n.kind === "agent" &&
+								n.target &&
+								(poolBy(checkTeam, n.target)?.name === currentPool.name || checkMemberSet.has(n.target))),
+					);
+				});
+			if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows, freshTeam, memberSet)) continue;
 
-		let membersToRelease: string[] = [];
-		let dissolvedNow = false;
-		withStateLock(host.paths, () => {
-			if (host.closing || host.stopped || host.isPaused) return;
-			const disk = loadTeam(host.paths);
-			const livePool = poolBy(disk, pool.name);
-			if (!livePool || livePool.temporary !== true || livePool.autoReleasePending !== true) return;
-			const liveLedger = readTaskLedger(host.paths);
-			if (countWaitingPoolTasks(liveLedger, livePool.name) > 0) return;
-			const liveMemberSet = new Set(livePool.members);
-			if ([...liveLedger.values()].some((t) => liveMemberSet.has(t.target))) return;
-			if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows, disk, liveMemberSet)) return;
-			membersToRelease = livePool.members.filter((m) => Boolean(disk.members[m]));
-			dissolvePoolRecord(disk, livePool.name);
-			alignPools(disk);
-			saveTeamNow(host.paths, disk);
-			dissolvedNow = true;
-		});
-		if (!dissolvedNow) continue;
-		host.reload();
-		if (membersToRelease.length > 0) {
-			await hooks.fireMembers(membersToRelease, {
+			const candidateMembers = currentPool.members.filter((m) => Boolean(freshTeam.members[m]));
+			if (candidateMembers.length === 0) {
+				let dissolvedNow = false;
+				withStateLock(host.paths, () => {
+					if (host.closing || host.stopped || host.isPaused) return;
+					const disk = loadTeam(host.paths);
+					const livePool = poolBy(disk, currentPool.name);
+					if (
+						!livePool ||
+						livePool.temporary !== true ||
+						livePool.autoReleasePending !== true ||
+						isPoolInsideTemporaryDepartment(disk, livePool)
+					) {
+						return;
+					}
+					if (livePool.members.some((m) => Boolean(disk.members[m]))) return;
+					const liveLedger = readTaskLedger(host.paths);
+					if (countWaitingPoolTasks(liveLedger, livePool.name) > 0) return;
+					const liveMemberSet = new Set(livePool.members);
+					if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows, disk, liveMemberSet)) return;
+					dissolvePoolRecord(disk, livePool.name);
+					alignPools(disk);
+					saveTeamNow(host.paths, disk);
+					dissolvedNow = true;
+				});
+				if (!dissolvedNow) continue;
+				host.reload();
+				dissolved.push(currentPool.name);
+				continue;
+			}
+
+			const candidateSet = new Set(candidateMembers);
+			const res = await hooks.fireMembers(candidateMembers, {
 				actor: "system",
 				archive: true,
-				note: `temporary pool "${pool.name}" auto-dissolved`,
+				note: `temporary pool "${currentPool.name}" auto-dissolved`,
+				beforeCommit: (disk) => {
+					if (host.closing || host.stopped || host.isPaused) {
+						throw new Error("runtime closed or paused; temporary pool auto-dissolve skipped");
+					}
+					const livePool = poolBy(disk, currentPool.name);
+					if (
+						!livePool ||
+						livePool.temporary !== true ||
+						livePool.autoReleasePending !== true ||
+						isPoolInsideTemporaryDepartment(disk, livePool)
+					) {
+						throw new Error(`temporary pool "${currentPool.name}" changed concurrently; auto-dissolve skipped`);
+					}
+					const liveMembers = livePool.members.filter((m) => Boolean(disk.members[m]));
+					if (
+						liveMembers.length !== candidateMembers.length ||
+						liveMembers.some((m) => !candidateSet.has(m))
+					) {
+						throw new Error(`temporary pool "${currentPool.name}" membership changed concurrently; auto-dissolve skipped`);
+					}
+					const liveLedger = readTaskLedger(host.paths);
+					if (countWaitingPoolTasks(liveLedger, livePool.name) > 0) {
+						throw new Error(`temporary pool "${currentPool.name}" received queued task(s); auto-dissolve skipped`);
+					}
+					const liveMemberSet = new Set(livePool.members);
+					if ([...liveLedger.values()].some((t) => liveMemberSet.has(t.target))) {
+						throw new Error(`temporary pool "${currentPool.name}" member received open task(s); auto-dissolve skipped`);
+					}
+					if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows, disk, liveMemberSet)) {
+						throw new Error(`temporary pool "${currentPool.name}" referenced by live workflow; auto-dissolve skipped`);
+					}
+					if (host.worktreeList().some((wt) => wt.owner && liveMemberSet.has(wt.owner))) {
+						throw new Error(`temporary pool "${currentPool.name}" member holds an unmerged worktree; auto-dissolve skipped`);
+					}
+					if (liveMembers.some((m) => host.runningBgTasksOf(m).length > 0)) {
+						throw new Error(`temporary pool "${currentPool.name}" member has running bg_task(s); auto-dissolve skipped`);
+					}
+					dissolvePoolRecord(disk, livePool.name);
+					alignPools(disk);
+				},
 			});
+			if (res.ok) {
+				dissolved.push(currentPool.name);
+			} else {
+				// If a concurrent pool task arrived while members were temporarily in `stoppingMembers` and aborted
+				// dissolution, immediately drain the queue now that the members are back open so the task does not wait.
+				drainPoolQueueForHost(host, hooks, currentPool.name);
+			}
+		} finally {
+			sweepingTempPools.delete(sweepKey);
 		}
-		dissolved.push(pool.name);
 	}
 	if (dissolved.length > 0) hooks.onChange();
 	return { dissolved };
 }
 
-/** Mark a temporary pool as ready for auto-dissolve once one of its tasks finishes. */
+/** Mark a standalone temporary pool as ready for auto-dissolve once one of its tasks finishes. */
 export function markTemporaryPoolAutoReleasePending(host: RuntimeHost, poolName: string): void {
 	withStateLock(host.paths, () => {
 		const disk = loadTeam(host.paths);
 		const pool = poolBy(disk, poolName);
-		if (!pool || pool.temporary !== true || pool.autoReleasePending === true) return;
+		if (
+			!pool ||
+			pool.temporary !== true ||
+			pool.autoReleasePending === true ||
+			isPoolInsideTemporaryDepartment(disk, pool)
+		) {
+			return;
+		}
 		pool.autoReleasePending = true;
 		saveTeamNow(host.paths, disk);
 	});

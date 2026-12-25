@@ -2554,13 +2554,13 @@ export class StewardRuntime {
 	async fire(
 		names: string[],
 		actor?: string,
-		options: { archive?: boolean; note?: string } = {},
+		options: { archive?: boolean; note?: string; beforeCommit?: (disk: Team) => void } = {},
 	): Promise<{ ok: boolean; message: string }> {
 		// // Dropping the paused entry must use the identity of "the one really removed from the roster"; `locate` must not be called here first:
 		// // `roster.fire` reloads and re-resolves the codename itself, and the codename may have been reassigned during the wait; when the two lookups diverge
 		// // the name computed here is **somebody else's** — the dropped entry would belong to a member still on the roster and still paused,
 		// // who could then never be woken again (`prunePausedMembers` is purely in memory, so a wrong drop takes effect immediately).
-		if (options.archive === true) return this.fireArchived(names, actor, options.note);
+		if (options.archive === true) return this.fireArchived(names, actor, options.note, options.beforeCommit);
 		const result = await this.roster.fire(names, actor);
 		if (result.ok) this.prunePausedIdentities(result.targets ?? []);
 		return result;
@@ -2571,7 +2571,12 @@ export class StewardRuntime {
 	 * the same roster/ledger cleanup as `fire`, but the members are recorded in `archived` instead of a 30-min `recall` entry,
 	 * matching temporary member / temporary department auto-release, so they cannot be recalled back.
 	 */
-	private async fireArchived(names: string[], actor = "boss", note?: string): Promise<{ ok: boolean; message: string }> {
+	private async fireArchived(
+		names: string[],
+		actor = "boss",
+		note?: string,
+		beforeCommit?: (disk: Team) => void,
+	): Promise<{ ok: boolean; message: string }> {
 		this.reload();
 		if (names.length === 0) return { ok: false, message: "fire needs at least one name" };
 		const unique = [...new Set(names.map((raw) => locate(this.team, raw)?.name ?? raw))];
@@ -2603,6 +2608,7 @@ export class StewardRuntime {
 						throw new Error(`Roster changed: ${target.name} is now a different generation; temporary release was not executed`);
 					}
 				}
+				beforeCommit?.(disk);
 				fired = fireMembers(disk, this.paths, unique);
 				const archivedMap = Object.assign(Object.create(null) as Record<string, number>, disk.archived);
 				for (const member of fired) archivedMap[member.name] = now;
@@ -3784,6 +3790,7 @@ export class StewardRuntime {
 				const res = await this.fire(names, opts?.actor ?? "boss", {
 					archive: opts?.archive === true,
 					...(opts?.note ? { note: opts.note } : {}),
+					...(opts?.beforeCommit ? { beforeCommit: opts.beforeCommit } : {}),
 				});
 				return { ok: res.ok, message: res.message };
 			},
