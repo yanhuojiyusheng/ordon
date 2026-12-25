@@ -6,6 +6,7 @@ import { describeToolForTimeout, RackProcess } from "../../src/rack/host.ts";
 import {
 	boundToolStartArgs,
 	MAX_PROTOCOL_FRAME_CHARS,
+	serializeBoundedProtocolFrame,
 	summarizeToolStartArgs,
 	type RackEvent,
 } from "../../src/rack/rack-protocol.ts";
@@ -162,6 +163,86 @@ it("tool_start frame bound: the host accepts the bounded frame through real fram
 		expect(killed).toEqual([]);
 		expect(events).toHaveLength(2);
 		expect(written, "no outbound frame was needed for inbound parsing").toEqual([]);
+	} finally {
+		rackState(rack).child = undefined;
+		rackState(rack).disposed = true;
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+	}
+});
+
+it("serializeBoundedProtocolFrame: caps >8MiB settled and reply frames below MAX_PROTOCOL_FRAME_CHARS without killing the shared rack", () => {
+	// Fast path preserves small frames verbatim.
+	const small = {
+		type: "event",
+		name: "w1",
+		event: { kind: "settled", id: "p-1", text: "short answer", generation: 2 },
+	};
+	expect(serializeBoundedProtocolFrame(small)).toBe(JSON.stringify(small));
+
+	// >8MiB `settled` event (e.g. a noisy worker dumping huge text) is truncated safely below the protocol cap
+	// while keeping correlation fields (`id`, `generation`, `kind`) and an explicit truncation notice.
+	const hugeSettled = {
+		type: "event",
+		name: "w1",
+		event: {
+			kind: "settled",
+			id: "p-huge",
+			text: `HEAD-MARKER ${"a".repeat(MAX_PROTOCOL_FRAME_CHARS + 32_768)}`,
+			generation: 3,
+		},
+	};
+	const serializedSettled = serializeBoundedProtocolFrame(hugeSettled);
+	expect(serializedSettled.length).toBeLessThanOrEqual(MAX_PROTOCOL_FRAME_CHARS);
+	const parsedSettled = JSON.parse(serializedSettled) as {
+		type: string;
+		name: string;
+		event: { kind: string; id: string; text: string; generation: number };
+	};
+	expect(parsedSettled.type).toBe("event");
+	expect(parsedSettled.name).toBe("w1");
+	expect(parsedSettled.event.kind).toBe("settled");
+	expect(parsedSettled.event.id).toBe("p-huge");
+	expect(parsedSettled.event.generation).toBe(3);
+	expect(parsedSettled.event.text).toContain("HEAD-MARKER");
+	expect(parsedSettled.event.text).toContain("truncated");
+
+	// Oversized `reply` frame with adversarial JSON-escape-heavy content (quotes expand 2x) still stays <= cap.
+	const hugeReply = {
+		id: "rpc-99",
+		type: "reply",
+		ok: true,
+		data: { output: '"'.repeat(MAX_PROTOCOL_FRAME_CHARS) },
+	};
+	const serializedReply = serializeBoundedProtocolFrame(hugeReply);
+	expect(serializedReply.length).toBeLessThanOrEqual(MAX_PROTOCOL_FRAME_CHARS);
+	const parsedReply = JSON.parse(serializedReply) as { id: string; type: string; ok: boolean; data: { output: string } };
+	expect(parsedReply.id).toBe("rpc-99");
+	expect(parsedReply.ok).toBe(true);
+	expect(parsedReply.data.output).toContain("truncated");
+
+	// Verify the bounded `settled` frame ingests cleanly into RackProcess without triggering a protocol-violation SIGKILL.
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-settled-bound-")));
+	const rack = new RackProcess("rack-settled-bound", dir);
+	const killed: string[] = [];
+	rackState(rack).child = {
+		exitCode: null,
+		signalCode: null,
+		kill: (signal?: NodeJS.Signals) => {
+			killed.push(signal ?? "default");
+			return true;
+		},
+		stdin: { write: () => true },
+	};
+	const events: RackEvent[] = [];
+	rack.onEvent((_session, event) => {
+		events.push(event);
+	});
+	try {
+		rackState(rack).ingest(`${serializedSettled}\n`);
+		expect(killed, "a bounded settled frame must NEVER trigger a protocol-violation kill").toEqual([]);
+		expect(rackState(rack).dead).toBe(false);
+		expect(events).toHaveLength(1);
+		expect(events[0]).toMatchObject({ kind: "settled", id: "p-huge", generation: 3 });
 	} finally {
 		rackState(rack).child = undefined;
 		rackState(rack).disposed = true;

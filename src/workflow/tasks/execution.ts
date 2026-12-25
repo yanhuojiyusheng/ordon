@@ -36,7 +36,7 @@ import { clearTaskRun, type TaskStart } from "../task-journal.js";
 import { renderPlanMarkdownSection, settlePlanOnDone, stampPlanEpoch } from "../task-plan.js";
 import { bumpTaskStateRevision, toRunSnapshot } from "../task-store.js";
 import type { UsageSnapshot } from "../task-usage.js";
-import type { NotificationGuard } from "../wait-barrier.js";
+import { resolveWaitSeconds, type NotificationGuard } from "../wait-barrier.js";
 import {
 	diffWorkingTreeSnapshot,
 	headCommitOf,
@@ -1745,6 +1745,27 @@ export async function executeTaskBodyForHost(
 			if (!active()) {
 				if (cancellation.signal.aborted) requeueSurvivingConcurrentTasksForHost(host, hooks, target);
 				return;
+			}
+			// If this member was sitting inside `wait()` when its shared rack died (e.g. a sibling worker OOM'd or
+			// tripped a timeout kill), retry by re-entering `resumeWait` with the remaining deadline instead of
+			// calling `runTask(target, prompt)`, which would re-inject `[TASK ...]` and wake the waiting member early.
+			const statusBeforeCrash = host.tracker.get(target);
+			const waitDeadlineAt = host.tracker.waitDeadlineOf(target);
+			const wasWaitingOnCrash =
+				Boolean(pending.resumeWait) ||
+				statusBeforeCrash?.state === "waiting" ||
+				host.waitBarriers.has(target) ||
+				waitDeadlineAt !== undefined;
+			if (wasWaitingOnCrash) {
+				const fallbackSec = resolveWaitSeconds(host.config.waitTimeoutMs);
+				const remainingSeconds =
+					waitDeadlineAt !== undefined
+						? Math.max(1, (waitDeadlineAt - Date.now()) / 1000)
+						: (pending.resumeWait?.seconds ?? fallbackSec);
+				pending.resumeWait = {
+					seconds: remainingSeconds,
+					notifyHost: pending.resumeWait?.notifyHost ?? (member?.role === "manager" || host.waitBarriers.has(target)),
+				};
 			}
 			retries += 1;
 			host.tracker.markDead(target);

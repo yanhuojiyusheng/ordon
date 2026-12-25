@@ -228,6 +228,147 @@ export function boundToolStartArgs(args: unknown): unknown {
 	return { truncated: true };
 }
 
+function truncateProtocolString(value: string, maxChars: number): string {
+	if (value.length <= maxChars) return value;
+	const budget = Math.max(32, maxChars);
+	const suffix = ` … [truncated ${value.length - budget} chars to fit protocol frame limit]`;
+	const headLen = Math.max(0, budget - suffix.length);
+	if (headLen <= 0) return value.slice(0, budget);
+	return `${value.slice(0, headLen)}${suffix}`;
+}
+
+function cloneProtocolValueBounded(
+	value: unknown,
+	maxStringChars: number,
+	maxCollectionEntries: number,
+	depth: number,
+	seen: WeakSet<object>,
+): unknown {
+	if (typeof value === "string") return truncateProtocolString(value, maxStringChars);
+	if (value === null || value === undefined || typeof value === "boolean") return value;
+	if (typeof value === "number") return Number.isFinite(value) ? value : null;
+	if (typeof value !== "object") return truncateProtocolString(String(value), maxStringChars);
+	if (seen.has(value)) return "[circular]";
+	if (depth >= 8) return "[truncated nested payload]";
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) {
+			const limit = Math.min(value.length, maxCollectionEntries);
+			const out: unknown[] = [];
+			for (let i = 0; i < limit; i += 1) {
+				out.push(cloneProtocolValueBounded(value[i], maxStringChars, maxCollectionEntries, depth + 1, seen));
+			}
+			if (value.length > limit) out.push(`[+${value.length - limit} truncated items]`);
+			return out;
+		}
+		const out: Record<string, unknown> = {};
+		const entries = Object.entries(value as Record<string, unknown>);
+		const limit = Math.min(entries.length, maxCollectionEntries);
+		for (let i = 0; i < limit; i += 1) {
+			const [k, v] = entries[i]!;
+			out[k] = cloneProtocolValueBounded(v, maxStringChars, maxCollectionEntries, depth + 1, seen);
+		}
+		if (entries.length > limit) out.__truncatedKeys = entries.length - limit;
+		return out;
+	} finally {
+		seen.delete(value);
+	}
+}
+
+/**
+ * Serialize an outbound rack→host JSONL protocol frame, guaranteeing the serialized line never exceeds
+ * `maxChars` (`MAX_PROTOCOL_FRAME_CHARS`, 8 MiB).
+ *
+ * Normal frames return their verbatim `JSON.stringify` output on the fast path. Oversized `tool_start`,
+ * `settled`, `reply`, or other event frames have their oversized strings/collections truncated in place
+ * with an explicit truncation marker while preserving protocol control fields (`type`, `name`, `id`,
+ * `kind`, `ok`, `generation`, `delivered`, `error`) so one noisy member turn can never trigger a host
+ * protocol-violation SIGKILL against the entire shared rack process.
+ */
+export function serializeBoundedProtocolFrame(message: unknown, maxChars = MAX_PROTOCOL_FRAME_CHARS): string {
+	const safeCap = Math.max(512, Math.floor(maxChars));
+	let initial: string | undefined;
+	try {
+		initial = JSON.stringify(message);
+	} catch {
+		initial = undefined;
+	}
+	if (initial !== undefined && initial.length <= safeCap) return initial;
+
+	const record =
+		message && typeof message === "object" && !Array.isArray(message)
+			? (message as Record<string, unknown>)
+			: undefined;
+
+	// Preserve existing compact `tool_start` summarization before general string truncation.
+	if (
+		record?.type === "event" &&
+		record.event &&
+		typeof record.event === "object" &&
+		!Array.isArray(record.event) &&
+		(record.event as Record<string, unknown>).kind === "tool_start"
+	) {
+		const ev = record.event as Record<string, unknown>;
+		const summarized = JSON.stringify({ ...record, event: { ...ev, args: summarizeToolStartArgs(ev.args) } });
+		if (summarized.length <= safeCap) return summarized;
+		const compactEvent: Record<string, unknown> = {
+			...ev,
+			tool: typeof ev.tool === "string" ? ev.tool.slice(0, 64) : "?",
+		};
+		delete compactEvent.args;
+		const compactLine = JSON.stringify({ ...record, event: compactEvent });
+		if (compactLine.length <= safeCap) return compactLine;
+	}
+
+	// Step down per-string and collection caps until the actual serialized JSON (including escape expansion) fits.
+	const passes: Array<{ maxStr: number; maxItems: number }> = [
+		{ maxStr: Math.max(512, Math.floor(safeCap / 4)), maxItems: 512 },
+		{ maxStr: Math.max(256, Math.floor(safeCap / 16)), maxItems: 128 },
+		{ maxStr: 4_096, maxItems: 64 },
+		{ maxStr: 512, maxItems: 32 },
+		{ maxStr: 128, maxItems: 16 },
+	];
+	for (const pass of passes) {
+		try {
+			const bounded = cloneProtocolValueBounded(message, pass.maxStr, pass.maxItems, 0, new WeakSet<object>());
+			const line = JSON.stringify(bounded);
+			if (line !== undefined && line.length <= safeCap) return line;
+		} catch {
+			// Fall through to tighter pass or minimal envelope.
+		}
+	}
+
+	// Minimal structured envelope fallback: always fits under `safeCap` while preserving protocol correlation.
+	if (record?.type === "event" && record.event && typeof record.event === "object" && !Array.isArray(record.event)) {
+		const ev = record.event as Record<string, unknown>;
+		const minimalEvent: Record<string, unknown> = {
+			kind: typeof ev.kind === "string" ? ev.kind.slice(0, 64) : "unknown",
+			truncated: true,
+		};
+		if (typeof ev.id === "string") minimalEvent.id = ev.id.slice(0, 128);
+		if (typeof ev.generation === "number" && Number.isFinite(ev.generation)) minimalEvent.generation = ev.generation;
+		if (typeof ev.delivered === "boolean") minimalEvent.delivered = ev.delivered;
+		if (typeof ev.text === "string") minimalEvent.text = truncateProtocolString(ev.text, 160);
+		if (typeof ev.error === "string") minimalEvent.error = truncateProtocolString(ev.error, 160);
+		return JSON.stringify({
+			type: "event",
+			...(typeof record.name === "string" ? { name: record.name.slice(0, 128) } : {}),
+			event: minimalEvent,
+		});
+	}
+	if (record?.type === "reply") {
+		const minimalReply: Record<string, unknown> = {
+			...(typeof record.id === "string" ? { id: record.id.slice(0, 128) } : {}),
+			type: "reply",
+			ok: Boolean(record.ok),
+			data: { truncated: true },
+		};
+		if (typeof record.error === "string") minimalReply.error = truncateProtocolString(record.error, 160);
+		return JSON.stringify(minimalReply);
+	}
+	return JSON.stringify({ type: "event", event: { kind: "truncated", truncated: true } });
+}
+
 /**
  * Derive the member-side `.pi/steward` path from the spawn frame (the root `get_task` reads the ledger from).
  *

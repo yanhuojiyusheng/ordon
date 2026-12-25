@@ -1349,6 +1349,7 @@ export class StatusTracker {
 		const now = Date.now();
 		const current = this.states.get(name);
 		this.foreignRuns.delete(name);
+		if (!options?.resuming) this.waitDeadlines.delete(name);
 		const carryPrior = Boolean(
 			options?.resuming || (taskId && current?.taskId === taskId && current.state === "interrupted"),
 		);
@@ -1452,6 +1453,7 @@ export class StatusTracker {
 		this.activeSessions.delete(name);
 		this.streaming.delete(name);
 		this.stuckWarned.delete(name);
+		this.waitDeadlines.delete(name);
 		this.onChange();
 	}
 
@@ -1469,6 +1471,7 @@ export class StatusTracker {
 		}
 		status.runStartedAt ??= now;
 		delete status.waitStartedAt;
+		this.waitDeadlines.delete(status.name);
 		status.lastEventAt = now;
 		delete status.runOwner;
 		this.releaseForeign(status.name);
@@ -1699,6 +1702,7 @@ export class StatusTracker {
 			this.activeTools.set(name, 0);
 			this.activeSessions.delete(name);
 			this.streaming.delete(name);
+			this.waitDeadlines.delete(name);
 		}
 		this.flush(status);
 	}
@@ -1748,6 +1752,7 @@ export class StatusTracker {
 		this.activeSessions.delete(name);
 		this.streaming.delete(name);
 		this.stuckWarned.delete(name);
+		this.waitDeadlines.delete(name);
 		this.flush(status);
 		return status;
 	}

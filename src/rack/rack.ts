@@ -217,8 +217,8 @@ import {
 	type RackEvent,
 	normalizeMemberCompaction,
 	resolveStewardRoot,
+	serializeBoundedProtocolFrame,
 	sliceInflightAnswers,
-	summarizeToolStartArgs,
 	type SlicedPromptAnswer,
 	waitBarrierBgTasks,
 	waitBarrierTasks,
@@ -798,26 +798,9 @@ function getSharedModelRuntime(agentDir: string): Promise<ModelRuntimeType> {
 function send(message: unknown): boolean {
 	if (inputClosed) return false;
 	try {
-		let line = JSON.stringify(message);
-		if (line.length > MAX_PROTOCOL_FRAME_CHARS) {
-			// Defensive fallback: a `tool_start` frame must never be written past the host's single-frame cap (that would be
-			// classified as a protocol violation and kill this rack, taking every other member session down with it).
-			const record = message as { type?: unknown; event?: Record<string, unknown> } | undefined;
-			if (record?.type === "event" && record.event?.kind === "tool_start") {
-				line = JSON.stringify({
-					...(record as Record<string, unknown>),
-					event: { ...record.event, args: summarizeToolStartArgs(record.event.args) },
-				});
-				if (line.length > MAX_PROTOCOL_FRAME_CHARS) {
-					const compactEvent: Record<string, unknown> = {
-						...record.event,
-						tool: typeof record.event.tool === "string" ? record.event.tool.slice(0, 64) : "?",
-					};
-					delete compactEvent.args;
-					line = JSON.stringify({ ...(record as Record<string, unknown>), event: compactEvent });
-				}
-			}
-		}
+		// Defensive cap: never emit any frame (`tool_start`, `settled`, `reply`, etc.) past the host's single-frame limit
+		// (`MAX_PROTOCOL_FRAME_CHARS`), which would be treated as a protocol violation and SIGKILL this shared rack process.
+		const line = serializeBoundedProtocolFrame(message, MAX_PROTOCOL_FRAME_CHARS);
 		const handedOver = rawStdoutWrite(`${line}\n`);
 		return handedOver || !(process.stdout.destroyed || process.stdout.writableEnded);
 	} catch {

@@ -4572,20 +4572,68 @@ export class StewardRuntime {
 
 	private handleRackCrash(members: string[]): void {
 		const affected: string[] = [];
+		const bareWaitsToRestore: Array<{ member: string; generation: number; seconds: number; notifyHost: boolean }> = [];
+		const now = Date.now();
+		const fallbackWaitSec = resolveWaitSeconds(this.config.waitTimeoutMs);
 		for (const member of members) {
-			if (!this.team.members[member]) continue;
+			const rec = this.team.members[member];
+			if (!rec) continue;
 			const cur = this.tracker.get(member);
+			const deadlineAt = this.tracker.waitDeadlineOf(member);
+			const wasWaiting =
+				cur?.state === "waiting" ||
+				this.waitBarriers.has(member) ||
+				deadlineAt !== undefined;
+			const memberGen = rec.generation ?? 1;
+			const pendingForMember = [...this.pending.values()].filter(
+				(task) => task.target === member && task.generation === memberGen,
+			);
 			const wasBusy =
 				cur?.state === "running" ||
 				cur?.state === "waiting" ||
 				cur?.state === "stuck" ||
+				this.waitBarriers.has(member) ||
 				Boolean(cur?.taskId) ||
-				[...this.pending.values()].some((task) => task.target === member) ||
-				this.assignedTasksOf(member).some((rec) => !rec.waitingDependency && (rec.state === "active" || rec.state === "queued"));
+				pendingForMember.length > 0 ||
+				this.assignedTasksOf(member).some((r) => !r.waitingDependency && (r.state === "active" || r.state === "queued"));
+			// Preserve active `wait()` timers across shared-rack crashes:
+			// - For task-backed waits (e.g. a Manager waiting on sub-workflows), stamp `resumeWait` onto the pending
+			//   task so `execution.ts`'s crash retry re-enters `resumeWait` instead of re-feeding `[TASK ...]`.
+			// - For bare `talk`-turn waits (no active pending task), re-arm the timeout timer in the respawned rack
+			//   via `restoreBareWait` so the waiter does not hang indefinitely without a timeout.
+			if (
+				wasWaiting &&
+				!this.stopped &&
+				!this.closing &&
+				!this.paused &&
+				!this.stoppingMembers.has(member) &&
+				!this.pausedTarget(member)
+			) {
+				const remainingSeconds =
+					deadlineAt !== undefined ? Math.max(1, (deadlineAt - now) / 1000) : fallbackWaitSec;
+				const notifyHost = rec.role === "manager" || this.waitBarriers.has(member);
+				if (pendingForMember.length > 0) {
+					for (const task of pendingForMember) {
+						task.resumeWait = { seconds: remainingSeconds, notifyHost };
+					}
+				} else {
+					bareWaitsToRestore.push({ member, generation: memberGen, seconds: remainingSeconds, notifyHost });
+				}
+			}
 			// // The background child process of a member that was already idle (no in-flight/queued ticket) exiting is not marked dead, so a restart cannot fold it into interrupted and create ambiguity.
 			if (!wasBusy) continue;
 			this.tracker.markDead(member);
 			affected.push(this.codenameOf(member));
+		}
+		for (const bw of bareWaitsToRestore) {
+			void this.pool.restoreBareWait?.(bw.member, bw.seconds, bw.notifyHost).catch((error) => {
+				if (this.stopped || this.closing || this.paused) return;
+				const live = this.team.members[bw.member];
+				if (!live || (live.generation ?? 1) !== bw.generation) return;
+				this.options.onWarning?.(
+					`Failed to restore wait timer for ${this.codenameOf(bw.member)} (${bw.member}) after rack crash: ${(error as Error).message}`,
+				);
+			});
 		}
 		if (affected.length > 0) {
 			this.emitViz({

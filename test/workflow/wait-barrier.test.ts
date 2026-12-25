@@ -2138,3 +2138,108 @@ it("barrier/F7-17: legacy Chinese handover logs are still readable and their bod
 		rmSync(f.dir, { recursive: true, force: true });
 	}
 });
+
+it("shared rack crash preserves waiting manager via resumeWait instead of re-sending [TASK ...] and restores bare talk-turn wait timers", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-crash-wait-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "Joe", role: "manager", department: "eng" },
+			{ name: "m2", codename: "Kai", role: "manager", department: "ops" },
+			{ name: "w1", codename: "Al", role: "worker", department: "eng" },
+		]);
+		team.departments = [
+			{ name: "eng", manager: "m1", members: ["m1", "w1"] },
+			{ name: "ops", manager: "m2", members: ["m2"] },
+		];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			onChange: () => {},
+		});
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => {};
+		rt.pool.abort = async () => {};
+
+		const runTaskCalls: string[] = [];
+		const resumeWaitCalls: Array<{ name: string; seconds: number; notifyHost: boolean }> = [];
+		const restoreBareWaitCalls: Array<{ name: string; seconds: number; notifyHost: boolean }> = [];
+		let releaseCrash!: () => void;
+		let releaseResumeWait!: (outcome: { status: "done"; text: string }) => void;
+
+		rt.pool.runTask = async (member: string) => {
+			runTaskCalls.push(member);
+			if (member === "m1") {
+				// Simulate m1 entering wait() with a ~20 minute remaining deadline and active wait barrier,
+				// then dying because a sibling worker crashed the shared rack process.
+				const deadlineAt = Date.now() + 1_200_000;
+				rt.tracker.observe("m1", { kind: "waiting", generation: 1, deadlineAt });
+				rt.armWaitBarrier("m1", { tasks: ["t-sub"], mode: "all" });
+				await new Promise<void>((resolve) => {
+					releaseCrash = resolve;
+				});
+				return { status: "failed", text: "", error: "shared rack crashed", crash: true };
+			}
+			return { status: "done", text: "ok" };
+		};
+		rt.pool.resumeWait = async (name: string, seconds: number, notifyHost = false) => {
+			resumeWaitCalls.push({ name, seconds, notifyHost });
+			return await new Promise<{ status: "done"; text: string }>((resolve) => {
+				releaseResumeWait = resolve;
+			});
+		};
+		rt.pool.restoreBareWait = async (name: string, seconds: number, notifyHost = false) => {
+			restoreBareWaitCalls.push({ name, seconds, notifyHost });
+		};
+
+		try {
+			// 1) Task-backed waiting Manager (m1): shared rack crash must retry via resumeWait (ZERO second runTask).
+			const created = await rt.createTask("m1", "Coordinate eng work", "boss");
+			expect(created.taskId).toBeTruthy();
+			const deadline = Date.now() + 5_000;
+			while (!releaseCrash && Date.now() < deadline) {
+				await new Promise((r) => setTimeout(r, 10));
+			}
+			expect(releaseCrash).toBeDefined();
+
+			// 2) Bare talk-turn waiting Manager (m2, no pending task): arm a 15-minute wait deadline.
+			rt.tracker.observe("m2", { kind: "waiting", generation: 1, deadlineAt: Date.now() + 900_000 });
+			rt.armWaitBarrier("m2", { events: ["delivery"], mode: "any" });
+
+			// Fire the shared-rack crash handler for both waiting managers and resolve m1's crashed runTask.
+			(rt as unknown as { handleRackCrash(members: string[]): void }).handleRackCrash(["m1", "m2"]);
+			releaseCrash();
+
+			const retryDeadline = Date.now() + 5_000;
+			while (resumeWaitCalls.length === 0 && Date.now() < retryDeadline) {
+				await new Promise((r) => setTimeout(r, 10));
+			}
+			expect(runTaskCalls, "waiting manager m1 must NEVER be woken by a duplicate runTask [TASK ...] prompt").toEqual(["m1"]);
+			expect(resumeWaitCalls, "waiting manager m1 must resume via resumeWait").toHaveLength(1);
+			expect(resumeWaitCalls[0]!.name).toBe("m1");
+			expect(resumeWaitCalls[0]!.notifyHost).toBe(true);
+			expect(resumeWaitCalls[0]!.seconds).toBeGreaterThan(1_000);
+			expect(resumeWaitCalls[0]!.seconds).toBeLessThanOrEqual(1_205);
+
+			expect(restoreBareWaitCalls, "bare talk-turn waiting manager m2 must re-arm its timeout via restoreBareWait").toHaveLength(1);
+			expect(restoreBareWaitCalls[0]!.name).toBe("m2");
+			expect(restoreBareWaitCalls[0]!.notifyHost).toBe(true);
+			expect(restoreBareWaitCalls[0]!.seconds).toBeGreaterThan(800);
+			expect(restoreBareWaitCalls[0]!.seconds).toBeLessThanOrEqual(905);
+
+			releaseResumeWait({ status: "done", text: "finished after real wake" });
+			await rt.settlePending(5_000);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
