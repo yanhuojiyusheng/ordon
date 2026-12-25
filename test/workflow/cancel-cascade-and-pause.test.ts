@@ -4,7 +4,9 @@ import { expect, it } from "vitest";
 import { saveTeam } from "../../src/team/team.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistoryAll } from "../../src/workflow/task-history.ts";
+import { readTasks } from "../../src/workflow/task-journal.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
+import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { deferred, initGitRepo, rtOf, type TestRuntime } from "./_task-model-fixture.ts";
 
 function buildNestedHierarchy(dir: string) {
@@ -186,6 +188,86 @@ it("cancel-cascade/fail-closed-history: unreadable task-history blocks cascading
 			expect(res.message).toContain("Cannot read task history");
 			// Parent task must still be intact on the ledger!
 			expect(readTaskLedger(paths).has(p1.taskId)).toBe(true);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("workflow-resume/shared-worktree-and-prepare-failure: pause/resume restores shared wf-* worktrees and cleanly blocks nodes when worktree vanishes", async () => {
+	const dir = initGitRepo("steward-wf-resume-shared-wt-");
+	try {
+		const warnings: string[] = [];
+		const rtRaw = new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-wf-resume-shared-wt",
+			deliverToBoss: () => {},
+			onWarning: (msg) => warnings.push(msg),
+		});
+		const paths = rtRaw.paths;
+		const nowIso = new Date().toISOString();
+		const sf = (name: string) => join(paths.root, "members", name, "session.jsonl");
+		saveTeam(paths, {
+			version: 1,
+			createdAt: nowIso,
+			root: dir,
+			departments: [],
+			members: {
+				w1: { name: "w1", codename: "Kai", role: "worker", department: "", generation: 1, hiredAt: nowIso, sessionFile: sf("w1") },
+			},
+		});
+		rtRaw.reload();
+		const rt = rtOf(rtRaw);
+		const pool = stubPool(rt);
+		try {
+			await rt.createTask("boss", "Root goal");
+			const created = await rt.createWf("boss", {
+				nodes: {
+					work: { target: "w1", goal: "Fix issue", writeScope: ["README.md"] },
+					test: { run: "true" },
+				},
+				edges: ["work -> test"],
+			});
+			expect(created.ok, `createWf failed: ${created.message}`).toBe(true);
+			const wfId = created.wfIds?.[0] ?? "";
+			expect(wfId).toMatch(/^wf-/);
+			await pool.waitStarted("w1");
+
+			// Verify persisted StoredTask retains worktreeId when read from disk.
+			const stored = readTasks(paths);
+			const stepStored = stored.find((t) => t.target === "w1");
+			expect(stepStored?.worktreeId).toBe(wfId);
+
+			// 1) Pause and resume while the shared wf-* worktree exists: w1 must rebind and resume cleanly with zero ownership/worktree errors.
+			const paused1 = await rt.pauseWork("pause before resume");
+			expect(paused1.ok && paused1.pausedTasks >= 1).toBe(true);
+			pool.runLog.length = 0;
+			const resumed1 = await rt.resumeWork();
+			expect(resumed1.ok && resumed1.resumedTasks >= 1, `resume1 failed: ${JSON.stringify(resumed1)}`).toBe(true);
+			// Wait for the resumed turn to enter runTask.
+			for (let i = 0; i < 40 && !pool.runLog.includes("w1"); i += 1) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			expect(pool.runLog).toContain("w1");
+			expect(warnings.some((w) => w.includes("Cannot restore") || w.includes("run snapshot was replaced"))).toBe(false);
+
+			// 2) Pause, remove the shared worktree directory on disk, and resume: must cleanly settle & block the node (never leave a zombie running node + idle member).
+			const paused2 = await rt.pauseWork("pause before missing worktree");
+			expect(paused2.ok).toBe(true);
+			const wtPath = join(paths.root, "worktrees", wfId);
+			rmSync(wtPath, { recursive: true, force: true });
+			const resumed2 = await rt.resumeWork();
+			expect(resumed2.ok).toBe(true);
+			for (let i = 0; i < 60; i += 1) {
+				const wf = readWorkflowLedger(paths).workflows[wfId];
+				if (wf?.nodes.work?.state === "blocked") break;
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			const wfAfter = readWorkflowLedger(paths).workflows[wfId];
+			expect(wfAfter?.nodes.work?.state, `node must transition to blocked, not stay zombie running`).toBe("blocked");
+			expect(warnings.some((w) => w.includes("run snapshot was replaced"))).toBe(false);
 		} finally {
 			rt.stop();
 		}

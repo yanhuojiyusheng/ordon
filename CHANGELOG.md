@@ -6,6 +6,11 @@
 
 - Improved `/steward view` rendering performance and eliminated UI stutter by replacing per-frame Git worktree subprocesses, uncached `handover.json`/`task-history.jsonl` reads, and full Boss session usage scans with stat/reference caches, dropping unnecessary 20fps timer spins when no animation is visibly active, adding a printable-ASCII single-pass fast path in `Canvas`, and memoizing workflow view projections and Sugiyama graph layouts across unchanged frames.
 
+### Fixed
+
+- Preserved `worktreeId` (and explicit `isolate`) when reading stored tasks from `tasks.json`, looked up resumed pipeline worktrees by `pending.worktreeId ?? taskId` instead of `taskId`, and initialized resumed task `startedAt` from `pending.started.at` so pause/resume restores shared `wf-*` worktrees cleanly and workspace-preparation failures settle/block nodes instead of stranding zombie `running` workflow nodes with `idle` members.
+- Widened adjacent-layer workflow graph gutters in `/steward view` when single-hop forward edges carry a loop bound (`max=N`) so every bounded forward edge reliably displays its `runs/max` counter on the canvas.
+
 ## [0.8.8] - 2026-12-24
 
 ### New Features

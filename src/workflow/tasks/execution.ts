@@ -307,7 +307,8 @@ async function prepareTaskWorkspace(
 	) {
 		throw new Error(`Cannot restore the rework task's worktree: ${pending.reworkWorktree.path}`);
 	}
-	const existing = liveReworkWorktree ?? (pending.resuming && (!prior || savedCheckout) ? host.worktreeOf(taskId) : undefined);
+	const worktreeKey = pending.worktreeId ?? taskId;
+	const existing = liveReworkWorktree ?? (pending.resuming && (!prior || savedCheckout) ? host.worktreeOf(worktreeKey) : undefined);
 	if (!pending.reworkWorktree && savedCheckout && (existing?.path !== savedCheckout.path || existing.createdAt !== savedCheckout.createdAt)) {
 		throw new Error(`Cannot restore the original task's worktree: ${savedCheckout.path}`);
 	}
@@ -1542,7 +1543,7 @@ export async function executeTaskBodyForHost(
 		return;
 	}
 
-	let startedAt = Date.now();
+	let startedAt = pending.started?.at ?? Date.now();
 	let releaseMainWriter: (() => void) | undefined;
 	let isolation: ReturnType<RuntimeHost["isolateFor"]> = { isolation: false, reason: "" };
 	let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };

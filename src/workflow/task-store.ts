@@ -346,6 +346,7 @@ function liftLegacyJournal(task: StoredTask): Omit<UnifiedTaskRecord, "reportPat
 			acceptedAt: task.acceptedAt,
 			...(task.started ? { started: task.started } : {}),
 			...(task.isolate !== undefined ? { isolate: task.isolate } : {}),
+			...(task.worktreeId ? { worktreeId: task.worktreeId } : {}),
 			...(task.readOnly ? { readOnly: true } : {}),
 			...(task.contextMode ? { contextMode: task.contextMode } : {}),
 			...(task.files?.length ? { files: task.files } : {}),
