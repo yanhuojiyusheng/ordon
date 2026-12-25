@@ -8,6 +8,7 @@
 
 ### Changed
 
+- Aligned minor prompt & runtime SSOT wording: deferred optional `deliver` field enumeration from `member.md` to the `deliver` schema, updated `[Review target]` headers to direct `deliver({ verdict: "pass" | "fail" })` (matching `reviewer.md`), softened `boss.md`'s `codemode` hint to `prefer \`codemode\` when available`, and generalized the Explorer distillation prompt to cover both codebases and document/data corpora.
 - Replaced `"trivial 1-hop"` wording in `create_wf` prompts and tool descriptions with neutral `"standalone 1-hop"` (avoiding nudges to over-wrap heavy 1-hop manager/pool delegations in unnecessary multi-node graphs), and clarified in the `writeScope` schema that it enforces edit boundaries and overlap checks on parallel writers.
 - Assembled `manager` system prompts with the manager identity and authority/orchestration sections first (`manager.md` ahead of shared `member.md` discipline, removing the duplicate `"You are a member of ..."` lead line), and refined `deliver` worktree-freeze wording in `member.md` / `deliver.ts` to specify isolated task worktrees rather than standing `dept-*` branches.
 - Removed pi-steward-specific `pnpm check`/`unit`/`typecheck`/`lint` script names from `WORKTREE_DEP_INSTALL_BLOCK_REASON` and `READONLY_ROLE_BASH_BLOCK_REASON` so runtime guard hints remain project-agnostic across languages/toolchains and direct final findings to `deliver` (reserving `report(kind="blocker")` for blockers).

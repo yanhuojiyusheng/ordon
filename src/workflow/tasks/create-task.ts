@@ -412,7 +412,7 @@ export async function createTaskForHost(
 				? [`diff=+${subject.deliverableDiffStat.added}/-${subject.deliverableDiffStat.deleted} (${subject.deliverableDiffStat.files} file(s))`]
 				: []),
 		];
-		const reviewHeader = `[Review target] ${contextParts.join(" · ")}. Lead deliver summary with Accepted / Changes Required / Gaps Found.`;
+		const reviewHeader = `[Review target] ${contextParts.join(" · ")}. Finish with deliver({ verdict: "pass" | "fail" }) and lead summary with your clear verdict.`;
 		const wtVerifyDir = reviewWt && existsSync(reviewWt.path) ? reviewWt.path : host.cwd;
 		const liveReviewFp = computeWorktreeContentFingerprint(wtVerifyDir);
 		const cachedVerification = readTaskVerification(host.paths, subject.taskId);

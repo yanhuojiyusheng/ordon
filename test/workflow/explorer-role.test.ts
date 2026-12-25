@@ -796,6 +796,7 @@ it("explorer/cache-and-gates: LiveContext.replayFrozen preserves exact anchor du
 	expect(ROLE_PREAMBLES.explorer).toContain("acceptance");
 	expect(ROLE_PREAMBLES.explorer).toContain("investigator");
 	expect(EXPLORER_DISTILL_PROMPT).toContain("project-structure map");
+	expect(EXPLORER_DISTILL_PROMPT).toContain("directory/corpus layout");
 	expect(EXPLORER_DISTILL_PROMPT).toContain("ZERO conclusions");
 	const tools = toolsForRole("explorer");
 	expect(tools).toEqual([...ROLE_TOOLS.explorer]);

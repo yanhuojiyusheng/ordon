@@ -1114,7 +1114,7 @@ export function buildExplorerDistillPrompt(maxChars: number = EXPLORER_SEED_MAX_
 	return [
 		"[steward explorer context distillation]",
 		`Before clearing this session for the next task, output ONLY a concise reusable **project-structure map** (${budgetClause}).`,
-		"Merge any prior project-structure map with newly verified structural facts: directory/module layout, key file paths and symbol entry points (`path:line`), architecture/module boundaries, build/test commands, and static contracts.",
+		"Merge any prior project-structure map with newly verified structural facts: directory/corpus layout, key file paths and entry points (`path:line`), module/section boundaries, check/test commands, and static contracts.",
 		"HARD EXCLUSION — preserve ZERO conclusions or verdicts: do NOT keep any task verdict, acceptance outcome, root-cause finding, bug list, claim that anything is fixed/working/clean, hypothesis, dead end, or command output. The next task must start with zero-bias newcomer eyes.",
 		"Output only the updated structural map.",
 	].join("\n");

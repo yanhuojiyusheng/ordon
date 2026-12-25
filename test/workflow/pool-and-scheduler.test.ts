@@ -935,7 +935,7 @@ it("pool waiting path validates and derives reviewOf/followUpOf and normalizes a
 	expect(rec.dispatchSpec?.readOnly).toBe(true);
 	expect(rec.title?.startsWith("Review ")).toBe(true);
 	expect(rec.text).toContain(`[Review target] task=${subject.taskId}`);
-	expect(rec.text).toContain("Lead deliver summary with Accepted / Changes Required / Gaps Found.");
+	expect(rec.text).toContain('Finish with deliver({ verdict: "pass" | "fail" }) and lead summary with your clear verdict.');
 	expect(rec.brief?.files?.some((f) => f.includes(`${subject.taskId}.v1.md`))).toBe(true);
 
 	// contextMode is strictly normalized before the row is persisted.

@@ -15,6 +15,7 @@ import * as __load0 from "../../src/team/team.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createHireTool as createBossHireTool } from "../../src/tools/boss/hire.ts";
 import { createPlanTool } from "../../src/tools/boss/plan.ts";
+import { createDeliverTool } from "../../src/tools/member/deliver.ts";
 import { createHireTool as createMemberHireTool } from "../../src/tools/member/hire.ts";
 import { createMemberPlanTool } from "../../src/tools/member/plan.ts";
 import * as __load4 from "../../src/workflow/inject.ts";
@@ -188,8 +189,14 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 			expect(prompt.includes('kind: "progress"'), `${name} prompt should stress proactive progress reporting on milestones`).toBeTruthy();
 			expect(prompt.includes("deliver"), `${name} prompt should explain the deliver submission/acceptance flow`).toBeTruthy();
 			expect(!prompt.includes('kind: "done"') && !prompt.includes('kind="done"'), `${name} prompt must not instruct calling retired report(kind="done")`).toBeTruthy();
-			for (const field of ["`summary`", "`changes`", "`verification`", "`risks`"]) {
-				expect(prompt.includes(field), `${name} prompt should explain deliverable field ${field}`).toBeTruthy();
+			expect(prompt.includes("`summary`"), `${name} prompt should state that summary is required`).toBeTruthy();
+			expect(prompt.includes("`reworkResponse`"), `${name} prompt should state that reworkResponse applies on v2+`).toBeTruthy();
+			expect(prompt.includes("see the `deliver` schema for optional fields"), `${name} prompt should defer optional deliver fields to the deliver schema`).toBeTruthy();
+			const deliverProps = Object.keys(
+				(createDeliverTool(1, team.members[name]!.role, () => true).parameters as { properties: Record<string, unknown> }).properties,
+			);
+			for (const field of ["summary", "rootCause", "reworkResponse", "changes", "verification", "risks", "approach", "verdict"]) {
+				expect(deliverProps, `deliver schema must own field ${field}`).toContain(field);
 			}
 			// Narrowing evidence: the four keys with no template basis must not return to the whitelist (otherwise any noisy `Evidence:` line could grab the summary budget).
 			for (const h of ["Findings", "Evidence", "Approach", "Open questions"]) {
@@ -735,6 +742,8 @@ it("prompts & docs: deliver freeze wording names new round/settlement (never tal
 	expect(memberTemplate).not.toMatch(/until `rework_task` or `talk`/);
 	expect(memberTemplate).toMatch(/freezes any isolated task worktree read-only[^.]*new round or settlement/);
 	expect(memberTemplate).toContain("does not move workflow/task state");
+	expect(memberTemplate).toContain("see the `deliver` schema for optional fields");
+	expect(BOSS_PROMPT).toContain("prefer `codemode` when available");
 
 	const design = readFileSync(join(process.cwd(), "docs/DESIGN.md"), "utf8");
 	const subcommands = design.split("\n").find((line) => line.includes("Subcommands:")) ?? "";
