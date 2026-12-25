@@ -68,16 +68,21 @@ export class WorkflowBoardService {
 	}
 
 	private notesHost(): RuntimeNotesHost {
+		const host = this.host;
 		return {
-			paths: this.host.paths,
-			team: this.host.team,
-			assignedTasks: this.host.assignedTasks,
-			reload: () => this.host.reload(),
-			reloadAssignedTasks: () => this.host.reloadAssignedTasks(),
-			mutateAssignedTasks: (mutate, options) => this.host.mutateAssignedTasks(mutate, options),
-			codenameOf: (name) => this.host.codenameOf(name),
-			syncMemberContext: (member, force) => this.host.syncMemberContext(member, force),
-			emitViz: (event) => this.host.emitViz(event),
+			paths: host.paths,
+			get team() {
+				return host.team;
+			},
+			get assignedTasks() {
+				return host.assignedTasks;
+			},
+			reload: () => host.reload(),
+			reloadAssignedTasks: () => host.reloadAssignedTasks(),
+			mutateAssignedTasks: (mutate, options) => host.mutateAssignedTasks(mutate, options),
+			codenameOf: (name) => host.codenameOf(name),
+			syncMemberContext: (member, force) => host.syncMemberContext(member, force),
+			emitViz: (event) => host.emitViz(event),
 		};
 	}
 

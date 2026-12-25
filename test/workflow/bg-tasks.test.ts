@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 import { draftToolGate } from "../../src/extension/steward.ts";
 import { countDiskRunningBgTasks, readDiskRunningBgTaskIds } from "../../src/rack/member-tasks.ts";
 import { checkMemberWait } from "../../src/rack/rack-protocol.ts";
-import { reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { pauseStateFile, reportFile, stewardPaths } from "../../src/project/paths.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.ts";
@@ -1771,4 +1771,43 @@ it("createBgTaskTool only emits PAUSED / EMPTY_TEAM_BOOTSTRAP error codes when t
 	const pausedStartErr = await tool.execute("b4", { command: "echo hi" }, undefined, undefined, {} as never);
 	expect(pausedStartErr.isError).toBe(true);
 	expect((pausedStartErr.details as { code?: string })?.code).toBe("PAUSED");
+});
+
+it("notesHost and bgTaskExecHost read live team and pause state after host.reload() refreshes disk state", async () => {
+	const dir = freshGitRepo("bridge-live-getters");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bridge-getters",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.insert = async () => "";
+	rt.start();
+
+	// Externally hire a brand-new manager into `team.json` WITHOUT calling `rt.reload()` first:
+	// both `prependNotes` (via WorkflowBoardService.notesHost()) and `runBgTask` (via bgTaskExecHost()) call
+	// `host.reload()` internally and MUST read the freshly replaced `this.team` instead of a stale by-value copy!
+	ensureDirs(rt.paths);
+	const externalTeam = structuredClone(rt.team);
+	hireMembers(externalTeam, rt.paths, [{ name: "extlead", codename: "Kai", role: "manager", department: "ops" }]);
+	saveTeam(rt.paths, externalTeam);
+
+	const notePath = rt.prependNotes("extlead", "Fresh handover after external hire");
+	expect(existsSync(notePath)).toBe(true);
+	expect(readFileSync(notePath, "utf8")).toContain("Fresh handover after external hire");
+
+	// Externally write `pause.json` (simulating pause from another terminal) WITHOUT calling `rt.reload()` first:
+	// `runBgTask` calls `host.reload()` (which updates `this.isPaused`) and MUST see the live `isPaused === true` getter!
+	writeFileSync(
+		pauseStateFile(rt.paths),
+		JSON.stringify({ version: 1, paused: true, pausedAt: Date.now(), reason: "external terminal pause", tasks: [], talkMembers: [] }),
+		"utf8",
+	);
+	const blockedByExternalPause = rt.runBgTask("boss", { action: "start", command: "echo should-block" });
+	expect(blockedByExternalPause.ok).toBe(false);
+	expect(blockedByExternalPause.text).toMatch(/paused/i);
 });

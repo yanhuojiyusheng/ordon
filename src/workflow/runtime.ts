@@ -2284,29 +2284,42 @@ export class StewardRuntime {
 	}
 
 	private bgTaskExecHost(): BgTaskExecHost {
+		const rt = this;
 		return {
-			cwd: this.cwd,
-			paths: this.paths,
-			team: this.team,
-			assignedTasks: this.assignedTasks,
-			closing: this.closing,
-			stopped: this.stopped,
-			isPaused: this.isPaused,
-			sandboxed: this.sandboxed,
-			bgTasks: this.bgTasks,
-			waitBarriers: this.waitBarriers,
-			reload: () => this.reload(),
-			reloadAssignedTasks: () => this.tasks.reloadAssignedTasks(),
-			worktreeOf: (id) => this.worktrees.worktreeOf(id),
-			departmentWorktreeOf: (dept) => this.worktrees.departmentWorktreeOf(dept),
-			resolveWorktreeDepartment: (wt) => this.resolveWorktreeDepartment(wt),
-			blockedFromEditing: () => this.blockedFromEditing(),
-			shellGate: (cmd, sandboxed) => this.shellGate(cmd, sandboxed),
-			noteAcknowledgedBgTask: (id) => this.noteAcknowledgedBgTask(id),
-			deliverBarrierRelease: (entry, triggerId) => this.delivery.deliverBarrierRelease(entry, triggerId),
-			onChange: () => this.options.onChange?.(),
-			checkWaitStalls: (skipOwners) => this.checkWaitStalls(skipOwners),
-			retryDeferredTemporaryReleases: (owner) => this.retryDeferredTemporaryReleases(owner),
+			cwd: rt.cwd,
+			paths: rt.paths,
+			get team() {
+				return rt.team;
+			},
+			get assignedTasks() {
+				return rt.assignedTasks;
+			},
+			get closing() {
+				return rt.closing;
+			},
+			get stopped() {
+				return rt.stopped;
+			},
+			get isPaused() {
+				return rt.isPaused;
+			},
+			get sandboxed() {
+				return rt.sandboxed;
+			},
+			bgTasks: rt.bgTasks,
+			waitBarriers: rt.waitBarriers,
+			reload: () => rt.reload(),
+			reloadAssignedTasks: () => rt.tasks.reloadAssignedTasks(),
+			worktreeOf: (id) => rt.worktrees.worktreeOf(id),
+			departmentWorktreeOf: (dept) => rt.worktrees.departmentWorktreeOf(dept),
+			resolveWorktreeDepartment: (wt) => rt.resolveWorktreeDepartment(wt),
+			blockedFromEditing: () => rt.blockedFromEditing(),
+			shellGate: (cmd, sandboxed) => rt.shellGate(cmd, sandboxed),
+			noteAcknowledgedBgTask: (id) => rt.noteAcknowledgedBgTask(id),
+			deliverBarrierRelease: (entry, triggerId) => rt.delivery.deliverBarrierRelease(entry, triggerId),
+			onChange: () => rt.options.onChange?.(),
+			checkWaitStalls: (skipOwners) => rt.checkWaitStalls(skipOwners),
+			retryDeferredTemporaryReleases: (owner) => rt.retryDeferredTemporaryReleases(owner),
 		};
 	}
 
