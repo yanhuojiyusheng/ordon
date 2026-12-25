@@ -1677,10 +1677,21 @@ async function updateSingleWfForHost(
 				routeCompletion(ctx, liveWf, bn, fx, failReason);
 			}
 
+			const unblockedForwardTargets = new Set<string>();
+			for (const { edge } of rechecked.plan) {
+				if (!edge.back) unblockedForwardTargets.add(edge.to);
+			}
+
 			liveWf.status = "running";
 			delete liveWf.enteredSettlementAt;
 			liveWf.updatedAt = now;
-			advanceInLock(ctx, liveWf, fx, false);
+			advanceInLock(
+				ctx,
+				liveWf,
+				fx,
+				false,
+				unblockedForwardTargets.size > 0 ? { unfreezeNodeIds: unblockedForwardTargets } : undefined,
+			);
 			markDirty();
 			return { ok: true as const, extendedSummaries };
 		});

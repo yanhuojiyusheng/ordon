@@ -3205,4 +3205,79 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		const fin3 = await h.rt.finishWf("boss", { wfId: probeWfId, outcome: "cancelled" });
 		expect(fin3.ok, fin3.message).toBe(true);
 	});
+
+	it("activates forward-edge sibling target unlocked by extendCycles instead of letting pendingLoopReentries wipe it", async () => {
+		const h = makeHarness("steward-graph-extend-vs-pending-reentry-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+			{ name: "e1", codename: "Echo", role: "explorer" },
+		]);
+
+		// Parallel reviewers after `work`:
+		// - `revA -> work (fail, max=3)` is a back-edge
+		// - `revB -> fixB (fail, max=1)` is a bounded forward edge feeding `fixB -> work (always)`
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				work: { target: "w1", goal: "Initial implementation", writeScope: ["a.ts"] },
+				revA: { target: "r1", goal: "Review A", readOnly: true },
+				revB: { target: "r2", goal: "Review B", readOnly: true },
+				fixB: { target: "e1", goal: "Investigate B failure", readOnly: true },
+			},
+			edges: [
+				"work -> revA",
+				"work -> revB",
+				"revA -> work (fail, max=3)",
+				"revB -> fixB (fail, max=1)",
+				"fixB -> work (always)",
+			],
+			output: ["revA", "revB"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		await h.waitForMemberRunning("w1");
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		writeFileSync(join(wtPath, "a.ts"), "export const a = 2;\n", "utf8");
+		expect(h.deliverAs("w1", wf().nodes.work!.taskId!, "work v1").ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+
+		// Pre-spend `revB -> fixB`'s `max=1` budget so the next `revB` fail blocks on the forward edge.
+		const revBEdge = wf().edges.find((e) => e.from === "revB" && e.to === "fixB")!;
+		mutateWorkflowLedger(h.paths, (ledger, markDirty) => {
+			ledger.workflows[wfId]!.edgeStates[revBEdge.id] = { token: "none", runs: 1 };
+			markDirty();
+		});
+
+		// 1. `revA` fails while `revB` is still running -> queued in `pendingLoopReentries["work"]`.
+		expect(h.deliverAs("r1", wf().nodes.revA!.taskId!, "A found bug", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => Boolean(wf().pendingLoopReentries?.work), 10_000, "pendingLoopReentries queued for work");
+
+		// 2. `revB` fails -> hits `max=1` on forward edge `revB -> fixB` and blocks workflow (`pendingLoopReentries` stays held).
+		expect(h.deliverAs("r2", wf().nodes.revB!.taskId!, "B found bug", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => wf().status === "blocked" && wf().nodes.revB?.state === "blocked", 10_000, "revB blocked on forward edge max");
+		expect(wf().pendingLoopReentries?.work).toBeDefined();
+
+		// 3. Operator calls `update_wf({ extendCycles: { "revB -> fixB": 1 } })` to let `fixB` run!
+		// `fixB` MUST activate and run BEFORE `revA -> work` flushes and resets the loop body.
+		const resumed = await h.rt.updateWf("boss", {
+			wfId,
+			extendCycles: { "revB -> fixB": 1 },
+		});
+		expect(resumed.ok, resumed.message).toBe(true);
+		await h.waitForMemberRunning("e1");
+		expect(wf().nodes.fixB?.state, "fixB must be running, not pre-emptively wiped by pendingLoopReentries").toBe("running");
+		expect(wf().nodes.work?.state, "work must wait until fixB settles before re-entering").not.toBe("running");
+		expect(wf().pendingLoopReentries?.work).toBeDefined();
+
+		// 4. Once `fixB` finishes, the held `revA -> work` re-entry flushes cleanly and dispatches `work` round 2!
+		expect(h.deliverAs("e1", wf().nodes.fixB!.taskId!, "B investigation complete", { verdict: "pass" }).ok).toBe(true);
+		await h.waitForMemberRunning("w1");
+		expect(wf().nodes.work?.state).toBe("running");
+		expect(wf().pendingLoopReentries).toBeUndefined();
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
 });

@@ -941,12 +941,39 @@ export function skipOutgoing(wf: GraphWorkflowRecord, nodeId: string): void {
 }
 
 /** Advance joins to a fixed point: resolve external edges, activate entry nodes, skip all-null joins, activate satisfied joins. */
-export function advanceInLock(ctx: TransitionCtx, wf: GraphWorkflowRecord, fx: Effects, activateEntries = false): boolean {
+export function advanceInLock(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	fx: Effects,
+	activateEntries = false,
+	options?: {
+		/**
+		 * Forward-edge target nodes explicitly unlocked by `update_wf({ extendCycles })`: activate ready ones
+		 * BEFORE `flushPendingLoopReentries` so a pending sibling back-edge cannot pre-emptively reset their
+		 * freshly fired forward token before they start running.
+		 */
+		unfreezeNodeIds?: ReadonlySet<string>;
+	},
+): boolean {
 	let dirty = false;
 	if (activateEntries) {
 		for (const id of wf.entryNodes) {
 			const node = ownNodeEntry(wf, id);
 			if (!node || node.state !== "waiting") continue;
+			if (activateNode(ctx, wf, node, fx)) dirty = true;
+		}
+	}
+	if (options?.unfreezeNodeIds && options.unfreezeNodeIds.size > 0) {
+		for (const id of wf.nodeOrder) {
+			if (!options.unfreezeNodeIds.has(id)) continue;
+			const node = ownNodeEntry(wf, id);
+			if (!node || node.state !== "waiting") continue;
+			const fwdIn = wf.edges.filter((e) => e.to === id && !e.back);
+			if (fwdIn.length === 0) continue;
+			const tokens = fwdIn.map((e) => edgeState(wf, e).token);
+			if (tokens.some((t) => t === "none") || tokens.every((t) => t === "skipped")) continue;
+			delete node.enteredVia;
+			delete node.enteredViaEdges;
 			if (activateNode(ctx, wf, node, fx)) dirty = true;
 		}
 	}
