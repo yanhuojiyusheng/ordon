@@ -17,6 +17,16 @@ import { wfProgress } from "./wf-snapshot.js";
 
 export type WfFocus = "list" | "graph";
 
+export interface OverviewSelectableNode {
+	wfId: string;
+	wfIndex: number;
+	nodeId: string;
+	x: number;
+	y: number;
+	w: number;
+	h: number;
+}
+
 export interface WfPaneState {
 	cursor: number;
 	focus: WfFocus;
@@ -25,8 +35,6 @@ export interface WfPaneState {
 	density?: WfDensity;
 	/** Global panoramic overview showing only currently running workflows across the full display area (`a` toggle). */
 	overview?: boolean;
-	overviewPanX?: number;
-	overviewPanY?: number;
 }
 
 export interface WfPaneGeometry {
@@ -37,8 +45,10 @@ export interface WfPaneGeometry {
 	viewport?: Rect;
 	offset: { x: number; y: number };
 	layout?: WfGraphLayout;
-	/** Pan bounds for global running-workflows overview mode. */
-	overviewMaxPan?: { x: number; y: number };
+	/** Selectable workflow nodes in virtual global overview coordinates (for arrow navigation and mouse hit-testing). */
+	overviewNodes?: OverviewSelectableNode[];
+	/** Active selected workflow node in global overview mode (viewport auto-follows it). */
+	overviewSelected?: OverviewSelectableNode;
 }
 
 const WIDE_MIN = 104;

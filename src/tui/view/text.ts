@@ -317,7 +317,7 @@ export const TXT = {
 			en: "No running workflows right now · press Esc to return to the normal workflow view",
 			zh: "当前没有正在运行的工作流 · 按 Esc 返回普通工作流视图",
 		},
-		hintOverview: { en: "←→↑↓ pan · z density · Esc back", zh: "←→↑↓ 移动画面 · z 密度 · Esc 返回" },
+		hintOverview: { en: "←→↑↓ select · Enter detail · z density · Esc back", zh: "←→↑↓ 选择节点 · Enter 详情 · z 密度 · Esc 返回" },
 		overviewBossDefault: { en: "Running flows", zh: "全局运行中" },
 		overviewRunningCount: { en: "{n} running", zh: "{n} 个运行中" },
 		overviewIssuedCount: { en: "{n} issued", zh: "{n} 个发出" },

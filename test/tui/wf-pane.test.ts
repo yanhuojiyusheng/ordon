@@ -850,26 +850,63 @@ describe("k pane [5] Workflows tab", () => {
 		expect(overview0).toContain("Global Q4 Release");
 		expect(overview0).toContain("1 issued");
 		expect(overview0).toContain("wf-boss-mgr");
+		// Selected node starts on `wf-boss-mgr/lead` with its 1-line summary bar and Enter hint
+		expect(internals.wfOut.geometry?.overviewSelected?.wfId).toBe("wf-boss-mgr");
+		expect(internals.wfOut.geometry?.overviewSelected?.nodeId).toBe("lead");
+		expect(overview0).toContain("Enter detail");
 		// Non-running (`awaiting_settlement`) workflow is filtered out, and normal tab bar is hidden to maximize canvas space
 		expect(overview0).not.toContain("wf-ready-not-running");
 		expect(overview0).not.toContain("[1] Tasks");
 
-		// Pan right with → to reveal the expanded manager sub-workflows (`wf-sub-1`, `verify`, `wf-sub-2`)
-		for (let i = 0; i < 12; i += 1) {
+		// Arrow keys move node selection spatially across workflows and auto-follow the viewport!
+		// `lead` (wf-boss-mgr) -> `work` -> `check` -> `review` -> `verify` (wf-sub-1)
+		const visited: string[] = [];
+		for (let i = 0; i < 4; i += 1) {
 			comp.handleInput("\x1b[C");
 			plain();
+			const sel = internals.wfOut.geometry?.overviewSelected;
+			visited.push(`${sel?.wfId}/${sel?.nodeId}`);
 		}
-		expect((internals.wfState.overviewPanX ?? 0)).toBeGreaterThan(0);
+		expect(visited).toEqual(["wf-sub-1/work", "wf-sub-1/check", "wf-sub-1/review", "wf-sub-1/verify"]);
+		expect((internals.wfOut.geometry?.offset.x ?? 0)).toBeGreaterThan(0);
 		const pannedRight = plain();
 		expect(pannedRight).toContain("wf-sub-1");
 		expect(pannedRight).toContain("verify");
 
-		// Pan back left with ←
-		for (let i = 0; i < 12; i += 1) {
+		// Press Enter on `wf-sub-1/verify` -> opens node output detail; Esc returns right back to global overview!
+		comp.handleInput("\r");
+		expect(internals.tasksDetailOpen).toBe(true);
+		expect(internals.wfDetailMode).toBe("output");
+		expect(internals.wfState.overview).toBe(true);
+		expect(plain()).toContain("verify");
+		comp.handleInput("\x1b");
+		expect(internals.tasksDetailOpen).toBe(false);
+		expect(internals.wfState.overview).toBe(true);
+		expect(internals.wfState.nodeId).toBe("verify");
+
+		// Press `t` on agent node -> opens bound task detail; Esc returns right back to global overview!
+		comp.handleInput("t");
+		expect(internals.tasksDetailOpen).toBe(true);
+		expect(internals.wfDetailMode).toBe("task");
+		comp.handleInput("\x1b");
+		expect(internals.tasksDetailOpen).toBe(false);
+		expect(internals.wfState.overview).toBe(true);
+
+		// Move back left to `work`, then ↓ into sibling sub-workflow `wf-sub-2/work2`, then ← back to `wf-boss-mgr/lead`
+		for (let i = 0; i < 3; i += 1) {
 			comp.handleInput("\x1b[D");
 			plain();
 		}
-		expect(internals.wfState.overviewPanX).toBe(0);
+		expect(internals.wfOut.geometry?.overviewSelected?.nodeId).toBe("work");
+		comp.handleInput("\x1b[B");
+		plain();
+		expect(internals.wfOut.geometry?.overviewSelected?.wfId).toBe("wf-sub-2");
+		expect(internals.wfOut.geometry?.overviewSelected?.nodeId).toBe("work2");
+		comp.handleInput("\x1b[D");
+		plain();
+		expect(internals.wfOut.geometry?.overviewSelected?.wfId).toBe("wf-boss-mgr");
+		expect(internals.wfOut.geometry?.overviewSelected?.nodeId).toBe("lead");
+		expect(internals.wfOut.geometry?.offset.x).toBe(0);
 		expect(plain()).toContain("BOSS");
 
 		// `z` toggles density inside overview

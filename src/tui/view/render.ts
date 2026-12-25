@@ -3490,7 +3490,9 @@ function drawBottomBar(
 			hints = state.wf?.overview
 				? [
 						["Esc", K("wfNormalView"), 0],
-						["←→↑↓", K("wfPan"), 3],
+						["←→↑↓", K("wfMoveNode"), 3],
+						["Enter", K("wfNodeOutput"), 3],
+						...(sel?.node.kind === "agent" ? ([["t", K("wfNodeTask"), 5]] as Hint[]) : []),
 						["z", K("wfDensity"), 4],
 						["q", K("close"), 2],
 					]

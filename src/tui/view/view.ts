@@ -21,6 +21,7 @@ import { routeMessage } from "./route.js";
 import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
 import { buildHistoryTaskTreeRows, buildInflightTaskTreeRows, buildWaitingTreeRows, findTaskHistoryById, roleTasksOf } from "./task-tree.js";
 import { layoutWorkflowGraph, wfNavigate } from "./wf-layout.js";
+import { overviewNavigate } from "./wf-overview.js";
 import { defaultWfNode, type WfPaneGeometry, type WfPaneState, workflowSelectedNode, workflowSelectedTaskId } from "./wf-pane.js";
 import { fill, pickLang, type StewardLanguage, TXT } from "./text.js";
 import {
@@ -597,7 +598,9 @@ export class StewardViewComponent implements Component {
 			lang,
 			scrollLimits: this.scrollLimits,
 		});
-		this.wfOut.geometry = undefined;
+		if (!(this.tasksOpen && this.tasksTab === "workflows" && this.tasksDetailOpen)) {
+			this.wfOut.geometry = undefined;
+		}
 		let lines = renderViewLines(snapshot, layout, palette, buildRenderState());
 
 		// Keep scrolled-up transcript viewports pinned to the historical lines being read when live streaming appends new rows at the bottom.
@@ -630,10 +633,10 @@ export class StewardViewComponent implements Component {
 		this.detailScroll = Math.min(this.detailScroll, this.scrollLimits.detail);
 		this.tasksDetailScroll = Math.min(this.tasksDetailScroll, this.scrollLimits.tasksDetail);
 		this.detailTaskScroll = Math.min(this.detailTaskScroll, this.scrollLimits.detailTask);
-		const overviewMaxPan = (this.wfOut as { geometry?: WfPaneGeometry }).geometry?.overviewMaxPan;
-		if (this.wfState.overview && overviewMaxPan) {
-			this.wfState.overviewPanX = Math.max(0, Math.min(this.wfState.overviewPanX ?? 0, overviewMaxPan.x));
-			this.wfState.overviewPanY = Math.max(0, Math.min(this.wfState.overviewPanY ?? 0, overviewMaxPan.y));
+		const overviewSelected = (this.wfOut as { geometry?: WfPaneGeometry }).geometry?.overviewSelected;
+		if (this.wfState.overview && overviewSelected) {
+			this.wfState.cursor = overviewSelected.wfIndex;
+			this.wfState.nodeId = overviewSelected.nodeId;
 		}
 
 		const mainCanvasVisible = !this.detailId && !this.tasksOpen && !this.showHelp;
@@ -949,8 +952,13 @@ export class StewardViewComponent implements Component {
 						this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll + (bottomAnchored ? -delta : delta));
 					} else if (this.tasksTab === "workflows") {
 						if (this.wfState.overview) {
-							const maxY = this.wfOut.geometry?.overviewMaxPan?.y ?? 0;
-							this.wfState.overviewPanY = Math.max(0, Math.min(maxY, (this.wfState.overviewPanY ?? 0) + delta * 2));
+							const geo = this.wfOut.geometry;
+							const nodes = geo?.overviewNodes ?? [];
+							const next = overviewNavigate(nodes, geo?.overviewSelected, delta > 0 ? "down" : "up");
+							if (next) {
+								this.wfState.cursor = next.wfIndex;
+								this.wfState.nodeId = next.nodeId;
+							}
 						} else {
 							const maxIdx = Math.max(0, this.currentTasksCount() - 1);
 							const next = Math.max(0, Math.min(maxIdx, this.wfState.cursor + (delta > 0 ? 1 : -1)));
@@ -1370,10 +1378,6 @@ export class StewardViewComponent implements Component {
 		const wf = workflows[st.cursor];
 		if (data === "a" || data === "A") {
 			st.overview = !st.overview;
-			if (st.overview) {
-				st.overviewPanX = 0;
-				st.overviewPanY = 0;
-			}
 			this.tui.requestRender();
 			return true;
 		}
@@ -1384,33 +1388,78 @@ export class StewardViewComponent implements Component {
 			return true;
 		}
 		if (st.overview) {
-			const maxPan = this.wfOut.geometry?.overviewMaxPan ?? { x: 0, y: 0 };
-			const vpH = this.wfOut.geometry?.viewport?.h ?? Math.max(10, (this.lastLayout?.deptArea.h ?? 24) - 4);
-			const pageY = Math.max(6, Math.floor(vpH / 2));
-			const stepX = 6;
-			const stepY = 2;
-			if (matchesKey(data, "left")) {
-				st.overviewPanX = Math.max(0, (st.overviewPanX ?? 0) - stepX);
-			} else if (matchesKey(data, "right")) {
-				st.overviewPanX = Math.min(maxPan.x, (st.overviewPanX ?? 0) + stepX);
-			} else if (matchesKey(data, "up")) {
-				st.overviewPanY = Math.max(0, (st.overviewPanY ?? 0) - stepY);
-			} else if (matchesKey(data, "down")) {
-				st.overviewPanY = Math.min(maxPan.y, (st.overviewPanY ?? 0) + stepY);
-			} else if (matchesKey(data, "pageUp")) {
-				st.overviewPanY = Math.max(0, (st.overviewPanY ?? 0) - pageY);
-			} else if (matchesKey(data, "pageDown")) {
-				st.overviewPanY = Math.min(maxPan.y, (st.overviewPanY ?? 0) + pageY);
-			} else if (matchesKey(data, "home") || data === "g") {
-				st.overviewPanX = 0;
-				st.overviewPanY = 0;
-			} else if (matchesKey(data, "end") || data === "G") {
-				st.overviewPanY = maxPan.y;
-			} else {
-				// Absorb other tab/list keys while in global overview so ←→/Tab never accidentally leave overview.
+			const geo = this.wfOut.geometry;
+			const nodes = geo?.overviewNodes ?? [];
+			const current =
+				geo?.overviewSelected ??
+				nodes.find((n) => n.wfIndex === st.cursor && n.nodeId === st.nodeId) ??
+				nodes[0];
+			const dir = matchesKey(data, "left")
+				? "left"
+				: matchesKey(data, "right")
+					? "right"
+					: matchesKey(data, "up")
+						? "up"
+						: matchesKey(data, "down")
+							? "down"
+							: undefined;
+			if (dir) {
+				const next = overviewNavigate(nodes, current, dir);
+				if (next) {
+					st.cursor = next.wfIndex;
+					st.nodeId = next.nodeId;
+				}
+				this.tui.requestRender();
 				return true;
 			}
-			this.tui.requestRender();
+			if (matchesKey(data, "home") || data === "g") {
+				const first = nodes[0];
+				if (first) {
+					st.cursor = first.wfIndex;
+					st.nodeId = first.nodeId;
+				}
+				this.tui.requestRender();
+				return true;
+			}
+			if (matchesKey(data, "end") || data === "G") {
+				const last = nodes[nodes.length - 1];
+				if (last) {
+					st.cursor = last.wfIndex;
+					st.nodeId = last.nodeId;
+				}
+				this.tui.requestRender();
+				return true;
+			}
+			const selectedFallback = workflowSelectedNode(workflows, st);
+			if ((matchesKey(data, "enter") || matchesKey(data, "return")) && (current || selectedFallback)) {
+				if (current) {
+					st.cursor = current.wfIndex;
+					st.nodeId = current.nodeId;
+				}
+				this.tasksDetailOpen = true;
+				this.wfDetailMode = "output";
+				this.wfDetailExpanded = false;
+				this.wfDetailEnteredViaTask = false;
+				this.tasksDetailScroll = 0;
+				this.tui.requestRender();
+				return true;
+			}
+			if ((data === "t" || data === "T") && (current || selectedFallback)) {
+				if (current) {
+					st.cursor = current.wfIndex;
+					st.nodeId = current.nodeId;
+				}
+				const sel = workflowSelectedNode(workflows, st);
+				if (sel?.node.kind === "agent") {
+					this.tasksDetailOpen = true;
+					this.wfDetailMode = "task";
+					this.wfDetailEnteredViaTask = true;
+					this.tasksDetailScroll = 0;
+					this.tui.requestRender();
+				}
+				return true;
+			}
+			// Absorb other tab/list keys while in global overview so ←→/Tab never accidentally leave overview.
 			return true;
 		}
 		if (st.focus === "list") {
@@ -1482,6 +1531,29 @@ export class StewardViewComponent implements Component {
 	private handleWorkflowsClick(event: TuiMouseEvent): void {
 		const geo = this.wfOut.geometry;
 		if (!geo || this.tasksDetailOpen) return;
+		if (this.wfState.overview) {
+			const vp = geo.viewport;
+			const nodes = geo.overviewNodes;
+			if (!vp || !nodes?.length) return;
+			if (event.x < vp.x || event.x >= vp.x + vp.w || event.y < vp.y || event.y >= vp.y + vp.h) return;
+			const gx = event.x - vp.x + geo.offset.x;
+			const gy = event.y - vp.y + geo.offset.y;
+			for (const box of nodes) {
+				if (gx >= box.x && gx < box.x + box.w && gy >= box.y && gy < box.y + box.h) {
+					this.wfState.cursor = box.wfIndex;
+					this.wfState.nodeId = box.nodeId;
+					if ((event.clickCount ?? 1) >= 2) {
+						this.tasksDetailOpen = true;
+						this.wfDetailMode = "output";
+						this.wfDetailExpanded = false;
+						this.wfDetailEnteredViaTask = false;
+						this.tasksDetailScroll = 0;
+					}
+					return;
+				}
+			}
+			return;
+		}
 		const row = geo.listRows.find((r) => r.y === event.y && event.x >= r.x && event.x < r.x + r.w);
 		if (row) {
 			if (row.index !== this.wfState.cursor) this.wfState.nodeId = undefined;

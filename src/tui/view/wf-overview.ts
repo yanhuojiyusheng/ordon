@@ -13,10 +13,17 @@ import { formatDuration } from "./messages.js";
 import type { ViewPalette } from "./palette.js";
 import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
 import type { Rect, ViewWorkflow } from "./types.js";
-import { drawWorkflowGraph } from "./wf-draw.js";
-import { layoutWorkflowGraph, type WfDensity, type WfGraphLayout } from "./wf-layout.js";
+import { drawWorkflowGraph, wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
+import { layoutWorkflowGraph, type WfDensity, type WfGraphLayout, wfStateIcon } from "./wf-layout.js";
 import { wfProgress } from "./wf-snapshot.js";
-import { type WfPaneGeometry, type WfPaneState, wfStatusIcon, wfStatusStyle } from "./wf-pane.js";
+import {
+	defaultWfNode,
+	type OverviewSelectableNode,
+	type WfPaneGeometry,
+	type WfPaneState,
+	wfStatusIcon,
+	wfStatusStyle,
+} from "./wf-pane.js";
 
 type Segment = [text: string, style: CellStyle];
 
@@ -645,6 +652,123 @@ function drawTreeConnectors(
 	});
 }
 
+function collectOverviewNodes(
+	node: OverviewTreeNode,
+	wfIndexById: ReadonlyMap<string, number>,
+	out: OverviewSelectableNode[],
+): void {
+	if (node.kind === "boss" || node.kind === "manager_hub") {
+		for (const child of node.children) collectOverviewNodes(child, wfIndexById, out);
+		return;
+	}
+	const wfIndex = wfIndexById.get(node.wf.id) ?? 0;
+	const orderedIds = node.layout.layers.flat();
+	for (const id of orderedIds) {
+		const box = node.layout.boxes.get(id);
+		if (!box) continue;
+		out.push({
+			wfId: node.wf.id,
+			wfIndex,
+			nodeId: id,
+			x: node.x + box.x,
+			y: node.y + node.selfY + node.graphOffsetY + box.y,
+			w: box.w,
+			h: box.h,
+		});
+	}
+	for (const rc of node.rightChildren) collectOverviewNodes(rc.child, wfIndexById, out);
+	for (const bc of node.belowChildren) collectOverviewNodes(bc.child, wfIndexById, out);
+}
+
+function resolveOverviewSelected(
+	nodes: readonly OverviewSelectableNode[],
+	workflows: readonly ViewWorkflow[],
+	state: WfPaneState,
+): OverviewSelectableNode | undefined {
+	if (nodes.length === 0) return undefined;
+	const currentWf = workflows[Math.max(0, Math.min(state.cursor, workflows.length - 1))];
+	if (currentWf) {
+		if (state.nodeId) {
+			const exact = nodes.find((n) => n.wfId === currentWf.id && n.nodeId === state.nodeId);
+			if (exact) return exact;
+		}
+		const wfNodes = nodes.filter((n) => n.wfId === currentWf.id);
+		if (wfNodes.length > 0) {
+			const defId = defaultWfNode(currentWf);
+			return wfNodes.find((n) => n.nodeId === defId) ?? wfNodes[0];
+		}
+	}
+	const firstWfId = nodes[0]!.wfId;
+	const firstWf = workflows.find((w) => w.id === firstWfId);
+	if (firstWf) {
+		const defId = defaultWfNode(firstWf);
+		const match = nodes.find((n) => n.wfId === firstWfId && n.nodeId === defId);
+		if (match) return match;
+	}
+	return nodes[0];
+}
+
+/** Spatial arrow-key navigation across all running workflow nodes in the global overview canvas. */
+export function overviewNavigate(
+	nodes: readonly OverviewSelectableNode[],
+	current: OverviewSelectableNode | undefined,
+	dir: "left" | "right" | "up" | "down",
+): OverviewSelectableNode | undefined {
+	if (nodes.length === 0) return undefined;
+	if (!current) return nodes[0];
+	const curCx = current.x + current.w / 2;
+	const curCy = current.y + current.h / 2;
+	const others = nodes.filter((n) => !(n.wfId === current.wfId && n.nodeId === current.nodeId));
+	if (others.length === 0) return current;
+
+	const pick = (cands: readonly OverviewSelectableNode[]): OverviewSelectableNode | undefined => {
+		if (cands.length === 0) return undefined;
+		let best: OverviewSelectableNode | undefined;
+		let bestScore = Number.POSITIVE_INFINITY;
+		for (const c of cands) {
+			const cCx = c.x + c.w / 2;
+			const cCy = c.y + c.h / 2;
+			let score: number;
+			if (dir === "left" || dir === "right") {
+				const edgeGapX = dir === "right" ? Math.max(0, c.x - (current.x + current.w)) : Math.max(0, current.x - (c.x + c.w));
+				score = edgeGapX + Math.abs(cCy - curCy) * 3;
+			} else {
+				const edgeGapY = dir === "down" ? Math.max(0, c.y - (current.y + current.h)) : Math.max(0, current.y - (c.y + c.h));
+				score = edgeGapY * 2 + Math.abs(cCx - curCx) * 1.2;
+			}
+			if (
+				score < bestScore ||
+				(score === bestScore &&
+					best &&
+					(c.y < best.y || (c.y === best.y && c.x < best.x)))
+			) {
+				best = c;
+				bestScore = score;
+			}
+		}
+		return best;
+	};
+
+	const strict = others.filter((c) => {
+		if (dir === "right") return c.x >= current.x + current.w;
+		if (dir === "left") return c.x + c.w <= current.x;
+		if (dir === "down") return c.y >= current.y + current.h;
+		return c.y + c.h <= current.y;
+	});
+	const hit = pick(strict);
+	if (hit) return hit;
+
+	const relaxed = others.filter((c) => {
+		const cCx = c.x + c.w / 2;
+		const cCy = c.y + c.h / 2;
+		if (dir === "right") return cCx > curCx + 0.5;
+		if (dir === "left") return cCx < curCx - 0.5;
+		if (dir === "down") return cCy > curCy + 0.5;
+		return cCy < curCy - 0.5;
+	});
+	return pick(relaxed) ?? current;
+}
+
 function drawTreeNodes(
 	canvas: Canvas,
 	node: OverviewTreeNode,
@@ -652,6 +776,7 @@ function drawTreeNodes(
 	panX: number,
 	panY: number,
 	opts: OverviewPaneOpts,
+	selected: OverviewSelectableNode | undefined,
 ): void {
 	const { palette, lang, now, motion } = opts;
 	const ascii = palette.ascii;
@@ -674,7 +799,7 @@ function drawTreeNodes(
 			canvas.drawText(sx + 2, sy + 1, node.title, palette.style("text", { bold: true }), node.selfW - 4, true, ascii);
 			canvas.drawText(sx + 2, sy + 2, node.subtitle, palette.style("muted"), node.selfW - 4, true, ascii);
 		});
-		for (const child of node.children) drawTreeNodes(canvas, child, vp, panX, panY, opts);
+		for (const child of node.children) drawTreeNodes(canvas, child, vp, panX, panY, opts, selected);
 		return;
 	}
 
@@ -692,7 +817,7 @@ function drawTreeNodes(
 			const sub = `${node.department || node.owner} · ${fill(lang, TXT.wf.overviewRunningCount, { n: node.runningCount })}`;
 			canvas.drawText(sx + 2, sy + 1, sub, palette.style("muted"), node.selfW - 4, true, ascii);
 		});
-		for (const child of node.children) drawTreeNodes(canvas, child, vp, panX, panY, opts);
+		for (const child of node.children) drawTreeNodes(canvas, child, vp, panX, panY, opts, selected);
 		return;
 	}
 
@@ -713,16 +838,62 @@ function drawTreeNodes(
 			node.layout,
 			vp,
 			{ x: panX - node.x, y: panY - (node.y + node.selfY + node.graphOffsetY) },
-			{ palette, lang, now, motion },
+			{
+				palette,
+				lang,
+				now,
+				motion,
+				...(selected && selected.wfId === node.wf.id ? { selectedId: selected.nodeId } : {}),
+			},
 		);
 	}
 
-	for (const rc of node.rightChildren) drawTreeNodes(canvas, rc.child, vp, panX, panY, opts);
-	for (const bc of node.belowChildren) drawTreeNodes(canvas, bc.child, vp, panX, panY, opts);
+	for (const rc of node.rightChildren) drawTreeNodes(canvas, rc.child, vp, panX, panY, opts, selected);
+	for (const bc of node.belowChildren) drawTreeNodes(canvas, bc.child, vp, panX, panY, opts, selected);
+}
+
+function drawOverviewSelectedStrip(
+	canvas: Canvas,
+	wf: ViewWorkflow,
+	nodeId: string,
+	rect: Rect,
+	opts: OverviewPaneOpts,
+): void {
+	const node = wf.nodes.find((n) => n.id === nodeId);
+	if (!node) return;
+	const { palette, lang, now } = opts;
+	const ascii = palette.ascii;
+	const vis = wfNodeVisual(node);
+	const dot: Segment = [" · ", palette.style("dim")];
+	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
+	const runSince = node.state === "running" && !isQueuedGate ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
+	const icon = isQueuedGate ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+	const stateLabel = isQueuedGate
+		? fill(lang, TXT.wf.gateQueuedInspector, {
+				pos: node.gateQueuePos!,
+				dur: wfClock(now - (node.gateQueuedAt ?? node.updatedAt ?? now)),
+			})
+		: runSince !== undefined
+			? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
+			: wfStateWord(node, lang);
+	const segs: Segment[] = [
+		[`${ascii ? ">" : "▸"} `, palette.style("accent", { bold: true })],
+		[`${icon} ${node.id}`, palette.style(vis.color, { bold: true })],
+		dot,
+		[wf.id, palette.style("muted")],
+		dot,
+		[stateLabel, palette.style(vis.color)],
+		dot,
+		[node.label, palette.style("text")],
+	];
+	const summary = node.kind === "run" && node.run?.length ? node.run.join(" ; ") : (node.goal ?? node.title);
+	if (summary) segs.push(dot, [summary, palette.style("muted")]);
+	drawSegments(canvas, rect.x, rect.y, rect.w, segs, ascii);
 }
 
 /**
- * Draw the Boss-rooted global running-workflows graph across the full pane area.
+ * Draw the Boss-rooted global running-workflows graph across the full pane area,
+ * automatically following the selected workflow node.
  */
 export function drawWorkflowsOverview(
 	canvas: Canvas,
@@ -738,7 +909,7 @@ export function drawWorkflowsOverview(
 		density,
 		listRows: [],
 		offset: { x: 0, y: 0 },
-		overviewMaxPan: { x: 0, y: 0 },
+		overviewNodes: [],
 	};
 	if (area.w < 8 || area.h < 1) return geometry;
 
@@ -748,12 +919,17 @@ export function drawWorkflowsOverview(
 		return geometry;
 	}
 
+	const wfIndexById = new Map<string, number>();
+	workflows.forEach((w, idx) => wfIndexById.set(w.id, idx));
+
 	const showLegend = area.h >= 8 && area.w > TEXT_FALLBACK_MAX;
+	const showSelectedStrip = area.h >= 10 && area.w > TEXT_FALLBACK_MAX;
+	const footerRows = (showLegend ? 1 : 0) + (showSelectedStrip ? 1 : 0);
 	const vp: Rect = {
 		x: area.x,
 		y: area.y,
 		w: area.w,
-		h: Math.max(1, area.h - (showLegend ? 1 : 0)),
+		h: Math.max(1, area.h - footerRows),
 	};
 
 	const root = buildRunningOverviewTree(running, density, opts);
@@ -761,19 +937,31 @@ export function drawWorkflowsOverview(
 	const connectors: TreeConnector[] = [];
 	placeTree(root, 0, 0, connectors);
 
+	const nodes: OverviewSelectableNode[] = [];
+	collectOverviewNodes(root, wfIndexById, nodes);
+	const selected = resolveOverviewSelected(nodes, workflows, state);
+
+	const follow = (size: number, view: number, start: number, len: number): number => {
+		if (size <= view) return 0;
+		const want = Math.floor(start + len / 2 - view / 2);
+		return Math.max(0, Math.min(size - view, want));
+	};
+
 	const maxPanX = Math.max(0, root.w - vp.w);
 	const maxPanY = Math.max(0, root.h - vp.h);
-	const panX = Math.max(0, Math.min(state.overviewPanX ?? 0, maxPanX));
-	const panY = Math.max(0, Math.min(state.overviewPanY ?? 0, maxPanY));
-	geometry.viewport = vp;
-	geometry.offset = { x: panX, y: panY };
-	geometry.overviewMaxPan = { x: maxPanX, y: maxPanY };
-
+	const panX = selected ? follow(root.w, vp.w, selected.x, selected.w) : 0;
+	const panY = root.h < vp.h ? 0 : selected ? follow(root.h, vp.h, selected.y, selected.h) : 0;
 	// Vertically center the whole tree inside the viewport when it fits with spare height.
 	const topPad = root.h < vp.h ? Math.floor((vp.h - root.h) / 2) : 0;
 	const effPanY = topPad > 0 ? -topPad : panY;
 
-	drawTreeNodes(canvas, root, vp, panX, effPanY, opts);
+	geometry.wfIndex = selected?.wfIndex ?? 0;
+	geometry.viewport = vp;
+	geometry.offset = { x: panX, y: effPanY };
+	geometry.overviewNodes = nodes;
+	geometry.overviewSelected = selected;
+
+	drawTreeNodes(canvas, root, vp, panX, effPanY, opts, selected);
 	drawTreeConnectors(canvas, connectors, vp, panX, effPanY, palette);
 
 	const more = palette.style("accent", { bold: true });
@@ -783,6 +971,13 @@ export function drawWorkflowsOverview(
 	if (panX < maxPanX) canvas.setCell(vp.x + vp.w - 1, midY, palette.icons.arrow.right, more);
 	if (panY > 0) canvas.setCell(midX, vp.y, palette.icons.arrow.up, more);
 	if (panY < maxPanY) canvas.setCell(midX, vp.y + vp.h - 1, palette.icons.arrow.down, more);
+
+	if (showSelectedStrip && selected) {
+		const selWf = workflows[selected.wfIndex];
+		if (selWf) {
+			drawOverviewSelectedStrip(canvas, selWf, selected.nodeId, { x: area.x, y: vp.y + vp.h, w: area.w, h: 1 }, opts);
+		}
+	}
 
 	if (showLegend) {
 		const ly = area.y + area.h - 1;
