@@ -882,6 +882,26 @@ describe("k pane [5] Workflows tab", () => {
 		expect(internals.tasksOpen).toBe(true);
 		expect(plain()).toContain("wf-ready-not-running");
 
+		// Re-enter overview, then close via outside left click (top bar row y=0): must clear `wfState.overview`!
+		comp.handleInput("a");
+		expect(internals.wfState.overview).toBe(true);
+		comp.handleMouse(dev<TuiMouseEvent>({ type: "click", button: "left", x: 1, y: 0 }));
+		expect(internals.tasksOpen).toBe(false);
+		expect(internals.wfState.overview).toBe(false);
+
+		// Re-enter overview, then call `openTasksTab("inflight")`: must also clear `wfState.overview`!
+		comp.handleInput("w");
+		comp.handleInput("a");
+		expect(internals.wfState.overview).toBe(true);
+		comp.openTasksTab("inflight");
+		expect(internals.wfState.overview).toBe(false);
+
+		// Help overlay (`h`) advertises the `a` / `z` workflows overview/density shortcuts.
+		comp.handleInput("\x1b");
+		comp.handleInput("h");
+		const helpText = plain();
+		expect(helpText).toContain("a global overview / z density");
+
 		comp.dispose();
 	});
 });

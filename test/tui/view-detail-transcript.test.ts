@@ -1379,5 +1379,89 @@ it("view/detail-scroll: progressively loads older history past 512KB when scroll
 	expect(afterStreamScreen).toContain("EARLY_HISTORICAL_REPLY_MARKER");
 	expect(afterStreamScreen).not.toContain("LIVE_STREAM_LINE_19");
 
+	// Palette object is memoized across frames when theme/ascii/lang stay unchanged (enables transcript row cache hits!).
+	const internals = comp as unknown as { cachedPalette?: { palette: unknown }; historyTier: number };
+	const firstPaletteRef = internals.cachedPalette?.palette;
+	expect(firstPaletteRef).toBeTruthy();
+	plain();
+	expect(internals.cachedPalette?.palette).toBe(firstPaletteRef);
+
+	// Jumping back to live bottom (`G`) must reset `historyTier` from 4 back to 0 so live tail stays fast.
+	expect(internals.historyTier).toBeGreaterThan(0);
+	comp.handleInput("G");
+	expect(internals.historyTier).toBe(0);
+
 	comp.dispose();
+});
+
+it("DetailTranscriptCache appends growing session.jsonl incrementally from byte offset without duplicating partial lines and falls back on branch switch or truncation", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-transcript-inc-"));
+	tmpDirs.push(dir);
+	const sessionPath = join(dir, "session.jsonl");
+	const line = (obj: Record<string, unknown>) => `${JSON.stringify(obj)}\n`;
+
+	writeFileSync(
+		sessionPath,
+		[
+			line({ type: "session", version: 3, id: "s-inc", cwd: dir }),
+			line({ type: "message", id: "m1", parentId: null, message: { role: "user", content: "Task 1" } }),
+			line({
+				type: "message",
+				id: "m2",
+				parentId: "m1",
+				message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "a.ts" } }] },
+			}),
+		].join(""),
+		"utf8",
+	);
+
+	const cache = new DetailTranscriptCache();
+	const w1 = cache.readMemberWindow(sessionPath);
+	expect(w1.entries.map((e) => e.kind)).toEqual(["input", "tool_call"]);
+
+	// Unchanged file hits stat cache and returns identical array reference.
+	expect(cache.readMemberWindow(sessionPath).entries).toBe(w1.entries);
+
+	// Append a toolResult (reusing cached callNameById `tc-1 -> read`) plus a trailing partial JSON line without newline.
+	const m3 = JSON.stringify({
+		type: "message",
+		id: "m3",
+		parentId: "m2",
+		message: { role: "toolResult", toolCallId: "tc-1", content: "file body" },
+	});
+	const m4 = JSON.stringify({
+		type: "message",
+		id: "m4",
+		parentId: "m3",
+		message: { role: "assistant", content: [{ type: "text", text: "Reply after tool" }] },
+	});
+	appendFileSync(sessionPath, `${m3}\n${m4.slice(0, 20)}`, "utf8");
+	const w2 = cache.readMemberWindow(sessionPath);
+	expect(w2.entries.map((e) => `${e.kind}:${e.label ?? ""}`)).toEqual(["input:", "tool_call:read", "tool_result:read"]);
+
+	// Finish writing the partial line + newline -> must appear exactly once (no duplication!).
+	appendFileSync(sessionPath, `${m4.slice(20)}\n`, "utf8");
+	const w3 = cache.readMemberWindow(sessionPath);
+	expect(w3.entries.filter((e) => e.kind === "reply").map((e) => e.lines.join(""))).toEqual(["Reply after tool"]);
+
+	// Non-linear branch switch (`parentId: "m1"` skipping m2/m3/m4) falls back to full branch resolution.
+	appendFileSync(
+		sessionPath,
+		line({ type: "message", id: "m5", parentId: "m1", message: { role: "assistant", content: [{ type: "text", text: "Alternate branch" }] } }),
+		"utf8",
+	);
+	const w4 = cache.readMemberWindow(sessionPath);
+	expect(w4.entries.map((e) => e.lines.join(""))).toEqual(["Task 1", "Alternate branch"]);
+
+	// File truncation/rewrite falls back cleanly.
+	writeFileSync(
+		sessionPath,
+		[
+			line({ type: "session", version: 3, id: "s-inc-2", cwd: dir }),
+			line({ type: "message", id: "n1", parentId: null, message: { role: "assistant", content: [{ type: "text", text: "Fresh file" }] } }),
+		].join(""),
+		"utf8",
+	);
+	const w5 = cache.readMemberWindow(sessionPath);
+	expect(w5.entries.map((e) => e.lines.join(""))).toEqual(["Fresh file"]);
 });

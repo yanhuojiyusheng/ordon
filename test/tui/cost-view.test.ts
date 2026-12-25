@@ -3013,3 +3013,36 @@ it("cost view detail i18n: member/turn details localize every UI label in zh whi
 	expect(zhTurn).not.toContain("postFoldTurn=");
 	expect(zhTurn).not.toContain("blocksCreated=");
 });
+
+it("cost view: pressing q while help overlay is open dismisses help instead of closing the cost window, while ctrl+c still closes", () => {
+	let closed = 0;
+	const comp = new CostOverlayComponent(
+		tuiHost(24),
+		fakeTheme("dark"),
+		{
+			getCtx: () => undefined,
+			getSnapshotInput: () => makeRichSnapshotInput(),
+			getViewConfig: () => ({ ascii: false }),
+			getLanguage: () => "en",
+		},
+		() => {
+			closed += 1;
+		},
+	);
+
+	// Open help (`?`), then press `q`: must dismiss help only (closed === 0).
+	comp.handleInput("?");
+	expect(stripTerminalSequences(comp.render(100).join("\n"))).toContain("Cost & efficiency window shortcuts");
+	comp.handleInput("q");
+	expect(closed).toBe(0);
+
+	// Pressing `q` again when help is closed closes the cost window.
+	comp.handleInput("q");
+	expect(closed).toBe(1);
+
+	// Opening help and pressing Ctrl+C still closes immediately.
+	comp.handleInput("?");
+	comp.handleInput("\x03");
+	expect(closed).toBe(2);
+	comp.dispose();
+});

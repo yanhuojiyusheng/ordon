@@ -15,7 +15,7 @@ import { MessageAnimator } from "./animator.js";
 import type { ViewFeed } from "./feed.js";
 import { computeLayout, type ViewLayout } from "./layout.js";
 import { filterMessages, nextFilter, resolveSelectedRelatedIds } from "./messages.js";
-import { createPalette, type ViewThemeLike } from "./palette.js";
+import { createPalette, type ViewPalette, type ViewThemeLike } from "./palette.js";
 import { helpOverlayGeometry, planItemsOf, renderViewLines } from "./render.js";
 import { routeMessage } from "./route.js";
 import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
@@ -247,6 +247,7 @@ export class StewardViewComponent implements Component {
 	private lastScrollAnchor: { key: string; tier: number; maxOffset: number } | undefined;
 	private lastLayout: ViewLayout | undefined;
 	private lastSnapshot: ViewSnapshot | undefined;
+	private cachedPalette: { theme: ViewThemeLike; ascii: boolean; lang: StewardLanguage; palette: ViewPalette } | undefined;
 
 	private readonly tui: TUI;
 	private readonly theme: ViewThemeLike;
@@ -363,6 +364,7 @@ export class StewardViewComponent implements Component {
 		this.tasksCursor = 0;
 		this.tasksDetailOpen = false;
 		this.tasksDetailScroll = 0;
+		this.wfState.overview = false;
 		this.resetDetail();
 		this.tui.requestRender();
 	}
@@ -464,7 +466,15 @@ export class StewardViewComponent implements Component {
 
 		const arrows = this.animator.tick(now);
 		const pendingMessages = this.animator.pendingMessages();
-		const palette = createPalette(this.theme, ascii, lang);
+		if (
+			!this.cachedPalette ||
+			this.cachedPalette.theme !== this.theme ||
+			this.cachedPalette.ascii !== ascii ||
+			this.cachedPalette.lang !== lang
+		) {
+			this.cachedPalette = { theme: this.theme, ascii, lang, palette: createPalette(this.theme, ascii, lang) };
+		}
+		const palette = this.cachedPalette.palette;
 		let detailTranscript: TranscriptEntry[] | undefined;
 		let detailHasMore = false;
 		let detailHistoryCapped = false;
@@ -982,6 +992,7 @@ export class StewardViewComponent implements Component {
 					this.tasksOpen = false;
 					this.tasksDetailOpen = false;
 					this.tasksDetailScroll = 0;
+					this.wfState.overview = false;
 				} else if (this.tasksTab === "workflows") {
 					this.handleWorkflowsClick(event);
 				}
@@ -1151,6 +1162,9 @@ export class StewardViewComponent implements Component {
 			this.detailScroll = Number.MAX_SAFE_INTEGER;
 			this.tui.requestRender();
 		} else if (matchesKey(data, "end") || data === "G") {
+			this.historyTier = 0;
+			this.jumpToTopPending = false;
+			this.lastScrollAnchor = undefined;
 			this.detailScroll = 0;
 			this.tui.requestRender();
 		} else if (data === "e" || data === "E") {
@@ -1220,6 +1234,9 @@ export class StewardViewComponent implements Component {
 						this.tasksDetailScroll = Number.MAX_SAFE_INTEGER;
 						this.tui.requestRender();
 					} else if (matchesKey(data, "end") || data === "G") {
+						this.historyTier = 0;
+						this.jumpToTopPending = false;
+						this.lastScrollAnchor = undefined;
 						this.tasksDetailScroll = 0;
 						this.tui.requestRender();
 					}

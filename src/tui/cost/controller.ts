@@ -356,7 +356,7 @@ export class CostOverlayComponent implements Component {
 	handleInput(data: string): void {
 		if (this.disposed) return;
 
-		if (matchesKey(data, "ctrl+c") || data === "q" || data === "Q") {
+		if (matchesKey(data, "ctrl+c")) {
 			this.onClose();
 			return;
 		}
@@ -364,6 +364,11 @@ export class CostOverlayComponent implements Component {
 		if (this.state.showHelp) {
 			this.state.showHelp = false;
 			this.tui.requestRender();
+			return;
+		}
+
+		if (data === "q" || data === "Q") {
+			this.onClose();
 			return;
 		}
 

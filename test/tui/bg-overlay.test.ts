@@ -485,4 +485,32 @@ describe("BgTaskManager team-wide read APIs and /steward bg command", () => {
 			mgr.cancelAll("test cleanup");
 		}
 	});
+
+	it("readOutputLines caches parsed log lines by file stat across unchanged polls", async () => {
+		const { dir, paths } = freshProject("bg-overlay-stat-cache-");
+		let completed: string | undefined;
+		const mgr = new BgTaskManager(paths, (ev) => {
+			completed = ev.task.id;
+		});
+		const started = mgr.start({
+			owner: "boss",
+			command: `node -e "console.log('cached-line-1'); console.log('cached-line-2')"`,
+			dir,
+			dirLabel: "root",
+		});
+		expect(started.ok, started.text).toBe(true);
+		const id = started.task!.id;
+		try {
+			const deadline = Date.now() + 5_000;
+			while (completed !== id && Date.now() < deadline) {
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			const first = mgr.readOutputLines(id, 100);
+			const second = mgr.readOutputLines(id, 100);
+			expect(first.lines).toEqual(["cached-line-1", "cached-line-2"]);
+			expect(second.lines).toBe(first.lines);
+		} finally {
+			mgr.cancelAll("test cleanup");
+		}
+	});
 });

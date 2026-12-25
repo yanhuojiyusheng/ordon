@@ -362,8 +362,8 @@ const HELP_ENTRIES = {
 				"展示完整多级部门树、实时消息流水，以及 `k` 五页签面板（1 任务树 / 2 等待树 / 3 计划 / 4 历史树 / 5 工作流）。",
 			),
 			h(
-				"Common shortcuts inside the view: `h` help, `k` task and wait trees, `p` execution plan, `q`/`Esc` close.",
-				"视图内常用快捷键：`h` 帮助、`k` 任务与等待树、`p` 执行计划、`q`/`Esc` 关闭。",
+				"Common shortcuts inside the view: `h` help, `k` task and wait trees, `p` execution plan, `w` workflows (`a` global running overview / `z` density), `q`/`Esc` close.",
+				"视图内常用快捷键：`h` 帮助、`k` 任务与等待树、`p` 执行计划、`w` 工作流（`a` 全局运行全景图 / `z` 切换密度）、`q`/`Esc` 关闭。",
 			),
 		],
 	},

@@ -285,6 +285,119 @@ export interface TranscriptWindowResult {
 	hasMore: boolean;
 }
 
+function appendTranscriptEntry(
+	entry: Record<string, unknown>,
+	out: TranscriptEntry[],
+	callNameById: Map<string, string>,
+): void {
+	const entryType = typeof entry.type === "string" ? entry.type : "";
+	if (entryType === "compaction") {
+		const summary = typeof entry.summary === "string" ? entry.summary : "";
+		const lines = sanitizeMultiline(summary, 2_000);
+		out.push({
+			kind: "system",
+			label: "compaction",
+			ts: parseTimestamp(entry),
+			lines: lines.length > 0 ? lines : ["(context compacted)"],
+		});
+		return;
+	}
+	if (entryType === "custom_message") {
+		if (entry.display === false) return;
+		const customType = typeof entry.customType === "string" ? entry.customType : "notice";
+		const raw = extractTextContent(entry.content);
+		const cleaned = scrubInjectedText(raw);
+		const lines = sanitizeMultiline(cleaned);
+		if (lines.length === 0) return;
+		out.push({
+			kind: "system",
+			label: customType,
+			ts: parseTimestamp(entry),
+			lines,
+		});
+		return;
+	}
+	if (entryType !== "message") return;
+	const msg = asRecord(entry.message);
+	if (!msg) return;
+	const role = typeof msg.role === "string" ? msg.role : "";
+	const ts = parseTimestamp(entry, msg);
+
+	if (role === "user") {
+		const raw = extractTextContent(msg.content);
+		const cleaned = scrubInjectedText(raw);
+		const lines = sanitizeMultiline(cleaned);
+		if (lines.length === 0) return;
+		out.push({ kind: "input", ...(ts ? { ts } : {}), lines });
+		return;
+	}
+
+	if (role === "assistant") {
+		const content = msg.content;
+		if (typeof content === "string") {
+			const lines = sanitizeMultiline(content);
+			if (lines.length > 0) out.push({ kind: "reply", ...(ts ? { ts } : {}), lines });
+			return;
+		}
+		if (!Array.isArray(content)) return;
+		for (const part of content) {
+			const block = asRecord(part);
+			if (!block) continue;
+			const bType = typeof block.type === "string" ? block.type : "";
+			if (bType === "text" && typeof block.text === "string") {
+				const lines = sanitizeMultiline(block.text);
+				if (lines.length > 0) out.push({ kind: "reply", ...(ts ? { ts } : {}), lines });
+			} else if (
+				(bType === "thinking" || bType === "reasoning") &&
+				(typeof block.thinking === "string" || typeof block.text === "string")
+			) {
+				const rawThinking = typeof block.thinking === "string" ? block.thinking : (block.text as string);
+				const lines = sanitizeMultiline(rawThinking);
+				if (lines.length > 0) out.push({ kind: "thinking", ...(ts ? { ts } : {}), lines });
+			} else if ((bType === "toolCall" || bType === "tool_use") && typeof block.name === "string" && block.name.trim()) {
+				const name = block.name.trim();
+				const callId = typeof block.id === "string" ? block.id : typeof block.toolCallId === "string" ? block.toolCallId : "";
+				if (callId) callNameById.set(callId, name);
+				const rawArgs = block.arguments ?? block.args ?? block.input;
+				const argLines = formatToolCallArgs(rawArgs);
+				out.push({
+					kind: "tool_call",
+					label: name,
+					...(ts ? { ts } : {}),
+					lines: argLines,
+				});
+			}
+		}
+		return;
+	}
+
+	if (role === "toolResult" || role === "tool") {
+		const callId = typeof msg.toolCallId === "string" ? msg.toolCallId : typeof msg.toolUseId === "string" ? msg.toolUseId : "";
+		const toolName =
+			(typeof msg.toolName === "string" && msg.toolName.trim()) ||
+			(typeof msg.name === "string" && msg.name.trim()) ||
+			(callId ? callNameById.get(callId) : undefined) ||
+			"tool";
+		const isError = msg.isError === true;
+		const rawText = extractTextContent(msg.content);
+		let lines = sanitizeMultiline(rawText);
+		if (lines.length === 0 && msg.details !== undefined) {
+			const detailLines = formatToolCallArgs(msg.details);
+			if (detailLines.length > 0) lines = detailLines;
+		}
+		if (lines.length === 0) {
+			lines = [isError ? "(error without output)" : "(ok)"];
+		}
+		out.push({
+			kind: "tool_result",
+			label: toolName,
+			isError,
+			...(ts ? { ts } : {}),
+			lines,
+		});
+	}
+}
+
 /** Convert Pi session entries into displayable transcript blocks plus whether older blocks were clipped by `maxEntries`. */
 export function buildTranscriptWindowFromEntries(
 	entries: readonly unknown[] | undefined,
@@ -294,116 +407,9 @@ export function buildTranscriptWindowFromEntries(
 	const branch = resolveTranscriptBranch(entries);
 	const out: TranscriptEntry[] = [];
 	const callNameById = new Map<string, string>();
-
 	for (const entry of branch) {
-		const entryType = typeof entry.type === "string" ? entry.type : "";
-		if (entryType === "compaction") {
-			const summary = typeof entry.summary === "string" ? entry.summary : "";
-			const lines = sanitizeMultiline(summary, 2_000);
-			out.push({
-				kind: "system",
-				label: "compaction",
-				ts: parseTimestamp(entry),
-				lines: lines.length > 0 ? lines : ["(context compacted)"],
-			});
-			continue;
-		}
-		if (entryType === "custom_message") {
-			if (entry.display === false) continue;
-			const customType = typeof entry.customType === "string" ? entry.customType : "notice";
-			const raw = extractTextContent(entry.content);
-			const cleaned = scrubInjectedText(raw);
-			const lines = sanitizeMultiline(cleaned);
-			if (lines.length === 0) continue;
-			out.push({
-				kind: "system",
-				label: customType,
-				ts: parseTimestamp(entry),
-				lines,
-			});
-			continue;
-		}
-		if (entryType !== "message") continue;
-		const msg = asRecord(entry.message);
-		if (!msg) continue;
-		const role = typeof msg.role === "string" ? msg.role : "";
-		const ts = parseTimestamp(entry, msg);
-
-		if (role === "user") {
-			const raw = extractTextContent(msg.content);
-			const cleaned = scrubInjectedText(raw);
-			const lines = sanitizeMultiline(cleaned);
-			if (lines.length === 0) continue;
-			out.push({ kind: "input", ...(ts ? { ts } : {}), lines });
-			continue;
-		}
-
-		if (role === "assistant") {
-			const content = msg.content;
-			if (typeof content === "string") {
-				const lines = sanitizeMultiline(content);
-				if (lines.length > 0) out.push({ kind: "reply", ...(ts ? { ts } : {}), lines });
-				continue;
-			}
-			if (!Array.isArray(content)) continue;
-			for (const part of content) {
-				const block = asRecord(part);
-				if (!block) continue;
-				const bType = typeof block.type === "string" ? block.type : "";
-				if (bType === "text" && typeof block.text === "string") {
-					const lines = sanitizeMultiline(block.text);
-					if (lines.length > 0) out.push({ kind: "reply", ...(ts ? { ts } : {}), lines });
-				} else if (
-					(bType === "thinking" || bType === "reasoning") &&
-					(typeof block.thinking === "string" || typeof block.text === "string")
-				) {
-					const rawThinking = typeof block.thinking === "string" ? block.thinking : (block.text as string);
-					const lines = sanitizeMultiline(rawThinking);
-					if (lines.length > 0) out.push({ kind: "thinking", ...(ts ? { ts } : {}), lines });
-				} else if ((bType === "toolCall" || bType === "tool_use") && typeof block.name === "string" && block.name.trim()) {
-					const name = block.name.trim();
-					const callId = typeof block.id === "string" ? block.id : typeof block.toolCallId === "string" ? block.toolCallId : "";
-					if (callId) callNameById.set(callId, name);
-					const rawArgs = block.arguments ?? block.args ?? block.input;
-					const argLines = formatToolCallArgs(rawArgs);
-					out.push({
-						kind: "tool_call",
-						label: name,
-						...(ts ? { ts } : {}),
-						lines: argLines,
-					});
-				}
-			}
-			continue;
-		}
-
-		if (role === "toolResult" || role === "tool") {
-			const callId = typeof msg.toolCallId === "string" ? msg.toolCallId : typeof msg.toolUseId === "string" ? msg.toolUseId : "";
-			const toolName =
-				(typeof msg.toolName === "string" && msg.toolName.trim()) ||
-				(typeof msg.name === "string" && msg.name.trim()) ||
-				(callId ? callNameById.get(callId) : undefined) ||
-				"tool";
-			const isError = msg.isError === true;
-			const rawText = extractTextContent(msg.content);
-			let lines = sanitizeMultiline(rawText);
-			if (lines.length === 0 && msg.details !== undefined) {
-				const detailLines = formatToolCallArgs(msg.details);
-				if (detailLines.length > 0) lines = detailLines;
-			}
-			if (lines.length === 0) {
-				lines = [isError ? "(error without output)" : "(ok)"];
-			}
-			out.push({
-				kind: "tool_result",
-				label: toolName,
-				isError,
-				...(ts ? { ts } : {}),
-				lines,
-			});
-		}
+		appendTranscriptEntry(entry, out, callNameById);
 	}
-
 	if (Number.isFinite(maxEntries) && out.length > maxEntries) {
 		return { entries: out.slice(-maxEntries), hasMore: true };
 	}
@@ -421,11 +427,22 @@ export function buildTranscriptFromEntries(
 /** Hard upper bound when expanding the tail window to recover an oversized trailing JSONL line (e.g. a large toolResult). */
 const TRANSCRIPT_TAIL_HARD_CAP_BYTES = 8 * 1024 * 1024;
 
-function readTailUtf8Window(path: string, maxBytes: number): { text: string; truncated: boolean } {
+function readTailUtf8WindowWithMeta(
+	path: string,
+	maxBytes: number,
+): {
+	committedText: string;
+	trailingText: string;
+	truncated: boolean;
+	windowStart: number;
+	committedOffset: number;
+} {
 	let fd: number | undefined;
 	try {
 		const size = statSync(path).size;
-		if (size <= 0) return { text: "", truncated: false };
+		if (size <= 0) {
+			return { committedText: "", trailingText: "", truncated: false, windowStart: 0, committedOffset: 0 };
+		}
 		fd = openSync(path, "r");
 		const hardCap = Math.min(size, Math.max(maxBytes, TRANSCRIPT_TAIL_HARD_CAP_BYTES));
 		let windowBytes = Math.min(size, Math.max(1, maxBytes));
@@ -434,13 +451,48 @@ function readTailUtf8Window(path: string, maxBytes: number): { text: string; tru
 			const len = size - start;
 			const buf = Buffer.allocUnsafe(len);
 			const bytesRead = readSync(fd, buf, 0, len, start);
-			const text = buf.subarray(0, bytesRead).toString("utf8");
-			if (start === 0) return { text, truncated: false };
-			const nl = text.indexOf("\n");
-			const sliced = nl >= 0 ? text.slice(nl + 1) : "";
-			if (sliced.trim().length > 0) return { text: sliced, truncated: true };
-			if (windowBytes >= hardCap) return { text: "", truncated: true };
-			windowBytes = Math.min(hardCap, windowBytes * 2);
+			const slice = buf.subarray(0, bytesRead);
+			let dataStartInBuf = 0;
+			if (start > 0) {
+				const firstNl = slice.indexOf(0x0a);
+				if (firstNl < 0) {
+					if (windowBytes >= hardCap) {
+						return {
+							committedText: "",
+							trailingText: "",
+							truncated: true,
+							windowStart: start,
+							committedOffset: start,
+						};
+					}
+					windowBytes = Math.min(hardCap, windowBytes * 2);
+					continue;
+				}
+				dataStartInBuf = firstNl + 1;
+				if (slice.subarray(dataStartInBuf).toString("utf8").trim().length === 0) {
+					if (windowBytes >= hardCap) {
+						return {
+							committedText: "",
+							trailingText: "",
+							truncated: true,
+							windowStart: start + dataStartInBuf,
+							committedOffset: start + dataStartInBuf,
+						};
+					}
+					windowBytes = Math.min(hardCap, windowBytes * 2);
+					continue;
+				}
+			}
+			const dataSlice = slice.subarray(dataStartInBuf);
+			const lastNl = dataSlice.lastIndexOf(0x0a);
+			const committedLen = lastNl >= 0 ? lastNl + 1 : 0;
+			return {
+				committedText: committedLen > 0 ? dataSlice.subarray(0, committedLen).toString("utf8") : "",
+				trailingText: committedLen < dataSlice.length ? dataSlice.subarray(committedLen).toString("utf8") : "",
+				truncated: start > 0,
+				windowStart: start + dataStartInBuf,
+				committedOffset: start + dataStartInBuf + committedLen,
+			};
 		}
 	} finally {
 		if (fd !== undefined) {
@@ -453,8 +505,56 @@ function readTailUtf8Window(path: string, maxBytes: number): { text: string; tru
 	}
 }
 
+function readByteRangeUtf8Split(
+	path: string,
+	fromOffset: number,
+	toOffset: number,
+): { committedText: string; trailingText: string; committedBytes: number } {
+	const len = toOffset - fromOffset;
+	if (len <= 0) return { committedText: "", trailingText: "", committedBytes: 0 };
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, "r");
+		const buf = Buffer.allocUnsafe(len);
+		const bytesRead = readSync(fd, buf, 0, len, fromOffset);
+		const slice = buf.subarray(0, bytesRead);
+		const lastNl = slice.lastIndexOf(0x0a);
+		const committedBytes = lastNl >= 0 ? lastNl + 1 : 0;
+		return {
+			committedText: committedBytes > 0 ? slice.subarray(0, committedBytes).toString("utf8") : "",
+			trailingText: committedBytes < slice.length ? slice.subarray(committedBytes).toString("utf8") : "",
+			committedBytes,
+		};
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// ignore
+			}
+		}
+	}
+}
+
+function parseJsonlRecords(text: string): Record<string, unknown>[] {
+	const parsed: Record<string, unknown>[] = [];
+	if (!text) return parsed;
+	for (const line of text.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		try {
+			const rec = asRecord(JSON.parse(trimmed));
+			if (rec) parsed.push(rec);
+		} catch {
+			// Skip incomplete trailing line being written concurrently.
+		}
+	}
+	return parsed;
+}
+
 function readTailUtf8(path: string, maxBytes: number): string {
-	return readTailUtf8Window(path, maxBytes).text;
+	const win = readTailUtf8WindowWithMeta(path, maxBytes);
+	return `${win.committedText}${win.trailingText}`;
 }
 
 /** Parse a tail window of an on-disk `session.jsonl` and report whether earlier history exists before it. */
@@ -464,23 +564,15 @@ export function readSessionTranscriptWindow(
 	maxEntries = TRANSCRIPT_MAX_ENTRIES,
 ): TranscriptWindowResult {
 	if (!sessionPath || !existsSync(sessionPath)) return { entries: [], hasMore: false };
-	let tail: { text: string; truncated: boolean };
+	let tail: ReturnType<typeof readTailUtf8WindowWithMeta>;
 	try {
-		tail = readTailUtf8Window(sessionPath, maxBytes);
+		tail = readTailUtf8WindowWithMeta(sessionPath, maxBytes);
 	} catch {
 		return { entries: [], hasMore: false };
 	}
-	if (!tail.text) return { entries: [], hasMore: tail.truncated };
-	const parsed: unknown[] = [];
-	for (const line of tail.text.split(/\r?\n/)) {
-		const trimmed = line.trim();
-		if (!trimmed) continue;
-		try {
-			parsed.push(JSON.parse(trimmed));
-		} catch {
-			// Skip incomplete trailing line being written concurrently.
-		}
-	}
+	const combinedText = `${tail.committedText}${tail.trailingText}`;
+	if (!combinedText) return { entries: [], hasMore: tail.truncated };
+	const parsed = parseJsonlRecords(combinedText);
 	const built = buildTranscriptWindowFromEntries(parsed, maxEntries);
 	return {
 		entries: built.entries,
@@ -497,16 +589,28 @@ export function readSessionTranscriptFile(
 	return readSessionTranscriptWindow(sessionPath, maxBytes, maxEntries).entries;
 }
 
+interface CachedMemberTranscript {
+	sig: FileSig;
+	maxBytes: number;
+	maxEntries: number;
+	windowStart: number;
+	committedOffset: number;
+	fileTruncated: boolean;
+	entriesTruncated: boolean;
+	committedEntries: TranscriptEntry[];
+	callNameById: Map<string, string>;
+	lastRecordId: string | undefined;
+	result: TranscriptWindowResult;
+}
+
 /**
  * Lightweight cache for `/steward view` detail-pane transcripts:
  * - On-disk member sessions are keyed by `(path, ino, size, mtimeMs, maxBytes, maxEntries)` so unchanged files do zero disk reads at 20fps.
+ * - Growing `session.jsonl` files append incrementally from the last committed `\n` byte offset instead of re-reading/redacting up to 64 MB per turn, falling back to full window parsing on rotation, truncation, tier switches, or branch resets.
  * - Boss in-memory entries are keyed by `(length, lastEntryRef, maxEntries)` so idle frames avoid re-parsing.
  */
 export class DetailTranscriptCache {
-	private fileCache = new Map<
-		string,
-		{ sig: FileSig; maxBytes: number; maxEntries: number; result: TranscriptWindowResult }
-	>();
+	private fileCache = new Map<string, CachedMemberTranscript>();
 	private bossCache:
 		| { len: number; lastRef: unknown; maxEntries: number; result: TranscriptWindowResult }
 		| undefined;
@@ -537,10 +641,184 @@ export class DetailTranscriptCache {
 		) {
 			return cached.result;
 		}
-		const result = readSessionTranscriptWindow(sessionPath, maxBytes, maxEntries);
+
+		// Incremental append fast path: same inode, strict byte growth within window budget, same tier window.
+		if (
+			cached &&
+			cached.sig.ino === sig.ino &&
+			cached.maxBytes === maxBytes &&
+			cached.maxEntries === maxEntries &&
+			sig.size >= cached.committedOffset &&
+			sig.size > cached.sig.size &&
+			sig.size - cached.windowStart <= Math.max(maxBytes * 1.25, maxBytes + 64 * 1024)
+		) {
+			const incremental = this.tryIncrementalAppend(sessionPath, cached, sig);
+			if (incremental) {
+				this.fileCache.set(sessionPath, incremental);
+				return incremental.result;
+			}
+		}
+
+		const full = this.readMemberFull(sessionPath, sig, maxBytes, maxEntries);
 		if (this.fileCache.size >= 32) this.fileCache.clear();
-		this.fileCache.set(sessionPath, { sig, maxBytes, maxEntries, result });
-		return result;
+		this.fileCache.set(sessionPath, full);
+		return full.result;
+	}
+
+	private readMemberFull(
+		sessionPath: string,
+		sig: FileSig,
+		maxBytes: number,
+		maxEntries: number,
+	): CachedMemberTranscript {
+		let tail: ReturnType<typeof readTailUtf8WindowWithMeta>;
+		try {
+			tail = readTailUtf8WindowWithMeta(sessionPath, maxBytes);
+		} catch {
+			return {
+				sig,
+				maxBytes,
+				maxEntries,
+				windowStart: 0,
+				committedOffset: 0,
+				fileTruncated: false,
+				entriesTruncated: false,
+				committedEntries: [],
+				callNameById: new Map(),
+				lastRecordId: undefined,
+				result: { entries: [], hasMore: false },
+			};
+		}
+		const committedRecords = parseJsonlRecords(tail.committedText);
+		const committedBranch = resolveTranscriptBranch(committedRecords);
+		const committedEntries: TranscriptEntry[] = [];
+		const callNameById = new Map<string, string>();
+		for (const rec of committedBranch) {
+			appendTranscriptEntry(rec, committedEntries, callNameById);
+		}
+		let entriesTruncated = false;
+		if (Number.isFinite(maxEntries) && committedEntries.length > maxEntries) {
+			committedEntries.splice(0, committedEntries.length - maxEntries);
+			entriesTruncated = true;
+		}
+		let lastRecordId: string | undefined;
+		for (let i = committedBranch.length - 1; i >= 0; i--) {
+			const id = committedBranch[i]?.id;
+			if (typeof id === "string" && id.length > 0) {
+				lastRecordId = id;
+				break;
+			}
+		}
+
+		const trailingRecords = parseJsonlRecords(tail.trailingText);
+		let displayEntries = committedEntries;
+		let displayEntriesTruncated = entriesTruncated;
+		if (trailingRecords.length > 0) {
+			const combined = [...committedEntries];
+			const tempCalls = new Map(callNameById);
+			for (const rec of trailingRecords) {
+				appendTranscriptEntry(rec, combined, tempCalls);
+			}
+			if (Number.isFinite(maxEntries) && combined.length > maxEntries) {
+				displayEntries = combined.slice(-maxEntries);
+				displayEntriesTruncated = true;
+			} else {
+				displayEntries = combined;
+			}
+		}
+
+		return {
+			sig,
+			maxBytes,
+			maxEntries,
+			windowStart: tail.windowStart,
+			committedOffset: tail.committedOffset,
+			fileTruncated: tail.truncated,
+			entriesTruncated,
+			committedEntries,
+			callNameById,
+			lastRecordId,
+			result: {
+				entries: displayEntries,
+				hasMore: tail.truncated || displayEntriesTruncated,
+			},
+		};
+	}
+
+	private tryIncrementalAppend(
+		sessionPath: string,
+		cached: CachedMemberTranscript,
+		sig: FileSig,
+	): CachedMemberTranscript | undefined {
+		let delta: ReturnType<typeof readByteRangeUtf8Split>;
+		try {
+			delta = readByteRangeUtf8Split(sessionPath, cached.committedOffset, sig.size);
+		} catch {
+			return undefined;
+		}
+		const newCommitted = parseJsonlRecords(delta.committedText);
+		let lastRecordId = cached.lastRecordId;
+		for (const rec of newCommitted) {
+			const recType = typeof rec.type === "string" ? rec.type : "";
+			if (recType === "session") return undefined;
+			const hasParentField = Object.hasOwn(rec, "parentId");
+			const parentId = typeof rec.parentId === "string" ? rec.parentId : undefined;
+			if (hasParentField && parentId === undefined) {
+				// Explicit root / context reset (`parentId: null`) needs full branch chaining.
+				if (lastRecordId !== undefined) return undefined;
+			} else if (parentId !== undefined && lastRecordId !== undefined && parentId !== lastRecordId) {
+				// Non-linear branch jump (e.g. `/tree`): re-resolve full branch.
+				return undefined;
+			}
+			if (typeof rec.id === "string" && rec.id.length > 0) {
+				lastRecordId = rec.id;
+			}
+		}
+
+		const nextCommittedEntries = newCommitted.length > 0 ? [...cached.committedEntries] : cached.committedEntries;
+		const nextCalls = cached.callNameById;
+		for (const rec of newCommitted) {
+			appendTranscriptEntry(rec, nextCommittedEntries, nextCalls);
+		}
+		let entriesTruncated = cached.entriesTruncated;
+		if (Number.isFinite(cached.maxEntries) && nextCommittedEntries.length > cached.maxEntries) {
+			nextCommittedEntries.splice(0, nextCommittedEntries.length - cached.maxEntries);
+			entriesTruncated = true;
+		}
+
+		const trailingRecords = parseJsonlRecords(delta.trailingText);
+		let displayEntries = nextCommittedEntries;
+		let displayEntriesTruncated = entriesTruncated;
+		if (trailingRecords.length > 0) {
+			const combined = [...nextCommittedEntries];
+			const tempCalls = new Map(nextCalls);
+			for (const rec of trailingRecords) {
+				appendTranscriptEntry(rec, combined, tempCalls);
+			}
+			if (Number.isFinite(cached.maxEntries) && combined.length > cached.maxEntries) {
+				displayEntries = combined.slice(-cached.maxEntries);
+				displayEntriesTruncated = true;
+			} else {
+				displayEntries = combined;
+			}
+		}
+
+		return {
+			sig,
+			maxBytes: cached.maxBytes,
+			maxEntries: cached.maxEntries,
+			windowStart: cached.windowStart,
+			committedOffset: cached.committedOffset + delta.committedBytes,
+			fileTruncated: cached.fileTruncated,
+			entriesTruncated,
+			committedEntries: nextCommittedEntries,
+			callNameById: nextCalls,
+			lastRecordId,
+			result: {
+				entries: displayEntries,
+				hasMore: cached.fileTruncated || displayEntriesTruncated,
+			},
+		};
 	}
 
 	readMember(sessionPath: string | undefined): TranscriptEntry[] {

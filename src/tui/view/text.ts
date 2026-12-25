@@ -385,8 +385,8 @@ export const TXT = {
 			zh: "任务面板：1 任务 / 2 等待 / 3 计划 / 4 历史 / 5 工作流",
 		},
 		plans: {
-			en: "Jump to [3] Plans (step tree) or [5] Workflows (pipeline graph)",
-			zh: "直达 [3] 计划（步骤树）或 [5] 工作流（流水线图）",
+			en: "Jump to [3] Plans or [5] Workflows (a global overview / z density)",
+			zh: "直达 [3] 计划或 [5] 工作流（a 全局全景 / z 切换密度）",
 		},
 		timeline: {
 			en: "Timeline: 2 rows → half → hidden (detail: role tasks)",

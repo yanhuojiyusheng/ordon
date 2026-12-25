@@ -8,7 +8,7 @@
  */
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, writeSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import { withStateLock } from "../project/lock.js";
@@ -156,6 +156,14 @@ interface InternalBgTask extends BgTaskView {
 	failures: BgFailureCollector;
 	settled: boolean;
 	cancelledReason?: string;
+	outputFileCache?: {
+		logFile: string;
+		ino: number;
+		size: number;
+		mtimeMs: number;
+		lines: string[];
+		truncated: boolean;
+	};
 }
 
 function canonicalPath(dir: string): string {
@@ -1341,21 +1349,53 @@ export class BgTaskManager {
 			// The on-disk log stops recording at the 2 MiB cap; the rolling in-memory tail still holds the newest lines.
 			rawLines = memoryTail();
 		} else if (task.logFile && existsSync(task.logFile)) {
-			const tailRead = readRegularFileTailSync(task.logFile, 256 * 1024);
-			if (tailRead) {
-				fileTruncated = tailRead.truncated;
-				let text = tailRead.text;
-				if (tailRead.truncated) {
-					const nl = text.indexOf("\n");
-					text = nl >= 0 ? text.slice(nl + 1) : "";
+			let st: ReturnType<typeof statSync> | undefined;
+			try {
+				st = statSync(task.logFile);
+			} catch {
+				st = undefined;
+			}
+			const hit =
+				st &&
+				task.outputFileCache &&
+				task.outputFileCache.logFile === task.logFile &&
+				task.outputFileCache.ino === st.ino &&
+				task.outputFileCache.size === st.size &&
+				task.outputFileCache.mtimeMs === st.mtimeMs
+					? task.outputFileCache
+					: undefined;
+			if (hit) {
+				rawLines = hit.lines;
+				fileTruncated = hit.truncated;
+			} else {
+				const tailRead = readRegularFileTailSync(task.logFile, 256 * 1024);
+				if (tailRead) {
+					fileTruncated = tailRead.truncated;
+					let text = tailRead.text;
+					if (tailRead.truncated) {
+						const nl = text.indexOf("\n");
+						text = nl >= 0 ? text.slice(nl + 1) : "";
+					}
+					const safe = redactCommandSecrets(stripAnsi(text));
+					rawLines = stripBgLogFraming(safe, task.startedAt);
+					if (st) {
+						task.outputFileCache = {
+							logFile: task.logFile,
+							ino: st.ino,
+							size: st.size,
+							mtimeMs: st.mtimeMs,
+							lines: rawLines,
+							truncated: fileTruncated,
+						};
+					}
 				}
-				const safe = redactCommandSecrets(stripAnsi(text));
-				rawLines = stripBgLogFraming(safe, task.startedAt);
 			}
 		} else {
 			rawLines = memoryTail();
 		}
-		if (task.status === "running") {
+		const hasPartial = task.status === "running" && Boolean(task.partialStdout || task.partialStderr);
+		if (hasPartial) {
+			rawLines = [...rawLines];
 			const pushPartial = (raw: string): void => {
 				const clean = redactCommandSecrets(stripAnsi(raw)).replace(/\r/g, "");
 				if (clean.length > 0) rawLines.push(clean);

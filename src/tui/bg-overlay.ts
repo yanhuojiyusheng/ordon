@@ -178,6 +178,70 @@ function statusVisual(
 	}
 }
 
+interface CachedBgWrappedOutput {
+	taskId: string;
+	linesRef: readonly string[];
+	lineCount: number;
+	firstLine: string | undefined;
+	lastLine: string | undefined;
+	truncated: boolean;
+	innerW: number;
+	lang: StewardLanguage;
+	palette: ViewPalette;
+	rows: Array<{ text: string; style: CellStyle }>;
+}
+
+let cachedBgWrappedOutput: CachedBgWrappedOutput | undefined;
+
+function buildWrappedBgOutput(
+	taskId: string,
+	output: BgTaskOutputSlice,
+	innerW: number,
+	lang: StewardLanguage,
+	palette: ViewPalette,
+): Array<{ text: string; style: CellStyle }> {
+	const lineCount = output.lines.length;
+	const firstLine = lineCount > 0 ? output.lines[0] : undefined;
+	const lastLine = lineCount > 0 ? output.lines[lineCount - 1] : undefined;
+	if (
+		cachedBgWrappedOutput &&
+		cachedBgWrappedOutput.taskId === taskId &&
+		cachedBgWrappedOutput.linesRef === output.lines &&
+		cachedBgWrappedOutput.lineCount === lineCount &&
+		cachedBgWrappedOutput.firstLine === firstLine &&
+		cachedBgWrappedOutput.lastLine === lastLine &&
+		cachedBgWrappedOutput.truncated === output.truncated &&
+		cachedBgWrappedOutput.innerW === innerW &&
+		cachedBgWrappedOutput.lang === lang &&
+		cachedBgWrappedOutput.palette === palette
+	) {
+		return cachedBgWrappedOutput.rows;
+	}
+	const wrappedOut: Array<{ text: string; style: CellStyle }> = [];
+	if (output.truncated) {
+		wrappedOut.push({ text: pickLang(lang, COPY.truncatedHint), style: palette.style("dim", { italic: true }) });
+	}
+	const textStyle = palette.style("text");
+	for (const rawLine of output.lines) {
+		for (const chunk of wrapLineByWidth(redactCommandSecrets(rawLine), innerW)) {
+			wrappedOut.push({ text: chunk, style: textStyle });
+		}
+	}
+	cachedBgWrappedOutput = {
+		taskId,
+		linesRef: output.lines,
+		lineCount,
+		firstLine,
+		lastLine,
+		truncated: output.truncated,
+		innerW,
+		lang,
+		palette,
+		rows: wrappedOut,
+	};
+	return wrappedOut;
+}
+
 /** Pure canvas renderer for the half-screen `/steward bg` overlay (unit-testable without a TTY). */
 export function renderBgOverlayLines(
 	width: number,
@@ -369,16 +433,8 @@ export function renderBgOverlayLines(
 		const outH = Math.max(0, bodyTop + bodyH - outStartY);
 		metrics.outputViewportHeight = Math.max(1, outH);
 
-		// Build wrapped output lines.
-		const wrappedOut: Array<{ text: string; style: CellStyle }> = [];
-		if (state.output.truncated) {
-			wrappedOut.push({ text: pickLang(lang, COPY.truncatedHint), style: palette.style("dim", { italic: true }) });
-		}
-		for (const rawLine of state.output.lines) {
-			for (const chunk of wrapLineByWidth(redactCommandSecrets(rawLine), innerW)) {
-				wrappedOut.push({ text: chunk, style: palette.style("text") });
-			}
-		}
+		// Build wrapped output lines (memoized across unchanged 200ms timer ticks).
+		const wrappedOut = buildWrappedBgOutput(selected.id, state.output, innerW, lang, palette);
 
 		const maxScroll = Math.max(0, wrappedOut.length - Math.max(1, outH));
 		const effectiveScroll = state.followBottom
@@ -466,6 +522,7 @@ export class BgOverlayComponent implements Component {
 	private outputScroll = 0;
 	private followBottom = true;
 	private lastTasks: BgTaskView[] = [];
+	private cachedPalette: { theme: ViewThemeLike; ascii: boolean; lang: StewardLanguage; palette: ViewPalette } | undefined;
 	private lastMetrics: BgOverlayMetrics = {
 		split: true,
 		splitX: 28,
@@ -547,7 +604,15 @@ export class BgOverlayComponent implements Component {
 			const output = this.selectedId
 				? this.bridge.readOutput(this.selectedId, MAX_OUTPUT_LINES)
 				: { lines: [], totalLines: 0, truncated: false };
-			const palette = createPalette(this.theme, ascii, lang);
+			if (
+				!this.cachedPalette ||
+				this.cachedPalette.theme !== this.theme ||
+				this.cachedPalette.ascii !== ascii ||
+				this.cachedPalette.lang !== lang
+			) {
+				this.cachedPalette = { theme: this.theme, ascii, lang, palette: createPalette(this.theme, ascii, lang) };
+			}
+			const palette = this.cachedPalette.palette;
 			const metricsOut = { ...this.lastMetrics };
 			const lines = renderBgOverlayLines(width, height, palette, {
 				tasks,
