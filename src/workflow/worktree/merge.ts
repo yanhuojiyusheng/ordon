@@ -1,0 +1,584 @@
+import { existsSync, rmSync } from "node:fs";
+import { resolve } from "node:path";
+import { redactCommandSecrets } from "../report.js";
+import {
+	dirtyProjectFiles,
+	git,
+	pendingReason,
+	pendingReasonPair,
+	pendingState,
+	PROJECT_PATHS,
+	type BilingualMessage,
+} from "../worktree-git-state.js";
+import {
+	countAheadCommits,
+	currentBranch,
+	headTreeOf,
+	ignoredArtifacts,
+	probeRef,
+	probeWorktreeBranch,
+	resolveWorktreeBranchIdentity,
+} from "./git-ops.js";
+import { canonicalDir, isDepartmentWorktree, isScratchWorktree, isSnapshotWorktree } from "./paths.js";
+import { STATE_PATHSPECS, type MergeTargetPlan, type WorktreeMergeStrategy, type WorktreeRecord } from "./types.js";
+
+/**
+ * Single-source judgement of merge target and strategy: the actual merge, boss tool/runtime prechecks and CLI prechecks must all go through here,
+ * so entries do not read `parentPath` or compare raw paths and reach different conclusions (especially old records whose parentPath points at a root alias).
+ * The target directory is always canonicalized via canonicalDir (removing duplicate separators/symlinks) before comparing with the canonical root.
+ */
+export function resolveMergeTarget(
+	record: WorktreeRecord,
+	options: { targetDir?: string; strategy?: WorktreeMergeStrategy } = {},
+): { ok: true; plan: MergeTargetPlan } | { ok: false; reason: string; reasonZh: string } {
+	const targetDir = options.targetDir
+		? canonicalDir(options.targetDir)
+		: record.parentPath
+			? canonicalDir(record.parentPath)
+			: canonicalDir(record.root);
+	const isNested = canonicalDir(targetDir) !== canonicalDir(record.root);
+	// Nested department targets always use the three-way --no-ff to keep the baseline; an explicit squash cannot satisfy that and must return
+	// before any git add/commit/merge or directory cleanup, so the user is never told "flattened" while it was silently changed to no-ff and the isolated directory already snapshot-committed.
+	if (isNested && options.strategy === "squash") {
+		return {
+			ok: false,
+			reason: `nested department targets (${targetDir}) always use a --no-ff three-way merge to preserve sibling branch baselines; squash is not supported. Retry with --no-ff or without a strategy; isolation directory ${record.path} and branch ${record.branch} are untouched.`,
+			reasonZh: `嵌套部门目标（${targetDir}）固定使用 --no-ff 三路合并以保住并行兄弟分支基线，不支持 squash。请改用 --no-ff 或省略策略后重试；隔离目录 ${record.path} 与分支 ${record.branch} 均未改动。`,
+		};
+	}
+	return { ok: true, plan: { targetDir, isNested, strategy: isNested ? "no-ff" : (options.strategy ?? "squash") } };
+}
+
+/**
+ * Read-only target baseline precondition shared by whole-branch merge and department linear merge/preview:
+ * the target checkout must exist and sit on the record's baseline branch (never detached/unborn/unverifiable).
+ */
+export function checkMergeTargetBranch(
+	targetDir: string,
+	expectedBase: string,
+	isNestedTarget: boolean,
+): BilingualMessage | undefined {
+	const targetLabel = isNestedTarget ? "the parent department worktree" : "the main directory";
+	const targetLabelZh = isNestedTarget ? "上级部门工作树" : "主目录";
+	// Legacy records can carry an empty baseline: refuse with an explicit missing-baseline message instead of
+	// rendering an empty expected branch into the switch-back wording.
+	if (!expectedBase.trim()) {
+		return {
+			en: `${targetLabel} cannot be checked: this worktree has no baseline branch record; check the branch and merge manually first.`,
+			zh: `无法校验${targetLabelZh}：该工作树缺少基线分支记录；请先核对分支并手动合并。`,
+		};
+	}
+	if (!existsSync(targetDir)) {
+		return {
+			en: `${targetLabel} does not exist (${targetDir}); cannot merge back into ${expectedBase}.`,
+			zh: `${targetLabelZh}不存在（${targetDir}），无法合并回 ${expectedBase}。`,
+		};
+	}
+	const activeProbe = probeWorktreeBranch(targetDir);
+	if (activeProbe.state === "unknown") {
+		return {
+			en: `cannot verify the branch of ${targetLabel} (${activeProbe.detail}); refusing to merge into a baseline I cannot read.`,
+			zh: `无法确认${targetLabelZh}的分支状态（${activeProbe.detailZh}），拒绝合并到无法读取的基线。`,
+		};
+	}
+	if (activeProbe.state === "unborn") {
+		return {
+			en: `the baseline is ${expectedBase} but ${targetLabel} has no commit yet on ${activeProbe.branch}; commit first before merging.`,
+			zh: `基线是 ${expectedBase}，但${targetLabelZh}在 ${activeProbe.branch} 上尚无提交；请先提交再合并。`,
+		};
+	}
+	if (activeProbe.state === "detached") {
+		return {
+			en: `the baseline is ${expectedBase} but ${targetLabel} is on detached HEAD; switch back to ${expectedBase} before merging.`,
+			zh: `基线是 ${expectedBase}，${targetLabelZh}已脱离分支（detached HEAD）；切回 ${expectedBase} 后再合并。`,
+		};
+	}
+	if (activeProbe.branch !== expectedBase) {
+		return {
+			en: `the baseline is ${expectedBase} but ${targetLabel} is on ${activeProbe.branch}; switch back to ${expectedBase} before merging.`,
+			zh: `基线是 ${expectedBase}，${targetLabelZh}当前是 ${activeProbe.branch}；切回 ${expectedBase} 后再合并。`,
+		};
+	}
+	return undefined;
+}
+
+/**
+ * Merge back to the baseline: first commit the isolated changes as one commit, then merge them into the main directory.
+ *
+ * On conflict **do not abort**: `git merge` stops, the conflict stays in the main directory, and the caller writes the scene path into the receipt
+ * for boss to decide how to resolve. A silent abort would make "the report says done, the branch says otherwise" the norm.
+ */
+export function mergeWorktree(
+	record: WorktreeRecord,
+	options: {
+		/** Default false: refuse to merge when the target directory has uncommitted project changes, avoiding breaking the working tree or polluting change attribution. */
+		allowDirtyMain?: boolean;
+		/** Optional merge target directory (defaults to `record.parentPath`, otherwise falls back to the root repository `record.root`). */
+		targetDir?: string;
+		/**
+		 * Merge strategy:
+		 * - Nested department targets (`isNestedTarget === true`) always use `"no-ff"` three-way merge, protecting in-flight child worktrees and the common-ancestor baseline of `sync`;
+		 *   an explicit `"squash"` is rejected before any git/directory change and the scene is kept, never silently downgraded;
+		 * - Root main-branch targets (`isNestedTarget === false`) use `"squash"` by default to produce one clean single-parent linear commit (or an explicit `"no-ff"`).
+		 * The judgement is given solely by {@link resolveMergeTarget}, sharing its source with the actual precheck.
+		 */
+		strategy?: WorktreeMergeStrategy;
+		/** Optional commit message (generated from the worktree type and `taskId` when omitted). */
+		message?: string;
+		/**
+		 * Non-destructive incremental merge (department main-branch worktrees only): merge committed history from `refs/heads/<branch>`
+		 * (or the verified ancestor `commit`) into `targetDir` without staging/committing or removing `record.path`, so active resident managers
+		 * and open child worktrees remain untouched (Land-and-Split).
+		 */
+		keepWorktree?: boolean;
+		/**
+		 * Optional verified commit SHA/ref on a department branch (implies `keepWorktree: true`): promotes only up to that verified ancestor
+		 * commit of `refs/heads/<branch>` instead of merging newer WIP commits on the department branch.
+		 */
+		commit?: string;
+		/**
+		 * Batch-only safety option (default `false`): when `true` and a merge leaves conflict markers in a previously clean `targetDir`,
+		 * roll back only that failed merge (`git merge --abort` for `--no-ff`, `git reset --merge` for `--squash`) so subsequent
+		 * non-conflicting tasks in the same batch can proceed while keeping this task's worktree and branch untouched.
+		 */
+		abortOnConflict?: boolean;
+	} = {},
+): {
+	ok: boolean;
+	commit?: string;
+	/** Short SHA of the verified source commit when `options.commit` was explicitly specified. */
+	resolvedCommit?: string;
+	/** Full source commit SHA that was merged into the target branch. */
+	sourceCommit?: string;
+	/** Full target commit SHA produced on the target branch when `newCommit === true`. */
+	targetCommit?: string;
+	/** Full Git tree SHA of the target commit when `newCommit === true`. */
+	targetTree?: string;
+	/** Target branch name receiving the merge. */
+	targetBranch?: string;
+	/** Effective strategy applied (`"squash"` or `"no-ff"`). */
+	strategy?: WorktreeMergeStrategy;
+	/**
+	 * Whether this successful merge really produced a new commit:
+	 * - squash decides locally ("Is there a staged difference / did a commit really happen") without any extra HEAD read;
+	 * - no-ff compares only when a reliable complete OID was read both before and after the merge, otherwise `undefined` (unknown, which affects neither merging nor cleanup);
+	 * - `false` only means "no commit this time"; it never implies the branch history is already merged into the target.
+	 */
+	newCommit?: boolean;
+	/**
+	 * Number of commits the isolated branch still has uniquely after a successful merge (`base..HEAD`):
+	 * - `0`: that branch history is already in the baseline (normal no-ff, already an ancestor, empty branch);
+	 * - `> 0`: unique commits remain — squash does not change branch ancestry, so both "zero-commit squash" and "real squash" are greater than 0;
+	 * - `undefined`: missing trusted baseline or the query failed (unconfirmed; callers handle conservatively).
+	 */
+	unmergedCommits?: number;
+	reason?: string;
+	/** The pre-migration Chinese original of `reason` (the model side takes only `reason`). */
+	reasonZh?: string;
+	conflicting?: string[];
+	/** `true` when `options.abortOnConflict` rolled back a conflicted merge attempt and left `targetDir` clean. */
+	conflictAborted?: boolean;
+	/** Deliverables blocked by `.gitignore` and absent from the merge commit (never block the merge, only decide whether the scene is kept). */
+	ignored?: string[];
+	/** How many `ignored` entries exceed the receipt cap. */
+	ignoredMore?: number;
+	/** Whether deliverable detection itself succeeded; false means "deliverables unknown", never "no deliverables". */
+	ignoredOk?: boolean;
+} {
+	if (isScratchWorktree(record)) {
+		return {
+			ok: false,
+			reason: `refusing to merge experimental scratch worktree ${record.taskId}: scratch worktrees are disposable experiments and cannot be merged directly. Cherry-pick or apply desired changes into the task worktree, or drop the scratch worktree.`,
+			reasonZh: `拒绝直接合并实验性 scratch 工作树 ${record.taskId}：实验工作树仅用于临时尝试，不能直接合入主干或部门分支；请将有效改动 cherry-pick / 迁移到任务工作树，或直接 drop 清理该实验工作树。`,
+		};
+	}
+	if (isSnapshotWorktree(record)) {
+		return {
+			ok: false,
+			reason: `refusing to merge integration snapshot ${record.taskId}: snapshots are disposable verification checkouts. Settle/merge the real source workflows via finish_wf({ items, merge: true }) and drop the snapshot when done.`,
+			reasonZh: `拒绝合并集成验证快照 ${record.taskId}：快照仅用于合入前验证，不能直接合并；请通过 finish_wf({ items, merge: true }) 合并源工作流，完成后 drop 清理快照。`,
+		};
+	}
+	if (!record.base) {
+		return {
+			ok: false,
+			reason: "the legacy worktree has no baseline record from creation; check the branch and merge manually first.",
+			reasonZh: "旧 worktree 缺少创建时的基线记录，请先核对分支并手动合并。",
+		};
+	}
+	const requestedCommit = options.commit?.trim() || undefined;
+	const incremental = options.keepWorktree === true || requestedCommit !== undefined;
+	if (incremental && !isDepartmentWorktree(record)) {
+		return {
+			ok: false,
+			reason: `incremental merge (keepWorktree/commit) is only supported for department main-branch worktrees; ${record.taskId} is a task worktree.`,
+			reasonZh: `增量保留合并（keepWorktree/commit）仅支持部门主分支工作树；${record.taskId} 是普通任务工作树。`,
+		};
+	}
+	if (requestedCommit?.startsWith("-")) {
+		return {
+			ok: false,
+			reason: `invalid commit ref: ${requestedCommit}`,
+			reasonZh: `无效的提交引用：${requestedCommit}`,
+		};
+	}
+	const resolved = resolveMergeTarget(record, {
+		...(options.targetDir ? { targetDir: options.targetDir } : {}),
+		...(options.strategy ? { strategy: options.strategy } : {}),
+	});
+	// `resolveMergeTarget` already carries the pre-migration Chinese original: pass it through so the `/steward` command
+	// path and manual triage do not degrade to English on this target-resolution failure.
+	if (!resolved.ok) return { ok: false, reason: resolved.reason, reasonZh: resolved.reasonZh };
+	const targetDir = resolved.plan.targetDir;
+	const isNestedTarget = resolved.plan.isNested;
+	const targetLabel = isNestedTarget ? "the parent department worktree" : "the main directory";
+	const targetLabelZh = isNestedTarget ? "上级部门工作树" : "主目录";
+	if (!existsSync(targetDir)) {
+		return {
+			ok: false,
+			reason: `${targetLabel} does not exist (${targetDir}); cannot merge back into ${record.base}.`,
+			reasonZh: `${targetLabelZh}不存在（${targetDir}），无法合并回 ${record.base}。`,
+		};
+	}
+	// When the target directory sits on an unfinished operation, any git merge only answers vaguely with
+	// "Merging is not possible because you have unmerged files." and the user cannot tell which of their steps went wrong.
+	// This step must run before branch validation: in a rebase scene the target directory is on detached HEAD, and reporting "switch back to main"
+	// first would send the user to `git switch main` and uproot the rebase scene. It also runs before the `git add`/`commit` below,
+	// otherwise a second call after abort fails with follow-on errors such as "the isolated directory has already been committed".
+	const pending = pendingState(targetDir);
+	if (pending) {
+		const reason = pendingReason(targetDir, pending, false, undefined, undefined, { en: targetLabel, zh: targetLabelZh });
+		return { ok: false, reason: reason.en, reasonZh: reason.zh, conflicting: pending.conflicting };
+	}
+	const branchRefusal = checkMergeTargetBranch(targetDir, record.base, isNestedTarget);
+	if (branchRefusal) {
+		return { ok: false, reason: branchRefusal.en, reasonZh: branchRefusal.zh };
+	}
+	if (!options.allowDirtyMain) {
+		const dirty = dirtyProjectFiles(targetDir);
+		if (!dirty.ok) {
+			return {
+				ok: false,
+				reason: `cannot read the working tree status of ${targetLabel}; merge aborted to avoid destroying uncommitted changes.`,
+				reasonZh: `读不到${targetLabelZh}工作区状态，为避免破坏未提交改动已中止合并。`,
+			};
+		}
+		if (dirty.files.length > 0) {
+			const total = dirty.files.length + dirty.more;
+			const listed = dirty.files.map((file) => `- ${file}`).join("\n");
+			const extra = dirty.more > 0 ? `\n- ... (${dirty.more} more files not listed)` : "";
+			const extraZh = dirty.more > 0 ? `\n- ...（另有 ${dirty.more} 个文件未列出）` : "";
+			return {
+				ok: false,
+				reason: `${targetLabel} has uncommitted changes (${total} files); merge refused to avoid destroying the worktree or polluting change attribution. Commit, stash or clean up in ${targetLabel} first, then retry:\n${listed}${extra}`,
+				reasonZh: `${targetLabelZh}存在未提交的改动（共 ${total} 个文件），为避免破坏工作区或污染改动归因，已拒绝合并。请先在${targetLabelZh}提交、暂存或清理后再重试：\n${listed}${extraZh}`,
+			};
+		}
+	}
+	let mergeRef: string;
+	let resolvedCommit: string | undefined;
+	let ignored: { files: string[]; more: number; ok: boolean } = { files: [], more: 0, ok: true };
+	let committedNow = false;
+	// M13: every commit message written to git history (snapshot, squash, no-ff, custom) must be redacted
+	// before it reaches git, exactly like checkpointWorktreeCommit.
+	const customMsg = options.message ? redactCommandSecrets(options.message).trim() : undefined;
+	const snapshotMsg = customMsg || `steward: ${record.taskId}`;
+
+	if (incremental) {
+		// Non-destructive incremental merge reads strictly from the shared git object store (`record.root`) and never mutates `record.path`,
+		// so active resident managers and open child worktrees stay completely untouched.
+		if (!record.branch) {
+			return {
+				ok: false,
+				reason: `cannot incrementally merge ${record.taskId}: department branch record is missing.`,
+				reasonZh: `无法增量合并 ${record.taskId}：缺少部门分支记录。`,
+			};
+		}
+		const branchProbe = probeRef(record.root, `refs/heads/${record.branch}`);
+		if (branchProbe !== "present") {
+			return {
+				ok: false,
+				reason:
+					branchProbe === "absent"
+						? `department branch does not exist: ${record.branch}`
+						: `cannot verify department branch (the Git query failed): ${record.branch}`,
+				reasonZh:
+					branchProbe === "absent"
+						? `部门分支不存在：${record.branch}`
+						: `无法确认部门分支（Git 查询失败）：${record.branch}`,
+			};
+		}
+		if (requestedCommit) {
+			const parsed = git(record.root, ["rev-parse", "--verify", "--quiet", `${requestedCommit}^{commit}`]);
+			const fullOid = parsed.ok ? parsed.stdout.trim() : "";
+			if (!fullOid) {
+				return {
+					ok: false,
+					reason: `cannot resolve commit "${requestedCommit}" in repository ${record.root}.`,
+					reasonZh: `无法在仓库 ${record.root} 中解析提交 "${requestedCommit}"。`,
+				};
+			}
+			const isAncestor = git(record.root, ["merge-base", "--is-ancestor", fullOid, `refs/heads/${record.branch}`]);
+			if (!isAncestor.ok) {
+				return {
+					ok: false,
+					reason: `commit ${requestedCommit} (${fullOid.slice(0, 8)}) is not an ancestor of department branch ${record.branch}; refusing to merge a commit outside the department branch.`,
+					reasonZh: `提交 ${requestedCommit}（${fullOid.slice(0, 8)}）不是部门分支 ${record.branch} 的祖先提交，拒绝合并分支外提交。`,
+				};
+			}
+			mergeRef = fullOid;
+			resolvedCommit = fullOid.slice(0, 8);
+		} else {
+			mergeRef = `refs/heads/${record.branch}`;
+		}
+		const history = git(record.root, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..${mergeRef}`, "--", ...STATE_PATHSPECS]);
+		if (!history.ok) {
+			return { ok: false, reason: history.stderr || "cannot read the department commit history", reasonZh: history.stderr || "读不到部门提交历史" };
+		}
+		if (history.stdout) {
+			return {
+				ok: false,
+				reason: "the selected department commits touch Steward state; merge refused. Clean those commits before merging.",
+				reasonZh: "待合入的部门提交含有 Steward 状态文件，已拒绝合并。请先处理这些提交后再合并。",
+			};
+		}
+	} else {
+		if (!existsSync(record.path)) {
+			return { ok: false, reason: `worktree is gone: ${record.path}`, reasonZh: `worktree 不见了：${record.path}` };
+		}
+		// The isolated directory itself may sit on an unfinished git operation (a member quit inside the worktree during merge/rebase).
+		// Then `git add -A` would stage conflict markers as "resolved", `commit --only` fails, and every retry gets stuck at the same place;
+		// recognize the scene and refuse first, touching neither the isolated nor the target directory. This step must run before branch validation: in a rebase scene HEAD is detached anyway.
+		const innerPending = pendingState(record.path);
+		if (innerPending) {
+			const reason = pendingReason(record.path, innerPending, false, undefined, undefined, {
+				en: "the isolation directory",
+				zh: "隔离目录",
+			});
+			return { ok: false, reason: reason.en, reasonZh: reason.zh };
+		}
+		const identity = resolveWorktreeBranchIdentity(record);
+		if (!identity.ok) return { ok: false, reason: identity.reason, reasonZh: identity.reasonZh };
+		const effectiveBranch = identity.branch;
+		// --no-ff drags in the branch history even if the state file was deleted later.
+		const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `refs/heads/${record.base}..HEAD`, "--", ...STATE_PATHSPECS]);
+		if (!history.ok) {
+			return { ok: false, reason: history.stderr || "cannot read the worktree commit history", reasonZh: history.stderr || "读不到 worktree 提交历史" };
+		}
+		if (history.stdout) {
+			return {
+				ok: false,
+				reason: "the branch contains commits that touch Steward state; the worktree was kept. Handle those commits before merging.",
+				reasonZh: "分支含有 Steward 状态的提交，已保留工作树。请处理这些提交后再合并。",
+			};
+		}
+		// Record ignored deliverables first: add/commit cannot see them, and once the worktree is deleted after merging they are gone forever.
+		ignored = ignoredArtifacts(record.path);
+		const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
+		if (!status.ok) {
+			return { ok: false, reason: status.stderr || "cannot read worktree status", reasonZh: status.stderr || "读不到 worktree 状态" };
+		}
+		if (status.stdout) {
+			const added = git(record.path, ["add", "-A", "--", ...PROJECT_PATHS]);
+			if (!added.ok) {
+				return { ok: false, reason: `git add failed: ${added.stderr}`, reasonZh: `git add 失败：${added.stderr}` };
+			}
+			const committed = git(record.path, ["commit", "--only", "-m", snapshotMsg, "--", ...PROJECT_PATHS]);
+			if (!committed.ok) {
+				return {
+					ok: false,
+					reason: `commit failed: ${committed.stderr || committed.stdout}`,
+					reasonZh: `提交失败：${committed.stderr || committed.stdout}`,
+				};
+			}
+			committedNow = true;
+		}
+		mergeRef = `refs/heads/${effectiveBranch}`;
+	}
+	if (currentBranch(targetDir) !== record.base) {
+		return {
+			ok: false,
+			reason: `${targetLabel} has switched branches; return to ${record.base} before merging.`,
+			reasonZh: `${targetLabelZh}已切换分支，请回到 ${record.base} 再合并。`,
+		};
+	}
+	const effectiveStrategy: WorktreeMergeStrategy = resolved.plan.strategy;
+	const sourceCommitRes = git(record.root, ["rev-parse", "--verify", "--quiet", `${mergeRef}^{commit}`]);
+	const sourceCommitFull = sourceCommitRes.ok ? sourceCommitRes.stdout.trim() || undefined : undefined;
+	const defaultNoFfMsg = `steward: merge ${record.taskId}`;
+	const defaultSquashMsg =
+		record.kind === "department" && record.department
+			? `steward(${record.department}): merge the "${record.department}" department result (${record.taskId})`
+			: `steward: ${record.taskId}`;
+	const baseCommitMessage = redactCommandSecrets(customMsg || (effectiveStrategy === "squash" ? defaultSquashMsg : defaultNoFfMsg));
+	const trailerPattern = /(?:^|\n)Steward-Unit:\s*\S+/;
+	// Tag non-department task/workflow merges landing on a nested department branch so each first-parent
+	// merge commit carries a durable unit identity (`wf-*`) for linear/selective Boss delivery.
+	const commitMessage =
+		isNestedTarget && !isDepartmentWorktree(record) && effectiveStrategy === "no-ff" && !trailerPattern.test(baseCommitMessage)
+			? `${baseCommitMessage}\n\nSteward-Unit: ${record.taskId}`
+			: baseCommitMessage;
+	// Whether squash really happened is decided entirely by locally visible state (staged difference / commit exit code); only no-ff needs a full OID comparison before and after.
+	// Reading HEAD is only for display and the no-ff comparison; an unreadable HEAD never blocks the merge and takes no part in the squash judgement.
+	const preOid =
+		effectiveStrategy === "no-ff"
+			? (() => {
+					const headBefore = git(targetDir, ["rev-parse", "HEAD"]);
+					return headBefore.ok ? headBefore.stdout.trim() : undefined;
+				})()
+			: undefined;
+	// Commits the isolated branch still has uniquely after the merge: lets callers distinguish "the branch was empty/already merged" from "unique history remains, such as empty commits or net-zero changes".
+	// squash never makes branch commits ancestors of the baseline, so this must be queried again after the merge and cannot reuse the pre-merge value.
+	const unmergedCommits = (): number | undefined =>
+		incremental
+			? countAheadCommits(record.root, record, `refs/heads/${record.branch}`)
+			: countAheadCommits(record.path, record, "HEAD");
+
+	if (effectiveStrategy === "squash") {
+		const squashed = git(targetDir, ["merge", "--squash", mergeRef]);
+		if (squashed.ok) {
+			// Look only at project paths: `.pi/steward/*` pre-staged in the main directory is excluded by dirtyProjectFiles,
+			// and judging "anything staged" over the whole index would drag state files the user never meant to commit into the squash commit.
+			const hasStaged = !git(targetDir, ["diff", "--cached", "--quiet", "--", ...PROJECT_PATHS]).ok;
+			if (!hasStaged) {
+				const squashMsgPath = git(targetDir, ["rev-parse", "--git-path", "SQUASH_MSG"]);
+				if (squashMsgPath.ok && squashMsgPath.stdout.trim()) {
+					rmSync(resolve(targetDir, squashMsgPath.stdout.trim()), { force: true });
+				}
+				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
+				return {
+					ok: true,
+					commit: sha.stdout || undefined,
+					...(resolvedCommit ? { resolvedCommit } : {}),
+					newCommit: false,
+					unmergedCommits: unmergedCommits(),
+					ignored: ignored.files,
+					ignoredMore: ignored.more,
+					ignoredOk: ignored.ok,
+				};
+			}
+			const committed = git(targetDir, ["commit", "--only", "-m", commitMessage, "--", ...PROJECT_PATHS]);
+			if (committed.ok) {
+				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
+				const headAfter = git(targetDir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+				const targetCommitFull = headAfter.ok ? headAfter.stdout.trim() || undefined : undefined;
+				const targetTreeFull = headTreeOf(targetDir);
+				return {
+					ok: true,
+					commit: sha.stdout || undefined,
+					...(resolvedCommit ? { resolvedCommit } : {}),
+					...(sourceCommitFull ? { sourceCommit: sourceCommitFull } : {}),
+					...(targetCommitFull ? { targetCommit: targetCommitFull } : {}),
+					...(targetTreeFull ? { targetTree: targetTreeFull } : {}),
+					targetBranch: record.base,
+					strategy: effectiveStrategy,
+					newCommit: true,
+					unmergedCommits: unmergedCommits(),
+					ignored: ignored.files,
+					ignoredMore: ignored.more,
+					ignoredOk: ignored.ok,
+				};
+			}
+			git(targetDir, ["reset", "--merge"]);
+			return { ok: false, reason: (committed.stderr || committed.stdout || "squash commit failed").trim(), conflicting: [] };
+		}
+		const after = pendingState(targetDir);
+		if (after) {
+			const detail = (squashed.stderr || squashed.stdout || "merge failed").trim();
+			if (options.abortOnConflict === true) {
+				git(targetDir, ["reset", "--merge"]);
+				const squashMsgPath = git(targetDir, ["rev-parse", "--git-path", "SQUASH_MSG"]);
+				if (squashMsgPath.ok && squashMsgPath.stdout.trim()) {
+					rmSync(resolve(targetDir, squashMsgPath.stdout.trim()), { force: true });
+				}
+				if (!pendingState(targetDir)) {
+					const filesNote = after.conflicting.length > 0 ? ` (${after.conflicting.join(", ")})` : "";
+					return {
+						ok: false,
+						conflictAborted: true,
+						reason: `merge conflict in ${targetLabel}${filesNote}; rolled back this batch attempt cleanly so non-conflicting siblings can proceed (task branch ${record.branch} and worktree ${record.path} kept intact).\nraw output: ${detail}`,
+						reasonZh: `在 ${targetLabelZh} 发生合并冲突${filesNote}；批量模式下已干净回滚本次冲突尝试以便继续合并其他无冲突任务（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。\n原始信息：${detail}`,
+						conflicting: after.conflicting,
+					};
+				}
+			}
+			return {
+				ok: false,
+				...pendingReasonPair(
+					targetDir,
+					after,
+					true,
+					detail,
+					{ taskId: record.taskId, committed: committedNow, message: snapshotMsg },
+					{
+						en: targetLabel,
+						zh: targetLabelZh,
+					},
+				),
+				conflicting: after.conflicting,
+			};
+		}
+		return { ok: false, reason: (squashed.stderr || squashed.stdout || "merge failed").trim(), conflicting: [] };
+	}
+
+	const merged = git(targetDir, ["merge", "--no-ff", "-m", commitMessage, mergeRef]);
+	if (merged.ok) {
+		const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
+		// Only conclude when a complete OID was read both before and after; any unreadable state (e.g. a corrupt repo) means "unknown".
+		const headAfter = git(targetDir, ["rev-parse", "HEAD"]);
+		const afterOid = headAfter.ok ? headAfter.stdout.trim() : undefined;
+		const newCommit = preOid && afterOid ? afterOid !== preOid : undefined;
+		const targetTreeFull = newCommit ? headTreeOf(targetDir) : undefined;
+		return {
+			ok: true,
+			commit: sha.stdout || undefined,
+			...(resolvedCommit ? { resolvedCommit } : {}),
+			...(sourceCommitFull ? { sourceCommit: sourceCommitFull } : {}),
+			...(afterOid && newCommit ? { targetCommit: afterOid } : {}),
+			...(targetTreeFull ? { targetTree: targetTreeFull } : {}),
+			targetBranch: record.base,
+			strategy: effectiveStrategy,
+			newCommit,
+			unmergedCommits: unmergedCommits(),
+			ignored: ignored.files,
+			ignoredMore: ignored.more,
+			ignoredOk: ignored.ok,
+		};
+	}
+	// Failure is not necessarily a conflict: a dirty working tree, hooks, permissions and git config all make merge exit.
+	// Judge first by **the scene actually left behind**: only a real MERGE_HEAD / unmerged entries justify "conflict this time",
+	// and everything else passes git's original output through (home-grown wording sends the user the wrong way).
+	const after = pendingState(targetDir);
+	if (after) {
+		const detail = (merged.stderr || merged.stdout || "merge failed").trim();
+		if (options.abortOnConflict === true) {
+			git(targetDir, after.kind === "merge" ? ["merge", "--abort"] : ["reset", "--merge"]);
+			if (!pendingState(targetDir)) {
+				const filesNote = after.conflicting.length > 0 ? ` (${after.conflicting.join(", ")})` : "";
+				return {
+					ok: false,
+					conflictAborted: true,
+					reason: `merge conflict in ${targetLabel}${filesNote}; rolled back this batch attempt cleanly so non-conflicting siblings can proceed (task branch ${record.branch} and worktree ${record.path} kept intact).\nraw output: ${detail}`,
+					reasonZh: `在 ${targetLabelZh} 发生合并冲突${filesNote}；批量模式下已干净回滚本次冲突尝试以便继续合并其他无冲突任务（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。\n原始信息：${detail}`,
+					conflicting: after.conflicting,
+				};
+			}
+		}
+		return {
+			ok: false,
+			...pendingReasonPair(
+				targetDir,
+				after,
+				true,
+				detail,
+				{ taskId: record.taskId, committed: committedNow, message: snapshotMsg },
+				{
+					en: targetLabel,
+					zh: targetLabelZh,
+				},
+			),
+			conflicting: after.conflicting,
+		};
+	}
+	return { ok: false, reason: (merged.stderr || merged.stdout || "merge failed").trim(), conflicting: [] };
+}

@@ -93,6 +93,10 @@ const readRuntimeBundle = () => [
 	...listTsFiles("src/workflow/delivery"),
 	...listTsFiles("src/workflow/roster"),
 ].map(read).join("\n");
+const readWorktreeBundle = () => [
+	"src/workflow/worktree.ts",
+	...listTsFiles("src/workflow/worktree"),
+].map(read).join("\n");
 // Single track: the legacy runner (`scripts/unit.mjs` + `scripts/unit/`) retired in Phase 4, and every case lives in `test/**/*.test.ts`.
 const listTestFiles = (dir, prefix = "test") =>
 	readdirSync(join(root, dir), { withFileTypes: true }).flatMap((entry) => {
@@ -483,7 +487,7 @@ check("Product rules: README and DESIGN state the team build, plan confirmation,
 	for (const word of ["replyRoute", "canEscalate", "createWorktree", "needsIsolation", "removeWorktree"]) {
 		assert(readme.includes(word) || read("docs/DESIGN.md").includes(word), `README or DESIGN must mention “${word}”`);
 	}
-	const worktree = read("src/workflow/worktree.ts");
+	const worktree = readWorktreeBundle();
 	assert(worktree.includes("export function createWorktree"), "worktree.ts must have createWorktree");
 	assert(worktree.includes("export function mergeWorktree"), "worktree.ts must have mergeWorktree");
 	assert(worktree.includes('"merge", "--no-ff"'), "the merge must be a real commit (--no-ff)");
@@ -1299,7 +1303,7 @@ check("Anti-drift: unified wf primitives, member sync RPC, direct-command gate, 
 	const authz = read("src/team/authz.ts");
 	const roster = read("src/workflow/runtime-roster.ts");
 	const memberCwd = read("src/rack/member-cwd.ts");
-	const worktreeSrc = read("src/workflow/worktree.ts");
+	const worktreeSrc = readWorktreeBundle();
 
 	for (const [label, doc] of [["README.md", readme], ["docs/DESIGN.md", design]]) {
 		assert(doc.includes("create_wf") && doc.includes("finish_wf"), `${label} must document the unified create_wf / finish_wf primitives`);
