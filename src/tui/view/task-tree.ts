@@ -100,42 +100,101 @@ function makeBranchPrefixes(ancestorsHasNext: readonly boolean[], isLast: boolea
 	return { unicode, ascii };
 }
 
+function toUnifiedHistoryNode(h: ViewTaskHistoryItem): UnifiedTreeNode {
+	return {
+		taskId: h.taskId,
+		kind: "history",
+		title: deriveTaskTitle(h.title, h.text) || h.taskId,
+		displayTitle: taskDisplayTitle(h.title, h.text) || h.taskId,
+		...(h.parentTaskId ? { parentTaskId: h.parentTaskId } : {}),
+		rootTaskId: h.rootTaskId || h.taskId,
+		target: h.target,
+		targetLabel: h.targetLabel,
+		assigner: h.assigner,
+		assignerLabel: h.assignerLabel,
+		createdAt: h.createdAt,
+		activityAt: Math.max(h.finishedAt, h.createdAt),
+		history: h,
+	};
+}
+
+function toUnifiedInflightNode(t: ViewTaskItem): UnifiedTreeNode {
+	return {
+		taskId: t.taskId,
+		kind: "inflight",
+		title: deriveTaskTitle(t.title, t.text) || t.taskId,
+		displayTitle: taskDisplayTitle(t.title, t.text) || t.taskId,
+		...(t.parentTaskId ? { parentTaskId: t.parentTaskId } : {}),
+		rootTaskId: t.rootTaskId || t.taskId,
+		target: t.target,
+		targetLabel: t.targetLabel,
+		assigner: t.assigner,
+		assignerLabel: t.assignerLabel,
+		createdAt: t.createdAt,
+		activityAt: Math.max(t.startedAt ?? t.createdAt, t.createdAt),
+		inflight: t,
+	};
+}
+
+interface CachedHistoryIndex {
+	sig: string;
+	byId: Map<string, ViewTaskHistoryItem>;
+}
+
+const historyIndexCache = new WeakMap<readonly ViewTaskHistoryItem[], CachedHistoryIndex>();
+
+function historyArraySignature(items: readonly ViewTaskHistoryItem[]): string {
+	const len = items.length;
+	if (len === 0) return "0";
+	const first = items[0]!;
+	const last = items[len - 1]!;
+	return `${len}:${first.taskId}:${first.finishedAt}:${last.taskId}:${last.finishedAt}`;
+}
+
+function taskHistoryByIdMap(items: readonly ViewTaskHistoryItem[]): ReadonlyMap<string, ViewTaskHistoryItem> {
+	const sig = historyArraySignature(items);
+	const cached = historyIndexCache.get(items);
+	if (cached && cached.sig === sig) return cached.byId;
+	const byId = new Map<string, ViewTaskHistoryItem>();
+	for (const h of items) byId.set(h.taskId, h);
+	historyIndexCache.set(items, { sig, byId });
+	return byId;
+}
+
+/** O(1) lookup of an archived task item inside `snapshot.taskHistory` via a WeakMap-memoized index. */
+export function findTaskHistoryById(
+	items: readonly ViewTaskHistoryItem[],
+	taskId: string,
+): ViewTaskHistoryItem | undefined {
+	if (!taskId || items.length === 0) return undefined;
+	return taskHistoryByIdMap(items).get(taskId);
+}
+
+interface CachedHistoryTreeEntry {
+	histSig: string;
+	tasksSig: string;
+	rows: TaskTreeRow[];
+}
+
+const historyTreeCache = new WeakMap<readonly ViewTaskHistoryItem[], Map<StewardLanguage, CachedHistoryTreeEntry>>();
+
+function liveTasksTreeSignature(tasks: readonly ViewTaskItem[]): string {
+	if (tasks.length === 0) return "";
+	let out = `${tasks.length}|`;
+	for (const t of tasks) {
+		out += `${t.taskId}\0${t.state}\0${t.parentTaskId ?? ""}\0${t.rootTaskId ?? ""}\0${t.title ?? ""}\0${t.text.length}\0${t.targetLabel}\0${t.assignerLabel}\0${t.createdAt}\0${t.startedAt ?? 0}\0${t.deliveredAt ?? 0}\0${t.deliverableVersion ?? 0}\0${t.reportedDone ? 1 : 0}\0${t.waitingPool ? 1 : 0}\0${t.waitingDependency ? 1 : 0}\0${t.plan?.revision ?? 0}\0${t.mergedAt ?? 0}\0${t.droppedUnmergedAt ?? 0}\n`;
+	}
+	return out;
+}
+
 function toUnifiedNodes(snapshot: ViewSnapshot): Map<string, UnifiedTreeNode> {
 	const map = new Map<string, UnifiedTreeNode>();
 	for (const h of snapshot.taskHistory) {
-		map.set(h.taskId, {
-			taskId: h.taskId,
-			kind: "history",
-			title: deriveTaskTitle(h.title, h.text) || h.taskId,
-			displayTitle: taskDisplayTitle(h.title, h.text) || h.taskId,
-			...(h.parentTaskId ? { parentTaskId: h.parentTaskId } : {}),
-			rootTaskId: h.rootTaskId || h.taskId,
-			target: h.target,
-			targetLabel: h.targetLabel,
-			assigner: h.assigner,
-			assignerLabel: h.assignerLabel,
-			createdAt: h.createdAt,
-			activityAt: Math.max(h.finishedAt, h.createdAt),
-			history: h,
-		});
+		map.set(h.taskId, toUnifiedHistoryNode(h));
 	}
 	// In-flight records overwrite the same-id record first so the freshest live state is never lost.
 	for (const t of snapshot.tasks) {
-		map.set(t.taskId, {
-			taskId: t.taskId,
-			kind: "inflight",
-			title: deriveTaskTitle(t.title, t.text) || t.taskId,
-			displayTitle: taskDisplayTitle(t.title, t.text) || t.taskId,
-			...(t.parentTaskId ? { parentTaskId: t.parentTaskId } : {}),
-			rootTaskId: t.rootTaskId || t.taskId,
-			target: t.target,
-			targetLabel: t.targetLabel,
-			assigner: t.assigner,
-			assignerLabel: t.assignerLabel,
-			createdAt: t.createdAt,
-			activityAt: Math.max(t.startedAt ?? t.createdAt, t.createdAt),
-			inflight: t,
-		});
+		map.set(t.taskId, toUnifiedInflightNode(t));
 	}
 	return map;
 }
@@ -271,22 +330,34 @@ function buildRowsFromSubset(
 /** Build "1: task tree" (in-flight task tree): all in-flight tasks plus their closed ancestors as placeholders. */
 export function buildInflightTaskTreeRows(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): TaskTreeRow[] {
 	if (snapshot.tasks.length === 0) return [];
-	const allNodes = toUnifiedNodes(snapshot);
+	// Build only the live nodes plus closed ancestors actually referenced by them (O(liveTasks) instead of scanning all 5,000 history rows).
+	const nodes = new Map<string, UnifiedTreeNode>();
 	const included = new Set<string>();
 	for (const t of snapshot.tasks) {
+		nodes.set(t.taskId, toUnifiedInflightNode(t));
 		included.add(t.taskId);
+	}
+	const histById = snapshot.taskHistory.length > 0 ? taskHistoryByIdMap(snapshot.taskHistory) : undefined;
+	for (const t of snapshot.tasks) {
 		// Walk up `parentTaskId` to add closed parent/ancestor placeholders so subtasks are never orphaned in the tree.
 		const seen = new Set<string>([t.taskId]);
 		let cur = t.parentTaskId;
 		while (cur && !seen.has(cur)) {
 			seen.add(cur);
-			const parent = allNodes.get(cur);
+			let parent = nodes.get(cur);
+			if (!parent && histById) {
+				const hist = histById.get(cur);
+				if (hist) {
+					parent = toUnifiedHistoryNode(hist);
+					nodes.set(cur, parent);
+				}
+			}
 			if (!parent) break;
 			included.add(parent.taskId);
 			cur = parent.parentTaskId;
 		}
 	}
-	return buildRowsFromSubset(included, allNodes, "inflight", lang);
+	return buildRowsFromSubset(included, nodes, "inflight", lang);
 }
 
 /**
@@ -294,9 +365,18 @@ export function buildInflightTaskTreeRows(snapshot: ViewSnapshot, lang: StewardL
  * - select every root target tree containing at least 1 history record;
  * - still-open parent, sibling or child tasks of that tree are pulled in and marked with the special `live-in-history` highlight,
  *   so a glance shows what each big goal has finished and what is still in progress.
+ *
+ * Memoized by `(snapshot.taskHistory reference, live tasks signature, lang)` so 5,000-entry scrolling and frame ticks are O(1).
  */
 export function buildHistoryTaskTreeRows(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): TaskTreeRow[] {
 	if (snapshot.taskHistory.length === 0) return [];
+	const histSig = historyArraySignature(snapshot.taskHistory);
+	const tasksSig = liveTasksTreeSignature(snapshot.tasks);
+	let byLang = historyTreeCache.get(snapshot.taskHistory);
+	const cached = byLang?.get(lang);
+	if (cached && cached.histSig === histSig && cached.tasksSig === tasksSig) {
+		return cached.rows;
+	}
 	const allNodes = toUnifiedNodes(snapshot);
 
 	// Resolve the real top-level root id per node (compatible with legacy data lacking rootTaskId by walking up parentTaskId).
@@ -332,7 +412,13 @@ export function buildHistoryTaskTreeRows(snapshot: ViewSnapshot, lang: StewardLa
 	for (const id of allNodes.keys()) {
 		if (activeHistoryRoots.has(findRoot(id))) included.add(id);
 	}
-	return buildRowsFromSubset(included, allNodes, "history", lang);
+	const rows = buildRowsFromSubset(included, allNodes, "history", lang);
+	if (!byLang) {
+		byLang = new Map();
+		historyTreeCache.set(snapshot.taskHistory, byLang);
+	}
+	byLang.set(lang, { histSig, tasksSig, rows });
+	return rows;
 }
 
 /** Build "2: waiting tree": rooted at the waiting node, recursively expanding the blocking chain (who waits for whom / which task). */

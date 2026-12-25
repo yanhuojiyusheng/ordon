@@ -31,8 +31,10 @@ import {
 import * as runtimeModule from "../../src/workflow/runtime.js";
 import {
 	appendTaskHistory,
+	MAX_TASK_HISTORY,
 	readTaskHistory,
 	readTaskHistoryAll,
+	TASK_HISTORY_COMPACT_THRESHOLD,
 	type TaskHistoryRecord,
 } from "../../src/workflow/task-history.js";
 import { readTasks } from "../../src/workflow/task-journal.js";
@@ -150,34 +152,38 @@ it("close history: appending one record persists one line, readTaskHistory retur
 	).toBeTruthy();
 });
 
-// ---------------------------------------------------------------- B: crossing 600 -> compact to the latest 500
-it("close history: past 600 lines it compacts to the latest 500, oldest-first, with the newest last", () => {
+// ---------------------------------------------------------------- B: crossing TASK_HISTORY_COMPACT_THRESHOLD -> compact to the latest MAX_TASK_HISTORY
+it("close history: past threshold lines it compacts to the latest MAX_TASK_HISTORY, oldest-first, with the newest last", () => {
 	const { paths } = freshProject("task-history-compact");
-	for (let i = 0; i <= 600; i += 1)
-		appendTaskHistory(
-			paths,
-			record(`t-${i}`, { createdAt: 1_000 + i, finishedAt: 2_000 + i }),
-		);
-	const rows = historyLines(paths);
-	expect(rows.length, `past the threshold it should compact to 500 rows, actual ${rows.length}`).toBe(
-		500,
+	const threshold = TASK_HISTORY_COMPACT_THRESHOLD;
+	const keep = MAX_TASK_HISTORY;
+	const seeded = Array.from({ length: threshold }, (_, i) =>
+		JSON.stringify(record(`t-${i}`, { createdAt: 1_000 + i, finishedAt: 2_000 + i })),
 	);
-	expect(rows[0]!.taskId, `the oldest kept row should be t-101, actual ${rows[0]!.taskId}`).toBe(
-		"t-101",
+	writeFileSync(paths.taskHistory, `${seeded.join("\n")}\n`, "utf8");
+	appendTaskHistory(
+		paths,
+		record(`t-${threshold}`, { createdAt: 1_000 + threshold, finishedAt: 2_000 + threshold }),
+	);
+	const rows = historyLines(paths);
+	expect(rows.length, `past the threshold it should compact to ${keep} rows, actual ${rows.length}`).toBe(keep);
+	const oldestIndex = threshold + 1 - keep;
+	expect(rows[0]!.taskId, `the oldest kept row should be t-${oldestIndex}, actual ${rows[0]!.taskId}`).toBe(
+		`t-${oldestIndex}`,
 	);
 	expect(
 		rows[rows.length - 1]!.taskId,
 		`the newest row should be last, actual ${rows[rows.length - 1]!.taskId}`,
-	).toBe("t-600");
+	).toBe(`t-${threshold}`);
 	for (let i = 0; i < rows.length; i += 1) {
 		expect(
 			rows[i]!.taskId,
 			`rows should run oldest to newest: row ${i} is ${rows[i]!.taskId}`,
-		).toBe(`t-${101 + i}`);
+		).toBe(`t-${oldestIndex + i}`);
 	}
 	const recent = readTaskHistory(paths);
 	expect(
-		recent.length === 200 && recent[recent.length - 1]!.taskId === "t-600",
+		recent.length === 200 && recent[recent.length - 1]!.taskId === `t-${threshold}`,
 		"readTaskHistory defaults to the latest 200 with the newest last",
 	).toBeTruthy();
 });
@@ -264,9 +270,9 @@ const runChild = (
 		});
 	});
 
-// Preseed 600 valid records, each with a 1900-character body to stretch the "read all -> write tmp -> rename" window.
-const seedHistory = (paths: StewardPaths, count: number): void => {
-	const seedText = "C".repeat(1_900);
+// Preseed valid records with a sizeable body to stretch the "read all -> write tmp -> rename" window.
+const seedHistory = (paths: StewardPaths, count: number, bodyLen = 400): void => {
+	const seedText = "C".repeat(bodyLen);
 	const seed = Array.from({ length: count }, (_, i) =>
 		JSON.stringify(
 			record(`seed-${i}`, { text: seedText, createdAt: i, finishedAt: i }),
@@ -275,10 +281,12 @@ const seedHistory = (paths: StewardPaths, count: number): void => {
 	writeFileSync(paths.taskHistory, `${seed.join("\n")}\n`, "utf8");
 };
 
-it("close history: two processes cross the 600-line threshold at the same instant, both records survive (compaction never drops an append)", async () => {
+it("close history: two processes cross the compaction threshold at the same instant, both records survive (compaction never drops an append)", async () => {
 	const { dir, paths } = freshProject("task-history-cross-threshold");
-	seedHistory(paths, 600);
-	expect(rawLines(paths).length, "precondition: 600 seeded lines").toBe(600);
+	seedHistory(paths, TASK_HISTORY_COMPACT_THRESHOLD);
+	expect(rawLines(paths).length, `precondition: ${TASK_HISTORY_COMPACT_THRESHOLD} seeded lines`).toBe(
+		TASK_HISTORY_COMPACT_THRESHOLD,
+	);
 	const gate = join(dir, "start.gate");
 	// Start both children first (they block on the gate), then release, guaranteeing they contend for the same lock at the same instant.
 	const a = runChild(dir, "A", 1, gate);
@@ -294,12 +302,11 @@ it("close history: two processes cross the 600-line threshold at the same instan
 		`precondition: neither closeout should warn: ${[...aRes.warned, ...bRes.warned].join(" | ")}`,
 	).toBeTruthy();
 	const ids = rawLines(paths).map((line) => JSON.parse(line).taskId);
-	// 600 lines -> A appends to 601 and triggers compaction to 500 -> B appends to 501. If B's append lands in A's rename
-	// window (the old implementation), B writes into the old inode and is lost: the file holds only 500 lines and B-0 is missing.
+	// threshold lines -> A appends to threshold+1 and triggers compaction to MAX_TASK_HISTORY -> B appends to MAX_TASK_HISTORY+1.
 	expect(
 		ids.length,
-		`both records should persist (expected 501 lines), actual ${ids.length}`,
-	).toBe(501);
+		`both records should persist (expected ${MAX_TASK_HISTORY + 1} lines), actual ${ids.length}`,
+	).toBe(MAX_TASK_HISTORY + 1);
 	expect(
 		ids.includes("A-0") && ids.includes("B-0"),
 		`records lost across the threshold: ${ids.includes("A-0") ? "" : "missing A-0 "}${ids.includes("B-0") ? "" : "missing B-0"}`,
@@ -326,7 +333,7 @@ it("close history: two processes cross the 600-line threshold at the same instan
 
 it("close history: three concurrent appenders with repeated compaction never drop a row silently (any loss is explicitly warned)", async () => {
 	const { dir, paths } = freshProject("task-history-race");
-	seedHistory(paths, 599);
+	seedHistory(paths, TASK_HISTORY_COMPACT_THRESHOLD - 1);
 	const children = ["c1", "c2", "c3"].map((prefix) =>
 		runChild(dir, prefix, 100),
 	);
@@ -359,11 +366,11 @@ it("close history: three concurrent appenders with repeated compaction never dro
 	expect(
 		ids.length,
 		`the file must not grow unboundedly after compaction, actual ${ids.length} lines`,
-	).toBeLessThanOrEqual(601);
+	).toBeLessThanOrEqual(TASK_HISTORY_COMPACT_THRESHOLD + 1);
 	expect(
 		ids.length,
-		`after compaction at least 500 rows should remain, actual ${ids.length}`,
-	).toBeGreaterThanOrEqual(500);
+		`after compaction at least ${MAX_TASK_HISTORY} rows should remain, actual ${ids.length}`,
+	).toBeGreaterThanOrEqual(MAX_TASK_HISTORY);
 	expect(new Set(ids).size, "duplicate taskId in the file").toBe(ids.length);
 	for (const line of rawLines(paths))
 		expect(
@@ -371,8 +378,8 @@ it("close history: three concurrent appenders with repeated compaction never dro
 			`every line must be valid JSON: ${line.slice(0, 80)}`,
 		).not.toBe(undefined);
 
-	// A newly written record is always at the end of the file: anything missing from the latest 500 must already be named in a warning (the explicit failure semantics of option A).
-	const recent = new Set(ids.slice(-500));
+	// A newly written record is always at the end of the file: anything missing from the latest MAX_TASK_HISTORY must already be named in a warning (the explicit failure semantics of option A).
+	const recent = new Set(ids.slice(-MAX_TASK_HISTORY));
 	const missing = success.filter((id) => !recent.has(id));
 	const warnedIds = new Set(
 		warned
@@ -933,13 +940,20 @@ it("close history: while the ledger is briefly unreadable compaction is deferred
 	appendTaskHistory(paths, record("t-m2", { createdAt: 1, finishedAt: 2 }));
 	// The ledger is briefly unreadable: nothing may be trimmed no matter how many appends happen meanwhile, or intermediate parent tasks referenced by an active parent chain would be deleted for good
 	writeFileSync(paths.tasks, "{ unreadable", "utf8");
-	for (let i = 0; i < 600; i += 1)
-		appendTaskHistory(paths, record(`t-fill-${i}`));
+	const fillers = Array.from({ length: TASK_HISTORY_COMPACT_THRESHOLD - 1 }, (_, i) =>
+		JSON.stringify(record(`t-fill-${i}`)),
+	);
+	writeFileSync(
+		paths.taskHistory,
+		`${JSON.stringify(record("t-m2", { createdAt: 1, finishedAt: 2 }))}\n${fillers.join("\n")}\n`,
+		"utf8",
+	);
+	appendTaskHistory(paths, record(`t-fill-${TASK_HISTORY_COMPACT_THRESHOLD - 1}`));
 	const rolled = historyLines(paths);
 	expect(
 		rolled.length,
-		`no compaction while the ledger is unreadable (601 lines should remain, actual ${rolled.length})`,
-	).toBe(601);
+		`no compaction while the ledger is unreadable (${TASK_HISTORY_COMPACT_THRESHOLD + 1} lines should remain, actual ${rolled.length})`,
+	).toBe(TASK_HISTORY_COMPACT_THRESHOLD + 1);
 	expect(
 		rolled.some((r) => r.taskId === "t-m2"),
 		"the middle parent must stay on disk while the ledger is unreadable",
@@ -950,8 +964,8 @@ it("close history: while the ledger is briefly unreadable compaction is deferred
 	const compacted = historyLines(paths);
 	expect(
 		compacted.length,
-		`after recovery it should compact to the latest 500 plus the new record, actual ${compacted.length}`,
-	).toBe(501);
+		`after recovery it should compact to the latest ${MAX_TASK_HISTORY} plus the protected parent, actual ${compacted.length}`,
+	).toBe(MAX_TASK_HISTORY + 1);
 	expect(
 		!compacted.some((r) => r.taskId === "t-fill-0"),
 		"after recovery ordinary history outside the window should still be cut (not skipped wholesale)",
@@ -986,14 +1000,14 @@ it("close history: when the parent chain spans the legacy file (team-root task-h
 	);
 	const rows = [
 		JSON.stringify(record("t-m1", { createdAt: 3, finishedAt: 4 })),
-		...Array.from({ length: 600 }, (_, i) =>
+		...Array.from({ length: TASK_HISTORY_COMPACT_THRESHOLD }, (_, i) =>
 			JSON.stringify(
 				record(`fill-${i}`, { createdAt: 100 + i, finishedAt: 100 + i }),
 			),
 		),
 	];
 	writeFileSync(paths.taskHistory, `${rows.join("\n")}\n`, "utf8");
-	appendTaskHistory(paths, record("t-trigger")); // 601 lines -> triggers compaction
+	appendTaskHistory(paths, record("t-trigger")); // crosses threshold -> triggers compaction
 	const merged = readTaskHistoryAll(paths);
 	const ids = new Set(merged.map((h) => h.taskId));
 	expect(ids.has("t-m2"), "the middle parent in the legacy file must still be there").toBeTruthy();
@@ -1004,8 +1018,8 @@ it("close history: when the parent chain spans the legacy file (team-root task-h
 	expect(!ids.has("fill-0"), "ordinary history outside the window should still be cut").toBeTruthy();
 	expect(
 		historyLines(paths).length,
-		`the current file should compact to 500 window rows plus one cross-file protected row, actual ${historyLines(paths).length}`,
-	).toBe(501);
+		`the current file should compact to ${MAX_TASK_HISTORY} window rows plus one cross-file protected row, actual ${historyLines(paths).length}`,
+	).toBe(MAX_TASK_HISTORY + 1);
 });
 
 const RACE_CHILD_SOURCE = `
@@ -1039,7 +1053,7 @@ it("close history: while another front desk holds the state lock committing, com
 	const { dir, paths } = freshProject("task-history-state-race");
 	const seedRows = [
 		JSON.stringify(record("t-m1", { createdAt: 1, finishedAt: 2 })),
-		...Array.from({ length: 598 }, (_, i) =>
+		...Array.from({ length: TASK_HISTORY_COMPACT_THRESHOLD - 2 }, (_, i) =>
 			JSON.stringify(
 				record(`fill-${i}`, { createdAt: 10 + i, finishedAt: 10 + i }),
 			),
@@ -1049,7 +1063,7 @@ it("close history: while another front desk holds the state lock committing, com
 	appendTaskHistory(
 		paths,
 		record("t-m2", { createdAt: 3, finishedAt: 4, parentTaskId: "t-m1" }),
-	); // 600 lines, not compacted
+	); // threshold lines, not compacted
 	writeFileSync(
 		paths.tasks,
 		JSON.stringify({
@@ -1107,8 +1121,8 @@ it("close history: while another front desk holds the state lock committing, com
 	expect(ids.has("t-m1"), "ancestors on the parent chain must not be cut against the stale ledger snapshot either").toBeTruthy();
 	expect(
 		historyLines(paths).length,
-		`this round should skip compaction (601 lines kept), actual ${historyLines(paths).length}`,
-	).toBe(601);
+		`this round should skip compaction (${TASK_HISTORY_COMPACT_THRESHOLD + 1} lines kept), actual ${historyLines(paths).length}`,
+	).toBe(TASK_HISTORY_COMPACT_THRESHOLD + 1);
 	appendTaskHistory(paths, record("t-trigger")); // the next compaction after the lock is released: C is already in the ledger, so the parent chain must remain
 	const after = new Set(readTaskHistoryAll(paths).map((h) => h.taskId));
 	expect(
@@ -1198,12 +1212,12 @@ it("close history: a first line carrying a BOM still parses (bytes untouched), a
 		3,
 	);
 
-	// Crossing the 600-line threshold: the compaction rewrite keeps only the latest 500, so a first-line BOM treated as a bad line would disappear for good.
+	// Crossing the compaction threshold: the compaction rewrite keeps only the latest MAX_TASK_HISTORY, so a first-line BOM treated as a bad line would disappear for good.
 	const above = freshProject("history-bom-compact");
 	ensureDirs(above.paths);
 	mkdirSync(dirname(above.paths.taskHistory), { recursive: true });
 	const rows = [record("t-bom-head")];
-	for (let i = 0; i < 599; i += 1) rows.push(record(`t-bom-h${i}`));
+	for (let i = 0; i < TASK_HISTORY_COMPACT_THRESHOLD - 1; i += 1) rows.push(record(`t-bom-h${i}`));
 	writeFileSync(
 		above.paths.taskHistory,
 		`\uFEFF${rows.map((row) => JSON.stringify(row)).join("\n")}\n`,
@@ -1212,26 +1226,27 @@ it("close history: a first line carrying a BOM still parses (bytes untouched), a
 	const allAbove = readTaskHistoryAll(above.paths);
 	expect(
 		allAbove.length,
-		`all 600 lines must be readable before compaction (BOM first line included): ${allAbove.length}`,
-	).toBe(600);
+		`all ${TASK_HISTORY_COMPACT_THRESHOLD} lines must be readable before compaction (BOM first line included): ${allAbove.length}`,
+	).toBe(TASK_HISTORY_COMPACT_THRESHOLD);
 	expect(
 		allAbove[0]!.taskId,
 		`the BOM first line must come first: ${allAbove[0]!.taskId}`,
 	).toBe("t-bom-head");
 	appendTaskHistory(above.paths, record("t-bom-new"));
 	const after = readTaskHistoryAll(above.paths);
-	expect(after.length, `compaction should keep the latest 500: ${after.length}`).toBe(500);
+	expect(after.length, `compaction should keep the latest ${MAX_TASK_HISTORY}: ${after.length}`).toBe(MAX_TASK_HISTORY);
 	expect(
 		after[after.length - 1]!.taskId,
 		`the newest must be last: ${after[after.length - 1]!.taskId}`,
 	).toBe("t-bom-new");
-	// 601 lines keep the last 500: from index 101 on -> t-bom-h100, order preserved line by line.
+	// threshold+1 lines keep the last MAX_TASK_HISTORY: from index (threshold - MAX_TASK_HISTORY) on, order preserved line by line.
+	const firstKeptH = TASK_HISTORY_COMPACT_THRESHOLD - MAX_TASK_HISTORY;
 	expect(
 		after[0]!.taskId,
-		`the first line after compaction should be t-bom-h100: ${after[0]!.taskId}`,
-	).toBe("t-bom-h100");
-	const expected = ["t-bom-h100"];
-	for (let i = 101; i < 599; i += 1) expected.push(`t-bom-h${i}`);
+		`the first line after compaction should be t-bom-h${firstKeptH}: ${after[0]!.taskId}`,
+	).toBe(`t-bom-h${firstKeptH}`);
+	const expected = [`t-bom-h${firstKeptH}`];
+	for (let i = firstKeptH + 1; i < TASK_HISTORY_COMPACT_THRESHOLD - 1; i += 1) expected.push(`t-bom-h${i}`);
 	expected.push("t-bom-new");
 	expect(
 		JSON.stringify(after.map((row) => row.taskId)),

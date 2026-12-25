@@ -974,7 +974,7 @@ export class TaskController {
 		};
 	}
 
-	private buildDependencyHistoryMap(): Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string }> {
+	private buildDependencyHistoryMap(): ReadonlyMap<string, DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }> {
 		return buildDependencyHistoryMap(this.host);
 	}
 

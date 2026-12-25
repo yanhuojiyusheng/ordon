@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Raised `logs/task-history.jsonl` retention to `5,000` tasks (`TASK_HISTORY_COMPACT_THRESHOLD = 5,500`), upgraded `task-history.ts` and Rack `member-tasks.ts` to `(ino, size, mtimeMs, ctimeMs)` + incremental byte-offset hash map caches (`readTaskHistoryMap` / `lookupTaskHistoryById`), switched Host engine/task/dependency/settlement/query paths to O(1) read-only map lookups, pre-loaded cached history outside `state.sqlite` during compaction, aligned `/steward view` `[4] History` (`createTaskHistoryViewReader`) and `runtime.taskHistory()` (`/steward cost`) to `5,000`, memoized `buildHistoryTaskTreeRows` & `findTaskHistoryById` (and stopped rebuilding history trees on non-history tabs or inside `buildInflightTaskTreeRows`).
 - Raised `logs/workflow-history.jsonl` retention to `2,000` workflows (`16 MiB`), added an in-memory `(ino, size, mtimeMs, ctimeMs)` + incremental byte-offset hash map cache for O(1) archived workflow lookups across Host (`readWorkflowHistoryMap` / `lookupWorkflowHistoryById` in `graph-store.ts`, `graph-query.ts`, `graph-engine.ts`, and `worktree-coordinator.ts`) and Rack (`member-tasks.ts`), raised `/steward view` `[5] Workflows` archived display (`WF_HISTORY_LIMIT`) from `30` to `2,000` so all retained archived workflows are visible, and aligned `[4] History` (`createTaskHistoryViewReader`) with the full `500`-entry disk retention window.
 
 ### Fixed

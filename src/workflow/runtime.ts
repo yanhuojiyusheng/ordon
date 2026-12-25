@@ -158,7 +158,7 @@ import {
 	type UsageEvent,
 } from "./runtime-types.js";
 import { NOTE_STOPPED, StatusTracker } from "./status.js";
-import { readTaskHistory, readTaskHistoryAll, type InFlightTaskRecord, type TaskHistoryRecord } from "./task-history.js";
+import { lookupTaskHistoryById, MAX_TASK_HISTORY, readTaskHistory, readTaskHistoryMap, type InFlightTaskRecord, type TaskHistoryRecord } from "./task-history.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
@@ -4471,7 +4471,7 @@ export class StewardRuntime {
 		} catch {
 			factsText = "";
 		}
-		let historyById: Map<string, { title?: string; text: string }> | undefined;
+		let historyById: ReadonlyMap<string, { title?: string; text: string }> | undefined;
 		const resolveParentSummary = (parentTaskId: string | undefined): { parentTitle?: string; parentTaskFile?: string } => {
 			if (!parentTaskId) return {};
 			const live = this.assignedTasks.get(parentTaskId);
@@ -4486,7 +4486,7 @@ export class StewardRuntime {
 			if (!historyById) {
 				try {
 					// Full history: an old parent task must still resolve its title after the 200-row display window.
-					historyById = new Map(readTaskHistoryAll(this.paths).map((h) => [h.taskId, h]));
+					historyById = readTaskHistoryMap(this.paths, true);
 				} catch {
 					historyById = new Map();
 				}
@@ -5329,7 +5329,7 @@ export class StewardRuntime {
 		}
 		try {
 			// Full history: an archived task merged long after closeout must keep its title in the default commit subject.
-			const hist = readTaskHistoryAll(this.paths).find((item) => item.taskId === taskId);
+			const hist = lookupTaskHistoryById(this.paths, taskId, true);
 			if (hist) {
 				const title = deriveTaskTitle(hist.title, hist.text);
 				if (title) {
@@ -6522,7 +6522,7 @@ export class StewardRuntime {
 	}
 
 	/** /** Return the locally persisted history of closed/stopped tasks (newest first). */
-	taskHistory(limit = 200): TaskHistoryRecord[] {
+	taskHistory(limit = MAX_TASK_HISTORY): TaskHistoryRecord[] {
 		return readTaskHistory(this.paths, limit).reverse();
 	}
 

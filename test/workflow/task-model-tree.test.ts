@@ -41,7 +41,7 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import * as __load3 from "../../src/workflow/task-history.ts";
 import * as __load1 from "../../src/workflow/task-store.ts";
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, type PathLike } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, type PathLike } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
@@ -711,25 +711,29 @@ it("task-model/ancestry-guard: in all three scenes — beyond-window, post-compa
 		return { rt, paths, root, m1, m2, c };
 	};
 	const filler = (paths: StewardPaths, from: number, to: number): void => {
+		if (to <= from) return;
 		const now = Date.now();
-		for (let i = from; i < to; i += 1) {
-			appendTaskHistory(paths, {
-				version: 1,
-				taskId: `fill-${i}`,
-				assigner: "boss",
-				assignerLabel: "boss",
-				target: "w2",
-				targetLabel: "Quinn",
-				department: "fix",
-				text: "history filler record",
-				outcome: "done",
-				createdAt: now,
-				finishedAt: now,
-				durationMs: 0,
-				closedBy: "boss",
-				closedByLabel: "boss",
-			});
+		const makeRow = (i: number) => ({
+			version: 1 as const,
+			taskId: `fill-${i}`,
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "w2",
+			targetLabel: "Quinn",
+			department: "fix",
+			text: "history filler record",
+			outcome: "done" as const,
+			createdAt: now,
+			finishedAt: now,
+			durationMs: 0,
+			closedBy: "boss",
+			closedByLabel: "boss",
+		});
+		if (to - from > 1) {
+			const bulk = Array.from({ length: to - from - 1 }, (_, k) => JSON.stringify(makeRow(from + k))).join("\n");
+			appendFileSync(paths.taskHistory, `${bulk}\n`, "utf8");
 		}
+		appendTaskHistory(paths, makeRow(to - 1));
 	};
 	const assertBlocked = async (rt: TestRuntime, m1: TalkResult, c: TalkResult, scene: string): Promise<void> => {
 		const fin = await rt.finishTask("boss", m1.taskId, { outcome: "done", summary: "top task closeout" });
@@ -751,12 +755,13 @@ it("task-model/ancestry-guard: in all three scenes — beyond-window, post-compa
 	} finally {
 		rmSync(d1, { recursive: true, force: true });
 	}
-	// Scenario 2: appends cross 600 lines and trigger on-disk compaction; an intermediate parent still referenced by an active parent chain must survive
+	// Scenario 2: appends cross TASK_HISTORY_COMPACT_THRESHOLD lines and trigger on-disk compaction; an intermediate parent still referenced by an active parent chain must survive
+	const threshold = __load3.TASK_HISTORY_COMPACT_THRESHOLD;
 	const d2 = mkdtempSync(join(tmpdir(), "steward-guard-compact-"));
 	try {
 		const { rt, paths, m1, m2, c } = await makeTree(d2);
 		try {
-			filler(paths, 0, 601);
+			filler(paths, 0, threshold + 1);
 			expect(!readTaskHistoryAll(paths).some((h) => h.taskId === "fill-0"), "after compaction ordinary history outside the window should be trimmed").toBeTruthy();
 			expect(readTaskHistoryAll(paths).some((h) => h.taskId === m2.taskId), "after compaction the middle parent must stay on disk").toBeTruthy();
 			await assertBlocked(rt, m1, c, "post-compaction scene");
@@ -773,11 +778,11 @@ it("task-model/ancestry-guard: in all three scenes — beyond-window, post-compa
 		try {
 			const original = readFileSync(paths.tasks, "utf8");
 			writeFileSync(paths.tasks, "{ unreadable", "utf8");
-			filler(paths, 0, 600);
+			filler(paths, 0, threshold);
 			expect(readTaskHistoryAll(paths).some((h) => h.taskId === m2.taskId), "while the ledger is unreadable the middle parent must not be trimmed").toBeTruthy();
 			expect(readTaskHistoryAll(paths).some((h) => h.taskId === "fill-0"), "while the ledger is unreadable trimming must be skipped conservatively").toBeTruthy();
 			writeFileSync(paths.tasks, original, "utf8");
-			filler(paths, 600, 601);
+			filler(paths, threshold, threshold + 1);
 			expect(!readTaskHistoryAll(paths).some((h) => h.taskId === "fill-0"), "after the ledger recovers compaction should resume").toBeTruthy();
 			expect(readTaskHistoryAll(paths).some((h) => h.taskId === m2.taskId), "after recovery compaction must still keep the middle parent").toBeTruthy();
 			await assertBlocked(rt, m1, c, "read-failure recovery scene");

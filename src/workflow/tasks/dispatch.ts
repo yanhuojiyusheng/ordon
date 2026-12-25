@@ -50,7 +50,7 @@ import {
 	type TaskDependency,
 	type TaskDispatchSpec,
 } from "../task-deps.js";
-import { readTaskHistoryAll } from "../task-history.js";
+import { lookupTaskHistoryById, readTaskHistoryMap } from "../task-history.js";
 import { clearTaskRun, isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "../task-journal.js";
 import { redactTaskBriefText, redactTaskText, toRunSnapshot } from "../task-store.js";
 import { isDepartmentWorktree, isScratchWorktree, isSnapshotWorktree } from "../worktree.js";
@@ -95,7 +95,7 @@ export interface DispatchInsertOptions {
 export interface DispatchHooks {
 	reloadAssignedTasks(force?: boolean): void;
 	mutateAssignedTasks: MutateAssignedTasksFn;
-	buildDependencyHistoryMap(): Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }>;
+	buildDependencyHistoryMap(): ReadonlyMap<string, DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }>;
 	queueTask(
 		taskId: string,
 		pending: QueuedTask,
@@ -112,13 +112,13 @@ export function resolveTaskLineageForHost(
 	explicitParentId: string | undefined,
 	tasks: ReadonlyMap<string, AssignedTaskRecord>,
 ): { parentTaskId?: string; rootTaskId: string } {
-	let cachedHistory: Map<string, { taskId: string; target: string; parentTaskId?: string; rootTaskId?: string }> | undefined;
+	let cachedHistory: ReadonlyMap<string, { taskId: string; target: string; parentTaskId?: string; rootTaskId?: string }> | undefined;
 	const lookup = (id: string): { taskId: string; target: string; parentTaskId?: string; rootTaskId?: string } | undefined => {
 		const live = tasks.get(id);
 		if (live) return live;
 		if (!cachedHistory) {
 			// Attaching/deriving an old parent ticket must read the full history: the default 200-entry window would misjudge a legitimate old parent chain as "parent task not found".
-			cachedHistory = new Map(readTaskHistoryAll(host.paths).map((h) => [h.taskId, h]));
+			cachedHistory = readTaskHistoryMap(host.paths, true);
 		}
 		return cachedHistory.get(id);
 	};
@@ -620,7 +620,7 @@ export function rollbackInsertForHost(
 	}
 }
 
-export type DependencyHistoryMap = Map<
+export type DependencyHistoryMap = ReadonlyMap<
 	string,
 	DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }
 >;
@@ -1144,7 +1144,7 @@ export async function insertTaskForHost(
 				}
 			}
 			if (opts.followUpOf) {
-				const srcHist = readTaskHistoryAll(host.paths).find((h) => h.taskId === opts.followUpOf);
+				const srcHist = lookupTaskHistoryById(host.paths, opts.followUpOf, true);
 				if (srcHist?.mergedAt && srcHist.assigner && srcHist.assigner !== "boss") {
 					const srcMgr = host.team.members[srcHist.assigner];
 					if (srcMgr && srcMgr.role === "manager") {

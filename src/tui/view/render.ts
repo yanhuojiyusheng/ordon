@@ -26,6 +26,7 @@ import {
 	buildHistoryTaskTreeRows,
 	buildInflightTaskTreeRows,
 	buildWaitingTreeRows,
+	findTaskHistoryById,
 	roleTasksOf,
 	type TaskTreeRow,
 	type WaitingTreeRow,
@@ -2740,7 +2741,7 @@ function drawTasksPane(
 	const inflightRows = buildInflightTaskTreeRows(snapshot, lang);
 	const waitingRows = buildWaitingTreeRows(snapshot, lang);
 	const planItems = planItemsOf(snapshot, lang);
-	const historyRows = buildHistoryTaskTreeRows(snapshot, lang);
+	const historyRows = tab === "history" ? buildHistoryTaskTreeRows(snapshot, lang) : [];
 	const workflows = snapshot.workflows ?? [];
 	const listLen =
 		tab === "inflight"
@@ -2943,7 +2944,7 @@ function drawTasksPane(
 			}
 			const taskId = workflowSelectedTaskId(workflows, state.wf);
 			liveItem = taskId ? snapshot.tasks.find((t) => t.taskId === taskId) : undefined;
-			histItem = taskId && !liveItem ? snapshot.taskHistory.find((t) => t.taskId === taskId) : undefined;
+			histItem = taskId && !liveItem ? findTaskHistoryById(snapshot.taskHistory, taskId) : undefined;
 			if (!liveItem && !histItem) {
 				canvas.drawText(innerX, curY, pickLang(lang, TXT.wf.noTask), palette.style("dim"), innerW, true, palette.ascii);
 				return;

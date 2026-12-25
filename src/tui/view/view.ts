@@ -19,7 +19,7 @@ import { createPalette, type ViewPalette, type ViewThemeLike } from "./palette.j
 import { helpOverlayGeometry, planItemsOf, renderViewLines } from "./render.js";
 import { routeMessage } from "./route.js";
 import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
-import { buildHistoryTaskTreeRows, buildInflightTaskTreeRows, buildWaitingTreeRows, roleTasksOf } from "./task-tree.js";
+import { buildHistoryTaskTreeRows, buildInflightTaskTreeRows, buildWaitingTreeRows, findTaskHistoryById, roleTasksOf } from "./task-tree.js";
 import { layoutWorkflowGraph, wfNavigate } from "./wf-layout.js";
 import { defaultWfNode, type WfPaneGeometry, type WfPaneState, workflowSelectedNode, workflowSelectedTaskId } from "./wf-pane.js";
 import { fill, pickLang, type StewardLanguage, TXT } from "./text.js";
@@ -1066,7 +1066,7 @@ export class StewardViewComponent implements Component {
 		if (this.tasksTab === "workflows") {
 			const taskId = workflowSelectedTaskId(snapshot.workflows ?? [], this.wfState);
 			if (!taskId) return undefined;
-			return snapshot.tasks.find((t) => t.taskId === taskId) ?? snapshot.taskHistory.find((t) => t.taskId === taskId);
+			return snapshot.tasks.find((t) => t.taskId === taskId) ?? findTaskHistoryById(snapshot.taskHistory, taskId);
 		}
 		return undefined;
 	}

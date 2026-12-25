@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
@@ -21,8 +21,10 @@ import { readTaskLedger, redactTaskBriefText } from "./task-store.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { normalizeStoredPlan, type TaskPlanSnapshot } from "./task-plan.js";
 
-const MAX_TASK_HISTORY = 500;
-const COMPACT_THRESHOLD_LINES = 600;
+/** Maximum closed/stopped task history records retained on disk before compaction trims older unpinned entries. */
+export const MAX_TASK_HISTORY = 5_000;
+/** Line-count ceiling that triggers compaction back down to `MAX_TASK_HISTORY` (plus protected active-parent chains). */
+export const TASK_HISTORY_COMPACT_THRESHOLD = 5_500;
 const MAX_TASK_TEXT = 2_000;
 const MAX_SUMMARY_TEXT = 1_500;
 /* Synchronous retry budget while the lock is busy: 5ms interval, at most 500ms in total (defaults, overridable by injection). */
@@ -186,14 +188,35 @@ function verificationStatsFields(
  * test or editor rewriting the file is visible on the very next read.
  */
 interface HistoryFileCache {
+	ino: number;
+	size: number;
+	mtimeMs: number;
+	ctimeMs: number;
 	key: string;
 	/** The file's byte count when cached, used for resident-byte accounting. */
 	bytes: number;
+	/** Byte offset after the last `\n` already parsed into `records`/`byId` (`-1` when the file lacked a trailing `\n`). */
+	committedOffset: number;
 	records: TaskHistoryRecord[];
+	byId: Map<string, TaskHistoryRecord>;
 }
+
+const EMPTY_HISTORY_FILE_ENTRY: HistoryFileCache = {
+	ino: -1,
+	size: 0,
+	mtimeMs: 0,
+	ctimeMs: 0,
+	key: "",
+	bytes: 0,
+	committedOffset: 0,
+	records: [],
+	byId: new Map(),
+};
 
 /** Keyed by absolute path: different teams/custom paths stay independent, and switching paths cannot get crossed. */
 const historyFileCache = new Map<string, HistoryFileCache>();
+/** Memoized merged `byId` map when both legacy (`<team>/task-history.jsonl`) and current (`logs/task-history.jsonl`) files are non-empty. */
+const mergedHistoryMapCache = new WeakMap<HistoryFileCache, WeakMap<HistoryFileCache, Map<string, TaskHistoryRecord>>>();
 const HISTORY_FILE_CACHE_MAX_ENTRIES = 16;
 /** Resident-byte ceiling: a few teams holding their legacy+current history fit comfortably. */
 const HISTORY_FILE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
@@ -392,6 +415,10 @@ export interface AppendTaskHistoryOptions {
 	retryIntervalMs?: number;
  /* Warning callback used once retries are exhausted; falls back to `console.warn` when omitted (never silent). */
 	onUnpersisted?: (message: string) => void;
+ /* Optional retention cap override (defaults to `MAX_TASK_HISTORY`). */
+	maxEntries?: number;
+ /* Optional compaction line-count trigger override (defaults to `TASK_HISTORY_COMPACT_THRESHOLD`). */
+	compactThreshold?: number;
 }
 
 function warnUnpersisted(options: AppendTaskHistoryOptions, message: string): void {
@@ -587,7 +614,7 @@ export function appendTaskHistory(
 				// `recursive: true` is idempotent, so repeating the call on retry is harmless.
 				mkdirSync(dirname(paths.taskHistory), { recursive: true });
 				appendFileSync(paths.taskHistory, fileEndsWithNewline(paths.taskHistory) ? line : `\n${line}`, "utf8");
-				compactTaskHistory(paths);
+				compactTaskHistory(paths, options);
 			}, { timeoutMs: 0 });
 			return true;
 		} catch (error) {
@@ -675,6 +702,7 @@ export function patchTaskHistoryWorktreeStatus(
 					});
 					if (!changed) continue;
 					replaceTaskHistoryAtomic(historyFile, `${nextLines.join("\n")}\n`);
+					forgetHistoryFile(resolve(historyFile));
 					updated = true;
 				}
 			}, { timeoutMs: 0 });
@@ -860,7 +888,7 @@ function fileEndsWithNewline(filePath: string): boolean {
 }
 
 /* Counts the newline bytes of the history file (stops early at that ceiling): the compaction decision must not decode and split the whole history. */
-function countHistoryNewlines(filePath: string): number {
+function countHistoryNewlines(filePath: string, threshold: number): number {
 	const fd = openSync(filePath, "r");
 	try {
 		const chunk = Buffer.allocUnsafe(64 * 1024);
@@ -869,7 +897,7 @@ function countHistoryNewlines(filePath: string): number {
 			const read = readSync(fd, chunk, 0, chunk.length, null);
 			if (read <= 0) return count;
 			for (let i = 0; i < read; i += 1) if (chunk[i] === 0x0a) count += 1;
-			if (count > COMPACT_THRESHOLD_LINES) return count;
+			if (count > threshold) return count;
 		}
 	} finally {
 		closeSync(fd);
@@ -877,22 +905,31 @@ function countHistoryNewlines(filePath: string): number {
 }
 
 /* Compacts the file down to the most recent `MAX_TASK_HISTORY` entries once the threshold is exceeded (must run inside the caller's task-history lock). */
-function compactTaskHistory(paths: StewardPaths): void {
+function compactTaskHistory(paths: StewardPaths, options?: Pick<AppendTaskHistoryOptions, "maxEntries" | "compactThreshold">): void {
 	try {
-  // The append path calls this on every write, so the compaction decision must be an O(lines) byte scan, never a full UTF-8 decode plus
-  // split into a string array: history can reach ~3MB, the old approach spent ~9ms p50 per held lock, and with four processes closing out at once this short lock was
-  // almost always held, so later appends lost their whole 500ms retry budget (dropped history).
-  // The newline count is an upper bound of the non-empty line count (blank lines overstate it); the real threshold check still happens by exact text count in
-  // `compactTaskHistoryLocked()`, and a mismatch only triggers one extra in-lock recheck, leaving the compaction semantics unchanged.
-		if (countHistoryNewlines(paths.taskHistory) <= COMPACT_THRESHOLD_LINES) return;
-  // The lock order is fixed as "history lock -> state lock" with `timeoutMs: 0` (non-blocking) on the state side:
-  // when another foreground holds the state lock to commit a task ledger read-modify-write, this round skips compaction (the next append retries),
-  // never queuing for it, since that would deadlock against the path that writes the ledger inside the state lock and appends history outside it.
-  // The ledger is read after acquiring the lock so the protected set reflects the committed snapshot from the same instant as the write (avoiding a stale
-  // pre-commit snapshot that would clip a freshly attached active parent task).
-		withStateLock(paths, () => compactTaskHistoryLocked(paths), { timeoutMs: 0 });
+		const maxEntries = Math.max(1, Math.floor(options?.maxEntries ?? MAX_TASK_HISTORY));
+		const threshold = Math.max(maxEntries, Math.floor(options?.compactThreshold ?? TASK_HISTORY_COMPACT_THRESHOLD));
+		// Fast O(bytes) newline scan stops as soon as `threshold` is crossed; avoids decoding/parsing on ordinary appends.
+		if (countHistoryNewlines(paths.taskHistory, threshold) <= threshold) return;
+		// Pre-load the cached/incrementally-parsed current + legacy history BEFORE taking `state.sqlite`:
+		// we already hold the exclusive `task-history.sqlite` lock so neither file can change while we hold it,
+		// avoiding double full-file reads and 5,500-line JSON parses inside `state.sqlite`.
+		const currentEntry = loadHistoryEntry(paths.taskHistory, true);
+		if (currentEntry.records.length <= threshold) return;
+		const legacy = legacyLogFile(paths, "task-history.jsonl");
+		const legacyEntry = legacy !== paths.taskHistory ? loadHistoryEntry(legacy, true) : EMPTY_HISTORY_FILE_ENTRY;
+		// The lock order is fixed as "history lock -> state lock" with `timeoutMs: 0` (non-blocking) on the state side:
+		// when another foreground holds the state lock to commit a task ledger read-modify-write, this round skips compaction (the next append retries),
+		// never queuing for it, since that would deadlock against the path that writes the ledger inside the state lock and appends history outside it.
+		// The ledger is read after acquiring the lock so the protected set reflects the committed snapshot from the same instant as the write (avoiding a stale
+		// pre-commit snapshot that would clip a freshly attached active parent task).
+		withStateLock(
+			paths,
+			() => compactTaskHistoryLocked(paths, currentEntry, legacyEntry, maxEntries),
+			{ timeoutMs: 0 },
+		);
 	} catch {
-  // State lock busy (or compaction failed): skip compaction this round without affecting the history append.
+		// State lock busy (or compaction failed): skip compaction this round without affecting the history append.
 	}
 }
 
@@ -904,32 +941,81 @@ export function replaceTaskHistoryAtomic(targetPath: string, content: string): v
 }
 
 /* Performs the actual trim (the caller already holds both the task-history lock and the state lock). */
-function compactTaskHistoryLocked(paths: StewardPaths): void {
-	const content = readRegularFileSync(paths.taskHistory);
-	if (content === undefined) return;
-	const lines = content.split(/\r?\n/).filter((line) => line.trim().length > 0);
-	if (lines.length <= COMPACT_THRESHOLD_LINES) return;
-	const kept: TaskHistoryRecord[] = [];
-	for (const line of lines) {
-		const parsed = parseHistoryLine(line);
-		if (parsed) kept.push(parsed);
-	}
-	const keepIds = protectedAncestryIds(paths);
- // With an unreadable ledger the active parent chain cannot be determined, so exceeding the threshold for now beats clipping: the next round after the ledger recovers compacts.
+function compactTaskHistoryLocked(
+	paths: StewardPaths,
+	currentEntry: HistoryFileCache,
+	legacyEntry: HistoryFileCache,
+	maxEntries: number,
+): void {
+	const kept = currentEntry.records;
+	const keepIds = protectedAncestryIdsFromEntries(paths, currentEntry, legacyEntry);
+	// With an unreadable ledger the active parent chain cannot be determined, so exceeding the threshold for now beats clipping: the next round after the ledger recovers compacts.
 	if (!keepIds) return;
-	const recentFrom = Math.max(0, kept.length - MAX_TASK_HISTORY);
+	const recentFrom = Math.max(0, kept.length - maxEntries);
 	const trimmed = kept.filter((row, index) => index >= recentFrom || keepIds.has(row.taskId));
 	replaceTaskHistoryAtomic(paths.taskHistory, `${trimmed.map((item) => JSON.stringify(item)).join("\n")}\n`);
+	forgetHistoryFile(resolve(paths.taskHistory));
+}
+
+function tryIncrementalHistoryRead(filePath: string, cached: HistoryFileCache): HistoryFileCache | undefined {
+	let fd: number | undefined;
+	try {
+		fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		const fdSt = fstatSync(fd);
+		if (!fdSt.isFile() || fdSt.ino !== cached.ino || fdSt.size < cached.committedOffset || fdSt.size <= cached.size) {
+			return undefined;
+		}
+		const len = fdSt.size - cached.committedOffset;
+		const buf = Buffer.allocUnsafe(len);
+		let totalRead = 0;
+		while (totalRead < len) {
+			const n = readSync(fd, buf, totalRead, len - totalRead, cached.committedOffset + totalRead);
+			if (n <= 0) break;
+			totalRead += n;
+		}
+		if (totalRead !== len) return undefined;
+		const lastNl = buf.lastIndexOf(0x0a);
+		const committedLen = lastNl >= 0 ? lastNl + 1 : 0;
+		const trailingText = committedLen < buf.length ? buf.subarray(committedLen).toString("utf8") : "";
+		// Fall back to full read if the file ends with an unterminated non-empty line so a later append never duplicates it.
+		if (trailingText.trim().length > 0) return undefined;
+		const committedText = committedLen > 0 ? buf.subarray(0, committedLen).toString("utf8") : "";
+		const appended = committedText ? parseHistoryText(committedText) : [];
+		const nextRecords = appended.length > 0 ? [...cached.records, ...appended] : cached.records;
+		const nextById = appended.length > 0 ? new Map(cached.byId) : cached.byId;
+		for (const rec of appended) nextById.set(rec.taskId, rec);
+		return {
+			ino: fdSt.ino,
+			size: fdSt.size,
+			mtimeMs: fdSt.mtimeMs,
+			ctimeMs: fdSt.ctimeMs,
+			key: `${fdSt.ino}:${fdSt.mtimeMs}:${fdSt.ctimeMs}:${fdSt.size}`,
+			bytes: fdSt.size,
+			committedOffset: cached.committedOffset + committedLen,
+			records: nextRecords,
+			byId: nextById,
+		};
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// ignore
+			}
+		}
+	}
 }
 
 /**
- * Reads a single history file.
+ * Loads one task-history file through the `(ino, size, mtimeMs, ctimeMs)` + incremental byte-offset hash cache.
  *
- * - file missing (including an unmigrated legacy location): returns an empty array, which is normal;
+ * - file missing (including an unmigrated legacy location): returns an empty entry, which is normal;
  * - with `strict: true` a read failure is **thrown** so the closeout guard can refuse to fail open (EISDIR/EACCES must not silently mean "no history");
- * - the default lenient mode serves display paths and falls back to an empty array on read failure without disturbing the TUI.
+ * - the default lenient mode serves display paths and falls back to an empty entry on read failure without disturbing the TUI.
  */
-function readHistoryFile(filePath: string, strict = false): TaskHistoryRecord[] {
+function loadHistoryEntry(filePath: string, strict = false): HistoryFileCache {
 	const cacheKey = resolve(filePath);
 	let before: ReturnType<typeof statSync> | undefined;
 	try {
@@ -938,48 +1024,92 @@ function readHistoryFile(filePath: string, strict = false): TaskHistoryRecord[] 
 		forgetHistoryFile(cacheKey);
 		// A missing file (including the unmigrated legacy location) is normal; any other stat failure follows the strict/lenient contract.
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT" && strict) throw error;
-		return [];
+		return EMPTY_HISTORY_FILE_ENTRY;
 	}
 	const fingerprint = `${before.ino}:${before.mtimeMs}:${before.ctimeMs}:${before.size}`;
 	if (!before.isFile()) {
 		forgetHistoryFile(cacheKey);
 		// A FIFO placeholder reads as empty history without blocking (like a missing file); a directory/special file is a read failure.
-		if (before.isFIFO()) return [];
+		if (before.isFIFO()) return EMPTY_HISTORY_FILE_ENTRY;
 		if (strict) throw new Error(`task history path is not a regular file: ${cacheKey}`);
-		return [];
+		return EMPTY_HISTORY_FILE_ENTRY;
 	}
 	const cached = historyFileCache.get(cacheKey);
 	if (cached && cached.key === fingerprint) {
 		historyCacheCounters.hits += 1;
-		return cloneHistoryRecords(cached.records);
+		return cached;
+	}
+	// Monotonic append fast path on same inode: read and parse only the newly appended delta bytes.
+	if (
+		cached &&
+		cached.ino === before.ino &&
+		cached.committedOffset >= 0 &&
+		before.size > cached.size &&
+		before.size >= cached.committedOffset
+	) {
+		const incremental = tryIncrementalHistoryRead(cacheKey, cached);
+		if (incremental) {
+			historyCacheCounters.hits += 1;
+			rememberHistoryFile(cacheKey, incremental);
+			return incremental;
+		}
 	}
 	historyCacheCounters.misses += 1;
 	forgetHistoryFile(cacheKey);
 	if (before.size === 0) {
+		const emptyEntry: HistoryFileCache = {
+			ino: before.ino,
+			size: 0,
+			mtimeMs: before.mtimeMs,
+			ctimeMs: before.ctimeMs,
+			key: fingerprint,
+			bytes: 0,
+			committedOffset: 0,
+			records: [],
+			byId: new Map(),
+		};
 		// Cache an empty file too: a refresh loop must not keep re-reading a legitimately empty history.
-		rememberHistoryFile(cacheKey, { key: fingerprint, bytes: 0, records: [] });
-		return [];
+		rememberHistoryFile(cacheKey, emptyEntry);
+		return emptyEntry;
 	}
-	let buffer: Buffer;
 	const read = readRegularFileDetailedSync(cacheKey);
 	if (!read.ok) {
-		if (read.reason === "fifo" || read.reason === "missing") return [];
+		if (read.reason === "fifo" || read.reason === "missing") return EMPTY_HISTORY_FILE_ENTRY;
 		if (read.reason === "error") {
 			if (strict) throw read.error;
-			return [];
+			return EMPTY_HISTORY_FILE_ENTRY;
 		}
 		if (strict) throw new Error(`task history path is not a regular file (${read.detail}): ${cacheKey}`);
-		return [];
+		return EMPTY_HISTORY_FILE_ENTRY;
 	}
-	buffer = read.bytes;
-	const records = parseHistoryText(buffer.toString("utf8"));
+	const buffer = read.bytes;
+	const records = parseHistoryText(read.text);
+	const byId = new Map<string, TaskHistoryRecord>();
+	for (const rec of records) byId.set(rec.taskId, rec);
+	const lastNl = buffer.lastIndexOf(0x0a);
+	const committedOffset = buffer.length === 0 || lastNl === buffer.length - 1 ? buffer.length : -1;
+	const entry: HistoryFileCache = {
+		ino: before.ino,
+		size: buffer.length,
+		mtimeMs: before.mtimeMs,
+		ctimeMs: before.ctimeMs,
+		key: fingerprint,
+		bytes: buffer.length,
+		committedOffset,
+		records,
+		byId,
+	};
 	// Re-stat after reading: the entry is only stored when the file did not change in between and the size matches the bytes read,
 	// so a parse result from a window in which compaction/replacement happened can never be attached to a newer signature.
 	const after = historyFingerprint(cacheKey);
 	if (after && after.key === fingerprint && after.size === buffer.length) {
-		rememberHistoryFile(cacheKey, { key: after.key, bytes: buffer.length, records });
+		rememberHistoryFile(cacheKey, entry);
 	}
-	return cloneHistoryRecords(records);
+	return entry;
+}
+
+function readHistoryFile(filePath: string, strict = false): TaskHistoryRecord[] {
+	return cloneHistoryRecords(loadHistoryEntry(filePath, strict).records);
 }
 
 /* Reads every line of both history files (legacy location first, current file second, preserving old -> new order; `strict` is forwarded to the single-file reader). */
@@ -990,11 +1120,67 @@ function readAllHistoryRows(paths: Pick<StewardPaths, "root" | "taskHistory">, s
 	return legacyRows.length > 0 ? [...legacyRows, ...currentRows] : currentRows;
 }
 
+/**
+ * Return a cached read-only `taskId -> TaskHistoryRecord` hash map across legacy and current `task-history.jsonl` files.
+ * O(1) with zero copying when unchanged, and O(delta) on monotonic appends. Callers must not mutate returned records.
+ */
+export function readTaskHistoryMap(
+	paths: Pick<StewardPaths, "root" | "taskHistory">,
+	strict = false,
+): ReadonlyMap<string, TaskHistoryRecord> {
+	const legacy = legacyLogFile(paths, "task-history.jsonl");
+	const legacyEntry = legacy !== paths.taskHistory ? loadHistoryEntry(legacy, strict) : EMPTY_HISTORY_FILE_ENTRY;
+	const currentEntry = loadHistoryEntry(paths.taskHistory, strict);
+	if (legacyEntry.byId.size === 0) return currentEntry.byId;
+	if (currentEntry.byId.size === 0) return legacyEntry.byId;
+	let inner = mergedHistoryMapCache.get(currentEntry);
+	if (!inner) {
+		inner = new WeakMap();
+		mergedHistoryMapCache.set(currentEntry, inner);
+	}
+	const existing = inner.get(legacyEntry);
+	if (existing) return existing;
+	// Legacy entries first, current entries overwrite on duplicate id (preserving old -> new precedence).
+	const merged = new Map<string, TaskHistoryRecord>(legacyEntry.byId);
+	for (const [id, rec] of currentEntry.byId) merged.set(id, rec);
+	inner.set(legacyEntry, merged);
+	return merged;
+}
+
+/** O(1) lookup of a single archived task record by `taskId` via the incremental history hash cache. */
+export function lookupTaskHistoryById(
+	paths: Pick<StewardPaths, "root" | "taskHistory">,
+	taskId: string,
+	strict = false,
+): TaskHistoryRecord | undefined {
+	const cleanId = taskId.trim();
+	if (!cleanId) return undefined;
+	const currentEntry = loadHistoryEntry(paths.taskHistory, strict);
+	const hit = currentEntry.byId.get(cleanId);
+	if (hit) return hit;
+	const legacy = legacyLogFile(paths, "task-history.jsonl");
+	if (legacy === paths.taskHistory) return undefined;
+	return loadHistoryEntry(legacy, strict).byId.get(cleanId);
+}
+
 /* Reads the active team's `.pi/steward/teams/<name>/logs/task-history.jsonl` (merging the legacy flat location `<team-root>/task-history.jsonl`, old -> new order, at most the 200 most recent entries by default). */
 export function readTaskHistory(paths: Pick<StewardPaths, "root" | "taskHistory">, limit = 200): TaskHistoryRecord[] {
 	if (limit <= 0) return [];
-	const out = readAllHistoryRows(paths);
-	return out.length > limit ? out.slice(-limit) : out;
+	const legacy = legacyLogFile(paths, "task-history.jsonl");
+	const legacyRecords = legacy !== paths.taskHistory ? loadHistoryEntry(legacy, false).records : [];
+	const currentRecords = loadHistoryEntry(paths.taskHistory, false).records;
+	const total = legacyRecords.length + currentRecords.length;
+	if (total === 0) return [];
+	if (legacyRecords.length === 0) {
+		const slice = currentRecords.length > limit ? currentRecords.slice(-limit) : currentRecords;
+		return cloneHistoryRecords(slice);
+	}
+	if (currentRecords.length >= limit) {
+		return cloneHistoryRecords(currentRecords.slice(-limit));
+	}
+	const needLegacy = limit - currentRecords.length;
+	const legacySlice = legacyRecords.length > needLegacy ? legacyRecords.slice(-needLegacy) : legacyRecords;
+	return [...cloneHistoryRecords(legacySlice), ...cloneHistoryRecords(currentRecords)];
 }
 
 /**
@@ -1017,28 +1203,30 @@ export function readTaskHistoryAll(paths: Pick<StewardPaths, "root" | "taskHisto
  * and calling it inside the task-history lock never waits on `state.sqlite` in reverse, so the two locks cannot form a cycle and reuse is safe.
  *
  * Returning `undefined` means the ledger is unreadable: the active parent chain cannot be determined then, so compaction must skip this round conservatively - otherwise
- * closed parents still referenced by active tasks would be clipped and the closeout guard would not find the grandchildren once the ledger recovered (measured: 601 lines clipped to 500, the intermediate parent lost forever, finish let through).
+ * closed parents still referenced by active tasks would be clipped and the closeout guard would not find the grandchildren once the ledger recovered.
  */
-function protectedAncestryIds(paths: StewardPaths): Set<string> | undefined {
+function protectedAncestryIdsFromEntries(
+	paths: StewardPaths,
+	currentEntry: HistoryFileCache,
+	legacyEntry: HistoryFileCache,
+): Set<string> | undefined {
 	const keep = new Set<string>();
 	try {
-  // The parent-chain walk must read the full history including the legacy file (older releases wrote task-history.jsonl in the team root):
-  // reading only the current logs file stops the chain "active task -> intermediate parent in the legacy file -> ancestor in the current file" halfway, and the ancestor gets clipped anyway.
-		const historyById = new Map<string, TaskHistoryRecord>(readTaskHistoryAll(paths).map((row) => [row.taskId, row]));
+		const lookup = (id: string): TaskHistoryRecord | undefined => currentEntry.byId.get(id) ?? legacyEntry.byId.get(id);
 		const ledger = readTaskLedger(paths);
 		const liveIds = new Set(ledger.keys());
 		for (const rec of ledger.values()) {
 			let cursor = rec.parentTaskId?.trim();
 			const seen = new Set<string>();
-   // Rows of the live ledger are still on disk themselves (`tasks.json`), so they need no protection in history; the closure is collected upwards within the history section only.
+			// Rows of the live ledger are still on disk themselves (`tasks.json`), so they need no protection in history; the closure is collected upwards within the history section only.
 			while (cursor && !seen.has(cursor) && !liveIds.has(cursor)) {
 				seen.add(cursor);
 				keep.add(cursor);
-				cursor = historyById.get(cursor)?.parentTaskId?.trim();
+				cursor = lookup(cursor)?.parentTaskId?.trim();
 			}
 		}
 	} catch {
-  // Ledger unreadable: postpone compaction conservatively (no trim this round) to keep the closeout guard's active-parent blocking; the history write itself is unaffected.
+		// Ledger unreadable: postpone compaction conservatively (no trim this round) to keep the closeout guard's active-parent blocking; the history write itself is unaffected.
 		return undefined;
 	}
 	return keep;

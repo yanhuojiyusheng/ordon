@@ -586,6 +586,172 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 	return { status: "parsed", records, invalid };
 }
 
+interface CachedDiskTaskHistory {
+	ino: number;
+	size: number;
+	mtimeMs: number;
+	ctimeMs: number;
+	committedOffset: number;
+	byId: Map<string, DiskHistoryParent>;
+	settledIds: Set<string>;
+}
+
+const DISK_TASK_HISTORY_CACHE_MAX = 16;
+const EMPTY_DISK_TASK_HISTORY: CachedDiskTaskHistory = {
+	ino: -1,
+	size: 0,
+	mtimeMs: 0,
+	ctimeMs: 0,
+	committedOffset: 0,
+	byId: new Map(),
+	settledIds: new Set(),
+};
+const diskTaskHistoryCache = new Map<string, CachedDiskTaskHistory>();
+
+function parseDiskTaskHistoryLinesInto(
+	text: string,
+	byId: Map<string, DiskHistoryParent>,
+	settledIds: Set<string>,
+): void {
+	if (!text) return;
+	for (const line of text.split(/\r?\n/)) {
+		const cleaned = (line.charCodeAt(0) === 0xfeff ? line.slice(1) : line).trim();
+		if (!cleaned) continue;
+		const parsed = parseHistoryLine(cleaned);
+		const parsedId = typeof parsed?.taskId === "string" ? parsed.taskId.trim() : "";
+		if (!parsed || !parsedId) continue;
+		byId.set(parsedId, {
+			taskId: parsedId,
+			target: typeof parsed.target === "string" ? parsed.target : undefined,
+			assigner: typeof parsed.assigner === "string" ? parsed.assigner : undefined,
+			assignerLabel: typeof parsed.assignerLabel === "string" ? parsed.assignerLabel : undefined,
+			title: typeof parsed.title === "string" ? parsed.title : undefined,
+			text: typeof parsed.text === "string" ? parsed.text : undefined,
+			outcome: typeof parsed.outcome === "string" ? parsed.outcome : undefined,
+			summary: typeof parsed.summary === "string" ? parsed.summary : undefined,
+		});
+		if (parsed.outcome === "done" || parsed.outcome === "cancelled" || parsed.outcome === "stopped") {
+			settledIds.add(parsedId);
+		}
+	}
+}
+
+function loadDiskTaskHistoryFile(filePath: string): CachedDiskTaskHistory {
+	let st: ReturnType<typeof statSync>;
+	try {
+		st = statSync(filePath);
+	} catch {
+		diskTaskHistoryCache.delete(filePath);
+		return EMPTY_DISK_TASK_HISTORY;
+	}
+	if (!st.isFile()) {
+		diskTaskHistoryCache.delete(filePath);
+		return EMPTY_DISK_TASK_HISTORY;
+	}
+	const cached = diskTaskHistoryCache.get(filePath);
+	if (
+		cached &&
+		cached.ino === st.ino &&
+		cached.size === st.size &&
+		cached.mtimeMs === st.mtimeMs &&
+		cached.ctimeMs === st.ctimeMs
+	) {
+		return cached;
+	}
+	// Monotonic append fast path on same inode: read only newly appended bytes from `committedOffset`.
+	if (cached && cached.ino === st.ino && cached.committedOffset >= 0 && st.size > cached.size && st.size >= cached.committedOffset) {
+		let fd: number | undefined;
+		try {
+			fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+			const fdSt = fstatSync(fd);
+			if (fdSt.isFile() && fdSt.ino === cached.ino && fdSt.size >= cached.committedOffset && fdSt.size > cached.size) {
+				const len = fdSt.size - cached.committedOffset;
+				const buf = Buffer.allocUnsafe(len);
+				let totalRead = 0;
+				while (totalRead < len) {
+					const n = readSync(fd, buf, totalRead, len - totalRead, cached.committedOffset + totalRead);
+					if (n <= 0) break;
+					totalRead += n;
+				}
+				if (totalRead === len) {
+					const lastNl = buf.lastIndexOf(0x0a);
+					const committedLen = lastNl >= 0 ? lastNl + 1 : 0;
+					const trailingText = committedLen < buf.length ? buf.subarray(committedLen).toString("utf8") : "";
+					if (trailingText.trim().length === 0) {
+						const committedText = committedLen > 0 ? buf.subarray(0, committedLen).toString("utf8") : "";
+						const nextById = committedLen > 0 ? new Map(cached.byId) : cached.byId;
+						const nextSettled = committedLen > 0 ? new Set(cached.settledIds) : cached.settledIds;
+						if (committedText) parseDiskTaskHistoryLinesInto(committedText, nextById, nextSettled);
+						const next: CachedDiskTaskHistory = {
+							ino: fdSt.ino,
+							size: fdSt.size,
+							mtimeMs: fdSt.mtimeMs,
+							ctimeMs: fdSt.ctimeMs,
+							committedOffset: cached.committedOffset + committedLen,
+							byId: nextById,
+							settledIds: nextSettled,
+						};
+						diskTaskHistoryCache.set(filePath, next);
+						return next;
+					}
+				}
+			}
+		} catch {
+			// Fall through to full read below.
+		} finally {
+			if (fd !== undefined) {
+				try {
+					closeSync(fd);
+				} catch {
+					// ignore
+				}
+			}
+		}
+	}
+
+	const read = readRegularFileDetailedSync(filePath);
+	if (!read.ok) {
+		diskTaskHistoryCache.delete(filePath);
+		return EMPTY_DISK_TASK_HISTORY;
+	}
+	const byId = new Map<string, DiskHistoryParent>();
+	const settledIds = new Set<string>();
+	parseDiskTaskHistoryLinesInto(read.text, byId, settledIds);
+	const lastNl = read.bytes.lastIndexOf(0x0a);
+	const committedOffset = read.bytes.length === 0 || lastNl === read.bytes.length - 1 ? read.bytes.length : -1;
+	let cacheable = false;
+	try {
+		const fresh = statSync(filePath);
+		cacheable =
+			fresh.isFile() &&
+			fresh.ino === st.ino &&
+			fresh.size === read.bytes.length &&
+			fresh.mtimeMs === st.mtimeMs &&
+			fresh.ctimeMs === st.ctimeMs;
+	} catch {
+		cacheable = false;
+	}
+	const entry: CachedDiskTaskHistory = {
+		ino: st.ino,
+		size: read.bytes.length,
+		mtimeMs: st.mtimeMs,
+		ctimeMs: st.ctimeMs,
+		committedOffset,
+		byId,
+		settledIds,
+	};
+	if (cacheable) {
+		if (diskTaskHistoryCache.size >= DISK_TASK_HISTORY_CACHE_MAX && !diskTaskHistoryCache.has(filePath)) {
+			const oldest = diskTaskHistoryCache.keys().next().value;
+			if (oldest !== undefined) diskTaskHistoryCache.delete(oldest);
+		}
+		diskTaskHistoryCache.set(filePath, entry);
+	} else {
+		diskTaskHistoryCache.delete(filePath);
+	}
+	return entry;
+}
+
 /**
  * The taskId set from settled/stopped task history (`task-history.jsonl`, plus the legacy location).
  *
@@ -594,28 +760,13 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
  * (`done`/`cancelled`/`stopped`); normal/non-terminal history rows must not hide valid legacy tasks; a missing or unreadable history is no evidence
  * and backfills as "never migrated" as usual. taskIds are globally unique and never recycled, and role/target play no part in the judgment.
  */
-function settledHistoryTaskIds(stewardRoot: string): Set<string> {
-	const ids = new Set<string>();
-	for (const file of [join(stewardRoot, "task-history.jsonl"), join(stewardRoot, "logs", "task-history.jsonl")]) {
-		// Non-blocking read: a FIFO/special history file is no evidence instead of a hang.
-		const raw = readRegularFileSync(file);
-		if (raw === undefined) continue;
-		// Same policy as the foreground `settledTaskIds`: strip a leading BOM, or JSON.parse would lose the first line's terminal evidence entirely.
-		const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
-		for (const line of text.split(/\r?\n/)) {
-			if (!line.trim()) continue;
-			let row: Record<string, unknown>;
-			try {
-				row = JSON.parse(line) as Record<string, unknown>;
-			} catch {
-				continue;
-			}
-			if (!row || typeof row !== "object") continue;
-			if (row.outcome !== "done" && row.outcome !== "cancelled" && row.outcome !== "stopped") continue;
-			const taskId = typeof row.taskId === "string" ? row.taskId.trim() : "";
-			if (taskId) ids.add(taskId);
-		}
-	}
+function settledHistoryTaskIds(stewardRoot: string): ReadonlySet<string> {
+	const legacy = loadDiskTaskHistoryFile(join(stewardRoot, "task-history.jsonl"));
+	const current = loadDiskTaskHistoryFile(join(stewardRoot, "logs", "task-history.jsonl"));
+	if (legacy.settledIds.size === 0) return current.settledIds;
+	if (current.settledIds.size === 0) return legacy.settledIds;
+	const ids = new Set<string>(legacy.settledIds);
+	for (const id of current.settledIds) ids.add(id);
 	return ids;
 }
 
@@ -755,37 +906,9 @@ function parseHistoryLine(raw: string): Partial<DiskHistoryParent> | undefined {
 function findParentInHistory(stewardRoot: string, parentId: string): DiskHistoryParent | undefined {
 	const wantedId = parentId.trim();
 	if (!wantedId) return undefined;
-	const candidates = [join(stewardRoot, "logs", "task-history.jsonl"), join(stewardRoot, "task-history.jsonl")];
-	for (const file of candidates) {
-		// Non-blocking read: a FIFO/special history file is no evidence instead of a hang.
-		const rawText = readRegularFileSync(file);
-		if (rawText === undefined) continue;
-		try {
-			const lines = rawText.split(/\r?\n/);
-			for (let i = lines.length - 1; i >= 0; i -= 1) {
-				const raw = lines[i]?.trim();
-				if (!raw) continue;
-				const parsed = parseHistoryLine(raw);
-				// Legacy history rows may carry padded taskId values: compare on the trimmed canonical id and return it too.
-				const parsedId = typeof parsed?.taskId === "string" ? parsed.taskId.trim() : "";
-				if (parsed && parsedId && parsedId === wantedId) {
-					return {
-						taskId: parsedId,
-						target: typeof parsed.target === "string" ? parsed.target : undefined,
-						assigner: typeof parsed.assigner === "string" ? parsed.assigner : undefined,
-						assignerLabel: typeof parsed.assignerLabel === "string" ? parsed.assignerLabel : undefined,
-						title: typeof parsed.title === "string" ? parsed.title : undefined,
-						text: typeof parsed.text === "string" ? parsed.text : undefined,
-						outcome: typeof parsed.outcome === "string" ? parsed.outcome : undefined,
-						summary: typeof parsed.summary === "string" ? parsed.summary : undefined,
-					};
-				}
-			}
-		} catch {
-			// A failed history read is non-blocking.
-		}
-	}
-	return undefined;
+	const current = loadDiskTaskHistoryFile(join(stewardRoot, "logs", "task-history.jsonl")).byId.get(wantedId);
+	if (current) return current;
+	return loadDiskTaskHistoryFile(join(stewardRoot, "task-history.jsonl")).byId.get(wantedId);
 }
 
 /**

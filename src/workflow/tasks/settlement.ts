@@ -35,9 +35,10 @@ import type {
 import {
 	appendTaskHistory,
 	clearPendingWorktreeMergeMarker,
+	lookupTaskHistoryById,
 	patchTaskHistoryWorktreeStatus,
 	readPendingWorktreeMergeMarker,
-	readTaskHistoryAll,
+	readTaskHistoryMap,
 	recordHistoryDismissedFindings,
 	writePendingWorktreeMergeMarker,
 	type PendingWorktreeMergeMarker,
@@ -370,7 +371,7 @@ function recoverClosedTaskPendingMerge(
 ): FinishTaskResult | undefined {
 	let historyRow: TaskHistoryRecord | undefined;
 	try {
-		historyRow = readTaskHistoryAll(host.paths).find((row) => row.taskId === cleanId);
+		historyRow = lookupTaskHistoryById(host.paths, cleanId, true);
 	} catch {
 		historyRow = undefined;
 	}
@@ -482,7 +483,7 @@ async function finishTaskLocked(
 		if (normalizedDismissed?.length) {
 			let histRow: TaskHistoryRecord | undefined;
 			try {
-				histRow = readTaskHistoryAll(host.paths).find((h) => h.taskId === cleanId);
+				histRow = lookupTaskHistoryById(host.paths, cleanId, true);
 			} catch {
 				histRow = undefined;
 			}
@@ -585,7 +586,7 @@ async function finishTaskLocked(
 		const soleBossRoot = liveTarget === "boss" && openBossRoots.length === 1;
 		// If an intermediate ticket was already cancelled or finished early (moved out of tasks.json into task-history.jsonl),
 		// checking only allOpen would break the parent chain in the middle and let still-in-flight grandchild tickets escape; lazily load the historical parent chain on demand to cover multi-level task trees.
-		let historyParentById: Map<string, string> | undefined;
+		let historyById: ReadonlyMap<string, TaskHistoryRecord> | undefined;
 		// A failed history read must not silently degrade to "only the live ledger": in-flight grandchild tickets whose parent chain lives in history would be misjudged as non-descendants,
 		// and finish_task would then fail open (measured: with the history file occupied by a directory, an active grandchild still returned ok:true).
 		let historyReadError: unknown;
@@ -593,19 +594,15 @@ async function finishTaskLocked(
 			const openParent = allOpen.get(id)?.parentTaskId?.trim();
 			if (openParent) return openParent;
 			if (allOpen.has(id)) return undefined;
-			if (!historyParentById) {
-				historyParentById = new Map();
+			if (!historyById) {
 				try {
-					for (const h of readTaskHistoryAll(host.paths)) {
-						const p = h.parentTaskId?.trim();
-						if (p) historyParentById.set(h.taskId, p);
-					}
+					historyById = readTaskHistoryMap(host.paths, true);
 				} catch (error) {
 					historyReadError = error;
 					return undefined;
 				}
 			}
-			return historyParentById.get(id);
+			return historyById.get(id)?.parentTaskId?.trim() || undefined;
 		};
 		const isDescendant = (rec: AssignedTaskRecord): boolean => {
 			if (rec.taskId === cleanId || rec.target === "boss") return false;
@@ -1568,7 +1565,7 @@ async function finishTaskLocked(
 						const srcLive = host.assignedTasks.get(finalRec.followUpOf);
 						const srcHist = srcLive
 							? undefined
-							: readTaskHistoryAll(host.paths).find((h) => h.taskId === finalRec.followUpOf);
+							: lookupTaskHistoryById(host.paths, finalRec.followUpOf, true);
 						const srcTarget = srcLive?.target ?? srcHist?.target;
 						const srcRole =
 							(srcTarget ? host.team.members[srcTarget]?.role : undefined) ?? srcHist?.targetRole;

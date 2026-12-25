@@ -36,7 +36,7 @@ import {
 } from "../brief.js";
 import { clipText, redactCommandSecrets } from "../report.js";
 import { hasVisibleText, type RuntimeHost, type TalkResult } from "../runtime-types.js";
-import { readTaskHistoryAll } from "../task-history.js";
+import { lookupTaskHistoryById, readTaskHistoryMap, type TaskHistoryRecord } from "../task-history.js";
 import { redactTaskBriefText, redactTaskText } from "../task-store.js";
 import { isDepartmentWorktree } from "../worktree.js";
 import type { DispatchInsertOptions } from "./dispatch.js";
@@ -221,7 +221,7 @@ export async function createTaskForHost(
 		const assignerId = assigner ?? "boss";
 		const isManagerAssigner = assignerId !== "boss";
 		const explicitParent = brief?.parentTaskId?.trim() || undefined;
-		let historyById: Map<string, ReturnType<typeof readTaskHistoryAll>[number]> | undefined;
+		let historyById: ReadonlyMap<string, TaskHistoryRecord> | undefined;
 		const lookupLineageNode = (id: string) => {
 			const live = host.assignedTasks.get(id);
 			if (live) {
@@ -245,7 +245,7 @@ export async function createTaskForHost(
 					rootTaskId: live.rootTaskId,
 				};
 			}
-			historyById ??= new Map(readTaskHistoryAll(host.paths).map((h) => [h.taskId, h]));
+			historyById ??= readTaskHistoryMap(host.paths, true);
 			const hist = historyById.get(id);
 			if (!hist) return undefined;
 			const histContract = hist.contract ? resolveTaskContract(hist) : undefined;
@@ -447,10 +447,10 @@ export async function createTaskForHost(
 		hooks.reload();
 		hooks.reloadAssignedTasks();
 		const openSource = host.assignedTasks.get(followUpOfId);
-		let histSource: ReturnType<typeof readTaskHistoryAll>[number] | undefined;
+		let histSource: TaskHistoryRecord | undefined;
 		if (!openSource) {
 			try {
-				histSource = readTaskHistoryAll(host.paths).find((h) => h.taskId === followUpOfId);
+				histSource = lookupTaskHistoryById(host.paths, followUpOfId, true);
 			} catch {
 				histSource = undefined;
 			}

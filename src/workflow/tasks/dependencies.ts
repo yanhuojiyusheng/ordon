@@ -12,7 +12,7 @@ import {
 	type DependencyEvaluationContext,
 	type DependencyUpstreamHistoryView,
 } from "../task-deps.js";
-import { patchTaskHistoryWorktreeStatus, readTaskHistoryAll, writePendingWorktreeMergeMarker } from "../task-history.js";
+import { patchTaskHistoryWorktreeStatus, readTaskHistoryMap, writePendingWorktreeMergeMarker } from "../task-history.js";
 import {
 	bumpTaskStateRevision,
 	toRunSnapshot,
@@ -39,28 +39,16 @@ export interface DependencyReconcileHooks {
 	queueTask: (taskId: string, pending: QueuedTask, reportPath: string) => Promise<void>;
 }
 
-/** Build an in-memory map of archived task outcomes/worktree timestamps for dependency evaluation. */
+/** Build an O(1) cached read-only map of archived task outcomes/worktree timestamps for dependency evaluation. */
 export function buildDependencyHistoryMap(
 	host: RuntimeHost,
-): Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }> {
-	const map = new Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }>();
+): ReadonlyMap<string, DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }> {
 	try {
-		for (const h of readTaskHistoryAll(host.paths)) {
-			map.set(h.taskId, {
-				taskId: h.taskId,
-				outcome: h.outcome,
-				assigner: h.assigner,
-				department: h.department,
-				...(h.assignerDepartment ? { assignerDepartment: h.assignerDepartment } : {}),
-				...(h.worktreeBranch ? { worktreeBranch: h.worktreeBranch } : {}),
-				...(h.mergedAt !== undefined ? { mergedAt: h.mergedAt } : {}),
-				...(h.droppedUnmergedAt !== undefined ? { droppedUnmergedAt: h.droppedUnmergedAt } : {}),
-			});
-		}
+		return readTaskHistoryMap(host.paths, true);
 	} catch {
 		// Best-effort history read.
+		return new Map();
 	}
-	return map;
 }
 
 /**

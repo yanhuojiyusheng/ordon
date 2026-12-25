@@ -110,7 +110,7 @@ import type {
 	TalkResult,
 	UpdateTaskResult,
 } from "./runtime-types.js";
-import { clearPendingWorktreeMergeMarker, readTaskHistory, readTaskHistoryAll, type TaskHistoryRecord } from "./task-history.js";
+import { clearPendingWorktreeMergeMarker, readTaskHistoryMap, type TaskHistoryRecord } from "./task-history.js";
 import { collectWriteScopeOverlapWarningsForHost, resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { recordWorkflowPoolRoute } from "./tasks/pool-scheduler.js";
 import { sanitizeDeliverableDecisionBrief, type DeliverableDecisionBrief } from "./deliverable.js";
@@ -334,7 +334,7 @@ const newEffects = (): Effects => ({ dispatch: [], runs: [], abortRuns: [], canc
 interface EngineCtx {
 	host: RuntimeHost;
 	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
-	taskHistoryMap: Map<string, TaskHistoryRecord>;
+	taskHistoryMap: ReadonlyMap<string, TaskHistoryRecord>;
 	now: number;
 }
 
@@ -711,25 +711,23 @@ function buildWfHistoryMap(host: RuntimeHost): ReadonlyMap<string, GraphWorkflow
 	return readWorkflowHistoryMap(host.paths);
 }
 
-function buildTaskHistoryMap(host: RuntimeHost): Map<string, TaskHistoryRecord> {
-	const map = new Map<string, TaskHistoryRecord>();
+function buildTaskHistoryMap(host: RuntimeHost): ReadonlyMap<string, TaskHistoryRecord> {
 	try {
 		// Full history: external upstream edges, refs and late step-settlement lookups must resolve task ids older than the
 		// bounded display window (`readTaskHistory` keeps only the newest 200 rows).
-		for (const rec of readTaskHistoryAll(host.paths)) map.set(rec.taskId, rec);
+		return readTaskHistoryMap(host.paths, true);
 	} catch {
 		// Unreadable history degrades like before instead of aborting workflow creation/wake-up; a genuinely missing
 		// source stays unresolved rather than being resolved from a truncated window.
-		for (const rec of readTaskHistory(host.paths)) map.set(rec.taskId, rec);
+		return readTaskHistoryMap(host.paths, false);
 	}
-	return map;
 }
 
 function lookupExternalSource(
 	host: RuntimeHost,
 	sourceId: string,
 	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
-	taskHistoryMap: Map<string, TaskHistoryRecord>,
+	taskHistoryMap: ReadonlyMap<string, TaskHistoryRecord>,
 ): {
 	liveWf?: GraphWorkflowRecord;
 	histWf?: GraphWorkflowHistoryRecord;
@@ -810,7 +808,7 @@ function hasPendingExternal(
 	snapshots?: {
 		liveLedger?: GraphWorkflowLedger;
 		wfHist?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
-		taskHist?: Map<string, TaskHistoryRecord>;
+		taskHist?: ReadonlyMap<string, TaskHistoryRecord>;
 	},
 ): boolean {
 	let liveLedger = snapshots?.liveLedger;
@@ -1237,7 +1235,7 @@ function buildUpstreamPipeBlock(
 	wf: GraphWorkflowRecord,
 	node: GraphNodeRecord,
 	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
-	taskHistoryMap: Map<string, TaskHistoryRecord>,
+	taskHistoryMap: ReadonlyMap<string, TaskHistoryRecord>,
 ): string | undefined {
 	const incoming = wf.edges.filter(
 		(e) =>
@@ -3524,14 +3522,14 @@ function reconcileTerminalWorkflowForHost(
 function reconcileGhostAgentNodesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks, wf: GraphWorkflowRecord): void {
 	const runningAgents = Object.values(wf.nodes).filter((node) => node.kind === "agent" && node.state === "running");
 	if (runningAgents.length === 0) return;
-	let historyMap: Map<string, TaskHistoryRecord> | undefined;
+	let historyMap: ReadonlyMap<string, TaskHistoryRecord> | undefined;
 	const historyOf = (taskId: string): TaskHistoryRecord | undefined => {
 		if (!historyMap) {
-			historyMap = new Map();
 			try {
-				for (const rec of readTaskHistoryAll(host.paths)) historyMap.set(rec.taskId, rec);
+				historyMap = readTaskHistoryMap(host.paths, true);
 			} catch {
 				// Unreadable history behaves like missing history: the node is blocked below instead of left running.
+				historyMap = new Map();
 			}
 		}
 		return historyMap.get(taskId);
@@ -3789,7 +3787,7 @@ function taskIsReadOnly(
 function externalWfResolver(
 	host: RuntimeHost,
 	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
-	taskHistoryMap: Map<string, TaskHistoryRecord>,
+	taskHistoryMap: ReadonlyMap<string, TaskHistoryRecord>,
 ) {
 	return (sourceId: string): { readOnly?: boolean } | undefined => {
 		const ext = lookupExternalSource(host, sourceId, wfHistoryMap, taskHistoryMap);

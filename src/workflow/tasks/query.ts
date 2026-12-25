@@ -30,7 +30,7 @@ import { clipText, formatNumberedNotes } from "../report.js";
 import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
 import { safeStatusNote } from "../status.js";
 import { formatDependencySummary } from "../task-deps.js";
-import { readTaskHistoryAll, type TaskHistoryRecord } from "../task-history.js";
+import { lookupTaskHistoryById, readTaskHistoryMap, type TaskHistoryRecord } from "../task-history.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "../task-plan.js";
 import { formatVerificationBlock } from "../verification.js";
 import { readTaskVerification } from "../verification-store.js";
@@ -254,7 +254,7 @@ export function formatFollowUpTrackingBlock(
 		lines.push(`- ${refLabel}-> ${rec.taskId} (${owner})${titlePart} · ${badge}`);
 	}
 	try {
-		for (const h of readTaskHistoryAll(host.paths)) {
+		for (const h of readTaskHistoryMap(host.paths, true).values()) {
 			if (h.followUpOf !== sourceTaskId || openIds.has(h.taskId)) continue;
 			const refLabel = h.findingRef ? `${h.findingRef} ` : "";
 			const titlePart = h.title ? ` (${h.title})` : "";
@@ -450,8 +450,7 @@ export function getTaskTextForHost(
 		}
 		let histMatch: TaskHistoryRecord | undefined;
 		try {
-			const allHistory = readTaskHistoryAll(host.paths);
-			histMatch = allHistory.find((h) => h.taskId === cleanId);
+			histMatch = lookupTaskHistoryById(host.paths, cleanId, true);
 		} catch {
 			histMatch = undefined;
 		}

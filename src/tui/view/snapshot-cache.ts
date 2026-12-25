@@ -6,7 +6,7 @@ import type { Department, MemberUsage } from "../../team/types.js";
 import { backlog as readHandoverBacklog, handoverFile } from "../../workflow/handover.js";
 import { extractSessionUsage } from "../../workflow/metrics.js";
 import { readRegularFileSync } from "../../workflow/safe-read-file.js";
-import { readTaskHistory, type TaskHistoryRecord } from "../../workflow/task-history.js";
+import { MAX_TASK_HISTORY, readTaskHistory, type TaskHistoryRecord } from "../../workflow/task-history.js";
 import { worktreeBranch } from "../../workflow/worktree.js";
 
 const COMMIT_SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -165,11 +165,12 @@ export function createWorktreeBranchesViewReader(
 /**
  * Stat-cached view reader for `logs/task-history.jsonl` (and its legacy sibling).
  *
- * Avoids deep-cloning, slicing, and reversing up to 200 history records on every render frame when neither file changed.
+ * Avoids cloning, slicing, and reversing up to `MAX_TASK_HISTORY` (5,000) history records on every render frame when
+ * neither file changed, and preserves the returned array reference so downstream history-tree memoization hits in O(1).
  */
 export function createTaskHistoryViewReader(
 	paths: Pick<StewardPaths, "root" | "taskHistory">,
-	limit = 500,
+	limit = MAX_TASK_HISTORY,
 ): () => TaskHistoryRecord[] {
 	const legacyPath = legacyLogFile(paths, "task-history.jsonl");
 	const checkLegacy = legacyPath !== paths.taskHistory;
