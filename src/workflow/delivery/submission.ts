@@ -61,8 +61,8 @@ import { replaceBarrierBodies } from "./wait-barriers.js";
 import {
 	findUnresolvedMergeConflicts,
 	formatDeliverWorktreeDiffDetailed,
+	inspectStepChangedFilesForWriteScope,
 	isDepartmentWorktree,
-	listStepChangedFilesForWriteScope,
 	pendingGitState,
 	type DeliverWorktreeDiffResult,
 } from "../worktree.js";
@@ -417,10 +417,10 @@ export function deliverReportForHost(
 			prePendingSyncMerge && preIsolatedWt && !routeTask?.readOnly
 				? findUnresolvedMergeConflicts(preIsolatedWt.path).unresolvedFiles
 				: [];
-		const stepWriteScopeFiles =
-			hasPreIsolatedWt && (routeTask?.worktreeStartCommit || prePendingSyncMerge)
-				? listStepChangedFilesForWriteScope(preIsolatedWt!.path, routeTask?.worktreeStartCommit)
-				: preDeliverDiff?.touchedFiles;
+		const stepWriteScopeCheck =
+			hasPreIsolatedWt && preIsolatedWt && !routeTask?.readOnly
+				? inspectStepChangedFilesForWriteScope(preIsolatedWt.path, routeTask?.worktreeStartCommit)
+				: undefined;
 		// Delivery stats for a department manager come from its actual department worktree (it has no isolated task worktree),
 		// while writeScope enforcement and the inline receipt diff stay bound to isolated task worktrees only.
 		const preDeliverStatsDiff =
@@ -623,9 +623,15 @@ export function deliverReportForHost(
 							return { registered: false };
 						}
 						// Enforce declared `writeScope` against the isolated worktree's real modified/untracked files before allocating/writing the deliverable:
-						// catches out-of-scope edits made through bash (`sed -i`, `cp`, redirects) fail-closed so the member can revert them or ask the superior to expand `writeScope`.
-						if (rec.brief?.writeScope?.length && stepWriteScopeFiles?.length) {
-							const outOfScope = findOutOfScopePaths(stepWriteScopeFiles, rec.brief.writeScope);
+						// catches out-of-scope edits made through bash (`sed -i`, `cp`, redirects, `git add` during sync merges) and fails closed if git inspection errors.
+						if (rec.brief?.writeScope?.length && hasPreIsolatedWt && !rec.readOnly) {
+							if (!stepWriteScopeCheck || !stepWriteScopeCheck.ok) {
+								deliverableRefusal = {
+									text: `Refused: task ${doneTaskId} enforces writeScope, but changed files in the isolated worktree could not be verified (${stepWriteScopeCheck?.reason ?? "worktree inspection failed"}). Fix the git state and call deliver again.`,
+								};
+								return { registered: false };
+							}
+							const outOfScope = findOutOfScopePaths(stepWriteScopeCheck.files, rec.brief.writeScope);
 							if (outOfScope.length > 0) {
 								const previewFiles =
 									outOfScope.length <= 8

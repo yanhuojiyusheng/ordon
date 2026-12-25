@@ -71,6 +71,9 @@ export function splitNul(text: string): string[] {
 	return text.split("\0").filter(Boolean);
 }
 
+export const GIT_DEFAULT_MAX_BUFFER = 16 * 1024 * 1024;
+export const GIT_DEFAULT_TIMEOUT_MS = 60_000;
+
 /**
  * Run one git command in an arbitrary directory without invoking a shell.
  * With `allowFail` a non-zero exit returns `ok: false`.
@@ -80,6 +83,8 @@ export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
 		const stdout = execFileSync("git", args, {
 			cwd,
 			encoding: "utf8",
+			maxBuffer: GIT_DEFAULT_MAX_BUFFER,
+			timeout: GIT_DEFAULT_TIMEOUT_MS,
 			stdio: ["ignore", "pipe", "pipe"],
 			env: sanitizedGitEnv(process.env, {
 				GIT_EDITOR: "true",

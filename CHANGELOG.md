@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Hardened shell sandboxing, `writeScope`, and static shell scanning: preserved read-only `bwrap` `sandboxArgv` in `authorizeShellCommand` when `applyEnvPrefix: false`, caught staged (`git add`) and pre-sync (`baseRef..HEAD`) out-of-scope edits during `MERGE_HEAD` with fail-closed git probes (`16 MiB` `maxBuffer` / `60s` timeout), and bounded `printf` width/precision expansion in `shell-scan.ts` against synchronous OOM / `RangeError`.
 - Fixed external workflow `<wfId>/<nodeId>` edge evaluation (`evaluateExternalEdge`) to return `"skipped"` whenever the referenced node is deleted or remains in `waiting` / `running` / `skipped` / `cancelled` state instead of misclassifying it as `"pass"` or falling through to the whole-workflow status.
 - Emitted timeline `VizEvent`s for agent workflow-step deliveries (including pool members' 1-node & multi-node `deliver` reports, direct agent-to-agent handoffs via `vizSource`, and step failures) in `graph-engine.ts` instead of dropping them when `suppressDefaultReceipt` short-circuits `submission.ts`, and expanded `/steward view`'s `selected` timeline filter for `pool:<name>` to include seated pool members' upward reports.
 - Permitted `write` / `edit` strictly inside `<projectRoot>/.pi/steward/tmp/**` (symlink-checked via `isReadOnlyTaskAllowedWritePath`) during Boss empty-team read-only bootstrap in `draftToolGate`, aligning Boss scratch-file behavior with `boss.md` and member read-only tasks across all platforms (including macOS and non-`bwrap` environments).

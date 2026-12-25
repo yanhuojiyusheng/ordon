@@ -11,6 +11,7 @@
  */
 import type { WriteScopeEntry } from "../../workflow/brief.ts";
 import {
+	isReadOnlyCommand,
 	rewriteReadOnlyBashToolCall,
 	rewriteWorktreeSandboxBashToolCall,
 	sandboxAvailable,
@@ -23,8 +24,10 @@ import {
 	guardReadOnlyTaskBashCall,
 } from "./tool-guard.ts";
 import {
+	findNearestGitRoot,
 	isIsolatedWorktreeDir,
 	managerNeedsReadOnlyBash,
+	resolveWorktreeMainRoot,
 	rewriteWorktreeBashEnv,
 	worktreeTaskIdFromCwd,
 } from "./path-policy.ts";
@@ -33,7 +36,10 @@ import {
 	BASH_NON_INTERACTIVE_ENV_PREFIX,
 	DEFAULT_MEMBER_BASH_TIMEOUT_SECONDS,
 	DEFAULT_READONLY_BASH_TIMEOUT_SECONDS,
+	MANAGER_ROOT_BASH_BLOCK_REASON,
 	PWSH_NON_INTERACTIVE_ENV_PREFIX,
+	READONLY_ROLE_BASH_BLOCK_REASON,
+	READONLY_TASK_BASH_BLOCK_REASON,
 } from "./reasons.ts";
 
 export interface ExecutionTaskSnapshot {
@@ -395,46 +401,40 @@ export function authorizeShellCommand(
 	if (blocked) {
 		return { allow: false, reason: blocked.reason };
 	}
-	if (policy.readOnlyTask) {
-		const roBlocked = guardReadOnlyTaskBashCall(guardRecord, policy.cwd, {
-			isolated: policy.isolated,
-			enableReadonlySandbox: policy.enableReadonlySandbox,
-			...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
-			...(policy.repoRoot ? { repoRoot: policy.repoRoot } : {}),
-		});
-		if (roBlocked) return { allow: false, reason: roBlocked.reason };
-		const nextCmd = typeof guardRecord.input.command === "string" ? guardRecord.input.command : command;
-		return { allow: true, command: options.applyEnvPrefix === false ? command : nextCmd };
-	}
-	if (policy.readOnlyRole) {
-		const roleBlocked = guardReadOnlyRoleBashCall(guardRecord, policy.cwd, {
-			role: policy.actor.role,
-			isolated: policy.isolated,
-			enableReadonlySandbox: policy.enableReadonlySandbox,
-			...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
-			...(policy.repoRoot ? { repoRoot: policy.repoRoot } : {}),
-		});
-		if (roleBlocked) return { allow: false, reason: roleBlocked.reason };
-		const nextCmd = typeof guardRecord.input.command === "string" ? guardRecord.input.command : command;
-		return { allow: true, command: options.applyEnvPrefix === false ? command : nextCmd };
+	const checkSandbox = policy.sandboxAvailable ?? sandboxAvailable;
+	const projectRoot = policy.repoRoot ?? resolveWorktreeMainRoot(policy.cwd) ?? findNearestGitRoot(policy.cwd) ?? policy.cwd;
+	if (policy.readOnlyTask || policy.readOnlyRole) {
+		const blockReason = policy.readOnlyTask
+			? READONLY_TASK_BASH_BLOCK_REASON
+			: policy.actor.role === "manager"
+				? MANAGER_ROOT_BASH_BLOCK_REASON
+				: READONLY_ROLE_BASH_BLOCK_REASON;
+		// Verify sandbox availability BEFORE env rewriting; if the kernel read-only sandbox cannot wrap this command
+		// (disabled, unavailable, or non-Linux), fall back fail-closed to the static read-only allowlist.
+		const canReadOnlySandbox =
+			policy.enableReadonlySandbox &&
+			checkSandbox(policy.cwd) &&
+			Boolean(sandboxCommand(command, policy.cwd, { projectRoot }));
+		if (!canReadOnlySandbox && command.trim() && !isReadOnlyCommand(command, policy.cwd)) {
+			return { allow: false, reason: blockReason };
+		}
 	}
 	if (options.applyEnvPrefix !== false) {
 		rewriteWorktreeBashEnv(guardRecord, policy.cwd, {
 			isolated: policy.isolated,
-			...(policy.repoRoot ? { repoRoot: policy.repoRoot } : {}),
+			repoRoot: projectRoot,
 		});
 	}
 	const nextCmd = typeof guardRecord.input.command === "string" ? guardRecord.input.command : command;
 	let sandboxArgv: string[] | undefined;
-	const checkSandbox = policy.sandboxAvailable ?? sandboxAvailable;
 	if (policy.mode === "worktree_isolated" && policy.enableWorktreeSandbox && checkSandbox(policy.cwd)) {
 		sandboxArgv = worktreeSandboxCommand(nextCmd, policy.cwd, {
-			...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
+			projectRoot,
 			...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
 		});
 	} else if (policy.mode === "readonly_sandbox" && policy.enableReadonlySandbox && checkSandbox(policy.cwd)) {
 		sandboxArgv = sandboxCommand(nextCmd, policy.cwd, {
-			...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
+			projectRoot,
 		});
 	}
 	return { allow: true, command: nextCmd, ...(sandboxArgv ? { sandboxArgv } : {}) };

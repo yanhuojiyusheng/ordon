@@ -1153,26 +1153,94 @@ export function listChangedFiles(dir: string, baseRef?: string): string[] {
 }
 
 /**
- * List files modified by the current workflow step for `writeScope` validation.
+ * Fail-closed probe of files modified by the current workflow step for `writeScope` validation.
  *
- * Normally delegates to `listChangedFiles(dir, baseRef)`. When the worktree holds an in-progress
- * sync merge (`MERGE_HEAD`), `git diff <baseRef>` would blame every file cleanly brought in from
- * the upstream baseline branch; instead report only unmerged conflict files, working-tree edits
- * relative to the merge index, and newly created untracked files.
+ * - Normal state: combines `git diff <baseRef|HEAD>` + untracked files; fails closed (`ok: false`) if any git probe errors.
+ * - In-progress sync merge (`MERGE_HEAD`): includes unmerged conflicts, unstaged working-tree edits, untracked files,
+ *   prior step commits (`baseRef..HEAD`), AND staged (`git add`) edits that differ from BOTH `HEAD` and `MERGE_HEAD`
+ *   (catching out-of-scope staged edits while excluding cleanly auto-merged upstream-only files).
  */
-export function listStepChangedFilesForWriteScope(dir: string, baseRef?: string): string[] {
+export function inspectStepChangedFilesForWriteScope(
+	dir: string,
+	baseRef?: string,
+): { ok: true; files: string[] } | { ok: false; reason: string } {
 	const pending = pendingState(dir);
-	if (pending?.kind !== "merge") return listChangedFiles(dir, baseRef);
+	if (pending?.kind !== "merge") {
+		const found = new Set<string>();
+		const diff = git(dir, ["diff", "--name-only", "--no-renames", "-z", ...(baseRef ? [baseRef] : ["HEAD"]), "--", ...PROJECT_PATHS]);
+		if (!diff.ok) {
+			return { ok: false, reason: `git diff failed: ${diff.stderr || diff.errorCode || "unknown error"}` };
+		}
+		if (diff.stdout) {
+			for (const file of splitNul(diff.stdout)) found.add(file);
+		}
+		const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...PROJECT_PATHS]);
+		if (!untracked.ok) {
+			return { ok: false, reason: `git ls-files failed: ${untracked.stderr || untracked.errorCode || "unknown error"}` };
+		}
+		if (untracked.stdout) {
+			for (const file of splitNul(untracked.stdout)) found.add(file);
+		}
+		return { ok: true, files: [...found].sort((a, b) => a.localeCompare(b)) };
+	}
+
 	const found = new Set<string>(pending.conflicting);
+	if (baseRef) {
+		const committedDiff = git(dir, ["diff", "--name-only", "--no-renames", "-z", baseRef, "HEAD", "--", ...PROJECT_PATHS]);
+		if (!committedDiff.ok) {
+			return {
+				ok: false,
+				reason: `git diff ${baseRef}..HEAD failed: ${committedDiff.stderr || committedDiff.errorCode || "unknown error"}`,
+			};
+		}
+		if (committedDiff.stdout) {
+			for (const file of splitNul(committedDiff.stdout)) found.add(file);
+		}
+	}
 	const wtDiff = git(dir, ["diff", "--name-only", "--no-renames", "-z", "--", ...PROJECT_PATHS]);
-	if (wtDiff.ok && wtDiff.stdout) {
+	if (!wtDiff.ok) {
+		return { ok: false, reason: `git diff failed: ${wtDiff.stderr || wtDiff.errorCode || "unknown error"}` };
+	}
+	if (wtDiff.stdout) {
 		for (const file of splitNul(wtDiff.stdout)) found.add(file);
 	}
+	const stagedVsHead = git(dir, ["diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", "--", ...PROJECT_PATHS]);
+	if (!stagedVsHead.ok) {
+		return {
+			ok: false,
+			reason: `git diff --cached HEAD failed: ${stagedVsHead.stderr || stagedVsHead.errorCode || "unknown error"}`,
+		};
+	}
+	const stagedVsMerge = git(dir, ["diff", "--cached", "--name-only", "--no-renames", "-z", "MERGE_HEAD", "--", ...PROJECT_PATHS]);
+	if (!stagedVsMerge.ok) {
+		return {
+			ok: false,
+			reason: `git diff --cached MERGE_HEAD failed: ${stagedVsMerge.stderr || stagedVsMerge.errorCode || "unknown error"}`,
+		};
+	}
+	if (stagedVsHead.stdout && stagedVsMerge.stdout) {
+		const headSet = new Set(splitNul(stagedVsHead.stdout));
+		for (const file of splitNul(stagedVsMerge.stdout)) {
+			if (headSet.has(file)) found.add(file);
+		}
+	}
 	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...PROJECT_PATHS]);
-	if (untracked.ok && untracked.stdout) {
+	if (!untracked.ok) {
+		return { ok: false, reason: `git ls-files failed: ${untracked.stderr || untracked.errorCode || "unknown error"}` };
+	}
+	if (untracked.stdout) {
 		for (const file of splitNul(untracked.stdout)) found.add(file);
 	}
-	return [...found].sort((a, b) => a.localeCompare(b));
+	return { ok: true, files: [...found].sort((a, b) => a.localeCompare(b)) };
+}
+
+/**
+ * List files modified by the current workflow step for `writeScope` validation.
+ * Callers enforcing security boundaries should prefer `inspectStepChangedFilesForWriteScope` to fail closed on git errors.
+ */
+export function listStepChangedFilesForWriteScope(dir: string, baseRef?: string): string[] {
+	const inspected = inspectStepChangedFilesForWriteScope(dir, baseRef);
+	return inspected.ok ? inspected.files : [];
 }
 
 export interface WorkingTreeSnapshot {

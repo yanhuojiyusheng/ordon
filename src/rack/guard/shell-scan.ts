@@ -1300,14 +1300,25 @@ function shellQuoteForInference(value: string): string {
 	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function padPrintfValue(value: string, width: number | undefined, left: boolean, zero: boolean): string {
-	if (width === undefined || width <= value.length) return value;
-	const padding = (zero && !left ? "0" : " ").repeat(width - value.length);
-	return left ? value + " ".repeat(width - value.length) : padding + value;
+const MAX_PRINTF_INFERENCE_CHARS = 8_192;
+const MAX_PRINTF_ZERO_PAD_CHARS = 64;
+
+function padPrintfValue(value: string, width: number | undefined, left: boolean, zero: boolean): string | undefined {
+	if (width === undefined || !Number.isFinite(width) || width <= value.length) return value;
+	const padLen = width - value.length;
+	if (zero && !left) {
+		if (padLen > MAX_PRINTF_ZERO_PAD_CHARS) return undefined;
+		return "0".repeat(padLen) + value;
+	}
+	// Space padding of arbitrary width (`%250000000s` or `%-250000000s`) only acts as whitespace separation for shell
+	// tokenization; collapsing oversized widths to a single space avoids synchronous OOM / RangeError while preserving
+	// word boundaries so `eval "$(printf '%-250000000s%s' git stash)"` is still caught.
+	const effectivePad = padLen > MAX_PRINTF_ZERO_PAD_CHARS ? " " : " ".repeat(padLen);
+	return left ? value + effectivePad : effectivePad + value;
 }
 
-/** Format a static bash `printf` invocation; unknown conversions keep the argument text so downstream checks stay conservative. */
-function formatPrintfOutput(format: string, args: readonly string[]): string {
+/** Format a static bash `printf` invocation; returns `undefined` if output exceeds safe inference bounds so callers fail closed. */
+function formatPrintfOutput(format: string, args: readonly string[]): string | undefined {
 	const decodedFormat = decodeShellEscapes(format, "printf", false);
 	let output = "";
 	let argIndex = 0;
@@ -1421,7 +1432,13 @@ function formatPrintfOutput(format: string, args: readonly string[]): string {
 				case "A": {
 					const n = Number.parseFloat(rawArg);
 					const num = Number.isFinite(n) ? n : 0;
-					value = spec === "f" || spec === "F" ? num.toFixed(precision ?? 6) : String(num);
+					if (spec === "f" || spec === "F") {
+						const digits = precision ?? 6;
+						if (!Number.isFinite(digits) || digits < 0 || digits > 100) return undefined;
+						value = num.toFixed(digits);
+					} else {
+						value = String(num);
+					}
 					break;
 				}
 				default:
@@ -1429,9 +1446,13 @@ function formatPrintfOutput(format: string, args: readonly string[]): string {
 					break;
 			}
 			const zero = flags.includes("0") && spec !== "s" && spec !== "b" && spec !== "q";
-			cycleOutput += padPrintfValue(value, width, flags.includes("-"), zero);
+			const padded = padPrintfValue(value, width, flags.includes("-"), zero);
+			if (padded === undefined) return undefined;
+			cycleOutput += padded;
+			if (output.length + cycleOutput.length > MAX_PRINTF_INFERENCE_CHARS) return undefined;
 		}
 		output += cycleOutput;
+		if (output.length > MAX_PRINTF_INFERENCE_CHARS) return undefined;
 		cycles++;
 		if (argIndex === startArgIndex && argIndex < args.length) break;
 	} while (argIndex < args.length && cycles < 16);

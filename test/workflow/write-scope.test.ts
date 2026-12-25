@@ -20,7 +20,7 @@ import {
 } from "../../src/workflow/brief.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
-import { formatDeliverWorktreeDiffDetailed } from "../../src/workflow/worktree-show.ts";
+import { formatDeliverWorktreeDiffDetailed, inspectStepChangedFilesForWriteScope } from "../../src/workflow/worktree-show.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
@@ -529,4 +529,53 @@ it.runIf(process.platform !== "win32")("worktree-show touchedFiles keeps literal
 	expect(diff?.touchedFiles).toEqual(expect.arrayContaining(["src/a\\b.ts", "src/c\\d.ts"]));
 	expect(diff?.touchedFiles).not.toContain("src/a/b.ts");
 	expect(diff?.touchedFiles).not.toContain("src/c/d.ts");
+});
+
+it("inspectStepChangedFilesForWriteScope catches staged out-of-scope edits and prior baseRef..HEAD commits during MERGE_HEAD and fails closed on git errors", () => {
+	const dir = freshGitRepo("wt-merge-head-ws");
+	writeFileSync(join(dir, "upstream-only.ts"), "export const u = 1;\n", "utf8");
+	writeFileSync(join(dir, "conflict.ts"), "export const c = 1;\n", "utf8");
+	writeFileSync(join(dir, "sneaky-staged.ts"), "export const s = 1;\n", "utf8");
+	writeFileSync(join(dir, "sneaky-committed.ts"), "export const p = 1;\n", "utf8");
+	gitIn(dir, "add", "-A");
+	gitIn(dir, "commit", "-m", "seed files");
+	const startCommit = gitIn(dir, "rev-parse", "HEAD");
+
+	// Create upstream branch modifying `upstream-only.ts` cleanly and `conflict.ts` conflictingly.
+	gitIn(dir, "checkout", "-b", "upstream");
+	writeFileSync(join(dir, "upstream-only.ts"), "export const u = 2;\n", "utf8");
+	writeFileSync(join(dir, "conflict.ts"), "export const c = 'upstream';\n", "utf8");
+	gitIn(dir, "add", "-A");
+	gitIn(dir, "commit", "-m", "upstream changes");
+
+	// Back on worktree branch: commit an out-of-scope edit to `sneaky-committed.ts` plus conflicting edit to `conflict.ts`.
+	gitIn(dir, "checkout", "master");
+	writeFileSync(join(dir, "sneaky-committed.ts"), "export const p = 99;\n", "utf8");
+	writeFileSync(join(dir, "conflict.ts"), "export const c = 'branch';\n", "utf8");
+	gitIn(dir, "add", "-A");
+	gitIn(dir, "commit", "-m", "branch step commit");
+
+	// Start a sync merge that pauses on conflict (`MERGE_HEAD` active; `upstream-only.ts` cleanly auto-merged in index).
+	try {
+		gitIn(dir, "merge", "--no-commit", "upstream");
+	} catch {
+		// Expected merge conflict on conflict.ts.
+	}
+
+	// Member edits out-of-scope `sneaky-staged.ts` and runs `git add` during MERGE_HEAD!
+	writeFileSync(join(dir, "sneaky-staged.ts"), "export const s = 999;\n", "utf8");
+	gitIn(dir, "add", "sneaky-staged.ts");
+
+	const checked = inspectStepChangedFilesForWriteScope(dir, startCommit);
+	expect(checked.ok).toBe(true);
+	if (checked.ok) {
+		expect(checked.files).toContain("conflict.ts");
+		expect(checked.files, "staged out-of-scope edit during MERGE_HEAD must be caught").toContain("sneaky-staged.ts");
+		expect(checked.files, "pre-sync baseRef..HEAD commit must be caught during MERGE_HEAD").toContain("sneaky-committed.ts");
+		expect(checked.files, "cleanly auto-merged upstream-only file must not be blamed").not.toContain("upstream-only.ts");
+	}
+
+	// Invalid baseRef / broken git probe must fail closed (`ok: false`), never return `{ ok: true, files: [] }`.
+	const broken = inspectStepChangedFilesForWriteScope(dir, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+	expect(broken.ok, "invalid baseRef must fail closed instead of returning empty changed files").toBe(false);
 });

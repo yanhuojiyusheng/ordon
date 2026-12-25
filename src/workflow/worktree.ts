@@ -4712,6 +4712,7 @@ export {
 	formatDeliverWorktreeDiff,
 	formatDeliverWorktreeDiffDetailed,
 	summarizeDeliverWorktreeDiff,
+	inspectStepChangedFilesForWriteScope,
 	listChangedFiles,
 	listStepChangedFilesForWriteScope,
 	mergeStat,

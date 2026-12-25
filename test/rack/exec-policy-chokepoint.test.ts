@@ -188,4 +188,51 @@ describe("Single Security Chokepoint (exec-policy)", () => {
 			expect(re.test(runtimeSrc), `src/workflow/runtime.ts must not bypass exec-policy chokepoint with ${re}`).toBe(false);
 		}
 	});
+
+	it("never strips bwrap read-only sandbox when applyEnvPrefix is false on readOnlyTask or readOnlyRole", () => {
+		const repoRoot = process.cwd();
+		const wtCwd = repoRoot;
+		for (const role of ["worker", "reviewer"] as const) {
+			const policy = deriveExecutionPolicy({
+				actor: { kind: "member", name: "m1", role, generation: 1 },
+				cwd: wtCwd,
+				repoRoot,
+				hasWorktreeLock: true,
+				openTasks:
+					role === "worker"
+						? [{ taskId: "t-ro", target: "m1", state: "active", readOnly: true, generation: 1 }]
+						: [{ taskId: "t-rev", target: "m1", state: "active", generation: 1 }],
+				enableReadonlySandbox: true,
+			});
+			const auth = authorizeShellCommand(policy, "echo pwn > a.ts", { applyEnvPrefix: false });
+			if (auth.allow) {
+				// If allowed on a host with bwrap, sandboxArgv MUST be returned so callers never execute raw unsandboxed writes!
+				expect(auth.sandboxArgv, `${role} with applyEnvPrefix=false must return bwrap sandboxArgv`).toBeDefined();
+				expect(auth.sandboxArgv!.join(" ")).toContain("--ro-bind / /");
+				expect(auth.command).toBe("echo pwn > a.ts");
+			} else {
+				// When bwrap is unavailable on this platform, mutating command MUST be blocked fail-closed.
+				expect(auth.allow).toBe(false);
+			}
+		}
+	});
+
+	it("bounds huge printf widths and precision in static shell scanning without OOM or RangeError", () => {
+		const repoRoot = "/tmp/fake-repo";
+		const wtCwd = `${repoRoot}/.pi/steward/teams/default/worktrees/wf-printf`;
+		const activePolicy = deriveExecutionPolicy({
+			actor: { kind: "member", name: "w1", role: "worker", generation: 1 },
+			cwd: wtCwd,
+			repoRoot,
+			hasWorktreeLock: true,
+			openTasks: [{ taskId: "t-1", target: "w1", worktreeId: "wf-printf", state: "active", generation: 1 }],
+			enableReadonlySandbox: false,
+		});
+		// Absurdly wide printf widths must not throw RangeError / OOM, AND `git stash` evasion via huge padding must still be blocked!
+		expect(() => authorizeShellCommand(activePolicy, 'eval "$(printf \'%250000000s\' x)"')).not.toThrow();
+		expect(() => authorizeShellCommand(activePolicy, 'eval "$(printf \'%0250000000d\' 1)"')).not.toThrow();
+		expect(() => authorizeShellCommand(activePolicy, 'eval "$(printf \'%.999999f\' 1)"')).not.toThrow();
+		const stashBypass = authorizeShellCommand(activePolicy, 'eval "$(printf \'%-250000000s%s\' git stash)"');
+		expect(stashBypass.allow, "oversized left-padded printf must not bypass git stash detection").toBe(false);
+	});
 });
