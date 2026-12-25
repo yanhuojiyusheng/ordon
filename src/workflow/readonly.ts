@@ -2,6 +2,13 @@ import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync,
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
+import {
+	ARRAY_SUBSCRIPT_BUILTINS,
+	scanReadOnlyShell,
+	tokenizeReadOnlySegment,
+} from "./shell-program.ts";
+
+export { tokenizeReadOnlySegment };
 
 /**
  * Whether a bash command may be let through during the draft phase (before the plan is confirmed).
@@ -180,193 +187,6 @@ const GIT_CONFIG_SAFE_LIST_FLAGS = new Set([
 	"--includes", "--no-includes", "--global", "--local", "--system", "--worktree", "--name-only",
 ]);
 
-/**
- * Quote-aware scan result.
- *
- * `ok=false`: the quotes are unclosed (or a trailing backslash is dangling) and the shell would swallow the rest of the segment;
- * such input is always conservatively refused rather than guessing "the quote runs to the end".
- * `redirect`: `<` / `>` appeared **outside quotes** (including `<(...)` / `>(...)` process substitution).
- * `subst`: a command substitution the shell would execute appeared - backticks or `$(`, outside quotes and inside double quotes alike;
- * single-quoted ones do not count (POSIX single quotes expand nothing).
- */
-type CommandScan = { ok: boolean; segments: string[]; redirect: boolean; subst: boolean };
-
-/**
- * Scans one command through its quote states, treating connectors found outside quotes as separators.
- *
- * Why not blindly scan with `/\|\||&&|[;&|\n]/`: the `|` in `git grep -e 'a|b'` is a pattern,
- * not a pipe; the `>` in `git log --format='%s > %h'` is a format string, not a redirect. Blind splitting
- * would break both into two pieces that are each not read-only (`git grep -e 'a` / `b'`) and falsely block research commands.
- *
- * Things **outside quotes** matter just as much: `$(...)` and backticks inside double quotes are still executed by the shell,
- * and `<(...)` / `>(...)` run commands even unquoted. So splitting looks outside quotes while the observation
- * range for dangerous characters has three tiers by shell execution semantics (see `redirect` / `subst`).
- *
- * Backslash: inside single quotes it is a literal per POSIX (only `'` closes), inside double quotes and outside quotes it
- * follows the common semantics of "escape the next character".
- */
-function scanCommands(command: string): CommandScan {
-	const segments: string[] = [];
-	let current = "";
-	let redirect = false;
-	let subst = false;
- // 0 = outside quotes, 1 = inside single quotes, 2 = inside double quotes.
-	let quote = 0;
- // Tracks unquoted brace expansion `{a,b}` / `{a..z}`: only a brace containing an unquoted `,` or `..` counts as brace expansion,
- // which keeps `git show HEAD@{1}` working while blocking `find . {-delete,-print}` and `sort {-o,pwned}` outright.
-	const braceStack: boolean[] = [];
-	for (let i = 0; i < command.length; i++) {
-		const ch = command[i]!;
-		const next = command[i + 1];
-		if (quote === 1) {
-   // Nothing escapes inside POSIX single quotes: a backslash is a literal and the first `'` closes.
-   // The old code treated `\'` as an escape, so an already-closed single quote kept swallowing the connectors behind it and the split disagreed with the shell.
-			current += ch;
-			if (ch === "'") quote = 0;
-			continue;
-		}
-		if (quote === 2) {
-			if (ch === "\\" && next !== undefined) {
-    // Inside double quotes `\" \\ \$` and the like are escapes; the escaped character enters the segment as-is and takes no part in the danger check.
-				current += ch + next;
-				i++;
-				continue;
-			}
-   // Inside double quotes `$(...)`, `${...}` parameter expansion and backticks are all evaluated by the shell and must be blocked.
-			if (ch === "`" || (ch === "$" && (next === "(" || next === "{"))) subst = true;
-			current += ch;
-			if (ch === '"') quote = 0;
-			continue;
-		}
-		if (ch === "\\" && next !== undefined) {
-   // Backslash escapes outside quotes (`a\|b`, `\;`): an escaped connector is not a separator.
-			current += ch + next;
-			i++;
-			continue;
-		}
-		if (ch === "'") {
-			quote = 1;
-			current += ch;
-			continue;
-		}
-		if (ch === '"') {
-			quote = 2;
-			current += ch;
-			continue;
-		}
-		if (ch === ">" || ch === "<") redirect = true;
-  // Outside quotes, blocks command substitution `$(...)`/backticks, parameter expansion `${...}`, ANSI-C quoting `$'...'` and locale quoting `$""`.
-		if (ch === "`" || (ch === "$" && (next === "(" || next === "{" || next === "'" || next === '"'))) subst = true;
-		if (ch === "{") {
-			braceStack.push(false);
-		} else if (ch === "}" && braceStack.length > 0) {
-			const hadExpand = braceStack.pop()!;
-			if (hadExpand) {
-				subst = true;
-				if (braceStack.length > 0) braceStack[braceStack.length - 1] = true;
-			}
-		} else if (braceStack.length > 0 && (ch === "," || (ch === "." && next === "."))) {
-			braceStack[braceStack.length - 1] = true;
-		}
-		if (ch === "|" || ch === "&" || ch === ";" || ch === "\n") {
-			segments.push(current);
-			current = "";
-			continue;
-		}
-		current += ch;
-	}
- // A dangling trailing backslash: the shell would wait for a continuation line, so refuse conservatively.
-	if (quote !== 0 || command.endsWith("\\")) return { ok: false, segments: [], redirect: false, subst: false };
-	segments.push(current);
-	return {
-		ok: true,
-		segments: segments.map((part) => part.trim()).filter(Boolean),
-		redirect,
-		subst,
-	};
-}
-
-/**
- * POSIX word splitter aware of quotes and backslash escapes, replacing the fragile `split(/\s+/)`.
- *
- * - inside single quotes everything is literal until the next `'`;
- * - inside double quotes `\"`, `\\`, `\$` and `` \` `` escapes are handled, the rest is kept as-is;
- * - outside quotes a backslash escapes the next character (e.g. `\-delete` -> `-delete`);
- * - a `#` at word start outside quotes starts a comment and ends the current segment's parsing;
- * - an unclosed quote or a dangling trailing backslash returns `undefined` (conservative refusal).
- */
-export function tokenizeReadOnlySegment(segment: string): string[] | undefined {
-	const tokens: string[] = [];
-	let current = "";
-	let inToken = false;
- // 0 = outside quotes, 1 = inside single quotes, 2 = inside double quotes.
-	let quote = 0;
-	for (let i = 0; i < segment.length; i++) {
-		const ch = segment[i]!;
-		const next = segment[i + 1];
-		if (quote === 1) {
-			if (ch === "'") {
-				quote = 0;
-			} else {
-				current += ch;
-			}
-			continue;
-		}
-		if (quote === 2) {
-			if (ch === "\\") {
-				if (next === undefined) return undefined;
-				if (next === '"' || next === "\\" || next === "$" || next === "`") {
-					current += next;
-				} else {
-					current += ch + next;
-				}
-				i++;
-				continue;
-			}
-			if (ch === '"') {
-				quote = 0;
-			} else {
-				current += ch;
-			}
-			continue;
-		}
-		if (/\s/.test(ch)) {
-			if (inToken) {
-				tokens.push(current);
-				current = "";
-				inToken = false;
-			}
-			continue;
-		}
-		if (ch === "#" && !inToken) {
-   // A `#` at word start outside quotes starts a comment, so the rest is never executed by the shell.
-			break;
-		}
-		if (ch === "'") {
-			quote = 1;
-			inToken = true;
-			continue;
-		}
-		if (ch === '"') {
-			quote = 2;
-			inToken = true;
-			continue;
-		}
-		if (ch === "\\") {
-			if (next === undefined) return undefined;
-			current += next;
-			inToken = true;
-			i++;
-			continue;
-		}
-		current += ch;
-		inToken = true;
-	}
-	if (quote !== 0) return undefined;
-	if (inToken) tokens.push(current);
-	return tokens;
-}
-
 /* Detects whether a single short option or a cluster of attached short options contains a given letter (e.g. `sort -uo out.txt` contains `o`). */
 function hasShortFlag(token: string, flagChar: string): boolean {
 	return token.startsWith("-") && !token.startsWith("--") && token.length >= 2 && token.slice(1).includes(flagChar);
@@ -395,15 +215,6 @@ function printfUsesVarOption(args: readonly string[]): boolean {
 	}
 	return false;
 }
-
-/*
- * Bash builtins that evaluate array subscripts as arithmetic can run command substitutions inside single-quoted arguments
- * (`let 'a[$(id)]'`, `[[ -v 'a[$(id)]' ]]`). Treat any subscript-looking argument carrying a command substitution marker as
- * dangerous; plain arguments such as `let i=i+1` and `read -r line` stay untouched.
- */
-const ARRAY_SUBSCRIPT_BUILTINS = new Set([
-	"let", "[[", "test", "read", "unset", "declare", "typeset", "local", "readonly", "export",
-]);
 
 function builtinUsesDangerousArraySubscript(cmd: string, args: readonly string[]): boolean {
 	if (cmd === "printf") return printfUsesVarOption(args);
@@ -1049,7 +860,7 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
  */
 export function isReadOnlyCommand(command: string, cwd?: string): boolean {
 	if (!command.trim()) return false;
-	const scan = scanCommands(command);
+	const scan = scanReadOnlyShell(command);
  // Unclosed quotes / dangling trailing backslash: the shell semantics are unclear, so refuse conservatively.
 	if (!scan.ok) return false;
  // Redirects outside quotes (including `<(...)`/`>(...)`, `cat < file`) and command substitution anywhere

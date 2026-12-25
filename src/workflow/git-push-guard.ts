@@ -34,20 +34,13 @@ import {
 	analyzeDynamicScriptCommand,
 	COREPACK_OPTS_WITH_VALUE,
 	commandBasename as rawCommandBasename,
-	consumeHeredocBody,
-	decodeAnsiCEscapes,
 	extractLauncherShellPayload,
-	extractUnquotedHeredocSubstitutions,
 	EXPLICIT_COMMAND_LAUNCHERS,
-	findAnsiCQuoteEnd,
 	firstPositionalIndex,
-	type HeredocSpec,
-	ifsExpansionEnd,
 	isExplicitCommandLauncher,
 	isPosixShellExecutable,
 	isPwshExecutable,
 	isShellPayloadLauncher,
-	isVariableExpansionStart,
 	LAUNCH_SUBCOMMANDS,
 	LAUNCHER_OPTS_WITH_VALUE,
 	managerOptionsWithValue,
@@ -56,48 +49,37 @@ import {
 	POSIX_SHELL_BINARIES,
 	SED_COMMAND_NAMES,
 	scriptPayloadMayBeDynamic,
-	parseHeredocOperator,
 	parsePosixShellArgs,
 	parsePwshArgs,
-	redirectOperatorEnd,
 	splitRedirectGlueTokens as splitRedirectGlue,
 	SUBCOMMAND_COMMAND_LAUNCHERS,
 } from "./shell-lex.ts";
-
-/** Placeholder substituted for a command substitution inside the outer segment so its inner spaces never split the outer word. */
-const SUBSTITUTION_PLACEHOLDER = "__shell_substitution__";
-
-/** Characters that separate simple commands outside quotes; `&&`/`||` split into empty segments harmlessly. */
-const SEGMENT_SEPARATORS = new Set([";", "&", "|", "\n"]);
+import {
+	ARRAY_SUBSCRIPT_BUILTINS,
+	EXECUTABLE_GIT_ENV_VARS,
+	expandMarkedShellPositionals as expandShellPositionals,
+	hasShellVarMark as hasAnyVarMark,
+	isDynamicShellToken as isDynamicToken,
+	isExecutableGitConfigKey,
+	isIncludeGitConfigKey as isIncludeConfigKey,
+	joinShellSingleQuotedTokens as joinShellTokens,
+	restoreMarkedSubstitutionPlaceholders as restoreSubstitutionPlaceholders,
+	scanMarkedShell as scanShell,
+	SHELL_CONTROL_KEYWORDS as SHELL_KEYWORDS,
+	SHELL_ESCAPED_DOLLAR_MARK as ESCAPED_DOLLAR_MARK,
+	SHELL_LITERAL_ESCAPED_DOLLAR_MARK as LITERAL_ESCAPED_DOLLAR_MARK,
+	SHELL_PROCESS_SUBSTITUTION_MARK as PROCESS_SUBSTITUTION_MARK,
+	SHELL_QUOTED_SUBSTITUTION_MARK as QUOTED_SUBSTITUTION_MARK,
+	SHELL_QUOTED_VAR_MARK as QUOTED_VAR_MARK,
+	SHELL_SINGLE_QUOTED_DOLLAR_MARK as SINGLE_QUOTED_DOLLAR_MARK,
+	SHELL_SUBSTITUTION_PLACEHOLDER as SUBSTITUTION_PLACEHOLDER,
+	SHELL_UNQUOTED_VAR_MARK as UNQUOTED_VAR_MARK,
+	SHELL_XARGS_UNKNOWN_MARK as XARGS_UNKNOWN_MARK,
+	stripShellVarMarks as stripVarMarks,
+	tokenizeMarkedShellSegment as tokenizeSegment,
+} from "./shell-program.ts";
 
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
-/** Shell control keywords that can precede the command word in a segment (`then git push`, `do ...`, `! git push`). */
-const SHELL_KEYWORDS = new Set(["then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "(", ")"]);
-/** Internal marker for a backslash-escaped `$` already resolved by an outer shell: literal `$` for a nested command string. */
-const ESCAPED_DOLLAR_MARK = "\u0001";
-/** Internal marker for a `$` inside single quotes: shell-literal text that must never be expanded. */
-const SINGLE_QUOTED_DOLLAR_MARK = "\u0002";
-/** Internal marker for a literal backslash-escaped `$` carried in command text: keep the escape in a nested command string. */
-const LITERAL_ESCAPED_DOLLAR_MARK = "\u0003";
-/** Internal marker for a command substitution inside double quotes: its output stays a single word (no word splitting). */
-const QUOTED_SUBSTITUTION_MARK = "\u0008";
-/** Internal marker for a process substitution (`<(cmd)` / `>(cmd)`): it yields a stream, not command text. */
-const PROCESS_SUBSTITUTION_MARK = "\u0004";
-/** Internal marker for an unknown word supplied by `xargs` stdin or an `-I` placeholder. */
-const XARGS_UNKNOWN_MARK = "\u0005";
-/** Internal prefix marking a token that contains an unquoted variable expansion (may undergo IFS word splitting). */
-const UNQUOTED_VAR_MARK = "\u0006";
-/** Internal prefix marking a token that contains only double-quoted variable expansion(s) (cannot word-split). */
-const QUOTED_VAR_MARK = "\u0007";
-
-function hasAnyVarMark(token: string): boolean {
-	return token.includes(UNQUOTED_VAR_MARK) || token.includes(QUOTED_VAR_MARK);
-}
-
-function stripVarMarks(token: string): string {
-	return token.replaceAll(UNQUOTED_VAR_MARK, "").replaceAll(QUOTED_VAR_MARK, "");
-}
 
 /** git global options that consume a following value (or an attached `=`/glued short-option value). */
 const GIT_GLOBAL_VALUE_OPTIONS = new Set([
@@ -170,370 +152,6 @@ function coalesceWindowsGitPaths(command: string): string {
 	);
 }
 
-/** Extract the balanced `$(...)` body starting right after `$(`; returns the inner text and the index just past `)`. */
-function extractParenSubstitution(input: string, from: number): { inner: string; end: number } {
-	let depth = 1;
-	let quote = 0;
-	let atWordStart = true;
-	for (let i = from; i < input.length; i++) {
-		const ch = input[i]!;
-		const next = input[i + 1];
-		if (quote === 1) {
-			if (ch === "'") quote = 0;
-			continue;
-		}
-		if (quote === 0 && atWordStart && ch === "#") {
-			// A word-start `#` comments through the newline; parentheses/quotes inside it must not affect the scan.
-			const lineEnd = input.indexOf("\n", i);
-			i = lineEnd === -1 ? input.length : lineEnd - 1;
-			continue;
-		}
-		if (ch === "\\" && next !== undefined) {
-			if (next !== "\n") atWordStart = false;
-			i++;
-			continue;
-		}
-		if (quote === 2) {
-			if (ch === '"') quote = 0;
-			continue;
-		}
-		if (ch === "$" && next === "'") {
-			const end = findAnsiCQuoteEnd(input, i + 1);
-			i = end < input.length ? end : input.length - 1;
-			atWordStart = false;
-			continue;
-		}
-		if (ch === "'") {
-			quote = 1;
-			atWordStart = false;
-			continue;
-		}
-		if (ch === '"') {
-			quote = 2;
-			atWordStart = false;
-			continue;
-		}
-		if (ch === "(") {
-			depth += 1;
-			atWordStart = true;
-			continue;
-		}
-		if (ch === ")") {
-			depth -= 1;
-			if (depth === 0) return { inner: input.slice(from, i), end: i + 1 };
-			atWordStart = true;
-			continue;
-		}
-		atWordStart =
-			ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === ";" || ch === "|" || ch === "&";
-	}
-	return { inner: input.slice(from), end: input.length };
-}
-
-/** Extract a backtick substitution body starting right after the opening backtick. */
-function extractBacktickSubstitution(input: string, from: number): { inner: string; end: number } {
-	let inner = "";
-	for (let i = from; i < input.length; i++) {
-		const ch = input[i]!;
-		const next = input[i + 1];
-		if (ch === "\\" && next !== undefined) {
-			inner += ch + next;
-			i++;
-			continue;
-		}
-		if (ch === "`") return { inner, end: i + 1 };
-		inner += ch;
-	}
-	return { inner, end: input.length };
-}
-
-/**
- * Split `input` into simple-command segments on unquoted separators and collect command-substitution
- * bodies (`$(...)`, backticks) found outside single quotes (unquoted and inside double quotes alike).
- */
-function scanShell(input: string): {
-	segments: string[];
-	pipedSegments: boolean[];
-	substitutions: Array<{ body: string; process: boolean; segmentIndex: number }>;
-} {
-	const segments: string[] = [];
-	const pipedSegments: boolean[] = [];
-	const substitutions: Array<{ body: string; process: boolean; segmentIndex: number }> = [];
-	const pendingHeredocs: HeredocSpec[] = [];
-	let current = "";
-	let nextPiped = false;
-	let atWordStart = true;
-	// 0 = outside quotes, 1 = inside single quotes (fully literal), 2 = inside double quotes.
-	let quote = 0;
-	for (let i = 0; i < input.length; i++) {
-		const ch = input[i]!;
-		const next = input[i + 1];
-		if (quote === 0 && atWordStart && ch === "#") {
-			// An unquoted `#` at the start of a word opens a comment through (not including) the newline.
-			// Skip it lexically so quotes, backslashes and substitutions inside it cannot swallow the next line.
-			const lineEnd = input.indexOf("\n", i);
-			i = lineEnd === -1 ? input.length : lineEnd - 1;
-			continue;
-		}
-		if (quote === 1) {
-			current += ch;
-			if (ch === "'") quote = 0;
-			continue;
-		}
-		if (quote === 0 && ch === "$" && next === "'") {
-			// ANSI-C strings keep backslash-escaped quotes inside and never contain live substitutions or separators.
-			const end = findAnsiCQuoteEnd(input, i + 1);
-			const sliceEnd = end < input.length ? end + 1 : input.length;
-			current += input.slice(i, sliceEnd);
-			atWordStart = false;
-			i = end < input.length ? end : input.length - 1;
-			continue;
-		}
-		if (ch === "\\" && next !== undefined) {
-			if (next === "\n") {
-				i++;
-				continue;
-			}
-			current += ch + next;
-			atWordStart = false;
-			i++;
-			continue;
-		}
-		if (quote === 2) {
-			if (ch === '"') {
-				quote = 0;
-				current += ch;
-				atWordStart = false;
-				continue;
-			}
-		} else if (ch === "'") {
-			quote = 1;
-			current += ch;
-			atWordStart = false;
-			continue;
-		} else if (ch === '"') {
-			quote = 2;
-			current += ch;
-			atWordStart = false;
-			continue;
-		}
-		if (ch === "$" && next === "(") {
-			const found = extractParenSubstitution(input, i + 2);
-			substitutions.push({ body: found.inner, process: false, segmentIndex: segments.length });
-			current += (quote === 2 ? QUOTED_SUBSTITUTION_MARK : "") + SUBSTITUTION_PLACEHOLDER;
-			atWordStart = false;
-			i = found.end - 1;
-			continue;
-		}
-		if (quote === 0 && (ch === "<" || ch === ">") && next === "(") {
-			// Process substitution (`<(cmd)` / `>(cmd)`) runs its body only outside quotes; inside "..." it is literal text.
-			// Its output is a stream/file path, not command text, so keep a distinct marker token for fail-closed shell checks.
-			const found = extractParenSubstitution(input, i + 2);
-			substitutions.push({ body: found.inner, process: true, segmentIndex: segments.length });
-			current += ` ${PROCESS_SUBSTITUTION_MARK} `;
-			atWordStart = false;
-			i = found.end - 1;
-			continue;
-		}
-		if (ch === "`") {
-			const found = extractBacktickSubstitution(input, i + 1);
-			substitutions.push({ body: found.inner, process: false, segmentIndex: segments.length });
-			current += (quote === 2 ? QUOTED_SUBSTITUTION_MARK : "") + SUBSTITUTION_PLACEHOLDER;
-			atWordStart = false;
-			i = found.end - 1;
-			continue;
-		}
-		if (quote === 0 && ch === "<" && next === "<" && input[i + 2] === "<") {
-			// Here-string redirection (`<<<`): consume the whole operator as ordinary text so the
-			// second `<` is not misread as a `<<` heredoc opener.
-			current += "<<<";
-			atWordStart = false;
-			i += 2;
-			continue;
-		}
-		if (quote === 0 && ch === "<" && next === "<" && input[i + 2] !== "<") {
-			// POSIX heredoc redirection (`<<EOF`, `<<'EOF'`, `<<-EOF`, etc.).
-			// Keep the operator and delimiter inside `current` so stdin-shell checks (`sh <<'EOF'`) still fail closed.
-			const parsed = parseHeredocOperator(input, i);
-			if (parsed) {
-				current += input.slice(i, parsed.end);
-				pendingHeredocs.push(parsed.spec);
-				atWordStart = false;
-				i = parsed.end - 1;
-				continue;
-			}
-		}
-		if (quote === 0 && SEGMENT_SEPARATORS.has(ch)) {
-			segments.push(current);
-			pipedSegments.push(nextPiped);
-			const trimmedCurrent = current.trim();
-			const keepPipeAcrossNewline =
-				ch === "\n" && nextPiped && (trimmedCurrent === "" || trimmedCurrent.startsWith("#"));
-			current = "";
-			atWordStart = true;
-			if (ch === "|") {
-				// A single `|` (including `|&`) feeds the next command's stdin; `||` is a conditional list.
-				nextPiped = input[i - 1] !== "|" && input[i + 1] !== "|";
-			} else if (ch === "&" && input[i - 1] === "|") {
-				// Second character of `|&`: keep feeding the next command through the pipe.
-				nextPiped = true;
-			} else if (keepPipeAcrossNewline) {
-				// A line ending in `|`/`|&` continues the pipeline across bare newlines (and blank lines).
-				nextPiped = true;
-			} else {
-				nextPiped = false;
-			}
-			if (ch === "\n" && pendingHeredocs.length > 0) {
-				let bodyPos = i + 1;
-				for (const spec of pendingHeredocs.splice(0)) {
-					const consumed = consumeHeredocBody(input, bodyPos, spec);
-					if (!spec.quoted) {
-						for (const sub of extractUnquotedHeredocSubstitutions(consumed.body)) {
-							substitutions.push({ body: sub, process: false, segmentIndex: segments.length - 1 });
-						}
-					}
-					bodyPos = consumed.end;
-				}
-				i = bodyPos - 1;
-			}
-			continue;
-		}
-		current += ch;
-		if (quote === 0) atWordStart = ch === " " || ch === "\t" || ch === "\r";
-	}
-	segments.push(current);
-	pipedSegments.push(nextPiped);
-	return { segments, pipedSegments, substitutions };
-}
-
-/**
- * POSIX-style word splitter aware of quotes and backslash escapes; an unterminated quote simply yields
- * the tokens collected so far (the prefix the shell would have parsed before the syntax error).
- */
-function tokenizeSegment(segment: string): string[] {
-	const tokens: string[] = [];
-	let current = "";
-	let inToken = false;
-	let tokenHasUnquotedVar = false;
-	let tokenHasQuotedVar = false;
-	let quote = 0;
-	const flushToken = (): void => {
-		if (!inToken) return;
-		const prefix = tokenHasUnquotedVar ? UNQUOTED_VAR_MARK : tokenHasQuotedVar ? QUOTED_VAR_MARK : "";
-		tokens.push(prefix ? `${prefix}${current}` : current);
-		current = "";
-		inToken = false;
-		tokenHasUnquotedVar = false;
-		tokenHasQuotedVar = false;
-	};
-	for (let i = 0; i < segment.length; i++) {
-		const ch = segment[i]!;
-		const next = segment[i + 1];
-		if (quote === 1) {
-			if (ch === "'") quote = 0;
-			else current += ch;
-			continue;
-		}
-		if (quote === 2) {
-			if (ch === "\\") {
-				if (next === undefined) break;
-				if (next === "\n") {
-					i++;
-					continue;
-				}
-				if (next === "$") current += ESCAPED_DOLLAR_MARK;
-				else if (next === '"' || next === "\\" || next === "`") current += next;
-				else current += ch + next;
-				i++;
-				continue;
-			}
-			if (ch === '"') quote = 0;
-			else {
-				if (ch === "$" && isVariableExpansionStart(segment, i)) tokenHasQuotedVar = true;
-				current += ch;
-			}
-			continue;
-		}
-		if (ch === "$" && next === "'") {
-			const end = findAnsiCQuoteEnd(segment, i + 1);
-			current += decodeAnsiCEscapes(segment.slice(i + 2, end));
-			inToken = true;
-			i = end < segment.length ? end : segment.length - 1;
-			continue;
-		}
-		if (ch === "$" && next === '"') {
-			// Bash locale strings `$"…"` are double quotes with a translation layer; the `$` disappears from the word.
-			quote = 2;
-			inToken = true;
-			i++;
-			continue;
-		}
-		if (ch === "$") {
-			const ifsEnd = ifsExpansionEnd(segment, i);
-			if (ifsEnd >= 0) {
-				// Unquoted `$IFS` / `${IFS}` (and its simple slice forms) expands to whitespace and undergoes word
-				// splitting, so it separates words exactly like a space (`git${IFS}push` runs `git push`).
-				flushToken();
-				i = ifsEnd;
-				continue;
-			}
-			if (isVariableExpansionStart(segment, i)) tokenHasUnquotedVar = true;
-		}
-		if (ch === "\\") {
-			if (next === undefined) break;
-			if (next === "\n") {
-				i++;
-				continue;
-			}
-			current += next === "$" ? ESCAPED_DOLLAR_MARK : next;
-			inToken = true;
-			i++;
-			continue;
-		}
-		if (ch === "'") {
-			quote = 1;
-			inToken = true;
-			continue;
-		}
-		if (ch === '"') {
-			quote = 2;
-			inToken = true;
-			continue;
-		}
-		if (ch === "<" || ch === ">") {
-			// Split redirection operators out of glued words (`git push>/dev/null`, `2>>out`) so the
-			// command words before them stay intact; a leading fd digit stays glued to the operator.
-			const opEnd = redirectOperatorEnd(segment, i);
-			const op = segment.slice(i, opEnd + 1);
-			if (inToken && /^\d+$/.test(current)) {
-				tokens.push(current + op);
-				current = "";
-				inToken = false;
-				tokenHasUnquotedVar = false;
-				tokenHasQuotedVar = false;
-			} else {
-				flushToken();
-				tokens.push(op);
-			}
-			i = opEnd;
-			continue;
-		}
-		if (ch === "(" || ch === ")") {
-			flushToken();
-			tokens.push(ch);
-			continue;
-		}
-		if (/\s/.test(ch)) {
-			flushToken();
-			continue;
-		}
-		current += ch;
-		inToken = true;
-	}
-	flushToken();
-	return tokens;
-}
-
 /** Basename of a command word (handling `/` and `\` separators), lowercased, with a trailing `.exe` stripped. */
 function commandBasename(word: string): string {
 	return rawCommandBasename(word, { stripExe: true });
@@ -566,283 +184,6 @@ function pwshRunsGitPush(rest: readonly string[], pipedIn: boolean, depth: numbe
 	return !parsed.scriptOperand && (parsed.stdinSource || pipedIn);
 }
 
-/** Quote shell tokens so re-scanning them yields the same simple-command words. */
-function joinShellTokens(tokens: readonly string[]): string {
-	return tokens
-		.map((token) => stripVarMarks(token))
-		.map((token) => `'${token.replace(/'/g, "'\\''")}'`)
-		.join(" ");
-}
-
-/** Best-effort output for one trivial `echo`/`printf` simple command, including whether it ends with a newline. */
-function inferSimpleCommandOutput(body: string): { text: string; newline: boolean } | undefined {
-	const tokens = tokenizeSegment(body);
-	const command = tokens[0] === undefined ? undefined : commandBasename(tokens[0]);
-	if (command === "echo") {
-		let index = 1;
-		let interpretEscapes = false;
-		let trailingNewline = true;
-		while (index < tokens.length && /^-[neE]+$/.test(tokens[index]!)) {
-			const cluster = tokens[index]!;
-			// Bash `echo` parses clustered short options left to right: `-Ee` ends escape-on, `-eE` off.
-			for (const letter of cluster.slice(1)) {
-				if (letter === "e") interpretEscapes = true;
-				else if (letter === "E") interpretEscapes = false;
-				else if (letter === "n") trailingNewline = false;
-			}
-			index += 1;
-		}
-		const text = tokens.slice(index).join(" ");
-		return { text: interpretEscapes ? decodeAnsiCEscapes(text, { truncateAtC: true }) : text, newline: trailingNewline };
-	}
-	if (command === "printf") {
-		let formatIndex = 1;
-		if (tokens[formatIndex] === "--") formatIndex += 1;
-		const format = tokens[formatIndex];
-		if (format === undefined) return undefined;
-		return { text: renderPrintfFormat(format, tokens.slice(formatIndex + 1)), newline: false };
-	}
-	return undefined;
-}
-
-const MAX_SUBSTITUTION_INFER_DEPTH = 16;
-
-/**
- * Best-effort output for trivial `echo`/`printf` substitutions so nested `-c` strings can be re-scanned.
- * A compound body (`$(echo -n pu; echo sh)`) concatenates the inferred output of every simple command;
- * unknown commands, pipelines and conditionals leave the output unknown, and a body that is itself one
- * substitution (`$($(echo ok))`) propagates the inner inferred text up to a bounded infer depth.
- */
-function inferSubstitutionOutput(body: string, depth = 0): string | undefined {
-	if (depth > MAX_SUBSTITUTION_INFER_DEPTH) return undefined;
-	const scanned = scanShell(body);
-	if (scanned.substitutions.some((substitution) => substitution.process)) return undefined;
-	if (scanned.pipedSegments.some((piped) => piped) || body.includes("||")) return undefined;
-	const outputs = scanned.substitutions.map((substitution) => inferSubstitutionOutput(substitution.body, depth + 1));
-	const loneSegment = scanned.segments.length === 1 ? scanned.segments[0]! : undefined;
-	if (
-		loneSegment !== undefined &&
-		scanned.substitutions.length === 1 &&
-		loneSegment.trim().replaceAll(QUOTED_SUBSTITUTION_MARK, "") === SUBSTITUTION_PLACEHOLDER
-	) {
-		// In bash, `$($(echo echo push))` runs the inner command (`echo echo push` -> `echo push`) and then
-		// executes the resulting text as the outer command (`echo push` -> `push`). Evaluate the inner command
-		// text first; only propagate a lone bare identifier (e.g. `ok` in nested `$(...$(echo ok)...)`) when
-		// it is not itself a known emitter, and fail closed (`undefined`) on multi-word/complex commands.
-		const innerCommand = outputs[0];
-		if (innerCommand === undefined) return undefined;
-		const evaluated = inferSubstitutionOutput(innerCommand, depth + 1);
-		if (evaluated !== undefined) return evaluated;
-		const trimmedInner = innerCommand.trim();
-		return /^[A-Za-z0-9_-]+$/.test(trimmedInner) ? trimmedInner : undefined;
-	}
-	const restored = restoreSubstitutionPlaceholders(scanned.segments, scanned.substitutions, outputs);
-	let out = "";
-	for (const segment of restored) {
-		if (segment.trim() === "") continue;
-		const output = inferSimpleCommandOutput(segment);
-		if (output === undefined) return undefined;
-		out += output.text + (output.newline ? "\n" : "");
-	}
-	return out.replace(/\n+$/, "");
-}
-
-/**
- * A full printf conversion: optional `N$` position, `[-+ #0]` flags, `*`/numeric width, optional `.*`/
- * numeric precision, then the conversion character.
- */
-const PRINTF_CONVERSION = /^%(?:(\d+)\$)?([-+ #0]*)(\*|\d+)?(?:\.(\*|\d+))?([sbqdiouxXfFeEgGc])/;
-
-/**
- * Approximate POSIX/bash `printf`: the format string is reused until its arguments are exhausted, `%q`
- * shell-quotes an argument, `%b` decodes escapes (truncating at `\c`), `%%` consumes nothing, and
- * `N$` positions plus `*` width/precision consume the arguments real printf would consume. Unparsable
- * conversions degrade to a literal `%` and consume nothing.
- */
-function renderPrintfFormat(rawFormat: string, args: readonly string[]): string {
-	const format = decodeAnsiCEscapes(rawFormat, { truncateAtC: true });
-	let out = "";
-	let next = 0;
-	let highest = 0;
-	for (;;) {
-		const startNext = next;
-		const startHighest = highest;
-		let consumed = false;
-		let text = "";
-		for (let i = 0; i < format.length; i += 1) {
-			const ch = format[i]!;
-			if (ch !== "%") {
-				text += ch;
-				continue;
-			}
-			const rest = format.slice(i);
-			if (rest.startsWith("%%")) {
-				text += "%";
-				i += 1;
-				continue;
-			}
-			const match = PRINTF_CONVERSION.exec(rest);
-			if (match === null) {
-				// Unsupported or malformed: keep the literal `%` and consume no argument.
-				text += "%";
-				continue;
-			}
-			const matched = match[0]!;
-			const position = match[1];
-			const flags = match[2] ?? "";
-			const width = match[3];
-			const precision = match[4];
-			const conversion = match[5]!;
-			i += matched.length - 1;
-			let cursor = next;
-			let widthValue: number | undefined;
-			let leftAlign = flags.includes("-");
-			if (width === "*") {
-				// A `*` width takes its own argument (negative means left-aligned), so the value comes from the next arg.
-				const rawWidth = args[next];
-				if (rawWidth !== undefined) {
-					const parsedWidth = Number.parseInt(rawWidth, 10);
-					if (parsedWidth < 0) leftAlign = true;
-					widthValue = Math.abs(parsedWidth);
-				}
-				cursor += 1;
-			} else if (width !== undefined) widthValue = Math.abs(Number.parseInt(width, 10));
-			if (precision === "*") cursor += 1;
-			const targetIndex = position === undefined ? cursor : Number.parseInt(position, 10) - 1;
-			if (position === undefined) next = cursor + 1;
-			const arg = args[targetIndex];
-			if (arg === undefined) continue;
-			consumed = true;
-			highest = Math.max(highest, targetIndex + 1);
-			let value: string;
-			if (conversion === "b") value = decodeAnsiCEscapes(arg, { truncateAtC: true });
-			else if (conversion === "q") value = joinShellTokens([arg]);
-			else value = arg;
-			// Left-aligned numeric width materializes padding *after* the value, which can separate
-			// words (`printf '%-10s%s' git push` prints `git       push`). One space is equivalent to N spaces
-			// for shell tokenization and avoids RangeError/OOM on absurd widths like `%-9999999999s`.
-			if (leftAlign && widthValue !== undefined && Number.isFinite(widthValue)) {
-				const pad = widthValue - value.length;
-				if (pad > 0) value += " ";
-			}
-			text += value;
-		}
-		out += text;
-		// Stop when nothing was consumed or when replaying the format would consume no *new* argument
-		// (`printf '%1$s' a b` re-reads the same position forever otherwise).
-		if (!consumed || highest >= args.length) break;
-		if (next === startNext && highest === startHighest) break;
-	}
-	return out;
-}
-
-/** Restore each substitution placeholder in segment order with its inferred output (or leave it when unknown). */
-function restoreSubstitutionPlaceholders(
-	segments: readonly string[],
-	substitutions: ReadonlyArray<{ body: string; process: boolean }>,
-	precomputedOutputs?: ReadonlyArray<string | undefined>,
-): string[] {
-	const outputs =
-		precomputedOutputs ??
-		substitutions.filter((substitution) => !substitution.process).map((substitution) => inferSubstitutionOutput(substitution.body));
-	let next = 0;
-	return segments.map((segment) => {
-		if (!segment.includes(SUBSTITUTION_PLACEHOLDER)) return segment;
-		const parts = segment.split(SUBSTITUTION_PLACEHOLDER);
-		let restored = parts[0]!;
-		for (let index = 1; index < parts.length; index += 1) {
-			const output = outputs[next];
-			next += 1;
-			// A double-quoted substitution leaves its quoting mark on the preceding part so an uninferred
-			// output stays recognizable as a single (non-word-splitting) word.
-			const quoted = restored.endsWith(QUOTED_SUBSTITUTION_MARK);
-			if (quoted) restored = restored.slice(0, -1);
-			restored += output ?? `${quoted ? QUOTED_SUBSTITUTION_MARK : ""}${SUBSTITUTION_PLACEHOLDER}`;
-			restored += parts[index]!;
-		}
-		return restored;
-	});
-}
-
-/** Mask `$` inside single-quoted literal spans so positional expansion never touches them. */
-function maskSingleQuotedDollars(command: string): string {
-	let out = "";
-	let mode: 0 | 1 | 2 = 0;
-	for (let i = 0; i < command.length; i++) {
-		const ch = command[i]!;
-		const next = command[i + 1];
-		if (mode === 1) {
-			if (ch === "'") {
-				mode = 0;
-				out += ch;
-			} else out += ch === "$" ? SINGLE_QUOTED_DOLLAR_MARK : ch;
-			continue;
-		}
-		if (mode === 2) {
-			if (ch === "\\") {
-				out += ch;
-				if (next !== undefined) {
-					out += next;
-					i += 1;
-				}
-				continue;
-			}
-			if (ch === '"') mode = 0;
-			out += ch;
-			continue;
-		}
-		if (ch === "'") {
-			mode = 1;
-			out += ch;
-			continue;
-		}
-		if (ch === '"') {
-			mode = 2;
-			out += ch;
-			continue;
-		}
-		if (ch === "\\") {
-			out += ch;
-			if (next !== undefined) {
-				out += next;
-				i += 1;
-			}
-			continue;
-		}
-		out += ch;
-	}
-	return out;
-}
-
-/** Substitute shell positional parameters (`$@`, `$*`, `$1`...) into a nested `-c` command string. */
-function expandShellPositionals(command: string, args: readonly string[]): string {
-	const positional = args.slice(1);
-	const quotedAll = positional.map((arg) => joinShellTokens([arg])).join(" ");
-	const quotedStar = joinShellTokens([positional.join(" ")]);
-	// An outer shell already stripped the backslash from `\$` in unquoted/double-quoted text, so that `$` reaches the
-	// nested `-c` shell unescaped and must expand positionals. Only a backslash that survives into the nested command
-	// string (outer single quotes `'git \$1'` or outer `"git \\\$1"`), and a `$` inside single quotes, stay literal.
-	const masked = maskSingleQuotedDollars(command.replaceAll(ESCAPED_DOLLAR_MARK, "$")).replace(
-		/\\\$/g,
-		LITERAL_ESCAPED_DOLLAR_MARK,
-	);
-	let expanded = masked
-		.replace(/"\$\{?@\}?"/g, () => quotedAll)
-		.replace(/"\$\{?\*\}?"/g, () => quotedStar)
-		.replace(/\$\{?[@*]\}?/g, () => quotedAll);
-	expanded = expanded.replace(/\$\{(\d+)\}/g, (_match, digits: string) => {
-		const index = Number.parseInt(digits, 10);
-		return index === 0 ? (args[0] ?? "") : (positional[index - 1] ?? "");
-	});
-	expanded = expanded.replace(/\$(\d)/g, (_match, digit: string) => {
-		const index = Number.parseInt(digit, 10);
-		return index === 0 ? (args[0] ?? "") : (positional[index - 1] ?? "");
-	});
-	return expanded
-		.replaceAll(SINGLE_QUOTED_DOLLAR_MARK, "$")
-		.replaceAll(LITERAL_ESCAPED_DOLLAR_MARK, "\\$");
-}
-
 /**
  * Whether a `--config-env` value (`<name>=<envvar>`) could define a git alias, include external config,
  * or configure an executable command. Git reads the value from the environment, which the guard cannot
@@ -856,47 +197,9 @@ function configEnvMayDefineAlias(value: string | undefined): boolean {
 	return isIncludeConfigKey(key) || isExecutableGitConfigKey(key);
 }
 
-/** External config includes can inject arbitrary aliases, so any include path assignment fails closed. */
-function isIncludeConfigKey(key: string): boolean {
-	return /^include\.path$/i.test(key) || /^includeIf\..*\.path$/i.test(key);
-}
-
 function isIncludeConfigArg(arg: string): boolean {
 	const eq = arg.indexOf("=");
 	return eq > 0 && isIncludeConfigKey(arg.slice(0, eq).trim());
-}
-
-const EXECUTABLE_GIT_CONFIG_KEYS = new Set([
-	"core.fsmonitor",
-	"diff.external",
-	"core.sshcommand",
-	"credential.helper",
-	"core.editor",
-	"core.pager",
-	"core.hooksPath".toLowerCase(),
-	"core.gitproxy",
-	"core.askpass",
-	"sequence.editor",
-	"uploadpack.packobjectshook",
-	"core.alternaterefscommand",
-	"gpg.program",
-]);
-
-/** Git config keys whose values can execute an external command or shell. */
-function isExecutableGitConfigKey(key: string): boolean {
-	const normalized = key.trim().toLowerCase();
-	if (EXECUTABLE_GIT_CONFIG_KEYS.has(normalized)) return true;
-	return (
-		/^pager\./.test(normalized) ||
-		/^tar\..+\.command$/.test(normalized) ||
-		/^merge\..+\.driver$/.test(normalized) ||
-		/^diff\..+\.textconv$/.test(normalized) ||
-		/^gpg\..+\.program$/.test(normalized) ||
-		/^difftool\..+\.cmd$/.test(normalized) ||
-		/^mergetool\..+\.cmd$/.test(normalized) ||
-		/^filter\..+\.(?:clean|smudge|process)$/.test(normalized) ||
-		/^alias\./.test(normalized)
-	);
 }
 
 /** Whether an inline `-c <key>=<value>` config can invoke `git push` through an executable command. */
@@ -934,27 +237,9 @@ interface ParsedEnvAssignment extends GitEnvAssignment {
 
 const GIT_CONFIG_ENV_RE =
 	/^(?:GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)$/;
-const EXECUTABLE_GIT_ENV_VARS = new Set([
-	"GIT_SSH_COMMAND",
-	"GIT_EXTERNAL_DIFF",
-	"GIT_PAGER",
-	"GIT_EDITOR",
-	"GIT_ASKPASS",
-	"GIT_SEQUENCE_EDITOR",
-]);
 
 function isTrackedGitEnvName(name: string): boolean {
 	return GIT_CONFIG_ENV_RE.test(name) || EXECUTABLE_GIT_ENV_VARS.has(name);
-}
-
-function isDynamicToken(token: string): boolean {
-	return (
-		token.includes(UNQUOTED_VAR_MARK) ||
-		token.includes(QUOTED_VAR_MARK) ||
-		token.includes(SUBSTITUTION_PLACEHOLDER) ||
-		token.includes(XARGS_UNKNOWN_MARK) ||
-		token.includes(PROCESS_SUBSTITUTION_MARK)
-	);
 }
 
 /** `printf -v 'a[$(...)]'` treats the variable-name subscript as shell arithmetic; any dynamic or subscript spelling fails closed. */
@@ -988,10 +273,6 @@ function printfAssignsDangerousGitVar(args: readonly string[]): boolean {
 	}
 	return false;
 }
-
-const ARRAY_SUBSCRIPT_BUILTINS = new Set([
-	"let", "[[", "test", "read", "unset", "declare", "typeset", "local", "readonly", "export",
-]);
 
 function arraySubscriptArgLooksDangerous(rawToken: string): boolean {
 	if (!rawToken) return false;

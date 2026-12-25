@@ -1,4 +1,12 @@
+import {
+	AWK_COMMAND_NAMES,
+	decodeAwkEscapes,
+	parseSedScript,
+	resolveAwkLongOption,
+} from "../../workflow/shell-lex.ts";
 import { type ResolvedOptionTarget, matchLongOptionPrefix } from "./shell-scan.ts";
+
+export { decodeAwkEscapes, parseSedScript };
 
 /** Whether any sed command in the script executes shell text (`e` command or `s///e` flag). */
 export function sedScriptRunsCommandText(script: string): boolean {
@@ -142,178 +150,6 @@ export function parseSedPerlArgs(
 	return { inPlace, operands, operandIndices, programProvided, programFromFile, scripts };
 }
 
-function skipSedDelimited(script: string, start: number, delim: string): number {
-	let i = start;
-	while (i < script.length) {
-		if (script[i] === "\\" && i + 1 < script.length) {
-			i += 2;
-			continue;
-		}
-		if (script[i] === delim) return i + 1;
-		i += 1;
-	}
-	return i;
-}
-
-function skipSedAddress(script: string, start: number): number {
-	const ch = script[start];
-	if (!ch) return start;
-	if (ch === "$") return start + 1;
-	if (/[0-9]/.test(ch)) {
-		let i = start + 1;
-		while (i < script.length && /[0-9]/.test(script[i]!)) i += 1;
-		return i;
-	}
-	if (ch === "/") return skipSedDelimited(script, start + 1, "/");
-	if (ch === "\\" && start + 1 < script.length) {
-		return skipSedDelimited(script, start + 2, script[start + 1]!);
-	}
-	return start;
-}
-
-/** Parse `s///` flags; `e`/`E` execute shell text, while `w [file]` writes to a target file. */
-function parseSedSubstitutionFlags(flagsRaw: string): { runsShellCommand: boolean; writeTargets: string[] } {
-	const flags = flagsRaw.trim();
-	let flagPart = flags;
-	let targetText = "";
-	const writeIndex = flags.indexOf("w");
-	if (writeIndex >= 0) {
-		const afterWrite = flags.slice(writeIndex + 1);
-		const compact = afterWrite.trimStart();
-		const separatedByWhitespace = compact.length < afterWrite.length;
-		if (compact && (!/^[gpiImMeEw]+$/.test(compact) || separatedByWhitespace)) {
-			targetText = compact.trim();
-			flagPart = flags.slice(0, writeIndex + 1);
-		}
-	}
-	let runsShellCommand = false;
-	for (const ch of flagPart) {
-		if (ch === "e" || ch === "E") runsShellCommand = true;
-	}
-	return { runsShellCommand, writeTargets: targetText ? [targetText] : [] };
-}
-
-interface SedScriptAnalysis {
-	writeTargets: string[];
-	runsShellCommand: boolean;
-}
-
-/** Parse sed script commands once for both write targets (`w`/`W`, `s///w`) and shell execution (`e` command, `s///e`). */
-export function parseSedScript(script: string): SedScriptAnalysis {
-	const targets: string[] = [];
-	let runsShellCommand = false;
-	let i = 0;
-	const skipSpaces = () => {
-		while (i < script.length && (script[i] === " " || script[i] === "\t")) i += 1;
-	};
-	const skipToSeparator = () => {
-		while (i < script.length && script[i] !== "\n" && script[i] !== ";") i += 1;
-	};
-	while (i < script.length) {
-		while (
-			i < script.length &&
-			(script[i] === " " ||
-				script[i] === "\t" ||
-				script[i] === ";" ||
-				script[i] === "\n" ||
-				script[i] === "\r")
-		)
-			i += 1;
-		if (i >= script.length) break;
-		if (script[i] === "#") {
-			while (i < script.length && script[i] !== "\n") i += 1;
-			continue;
-		}
-		const addressEnd = skipSedAddress(script, i);
-		if (addressEnd > i) {
-			i = addressEnd;
-			if (script[i] === "~" || script[i] === "+") {
-				i += 1;
-				while (i < script.length && /[0-9]/.test(script[i]!)) i += 1;
-			}
-			skipSpaces();
-			if (script[i] === ",") {
-				i += 1;
-				skipSpaces();
-				const secondEnd = skipSedAddress(script, i);
-				if (secondEnd > i) {
-					i = secondEnd;
-					if (script[i] === "~" || script[i] === "+") {
-						i += 1;
-						while (i < script.length && /[0-9]/.test(script[i]!)) i += 1;
-					}
-				}
-				skipSpaces();
-			}
-			if (script[i] === "!") {
-				i += 1;
-				skipSpaces();
-			}
-		} else {
-			skipSpaces();
-			if (script[i] === "!") {
-				i += 1;
-				skipSpaces();
-			}
-		}
-		if (i >= script.length) break;
-		const command = script[i]!;
-		if (command === "e") {
-			runsShellCommand = true;
-			i += 1;
-			skipToSeparator();
-			continue;
-		}
-		if (command === "w" || command === "W") {
-			i += 1;
-			const start = i;
-			skipToSeparator();
-			const target = script.slice(start, i).trim();
-			if (target) targets.push(target);
-			continue;
-		}
-		if (command === "s") {
-			const delim = script[i + 1];
-			if (!delim) {
-				i += 1;
-				continue;
-			}
-			let pos = skipSedDelimited(script, i + 2, delim);
-			pos = skipSedDelimited(script, pos, delim);
-			i = pos;
-			const flagsStart = i;
-			skipToSeparator();
-			const substitution = parseSedSubstitutionFlags(script.slice(flagsStart, i));
-			if (substitution.runsShellCommand) runsShellCommand = true;
-			for (const target of substitution.writeTargets) targets.push(target);
-			continue;
-		}
-		if (command === "y") {
-			const delim = script[i + 1];
-			if (!delim) {
-				i += 1;
-				continue;
-			}
-			let pos = skipSedDelimited(script, i + 2, delim);
-			pos = skipSedDelimited(script, pos, delim);
-			i = pos;
-			skipToSeparator();
-			continue;
-		}
-		if (command === "{" || command === "}") {
-			i += 1;
-			continue;
-		}
-		if (command === "a" || command === "i" || command === "c") {
-			while (i < script.length && script[i] !== "\n") i += 1;
-			continue;
-		}
-		i += 1;
-		skipToSeparator();
-	}
-	return { writeTargets: targets, runsShellCommand };
-}
-
 export interface ParsedOptionOccurrence {
 	kind: "short" | "long";
 	name: string;
@@ -325,7 +161,7 @@ export interface ParsedCommandArgs {
 	positionals: ResolvedOptionTarget[];
 }
 
-export const AWK_COMMANDS = new Set(["awk", "gawk", "mawk", "nawk"]);
+export const AWK_COMMANDS: ReadonlySet<string> = AWK_COMMAND_NAMES;
 
 const AWK_SHORT_OPTS_WITH_ARG = new Set(["F", "v", "f", "e", "E", "i", "l", "W"]);
 
@@ -339,46 +175,6 @@ const AWK_LONG_OPTS_WITH_ARG = new Set([
 	"--exec",
 ]);
 
-const AWK_LONG_OPTIONS = [
-	"--assign",
-	"--bignum",
-	"--characters-as-bytes",
-	"--copyright",
-	"--csv",
-	"--debug",
-	"--dump-variables",
-	"--exec",
-	"--field-separator",
-	"--file",
-	"--gen-pot",
-	"--help",
-	"--include",
-	"--lint",
-	"--lint-old",
-	"--load",
-	"--no-optimize",
-	"--non-decimal-data",
-	"--optimize",
-	"--posix",
-	"--pretty-print",
-	"--profile",
-	"--re-interval",
-	"--sandbox",
-	"--source",
-	"--trace",
-	"--traditional",
-	"--use-lc-numeric",
-	"--version",
-];
-
-function resolveAwkLongOption(name: string): string | undefined {
-	if (name === "--") return undefined;
-	const exact = AWK_LONG_OPTIONS.find((option) => option === name);
-	if (exact) return exact;
-	const matches = AWK_LONG_OPTIONS.filter((option) => option.startsWith(name));
-	return matches.length === 1 ? matches[0] : undefined;
-}
-
 export interface ParsedAwkArgs {
 	inPlace: boolean;
 	operands: string[];
@@ -390,51 +186,6 @@ export interface ParsedAwkArgs {
 
 function isAwkInplaceLibrary(value: string | undefined): boolean {
 	return Boolean(value && /(?:^|[\\/])inplace(?:\.awk)?$/i.test(value));
-}
-
-export function decodeAwkEscapes(value: string): string {
-	let out = "";
-	for (let i = 0; i < value.length; i++) {
-		const ch = value[i]!;
-		if (ch !== "\\" || i + 1 >= value.length) {
-			out += ch;
-			continue;
-		}
-		const next = value[++i]!;
-		const simple: Record<string, string> = {
-			a: "\x07",
-			b: "\b",
-			f: "\f",
-			n: "\n",
-			r: "\r",
-			t: "\t",
-			v: "\v",
-			"\\": "\\",
-			'"': '"',
-		};
-		if (next in simple) {
-			out += simple[next]!;
-			continue;
-		}
-		if (next === "x") {
-			const hex = /^[0-9a-fA-F]{1,2}/.exec(value.slice(i + 1))?.[0];
-			if (hex) {
-				out += String.fromCharCode(Number.parseInt(hex, 16));
-				i += hex.length;
-				continue;
-			}
-		}
-		if (/[0-7]/.test(next)) {
-			const octal = /^[0-7]{1,3}/.exec(value.slice(i))?.[0];
-			if (octal) {
-				out += String.fromCharCode(Number.parseInt(octal, 8));
-				i += octal.length - 1;
-				continue;
-			}
-		}
-		out += next;
-	}
-	return out;
 }
 
 function recordAwkVar(vars: Map<string, string>, assignment: string): void {

@@ -1680,15 +1680,53 @@ export function analyzeSedCommand(rest: readonly string[]): ScriptExecutionAnaly
 	if (!sawScript) return { dynamic: false, payloads: [] };
 	const out: ScriptExecutionAnalysis = { dynamic: false, payloads: [] };
 	for (const script of scripts) {
-		const analysis = analyzeSedScript(script);
+		const analysis = parseSedScript(script);
 		if (analysis.dynamic) out.dynamic = true;
 		out.payloads.push(...analysis.payloads);
 	}
 	return out;
 }
 
-function analyzeSedScript(script: string): ScriptExecutionAnalysis {
-	const result: ScriptExecutionAnalysis = { dynamic: false, payloads: [] };
+/** Combined static analysis of one `sed` script: file write targets (`w`/`W`, `s///w`) and shell execution (`e`, `s///e`). */
+export interface SedScriptAnalysis {
+	writeTargets: string[];
+	runsShellCommand: boolean;
+	dynamic: boolean;
+	payloads: string[];
+}
+
+/** Parse `s///` flags; `e`/`E` execute shell text, while `w`/`W [file]` writes to a target file. */
+function parseSedSubstitutionFlags(flagsRaw: string): {
+	runsShellCommand: boolean;
+	hasWrite: boolean;
+	writeTargets: string[];
+} {
+	const flags = flagsRaw.trim();
+	let flagPart = flags;
+	let targetText = "";
+	const writeIndex = flags.search(/[wW]/);
+	if (writeIndex >= 0) {
+		const afterWrite = flags.slice(writeIndex + 1);
+		const compact = afterWrite.trimStart();
+		const separatedByWhitespace = compact.length < afterWrite.length;
+		if (compact && (!/^[gpiImMeEwW]+$/.test(compact) || separatedByWhitespace)) {
+			targetText = compact.trim();
+			flagPart = flags.slice(0, writeIndex + 1);
+		}
+	}
+	const hasWrite = flagPart.includes("w") || flagPart.includes("W");
+	const runsShellCommand = flagPart.includes("e") || flagPart.includes("E");
+	return { runsShellCommand, hasWrite, writeTargets: targetText ? [targetText] : [] };
+}
+
+/** Parse sed script commands once for write targets (`w`/`W`, `s///w`), shell execution (`e`, `s///e`), and payloads. */
+export function parseSedScript(script: string): SedScriptAnalysis {
+	const result: SedScriptAnalysis = {
+		writeTargets: [],
+		runsShellCommand: false,
+		dynamic: false,
+		payloads: [],
+	};
 	if (hasDynamicScriptMarker(script)) {
 		result.dynamic = true;
 		return result;
@@ -1699,7 +1737,7 @@ function analyzeSedScript(script: string): ScriptExecutionAnalysis {
 		while (i < n && (script[i] === " " || script[i] === "\t")) i++;
 	};
 	const skipSeparators = (): void => {
-		while (i < n && (script[i] === " " || script[i] === "\t" || script[i] === ";" || script[i] === "\n")) i++;
+		while (i < n && (script[i] === " " || script[i] === "\t" || script[i] === ";" || script[i] === "\n" || script[i] === "\r")) i++;
 	};
 	const skipLine = (): void => {
 		while (i < n) {
@@ -1746,20 +1784,26 @@ function analyzeSedScript(script: string): ScriptExecutionAnalysis {
 			if (ch === "/") {
 				sawAddress = true;
 				i++;
-				if (consumeDelimited("/") === undefined) return { dynamic: true, payloads: [] };
+				if (consumeDelimited("/") === undefined) {
+					result.dynamic = true;
+					return result;
+				}
 				continue;
 			}
 			if (ch === "\\" && i + 1 < n) {
 				sawAddress = true;
 				const delimiter = script[i + 1]!;
 				i += 2;
-				if (consumeDelimited(delimiter) === undefined) return { dynamic: true, payloads: [] };
+				if (consumeDelimited(delimiter) === undefined) {
+					result.dynamic = true;
+					return result;
+				}
 				continue;
 			}
 			if (ch === "$") {
 				sawAddress = true;
 				i++;
-				if (script[i] === "~") {
+				if (script[i] === "~" || script[i] === "+") {
 					i++;
 					while (i < n && /\d/.test(script[i]!)) i++;
 				}
@@ -1768,7 +1812,7 @@ function analyzeSedScript(script: string): ScriptExecutionAnalysis {
 			if (/\d/.test(ch)) {
 				sawAddress = true;
 				while (i < n && /\d/.test(script[i]!)) i++;
-				if (script[i] === "~") {
+				if (script[i] === "~" || script[i] === "+") {
 					i++;
 					while (i < n && /\d/.test(script[i]!)) i++;
 				}
@@ -1776,6 +1820,11 @@ function analyzeSedScript(script: string): ScriptExecutionAnalysis {
 			}
 			if (sawAddress && ch === ",") {
 				i++;
+				continue;
+			}
+			if (sawAddress && (ch === "+" || ch === "~")) {
+				i++;
+				while (i < n && /\d/.test(script[i]!)) i++;
 				continue;
 			}
 			break;
@@ -1788,7 +1837,11 @@ function analyzeSedScript(script: string): ScriptExecutionAnalysis {
 			skipLine();
 			continue;
 		}
+		if (command === "{" || command === "}") {
+			continue;
+		}
 		if (command === "e") {
+			result.runsShellCommand = true;
 			skipHorizontal();
 			if (i >= n || script[i] === ";" || script[i] === "\n") {
 				result.dynamic = true;
@@ -1806,6 +1859,13 @@ function analyzeSedScript(script: string): ScriptExecutionAnalysis {
 			payload = payload.trim();
 			if (!payload) result.dynamic = true;
 			else result.payloads.push(payload);
+			continue;
+		}
+		if (command === "w" || command === "W") {
+			const start = i;
+			while (i < n && script[i] !== "\n" && script[i] !== ";") i++;
+			const target = script.slice(start, i).trim();
+			if (target) result.writeTargets.push(target);
 			continue;
 		}
 		if (command === "s") {
@@ -1829,20 +1889,21 @@ function analyzeSedScript(script: string): ScriptExecutionAnalysis {
 				result.dynamic = true;
 				break;
 			}
-			let flags = "";
-			while (i < n && script[i] !== ";" && script[i] !== "\n") {
-				flags += script[i]!;
-				i++;
-			}
-			if (flags.includes("w") || flags.includes("W")) {
+			const flagsStart = i;
+			while (i < n && script[i] !== ";" && script[i] !== "\n") i++;
+			const parsedFlags = parseSedSubstitutionFlags(script.slice(flagsStart, i));
+			if (parsedFlags.hasWrite) {
 				result.dynamic = true;
-				continue;
+				for (const target of parsedFlags.writeTargets) result.writeTargets.push(target);
 			}
-			if (flags.includes("e")) {
-				if (/&/.test(replacement) || /\\[0-9]/.test(replacement) || scriptPayloadMayBeDynamic(replacement)) {
-					result.dynamic = true;
-				} else {
-					result.payloads.push(replacement);
+			if (parsedFlags.runsShellCommand) {
+				result.runsShellCommand = true;
+				if (!parsedFlags.hasWrite) {
+					if (/&/.test(replacement) || /\\[0-9]/.test(replacement) || scriptPayloadMayBeDynamic(replacement)) {
+						result.dynamic = true;
+					} else {
+						result.payloads.push(replacement);
+					}
 				}
 			}
 			continue;
@@ -1859,35 +1920,19 @@ function analyzeSedScript(script: string): ScriptExecutionAnalysis {
 				result.dynamic = true;
 				break;
 			}
-			continue;
-		}
-		if (command === "a" || command === "i" || command === "c") {
-			skipLine();
-			continue;
-		}
-		if (command === "r" || command === "R" || command === "w" || command === "W") {
-			skipLine();
-			continue;
-		}
-		if (
-			command === "b" ||
-			command === "t" ||
-			command === "T" ||
-			command === ":" ||
-			command === "v" ||
-			command === "q" ||
-			command === "Q" ||
-			command === "l" ||
-			command === "L"
-		) {
 			while (i < n && script[i] !== ";" && script[i] !== "\n") i++;
 			continue;
 		}
+		if (command === "a" || command === "i" || command === "c" || command === "r" || command === "R") {
+			skipLine();
+			continue;
+		}
+		while (i < n && script[i] !== ";" && script[i] !== "\n") i++;
 	}
 	return result;
 }
 
-const AWK_LONG_OPTIONS = [
+export const AWK_LONG_OPTIONS = [
 	"--assign",
 	"--bignum",
 	"--characters-as-bytes",
@@ -1919,12 +1964,58 @@ const AWK_LONG_OPTIONS = [
 	"--version",
 ];
 
-function resolveAwkLongOption(name: string): string | undefined {
+export function resolveAwkLongOption(name: string): string | undefined {
 	if (name === "--") return undefined;
 	const exact = AWK_LONG_OPTIONS.find((option) => option === name);
 	if (exact) return exact;
 	const matches = AWK_LONG_OPTIONS.filter((option) => option.startsWith(name));
 	return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Decode standard awk backslash escapes (simple, hex `\xHH`, and octal `\NNN`). */
+export function decodeAwkEscapes(value: string): string {
+	let out = "";
+	for (let i = 0; i < value.length; i++) {
+		const ch = value[i]!;
+		if (ch !== "\\" || i + 1 >= value.length) {
+			out += ch;
+			continue;
+		}
+		const next = value[++i]!;
+		const simple: Record<string, string> = {
+			a: "\x07",
+			b: "\b",
+			f: "\f",
+			n: "\n",
+			r: "\r",
+			t: "\t",
+			v: "\v",
+			"\\": "\\",
+			'"': '"',
+		};
+		if (next in simple) {
+			out += simple[next]!;
+			continue;
+		}
+		if (next === "x") {
+			const hex = /^[0-9a-fA-F]{1,2}/.exec(value.slice(i + 1))?.[0];
+			if (hex) {
+				out += String.fromCharCode(Number.parseInt(hex, 16));
+				i += hex.length;
+				continue;
+			}
+		}
+		if (/[0-7]/.test(next)) {
+			const octal = /^[0-7]{1,3}/.exec(value.slice(i))?.[0];
+			if (octal) {
+				out += String.fromCharCode(Number.parseInt(octal, 8));
+				i += octal.length - 1;
+				continue;
+			}
+		}
+		out += next;
+	}
+	return out;
 }
 
 /** Option names accepted after gawk's `-W` (old-style alias for long options, including `-W source=`/`-W exec=`); getopt_long also accepts unique prefixes here. */
@@ -2060,47 +2151,18 @@ function analyzeAwkProgram(program: string): ScriptExecutionAnalysis {
 	const parseString = (): string | undefined => {
 		if (program[i] !== '"') return undefined;
 		i++;
-		let value = "";
+		const start = i;
 		while (i < n) {
 			const ch = program[i]!;
 			if (ch === "\\" && i + 1 < n) {
-				const next = program[i + 1]!;
-				const simple: Record<string, string> = {
-					a: "\x07",
-					b: "\b",
-					f: "\f",
-					n: "\n",
-					r: "\r",
-					t: "\t",
-					v: "\v",
-					"\\": "\\",
-					'"': '"',
-				};
-				if (simple[next] !== undefined) {
-					value += simple[next]!;
-					i += 2;
-					continue;
-				}
-				if (next >= "0" && next <= "7") {
-					let digits = "";
-					let j = i + 1;
-					while (j < n && digits.length < 3 && program[j]! >= "0" && program[j]! <= "7") {
-						digits += program[j]!;
-						j++;
-					}
-					value += String.fromCharCode(Number.parseInt(digits, 8));
-					i = j;
-					continue;
-				}
-				value += next;
 				i += 2;
 				continue;
 			}
 			if (ch === '"') {
+				const raw = program.slice(start, i);
 				i++;
-				return value;
+				return decodeAwkEscapes(raw);
 			}
-			value += ch;
 			i++;
 		}
 		return undefined;

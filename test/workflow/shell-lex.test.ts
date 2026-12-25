@@ -3,7 +3,8 @@ import { containsGitStashCommand, containsWorktreeDepInstallCommand } from "../.
 import { firstPositionalSubcommand } from "../../src/rack/guard/shell-scan.ts";
 import { checkWorktreeToolCall, WORKTREE_DEP_INSTALL_BLOCK_REASON } from "../../src/rack/worktree-guard.ts";
 import { containsGitPushCommand } from "../../src/workflow/git-push-guard.ts";
-import { analyzeAwkCommand, analyzeDynamicScriptCommand, analyzeSedCommand, braceExpansionEnd, commandBasename, decodeAnsiCEscapes, extractLauncherShellPayload, extractUnquotedHeredocSubstitutions, findAnsiCQuoteEnd, firstPositionalIndex, ifsExpansionEnd, parsePosixShellArgs, parsePwshArgs, parseShellArgs, PASSIVE_HEADS, PNPM_BOOL_OPTS, PNPM_OPTS_WITH_VALUE, splitRedirectGlueTokens, variableReferenceEnd } from "../../src/workflow/shell-lex.ts";
+import { analyzeAwkCommand, analyzeDynamicScriptCommand, analyzeSedCommand, braceExpansionEnd, commandBasename, decodeAnsiCEscapes, extractLauncherShellPayload, extractUnquotedHeredocSubstitutions, findAnsiCQuoteEnd, firstPositionalIndex, ifsExpansionEnd, parsePosixShellArgs, parsePwshArgs, parseSedScript, parseShellArgs, PASSIVE_HEADS, PNPM_BOOL_OPTS, PNPM_OPTS_WITH_VALUE, splitRedirectGlueTokens, variableReferenceEnd } from "../../src/workflow/shell-lex.ts";
+import { evaluateShellPolicies, formatPrintfOutput, parseShellProgram, visitShellProgram } from "../../src/workflow/shell-program.ts";
 
 describe("shell-lex", () => {
 	describe("shell-lex shared primitives", () => {
@@ -355,5 +356,77 @@ describe("shell-lex-pnpm-color", () => {
 				checkWorktreeToolCall({ toolName: "bash", input: { command: "pnpm --color test" } }, process.cwd(), { isolated: true }),
 			).toBeUndefined();
 		});
+	});
+});
+
+describe("shell-program unified IR & policy visitor", () => {
+	it("parses segments, pipe linkage, redirects, substitutions, and balanced quotes in a single pass", () => {
+		const simple = parseShellProgram("FOO=1 git status | rg modified && echo $(date)");
+		expect(simple.balanced).toBe(true);
+		expect(simple.hasRedirect).toBe(false);
+		expect(simple.hasSubstitution).toBe(true);
+		expect(simple.segments.map((segment) => segment.head)).toEqual(["git", "rg", "echo"]);
+		expect(simple.segments.map((segment) => segment.pipedIn)).toEqual([false, true, false]);
+		expect(simple.substitutions).toHaveLength(1);
+		expect(simple.substitutions[0]).toMatchObject({ body: "date", kind: "command", quoted: false });
+
+		const redirected = parseShellProgram("echo hi > out.txt");
+		expect(redirected.balanced).toBe(true);
+		expect(redirected.hasRedirect).toBe(true);
+		expect(redirected.hasSubstitution).toBe(false);
+
+		const unclosed = parseShellProgram("echo 'unterminated");
+		expect(unclosed.balanced).toBe(false);
+	});
+
+	it("evaluates multiple policy visitors over one parsed ShellProgram with short-circuiting", () => {
+		const visitedSegments: string[] = [];
+		const { program, results } = evaluateShellPolicies("git status && git stash push && echo done", {
+			hasStash: {
+				onSegment: (segment) => {
+					visitedSegments.push(segment.trimmed);
+					return segment.head === "git" && segment.tokens[1] === "stash";
+				},
+			},
+			hasPush: {
+				onSegment: (segment) => segment.head === "git" && segment.tokens[1] === "push",
+			},
+			hasSub: {
+				onProgram: (prog) => prog.hasSubstitution,
+			},
+		});
+		expect(program.segments).toHaveLength(3);
+		expect(results).toEqual({ hasStash: true, hasPush: false, hasSub: false });
+		// Short-circuits at segment index 1 (`git stash push`) without visiting `echo done`.
+		expect(visitedSegments).toEqual(["git status", "git stash push"]);
+
+		expect(
+			visitShellProgram(parseShellProgram("echo $(git push)"), {
+				onSubstitution: (sub) => sub.body.includes("git push"),
+			}),
+		).toBe(true);
+	});
+
+	it("unifies sed script write-target and shell-execution analysis without false-positive e-flag collisions", () => {
+		const writeOnly = parseSedScript("s/foo/bar/w output_file.txt");
+		expect(writeOnly.writeTargets).toEqual(["output_file.txt"]);
+		expect(writeOnly.runsShellCommand).toBe(false);
+		expect(writeOnly.dynamic).toBe(true);
+
+		const execFlag = parseSedScript("s/.*/git push/e");
+		expect(execFlag.runsShellCommand).toBe(true);
+		expect(execFlag.payloads).toEqual(["git push"]);
+
+		const addressWrite = parseSedScript("1,+2w /tmp/out.txt");
+		expect(addressWrite.writeTargets).toEqual(["/tmp/out.txt"]);
+		expect(addressWrite.runsShellCommand).toBe(false);
+	});
+
+	it("keeps unified formatPrintfOutput OOM-safe while supporting positional args and negative widths", () => {
+		expect(formatPrintfOutput("%2$s %1$s", ["stash", "git"])).toBe("git stash");
+		expect(formatPrintfOutput("%*s%s", ["-10", "git", "stash"])).toBe("git       stash");
+		expect(formatPrintfOutput("%-250000000s%s", ["git", "stash"])).toBe("git stash");
+		expect(formatPrintfOutput("%250000000s%s", ["git", "stash"])).toBe(" gitstash");
+		expect(formatPrintfOutput("%01000d", ["1"])).toBeUndefined();
 	});
 });
