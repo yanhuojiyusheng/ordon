@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { memberDeliverableFile, stewardPaths } from "../../src/project/paths.js";
-import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
+import { MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX, readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.js";
+import { createMemberGetWfTool } from "../../src/tools/member/get-wf.js";
 import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { recordTaskVerification } from "../../src/workflow/verification-store.js";
@@ -1215,5 +1216,174 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		) as { baselineReset?: boolean; hasChanges?: boolean };
 		expect(nextChangesNoOp.baselineReset).toBe(false);
 		expect(nextChangesNoOp.hasChanges).toBe(false);
+	});
+
+	it("keeps Host and Rack get_wf parity across wfIds+member, format=definition selection, bgRunning capacity, baseSync detail, and corrupt workflows.json", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "Mina", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
+		]);
+		saveTeam(paths, team);
+
+		const now = Date.now();
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-sync-1"] = {
+				version: 3,
+				id: "wf-sync-1",
+				name: "Synced feature",
+				owner: "m1",
+				ownerDepartment: "eng",
+				round: 1,
+				reworkCount: 0,
+				worktreeId: "wf-sync-1",
+				contributors: ["w1"],
+				entryNodes: ["work"],
+				outputNodes: ["work"],
+				status: "awaiting_settlement",
+				baseSync: {
+					branch: "dept-eng",
+					commit: "abc1234",
+					at: now,
+					afterRound: 1,
+					conflictPending: true,
+					conflicting: ["src/a.ts"],
+				},
+				nodes: {
+					work: {
+						id: "work",
+						kind: "agent",
+						target: "w1",
+						goal: "Edit src/a.ts",
+						state: "done",
+						outputSummary: "Edited a.ts",
+						pipe: "summary",
+						activations: 1,
+						updatedAt: now,
+					},
+				},
+				nodeOrder: ["work"],
+				edges: [],
+				edgeStates: Object.create(null),
+				edgeSeq: 0,
+				activitySeq: 1,
+				createdAt: now,
+				roundStartedAt: now,
+				updatedAt: now,
+			};
+			markDirty();
+		});
+
+		// Seed bg-tasks.json with 2 running tasks for m1 (gen 1) and 1 for boss.
+		writeFileSync(
+			join(paths.root, "bg-tasks.json"),
+			JSON.stringify({
+				version: 1,
+				nextSeq: 3,
+				tasks: [
+					{ id: "bg-1", owner: "m1", ownerGeneration: 1, status: "running" },
+					{ id: "bg-2", owner: "m1", ownerGeneration: 1, status: "running" },
+					{ id: "bg-3", owner: "boss", status: "running" },
+				],
+			}),
+			"utf8",
+		);
+
+		const rt = createRuntime(dir);
+		const bossTool = createGetWfTool(() => rt);
+
+		// 1) Host `format: "definition"` must enforce validateWfIdSelection when wfId + wfIds are both passed.
+		const badDef = await bossTool.execute(
+			"gw-def-bad",
+			{ wfId: "wf-sync-1", wfIds: ["wf-sync-1"], format: "definition" },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(badDef.isError).toBe(true);
+		expect((badDef.content[0] as { text: string }).text).toContain("cannot combine wfId and wfIds");
+
+		// 2) Rack `wfIds` + `member` filter must return batch workflow lookup, NOT hijack into profiles.
+		const rackBatchWithMember = readMemberTasksFromDisk(
+			paths.root,
+			"m1",
+			"manager",
+			undefined,
+			1,
+			undefined,
+			{ member: "w1" },
+			undefined,
+			"json",
+			undefined,
+			["wf-sync-1"],
+		);
+		const batchParsed = JSON.parse(rackBatchWithMember) as GetWfJsonSnapshot;
+		expect(batchParsed.section).toBe("batch");
+		expect(batchParsed.workflows?.map((w) => w.id)).toEqual(["wf-sync-1"]);
+
+		// 3) Rack JSON overview reports real `capacity.bgRunning` from bg-tasks.json (2 for m1, not hardcoded 0).
+		const rackCompactJson = JSON.parse(
+			readMemberTasksFromDisk(
+				paths.root,
+				"m1",
+				"manager",
+				undefined,
+				1,
+				"all",
+				undefined,
+				undefined,
+				"json",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				"compact",
+			),
+		) as GetWfJsonSnapshot;
+		expect(rackCompactJson.capacity?.bgRunning).toBe(2);
+
+		// 4) Rack single-workflow text detail surfaces `wf.baseSync` conflict notice matching Host.
+		const hostText = rt.getWfText("m1", { wfId: "wf-sync-1" });
+		const rackText = readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-sync-1", 1);
+		expect(hostText).toContain("Base sync: CONFLICT PENDING from dept-eng@abc1234 (src/a.ts)");
+		expect(rackText).toContain("Base sync: CONFLICT PENDING from dept-eng@abc1234 (src/a.ts)");
+
+		// 5) Corrupt workflows.json fails closed in Rack get_wf (both text and definition) and sets isError on the tool.
+		writeFileSync(join(paths.root, "workflows.json"), "{corrupt-json", "utf8");
+		const memberTool = createMemberGetWfTool((wfId, section, filter, format, include, wfIds, detail, maxChars) =>
+			readMemberTasksFromDisk(
+				paths.root,
+				"m1",
+				"manager",
+				wfId,
+				1,
+				section,
+				filter,
+				undefined,
+				format,
+				include,
+				wfIds,
+				undefined,
+				undefined,
+				detail,
+				maxChars,
+			),
+		);
+		const corruptOverview = await memberTool.execute("m-corrupt-1", {}, undefined, undefined, fakeCtx());
+		expect(corruptOverview.isError).toBe(true);
+		expect((corruptOverview.content[0] as { text: string }).text).toContain(MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX);
+
+		const corruptDef = await memberTool.execute(
+			"m-corrupt-2",
+			{ wfId: "wf-sync-1", format: "definition" },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(corruptDef.isError).toBe(true);
+		expect((corruptDef.content[0] as { text: string }).text).toContain(MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX);
 	});
 });

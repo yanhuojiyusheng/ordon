@@ -1005,12 +1005,16 @@ function getWfDefinitionForHost(
 	actor: string,
 	params: BossGetWfParams | MemberGetWfParams,
 ): string {
+	const wfId = params.wfId?.trim() || undefined;
+	const wfIds = normalizeRequestedWfIds(params.wfIds);
+	const invalidSelection = validateWfIdSelection(wfId, wfIds);
+	if (invalidSelection) return invalidSelection;
 	const team = host.reload();
 	const actorMember = actor === "boss" ? undefined : team.members[actor];
 	const actorScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : actorMember?.role);
 	const ledger = readWorkflowLedger(host.paths);
 	return executeWfDefinitionQuery({
-		wfId: params.wfId,
+		wfId,
 		actorScope,
 		notFoundPrefix: WF_NOT_FOUND_PREFIX,
 		findLive: (targetId) => ownWorkflow(ledger, targetId),
@@ -1025,6 +1029,10 @@ export function getWfTextForHost(
 	actor: string,
 	params: BossGetWfParams | MemberGetWfParams = {},
 ): string {
+	const wfId = params.wfId?.trim() || undefined;
+	const wfIds = normalizeRequestedWfIds(params.wfIds);
+	const invalidSelection = validateWfIdSelection(wfId, wfIds);
+	if (invalidSelection) return invalidSelection;
 	if (params.format === "definition") {
 		return getWfDefinitionForHost(host, actor, params);
 	}
@@ -1034,10 +1042,6 @@ export function getWfTextForHost(
 	const team = host.reload();
 	host.reloadAssignedTasks();
 	const actorScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : team.members[actor]?.role);
-	const wfId = params.wfId?.trim() || undefined;
-	const wfIds = normalizeRequestedWfIds(params.wfIds);
-	const invalidSelection = validateWfIdSelection(wfId, wfIds);
-	if (invalidSelection) return invalidSelection;
 	const detail = normalizeGetWfDetail(params.detail);
 	const maxChars = normalizeGetWfMaxChars(params.maxChars);
 	const includeIntegration = Boolean(params.include?.includes("integration"));

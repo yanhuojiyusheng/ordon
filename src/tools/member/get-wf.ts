@@ -1,5 +1,9 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { MEMBER_TASK_LEDGER_UNREADABLE_PREFIX, MEMBER_TASK_NOT_FOUND_PREFIX } from "../../rack/member-tasks.ts";
+import {
+	MEMBER_TASK_LEDGER_UNREADABLE_PREFIX,
+	MEMBER_TASK_NOT_FOUND_PREFIX,
+	MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX,
+} from "../../rack/member-tasks.ts";
 import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../../workflow/member-profile.ts";
 import { WF_DEFINITION_REFUSED_PREFIX } from "../../workflow/wf-snapshot.ts";
 import {
@@ -59,7 +63,9 @@ export function createMemberGetWfTool(
 				text.startsWith(PROFILE_NOT_FOUND_PREFIX) ||
 				text.startsWith(PROFILE_DIRECT_CHAIN_PREFIX) ||
 				text.startsWith(WF_DEFINITION_REFUSED_PREFIX);
-			const unreadable = text.startsWith(MEMBER_TASK_LEDGER_UNREADABLE_PREFIX);
+			const unreadable =
+				text.startsWith(MEMBER_TASK_LEDGER_UNREADABLE_PREFIX) ||
+				text.startsWith(MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX);
 			const effectiveSection =
 				wfIds?.length
 					? "batch"

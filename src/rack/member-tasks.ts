@@ -20,6 +20,7 @@ import { formatDepartmentOutputsForReady, inspectDepartmentDeliveryUnits, runGit
 import { sanitizeWorktreeLandings, type WorktreeLandingRecord } from "../workflow/worktree-git-state.ts";
 import {
 	computeWorkflowContentDigest,
+	isWorkflowVerificationStaleAfterSync,
 	sanitizeStoredWorkflow,
 	workflowHasMutableContent,
 	type GraphWorkflowHistoryRecord,
@@ -876,28 +877,53 @@ export function countDiskRunningBgTasks(
 	}
 }
 
+export type DiskWorkflowLedgerReadResult =
+	| { ok: true; workflows: Record<string, GraphWorkflowRecord> }
+	| { ok: false; path: string; reason: string };
+
+/** Read v3 `workflows.json` directly from disk with explicit corruption/abnormality reporting for member-side `get_wf`. */
+export function readDiskWorkflowsDetailed(stewardRoot: string): DiskWorkflowLedgerReadResult {
+	const file = join(stewardRoot, "workflows.json");
+	const read = readRegularFileDetailedSync(file);
+	if (!read.ok) {
+		if (read.reason === "missing") {
+			return { ok: true, workflows: Object.create(null) as Record<string, GraphWorkflowRecord> };
+		}
+		return { ok: false, path: file, reason: `File read failed: ${describeReadFailure(read)}` };
+	}
+	if (read.text.trim().length === 0) {
+		return { ok: false, path: file, reason: "File exists but is 0 bytes, leaving nothing to parse" };
+	}
+	let raw: unknown;
+	try {
+		raw = JSON.parse(read.text) as unknown;
+	} catch (error) {
+		return { ok: false, path: file, reason: `invalid JSON (${(error as Error).message})` };
+	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		return { ok: false, path: file, reason: "root value is not an object" };
+	}
+	const obj = raw as { version?: unknown; workflows?: unknown };
+	if (obj.version !== 3) {
+		return { ok: false, path: file, reason: `unsupported version (${String(obj.version)})` };
+	}
+	if (!obj.workflows || typeof obj.workflows !== "object" || Array.isArray(obj.workflows)) {
+		return { ok: false, path: file, reason: "workflows field is not an object" };
+	}
+	const workflows = obj.workflows as Record<string, unknown>;
+	const out = Object.create(null) as Record<string, GraphWorkflowRecord>;
+	for (const [id, item] of Object.entries(workflows)) {
+		if (!Object.hasOwn(workflows, id) || id === "__proto__" || id === "constructor" || id === "prototype") continue;
+		const sanitized = sanitizeStoredWorkflow(item, id);
+		if (sanitized.ok) out[id] = sanitized.workflow;
+	}
+	return { ok: true, workflows: out };
+}
+
 /** Read v3 `workflows.json` directly from disk for member-side `get_wf` and `checkMemberWait` (best-effort, fail-safe). */
 export function readDiskWorkflows(stewardRoot: string): Record<string, GraphWorkflowRecord> {
-	const file = join(stewardRoot, "workflows.json");
-	// Non-blocking read: a FIFO/special placeholder at workflows.json counts as an empty ledger.
-	const text = readRegularFileSync(file);
-	if (text === undefined) return {};
-	try {
-		const raw = JSON.parse(text) as unknown;
-		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-		const obj = raw as { version?: unknown; workflows?: unknown };
-		if (obj.version !== 3 || !obj.workflows || typeof obj.workflows !== "object" || Array.isArray(obj.workflows)) return {};
-		const workflows = obj.workflows as Record<string, unknown>;
-		const out = Object.create(null) as Record<string, GraphWorkflowRecord>;
-		for (const [id, item] of Object.entries(workflows)) {
-			if (!Object.hasOwn(workflows, id) || id === "__proto__" || id === "constructor" || id === "prototype") continue;
-			const sanitized = sanitizeStoredWorkflow(item, id);
-			if (sanitized.ok) out[id] = sanitized.workflow;
-		}
-		return out;
-	} catch {
-		return {};
-	}
+	const res = readDiskWorkflowsDetailed(stewardRoot);
+	return res.ok ? res.workflows : {};
 }
 
 function resolveDiskWorktreePath(stewardRoot: string, wtId: string | undefined): string | undefined {
@@ -985,6 +1011,20 @@ function formatDiskWorkflowDetail(
 	);
 	if (wf.contributors.length > 0) lines.push(`Writers: ${wf.contributors.join(", ")}`);
 	if (wf.worktreeId) lines.push(`Worktree: ${wf.worktreeId}`);
+	if (wf.baseSync) {
+		if (wf.baseSync.conflictPending) {
+			const files = wf.baseSync.conflicting?.length ? ` (${wf.baseSync.conflicting.join(", ")})` : "";
+			lines.push(
+				`Base sync: CONFLICT PENDING from ${wf.baseSync.branch}@${wf.baseSync.commit}${files} · prior round #${wf.baseSync.afterRound} checks stale`,
+			);
+		} else if (isWorkflowVerificationStaleAfterSync(wf)) {
+			lines.push(
+				`Base sync: synced from ${wf.baseSync.branch}@${wf.baseSync.commit} after round #${wf.baseSync.afterRound} (prior round checks stale)`,
+			);
+		} else {
+			lines.push(`Base sync: synced from ${wf.baseSync.branch}@${wf.baseSync.commit}`);
+		}
+	}
 	for (const id of wf.nodeOrder) {
 		const n = wf.nodes[id];
 		if (!n || (!n.outputSummary && !n.outputPath && !n.blockReason)) continue;
@@ -1563,6 +1603,7 @@ export const MEMBER_TASK_NOT_FOUND_PREFIX = "No unclosed tasks you can view: ";
  * or members would mistake a broken ledger for upstream never having assigned them work.
  */
 export const MEMBER_TASK_LEDGER_UNREADABLE_PREFIX = "Task ledger corrupted";
+export const MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX = "Workflow ledger corrupted";
 
 const DISK_DELIVERABLE_HEADING_RE = /^#{1,6}\s+(?:summary|problem|rework\s*response|approach|changes|verification|risks)\s*$/i;
 
@@ -2818,7 +2859,7 @@ function buildDiskOverviewJsonSnapshot(input: {
 	const capacity = {
 		workersBusy: directBusy + deptBusy,
 		workersTotal: directStaff.length + deptTotal,
-		bgRunning: 0,
+		bgRunning: readDiskRunningBgTaskIds(stewardRoot, memberName, selfMeta?.generation).size,
 		poolQueued,
 	};
 
@@ -3210,9 +3251,13 @@ export function readMemberTasksFromDisk(
 	const detail = normalizeGetWfDetail(detailRaw);
 	const maxChars = normalizeGetWfMaxChars(maxCharsRaw);
 	if (format === "definition") {
+		const wfRead = readDiskWorkflowsDetailed(stewardRoot);
+		if (!wfRead.ok) {
+			return `${MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX} (${wfRead.reason}): ${wfRead.path}. The original file was left untouched; fix it and retry.`;
+		}
 		const diskTeam = readDiskTeamJson(stewardRoot);
 		const actorScope = computeActorReadScope(diskTeam, memberName, role);
-		const allWorkflows = Object.values(readDiskWorkflows(stewardRoot));
+		const allWorkflows = Object.values(wfRead.workflows);
 		return formatDiskWfDefinitionSnapshot({
 			stewardRoot,
 			actorScope,
@@ -3220,7 +3265,7 @@ export function readMemberTasksFromDisk(
 			allWorkflows,
 		});
 	}
-	if (!taskId?.trim() && (section === "profiles" || filter?.member?.trim() || filter?.module?.trim())) {
+	if (!taskId?.trim() && !wfIds?.length && (section === "profiles" || filter?.member?.trim() || filter?.module?.trim())) {
 		const profileText = formatDiskMemberProfiles(stewardRoot, memberName, role, filter, resolveContextWindow);
 		if (format === "json") {
 			if (profileText.startsWith(PROFILE_NOT_FOUND_PREFIX) || profileText.startsWith(PROFILE_DIRECT_CHAIN_PREFIX)) {
@@ -3277,7 +3322,11 @@ export function readMemberTasksFromDisk(
 			.map((r) => (typeof r.parentTaskId === "string" ? r.parentTaskId.trim() : ""))
 			.filter(Boolean),
 	);
-	const allWorkflows = Object.values(readDiskWorkflows(stewardRoot));
+	const wfRead = readDiskWorkflowsDetailed(stewardRoot);
+	if (!wfRead.ok) {
+		return `${MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX} (${wfRead.reason}): ${wfRead.path}. The original file was left untouched; fix it and retry.`;
+	}
+	const allWorkflows = Object.values(wfRead.workflows);
 	const ownedWorkflows = allWorkflows.filter((wf) => actorScope.canOwnWorkflow(wf));
 	const visibleWorkflows = allWorkflows.filter((wf) => actorScope.canViewWorkflow(wf));
 
