@@ -11,6 +11,7 @@ import {
 	READONLY_ROLE_BASH_BLOCK_REASON,
 	READONLY_TASK_BASH_BLOCK_REASON,
 	READONLY_TASK_WRITE_BLOCK_REASON,
+	WORKTREE_DEP_INSTALL_BLOCK_REASON,
 } from "../../src/rack/worktree-guard.js";
 import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.js";
 import { isReadOnlyCommand, sandboxAvailable } from "../../src/workflow/readonly.js";
@@ -436,4 +437,18 @@ it("role-level read-only bash guard falls back to static allowlist when bwrap is
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("guard block reasons stay project-agnostic (no repo-specific pnpm scripts) and distinguish deliver vs blocker report", () => {
+	for (const [label, reason] of [
+		["WORKTREE_DEP_INSTALL_BLOCK_REASON", WORKTREE_DEP_INSTALL_BLOCK_REASON],
+		["READONLY_ROLE_BASH_BLOCK_REASON", READONLY_ROLE_BASH_BLOCK_REASON],
+	] as const) {
+		expect(reason, `${label} must not hardcode pi-steward's own pnpm scripts`).not.toMatch(
+			/pnpm\s+(?:check|unit|typecheck|lint)\b/i,
+		);
+	}
+	expect(READONLY_ROLE_BASH_BLOCK_REASON).not.toContain("report or deliver");
+	expect(READONLY_ROLE_BASH_BLOCK_REASON).toContain("deliver your findings");
+	expect(WORKTREE_DEP_INSTALL_BLOCK_REASON).toContain('report({ kind: "blocker"');
 });

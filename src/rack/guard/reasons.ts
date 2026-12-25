@@ -7,8 +7,8 @@ export const WORKTREE_STASH_BLOCK_REASON =
 
 export const WORKTREE_DEP_INSTALL_BLOCK_REASON =
 	"Isolated worktrees must not run package-manager commands that install or rewrite dependencies (e.g. `pnpm install`/`pnpm add`/`npm install`/`yarn add`/`bun install`): " +
-	"steward already maps a shared symlink view `node_modules` when creating the worktree (not a read-only mount, so never write into it); just run `pnpm check`/`pnpm unit`/`pnpm typecheck`/`pnpm lint` or `./node_modules/.bin/*` directly. " +
-	"If dependencies genuinely must be added, removed, or `node_modules` rebuilt, submit a report so boss handles it in the main repository.";
+	"steward already maps a shared symlink view `node_modules` when creating the worktree (not a read-only mount, so never write into it); just run the project's test/check commands or local toolchain binaries (e.g. `./node_modules/.bin/*`) directly. " +
+	"If dependencies genuinely must be added, removed, or `node_modules` rebuilt, call `report({ kind: \"blocker\", ... })` so your superior handles it in the main repository.";
 
 export const WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON =
 	"Do not symlink the whole main-repo `node_modules` (or `.pnpm`) directory into the current worktree or a `/tmp` verification directory (e.g. `ln -s .../node_modules ...`): " +
@@ -37,7 +37,7 @@ export const READONLY_TASK_BASH_BLOCK_REASON =
 
 export const READONLY_ROLE_BASH_BLOCK_REASON =
 	"Read-only member roles (`reviewer` / `explorer`) cannot run mutating shell commands when the kernel read-only sandbox is unavailable or disabled. " +
-	"Use read-only inspection commands (e.g. `git log`/`git diff`/`git status`/`rg`/`cat`/`ls`, `pnpm typecheck`/`lint`/`unit`) and report or deliver your findings.";
+	"Use read-only inspection commands (e.g. `git log`/`git diff`/`git status`/`rg`/`cat`/`ls`, or the project's read-only test/check commands) and deliver your findings (or call `report({ kind: \"blocker\", ... })` if blocked).";
 
 export const MANAGER_ROOT_BASH_BLOCK_REASON =
 	"The department manager has not entered this department's main-branch isolated worktree yet, and the kernel read-only sandbox is unavailable or disabled, so mutating shell commands on the repository root are blocked. " +

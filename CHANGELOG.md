@@ -8,6 +8,7 @@
 
 ### Changed
 
+- Removed pi-steward-specific `pnpm check`/`unit`/`typecheck`/`lint` script names from `WORKTREE_DEP_INSTALL_BLOCK_REASON` and `READONLY_ROLE_BASH_BLOCK_REASON` so runtime guard hints remain project-agnostic across languages/toolchains and direct final findings to `deliver` (reserving `report(kind="blocker")` for blockers).
 - Aligned Token-0 `ROLE_PREAMBLES` with pi-steward's domain-agnostic microkernel posture (replacing coding-only wording on `worker`/`explorer`) and unified member preambles on `deliver` instead of `report` so final-submission wording never nudges models toward the mid-task `report` tool.
 - Improved `/steward view` rendering performance and eliminated UI stutter by replacing per-frame Git worktree subprocesses, uncached `handover.json`/`task-history.jsonl` reads, and full Boss session usage scans with stat/reference caches, dropping unnecessary 20fps timer spins when no animation is visibly active, adding a printable-ASCII single-pass fast path in `Canvas`, and memoizing workflow view projections and Sugiyama graph layouts across unchanged frames.
 - Highlighted `{ run }` gates queued in the host `GateQueue` in `/steward view` with a distinct pulsing amber (`warning`) dashed frame, `◌` icon, FIFO queue position, and live queue-wait timer (`Q#1 mm:ss` / `排队#1 mm:ss`), and added a live `mm:ss` elapsed clock to actively executing `{ run }` gates.
