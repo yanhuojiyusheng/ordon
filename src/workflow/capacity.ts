@@ -18,6 +18,7 @@ import {
 	type TaskDependency,
 	type TaskDependencyBlock,
 } from "./task-deps.js";
+import { formatPoolOrgMetadata, type GetWfJsonPool } from "./wf-snapshot.js";
 
 /** Minimum runtime of an active execution task (15 minutes) before it qualifies as a long-tail straggler even with ongoing progress. */
 export const TAIL_LONG_TASK_MS = 15 * 60_000;
@@ -254,6 +255,10 @@ export interface CapacityInput {
 	activeWorkflowOwners?: ReadonlySet<string>;
 	/** Optional set of non-boss owning department names currently holding a live workflow. */
 	activeWorkflowDepartments?: ReadonlySet<string>;
+	/** Optional precomputed pool snapshots (for temporary release refs/blockers in `[ORG]`). */
+	poolSnapshots?: ReadonlyMap<string, GetWfJsonPool>;
+	/** Optional team-paused flag (marks pools as paused rather than accepting in `[ORG]`). */
+	teamPaused?: boolean;
 }
 
 /**
@@ -1674,6 +1679,8 @@ function renderOrgOverviewFromComputation(
 		ownedWorkflows?: number;
 		reworkingWorkflows?: number;
 		ownedWorktrees?: number;
+		poolSnapshots?: ReadonlyMap<string, GetWfJsonPool>;
+		teamPaused?: boolean;
 	},
 ): string {
 	const { team, owner } = options;
@@ -1727,6 +1734,19 @@ function renderOrgOverviewFromComputation(
 			}
 		}
 		if (p.queued > 0) parts.push(`${p.queued} queued`);
+		const snap = options.poolSnapshots?.get(p.name);
+		if (snap) {
+			parts.push(...formatPoolOrgMetadata(snap));
+		} else {
+			parts.push(
+				...formatPoolOrgMetadata({
+					role: p.role,
+					temporary: p.temporary === true,
+					lifecycle: p.temporary ? "temporary" : "standing",
+					acceptingWork: !options.teamPaused && p.total > 0,
+				}),
+			);
+		}
 		rows.push({ label, detail: parts.join(" · ") });
 	}
 
@@ -1819,6 +1839,8 @@ export function formatOrgOverviewTree(
 		...(input.ownedWorkflows !== undefined ? { ownedWorkflows: input.ownedWorkflows } : {}),
 		...(input.reworkingWorkflows !== undefined ? { reworkingWorkflows: input.reworkingWorkflows } : {}),
 		...(input.ownedWorktrees !== undefined ? { ownedWorktrees: input.ownedWorktrees } : {}),
+		...(input.poolSnapshots ? { poolSnapshots: input.poolSnapshots } : {}),
+		...(input.teamPaused !== undefined ? { teamPaused: input.teamPaused } : {}),
 	});
 }
 

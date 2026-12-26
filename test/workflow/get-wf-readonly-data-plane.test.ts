@@ -1397,4 +1397,147 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		expect(corruptDef.isError).toBe(true);
 		expect((corruptDef.content[0] as { text: string }).text).toContain(MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX);
 	});
+
+	it("keeps pool lifecycle, contextPolicy, acceptingWork, and temporary release blockers symmetrical between Host and Rack get_wf", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "Alpha", role: "manager", department: "qa" },
+			{ name: "e1", codename: "Bea", role: "explorer", department: "qa" },
+			{ name: "te1", codename: "Cal", role: "explorer", department: "qa", temporary: true },
+		]);
+		team.pools = [
+			{ name: "qa-standing", role: "explorer", department: "qa", members: ["e1"], createdAt: new Date().toISOString() },
+			{
+				name: "qa-temp",
+				role: "explorer",
+				department: "qa",
+				members: ["te1"],
+				temporary: true,
+				autoReleasePending: true,
+				createdAt: new Date().toISOString(),
+			},
+		];
+		saveTeam(paths, team);
+
+		const now = Date.now();
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-qa-hold"] = {
+				version: 3,
+				id: "wf-qa-hold",
+				name: "QA Hold",
+				owner: "m1",
+				ownerDepartment: "qa",
+				round: 1,
+				reworkCount: 0,
+				contributors: [],
+				entryNodes: ["check"],
+				outputNodes: ["check"],
+				status: "running",
+				nodeOrder: ["check"],
+				nodes: {
+					check: {
+						id: "check",
+						kind: "agent",
+						state: "running",
+						target: "qa-temp",
+						assignedMember: "te1",
+						readOnly: true,
+						independent: true,
+						pipe: "none",
+						goal: "Verify live behavior",
+						activations: 1,
+						updatedAt: now,
+					},
+				},
+				edges: [],
+				edgeStates: {},
+				edgeSeq: 0,
+				activitySeq: 1,
+				createdAt: now - 1_000,
+				roundStartedAt: now - 1_000,
+				updatedAt: now,
+			};
+			markDirty();
+		});
+		writeFileSync(
+			join(paths.root, "bg-tasks.json"),
+			JSON.stringify({
+				version: 1,
+				tasks: [{ id: "bg-te1", owner: "te1", status: "running", command: "node -e '1'", startedAt: now }],
+			}),
+			"utf8",
+		);
+		mkdirSync(join(paths.root, "worktree-index"), { recursive: true });
+		writeFileSync(
+			join(paths.root, "worktree-index", "wf-qa-hold.json"),
+			JSON.stringify({
+				taskId: "wf-qa-hold",
+				owner: "te1",
+				path: join(paths.root, "worktrees", "wf-qa-hold"),
+				branch: "steward/wf-qa-hold",
+				base: "master",
+				kind: "task",
+			}),
+			"utf8",
+		);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		runtimes.push(rt);
+		rt.start();
+
+		const hostJson = JSON.parse(rt.getWfText("m1", { format: "json" })) as GetWfJsonSnapshot;
+		const rackJson = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "all", undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+
+		for (const snap of [hostJson, rackJson]) {
+			const standing = snap.pools?.find((p) => p.name === "qa-standing");
+			expect(standing).toMatchObject({
+				name: "qa-standing",
+				role: "explorer",
+				lifecycle: "standing",
+				contextPolicy: "reset_per_task",
+				acceptingWork: true,
+			});
+			expect(standing?.release).toBeUndefined();
+
+			const temp = snap.pools?.find((p) => p.name === "qa-temp");
+			expect(temp).toMatchObject({
+				name: "qa-temp",
+				role: "explorer",
+				lifecycle: "temporary",
+				contextPolicy: "reset_per_task",
+				acceptingWork: true,
+				release: {
+					scope: "drain",
+					armed: true,
+					acceptingWork: true,
+					liveWorkflowIds: ["wf-qa-hold"],
+					blockers: {
+						liveWorkflows: 1,
+						queuedTasks: 0,
+						openTasks: 0,
+					},
+				},
+			});
+		}
+
+		// Rack disk reader also captures disk-persisted unmerged worktrees and running bg_tasks for temporary pools.
+		const rackTemp = rackJson.pools?.find((p) => p.name === "qa-temp");
+		expect(rackTemp?.release?.blockers.unmergedWorktrees).toBe(1);
+		expect(rackTemp?.release?.blockers.runningBgTasks).toBe(1);
+
+		// Manager text `[ORG]` views on both Host and Rack surface `standing · reset/task` and temporary release status.
+		const hostText = rt.getWfText("m1");
+		const rackText = readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1);
+		for (const text of [hostText, rackText]) {
+			expect(text).toContain("pool:qa-standing");
+			expect(text).toContain("standing · reset/task");
+			expect(text).toContain("pool:qa-temp[temp]");
+			expect(text).toContain("temporary · reset/task · accepting · held by 1 live wf");
+		}
+	});
 });

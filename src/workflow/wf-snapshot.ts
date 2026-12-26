@@ -322,16 +322,52 @@ export interface GetWfJsonWorkflow {
 	integration?: GetWfJsonIntegrationItem;
 }
 
+export type PoolLifecycle = "standing" | "temporary";
+export type PoolContextPolicy = "reset_per_task" | "cumulative" | "distilled_per_wf_affinity";
+
+export interface GetWfJsonPoolReleaseBlockers {
+	queuedTasks: number;
+	openTasks: number;
+	liveWorkflows: number;
+	unmergedWorktrees: number;
+	runningBgTasks: number;
+}
+
+export interface GetWfJsonPoolRelease {
+	/** `"department"` when inside a temporary department (stays warm across waves until the department dissolves); `"drain"` when standalone temporary. */
+	scope: "drain" | "department";
+	/** Holding temporary department name when `scope === "department"`. */
+	department?: string;
+	/** Whether at least one pool task has settled and armed the auto-dissolve sweep. */
+	armed: boolean;
+	/** Whether the pool can still accept new `create_wf` / rework dispatches right now. */
+	acceptingWork: boolean;
+	/** Live (`running` | `awaiting_settlement` | `blocked`) workflow IDs referencing this pool or its members. */
+	liveWorkflowIds: string[];
+	/** Exact blocker counts currently preventing auto-dissolution. */
+	blockers: GetWfJsonPoolReleaseBlockers;
+	/** Concise objective release-condition summary. */
+	condition: string;
+}
+
 export interface GetWfJsonPool {
 	name: string;
 	role: "worker" | "reviewer" | "explorer";
 	department: string;
 	temporary: boolean;
+	/** Explicit lifecycle axis (`"standing"` vs `"temporary"`), orthogonal to `role` and `contextPolicy`. */
+	lifecycle: PoolLifecycle;
+	/** Explicit context behavior axis for members of this pool (`explorer` resets per task even when `standing`). */
+	contextPolicy: PoolContextPolicy;
+	/** Whether this pool can accept new `create_wf` / rework dispatches right now. */
+	acceptingWork: boolean;
 	total: number;
 	active: number;
 	available: number;
 	queued: number;
 	members: string[];
+	/** Populated for `temporary: true` pools: remaining live references, blocker counts, and auto-release condition. */
+	release?: GetWfJsonPoolRelease;
 }
 
 export interface GetWfJsonDepartment {
@@ -2109,4 +2145,255 @@ export function describeWorkflowSettlementMechanics(
 		settleTool: "finish_wf",
 		settleId: wf.id,
 	};
+}
+
+/** Orthogonal Role -> context behavior policy for homogeneous pools (`explorer` resets per task even when `standing`). */
+export function poolContextPolicyForRole(role: "worker" | "reviewer" | "explorer"): PoolContextPolicy {
+	if (role === "explorer") return "reset_per_task";
+	if (role === "reviewer") return "cumulative";
+	return "distilled_per_wf_affinity";
+}
+
+/** Human-readable label for a pool role's context behavior (`compact: true` for 1-line `[ORG]` rows). */
+export function poolContextPolicyLabel(role: "worker" | "reviewer" | "explorer", compact = false): string {
+	if (role === "explorer") return compact ? "reset/task" : "reset per task";
+	if (role === "reviewer") return "cumulative";
+	return compact ? "distilled/wf" : "distilled per wf, rework affinity";
+}
+
+/** Walk `deptName` and its ancestor chain to find the nearest temporary department (or `undefined` if permanent). */
+export function findTemporaryDepartmentAncestor(
+	departments: ReadonlyArray<{ name?: string; parent?: string; temporary?: boolean }> | undefined,
+	deptName: string | undefined,
+): string | undefined {
+	const clean = deptName?.trim();
+	if (!clean || !departments?.length) return undefined;
+	const byName = new Map<string, { name: string; parent: string; temporary: boolean }>();
+	for (const d of departments) {
+		const n = d.name?.trim();
+		if (!n) continue;
+		byName.set(n, { name: n, parent: (d.parent ?? "").trim(), temporary: d.temporary === true });
+	}
+	const visited = new Set<string>();
+	let cur = clean;
+	while (cur && !visited.has(cur)) {
+		visited.add(cur);
+		const rec = byName.get(cur);
+		if (!rec) break;
+		if (rec.temporary) return rec.name;
+		cur = rec.parent;
+	}
+	return undefined;
+}
+
+function matchesPoolTargetName(rawTarget: string | undefined, poolName: string): boolean {
+	const clean = rawTarget?.trim();
+	if (!clean) return false;
+	const stripped = clean.toLowerCase().startsWith("pool:") ? clean.slice(5).trim() : clean;
+	return stripped.toLowerCase() === poolName.toLowerCase();
+}
+
+export interface PoolSnapshotInput {
+	name: string;
+	role: "worker" | "reviewer" | "explorer";
+	department: string;
+	temporary: boolean;
+	autoReleasePending?: boolean;
+	/** All seated members registered in the pool (for live workflow/reference checks). */
+	allMembers: readonly string[];
+	/** Live non-paused members eligible to claim work right now. */
+	liveMembers: readonly string[];
+	/** Count of currently allocated/busy live members. */
+	active: number;
+	/** Count of waitingPool tasks queued for this pool. */
+	queued: number;
+	/** Live (non-archived) workflows used to compute remaining references holding a temporary pool alive. */
+	liveWorkflows?: Iterable<GraphWorkflowRecord>;
+	/** Count of open tasks directly assigned to any member of this pool (excluding waitingPool). */
+	openMemberTasks?: number;
+	/** Count of unmerged task/pipeline worktrees owned by any member of this pool. */
+	unmergedWorktrees?: number;
+	/** Count of currently running `bg_task`s owned by any member of this pool. */
+	runningBgTasks?: number;
+	/** Holding temporary department name if this pool lives inside a temporary department subtree. */
+	temporaryDepartment?: string;
+	/** Whether the team is currently paused (`acceptingWork` becomes `false` while paused). */
+	teamPaused?: boolean;
+}
+
+/**
+ * Pure, strip-types-safe builder for `GetWfJsonPool` shared symmetrically by Host `get_wf`, Rack `get_wf`,
+ * and `pool({ action: "list" })`. Explicitly separates Role (`role` + `contextPolicy`), Topology (`department`),
+ * and Lifecycle (`lifecycle` + temporary `release` blockers/conditions).
+ */
+export function buildPoolSnapshot(input: PoolSnapshotInput): GetWfJsonPool {
+	const liveMembers = [...input.liveMembers];
+	const total = liveMembers.length;
+	const active = Math.min(total, Math.max(0, input.active));
+	const available = Math.max(0, total - active);
+	const queued = Math.max(0, input.queued);
+	const lifecycle: PoolLifecycle = input.temporary ? "temporary" : "standing";
+	const contextPolicy = poolContextPolicyForRole(input.role);
+	const acceptingWork = !input.teamPaused && total > 0;
+
+	let release: GetWfJsonPoolRelease | undefined;
+	if (input.temporary) {
+		const memberSet = new Set(input.allMembers);
+		const liveWorkflowIds: string[] = [];
+		if (input.liveWorkflows) {
+			for (const wf of input.liveWorkflows) {
+				if (wf.status !== "running" && wf.status !== "awaiting_settlement" && wf.status !== "blocked") continue;
+				const referenced =
+					memberSet.has(wf.owner) ||
+					wf.contributors.some((c) => memberSet.has(c)) ||
+					Object.values(wf.nodes).some(
+						(n) =>
+							(n.assignedMember && memberSet.has(n.assignedMember)) ||
+							(n.kind === "agent" &&
+								n.target &&
+								(matchesPoolTargetName(n.target, input.name) || memberSet.has(n.target))),
+					);
+				if (referenced) liveWorkflowIds.push(wf.id);
+			}
+		}
+		liveWorkflowIds.sort();
+		const blockers: GetWfJsonPoolReleaseBlockers = {
+			queuedTasks: queued,
+			openTasks: Math.max(0, input.openMemberTasks ?? 0),
+			liveWorkflows: liveWorkflowIds.length,
+			unmergedWorktrees: Math.max(0, input.unmergedWorktrees ?? 0),
+			runningBgTasks: Math.max(0, input.runningBgTasks ?? 0),
+		};
+		const tempDept = input.temporaryDepartment?.trim() || undefined;
+		if (tempDept) {
+			release = {
+				scope: "department",
+				department: tempDept,
+				armed: false,
+				acceptingWork,
+				liveWorkflowIds,
+				blockers,
+				condition: `follows temporary department "${tempDept}" (stays warm across waves until department dissolves)`,
+			};
+		} else {
+			const armed = input.autoReleasePending === true;
+			release = {
+				scope: "drain",
+				armed,
+				acceptingWork,
+				liveWorkflowIds,
+				blockers,
+				condition: armed
+					? "armed — auto-dissolves once 0 queued, 0 open tasks, 0 live workflows, 0 unmerged worktrees, 0 bg_tasks"
+					: "idle-reusable — arms after a pool task settles, then auto-dissolves once 0 queued, 0 open tasks, 0 live workflows, 0 unmerged worktrees, 0 bg_tasks",
+			};
+		}
+	}
+
+	return {
+		name: input.name,
+		role: input.role,
+		department: input.department,
+		temporary: input.temporary,
+		lifecycle,
+		contextPolicy,
+		acceptingWork,
+		total,
+		active,
+		available,
+		queued,
+		members: liveMembers,
+		...(release ? { release } : {}),
+	};
+}
+
+/** Format non-zero blockers holding a temporary pool alive (`undefined` when all blockers are 0). */
+export function formatPoolHeldBySummary(
+	release: GetWfJsonPoolRelease,
+	options: { compact?: boolean } = {},
+): string | undefined {
+	const compact = options.compact === true;
+	const b = release.blockers;
+	const parts: string[] = [];
+	if (b.liveWorkflows > 0) {
+		if (compact) {
+			parts.push(`${b.liveWorkflows} live wf`);
+		} else {
+			const shown = release.liveWorkflowIds.slice(0, 4).join(", ");
+			const more = release.liveWorkflowIds.length > 4 ? ` +${release.liveWorkflowIds.length - 4} more` : "";
+			const idPart = shown ? ` (${shown}${more})` : "";
+			parts.push(`${b.liveWorkflows} live ${b.liveWorkflows === 1 ? "workflow" : "workflows"}${idPart}`);
+		}
+	}
+	if (b.queuedTasks > 0) {
+		parts.push(compact ? `${b.queuedTasks} queued` : `${b.queuedTasks} queued ${b.queuedTasks === 1 ? "task" : "tasks"}`);
+	}
+	if (b.openTasks > 0) {
+		parts.push(compact ? `${b.openTasks} open` : `${b.openTasks} open ${b.openTasks === 1 ? "task" : "tasks"}`);
+	}
+	if (b.unmergedWorktrees > 0) {
+		parts.push(
+			compact
+				? `${b.unmergedWorktrees} unmerged wt`
+				: `${b.unmergedWorktrees} unmerged ${b.unmergedWorktrees === 1 ? "worktree" : "worktrees"}`,
+		);
+	}
+	if (b.runningBgTasks > 0) {
+		parts.push(
+			compact
+				? `${b.runningBgTasks} bg`
+				: `${b.runningBgTasks} running ${b.runningBgTasks === 1 ? "bg_task" : "bg_tasks"}`,
+		);
+	}
+	return parts.length > 0 ? parts.join(", ") : undefined;
+}
+
+/** Concise trailing metadata appended to 1-line `[ORG]` / `[DEPTS]` pool rows (preserves existing prefixes). */
+export function formatPoolOrgMetadata(
+	pool: Pick<GetWfJsonPool, "role" | "temporary" | "lifecycle" | "acceptingWork" | "release">,
+): string[] {
+	const lifecycle = pool.lifecycle ?? (pool.temporary ? "temporary" : "standing");
+	const parts: string[] = [lifecycle, poolContextPolicyLabel(pool.role, true)];
+	if (pool.temporary) {
+		parts.push(pool.acceptingWork ? "accepting" : "paused");
+		if (pool.release) {
+			if (pool.release.scope === "department" && pool.release.department) {
+				parts.push(`follows dept "${pool.release.department}"`);
+			} else {
+				const held = formatPoolHeldBySummary(pool.release, { compact: true });
+				if (held) parts.push(`held by ${held}`);
+				else parts.push(pool.release.armed ? "draining" : "reusable");
+			}
+		}
+	}
+	return parts;
+}
+
+/** Multi-line structured pool inspection card rendered by `pool({ action: "list", name? })`. */
+export function formatPoolDetailCard(
+	pool: GetWfJsonPool,
+	formatMember: (name: string) => string = (name) => name,
+): string {
+	const scopeLabel = pool.department ? `dept "${pool.department}"` : "boss direct";
+	const memberList = pool.members.map(formatMember).join(", ") || "(empty)";
+	const lines: string[] = [
+		`- ${pool.name}`,
+		`  role: ${pool.role} · topology: pool (${scopeLabel}) · lifecycle: ${pool.lifecycle}`,
+		`  context: ${poolContextPolicyLabel(pool.role)} · accepting: ${pool.acceptingWork ? "yes" : "no"} · idle: ${pool.available}/${pool.total} · queued: ${pool.queued}`,
+	];
+	if (pool.release) {
+		lines.push(`  release: ${pool.release.condition}`);
+		const held = formatPoolHeldBySummary(pool.release, { compact: false });
+		if (held) {
+			lines.push(`  held by: ${held}`);
+		} else if (pool.release.scope === "drain") {
+			lines.push(
+				pool.release.armed
+					? "  held by: none (eligible for next auto-dissolve sweep)"
+					: "  held by: none (not armed yet; ready to reuse)",
+			);
+		}
+	}
+	lines.push(`  members: ${memberList}`);
+	return lines.join("\n");
 }

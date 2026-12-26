@@ -53,8 +53,10 @@ import {
 } from "../workflow/settlement-summary.ts";
 import {
 	buildCapabilitiesSnapshot,
+	buildPoolSnapshot,
 	collectActiveWorkflowOwners,
 	computeOwnedWorkflowLoad,
+	findTemporaryDepartmentAncestor,
 	formatCapabilitiesText,
 	serializeIntegrationPreviewForJson,
 	serializeLiveWorkflowForJson,
@@ -2589,8 +2591,39 @@ interface DiskTeamJson {
 		role?: "worker" | "reviewer" | "explorer";
 		department?: string;
 		temporary?: boolean;
+		autoReleasePending?: boolean;
 		members?: string[];
 	}>;
+}
+
+/** Non-blocking disk scan of `<stewardRoot>/worktree-index/*.json` counting non-scratch/snapshot/department worktrees owned by `memberSet`. */
+function countDiskBlockingPoolWorktrees(stewardRoot: string, memberSet: ReadonlySet<string>): number {
+	if (memberSet.size === 0) return 0;
+	const dir = join(stewardRoot, WORKTREE_INDEX_DIR_NAME);
+	let files: string[];
+	try {
+		files = readdirSync(dir);
+	} catch {
+		return 0;
+	}
+	let count = 0;
+	for (const file of files) {
+		if (!file.endsWith(".json")) continue;
+		const text = readRegularFileSync(join(dir, file));
+		if (text === undefined) continue;
+		try {
+			const rec = JSON.parse(text) as { owner?: unknown; kind?: unknown; taskId?: unknown };
+			if (typeof rec.owner !== "string" || !memberSet.has(rec.owner)) continue;
+			if (rec.kind === "scratch" || rec.kind === "snapshot" || rec.kind === "department") continue;
+			if (typeof rec.taskId === "string" && (rec.taskId.startsWith("scratch-") || rec.taskId.startsWith("snap-") || rec.taskId.startsWith("dept-"))) {
+				continue;
+			}
+			count += 1;
+		} catch {
+			// Skip unreadable/corrupt worktree-index entry.
+		}
+	}
+	return count;
 }
 
 function readDiskMemberLiveStatus(
@@ -2926,20 +2959,36 @@ function buildDiskOverviewJsonSnapshot(input: {
 					.filter((p) => (p.department ?? "").trim() === myDept && typeof p.name === "string" && p.name.trim())
 					.map((p) => {
 						const pName = p.name!.trim();
-						const pMembers = (p.members ?? []).filter((m) => Boolean(rawMembers[m]) && !isMemberPaused(m));
+						const allPoolMembers = (p.members ?? []).filter((m) => Boolean(rawMembers[m]));
+						const pMembers = allPoolMembers.filter((m) => !isMemberPaused(m));
 						const active = pMembers.filter((m) => allocatedTaskByMember.has(m)).length;
 						const queued = allTasks.filter((t) => t.waitingPool === true && t.pool === pName).length;
-						return {
+						const memberSet = new Set(allPoolMembers);
+						const openMemberTasks = allTasks.filter(
+							(t) => t.waitingPool !== true && typeof t.target === "string" && memberSet.has(t.target),
+						).length;
+						const unmergedWorktrees = p.temporary ? countDiskBlockingPoolWorktrees(stewardRoot, memberSet) : 0;
+						const runningBgTasks = p.temporary ? countDiskRunningBgTasks(stewardRoot, memberSet) : 0;
+						const tempDept = p.temporary
+							? findTemporaryDepartmentAncestor(diskTeam.departments, myDept)
+							: undefined;
+						return buildPoolSnapshot({
 							name: pName,
 							role: p.role ?? "worker",
 							department: myDept,
 							temporary: p.temporary === true,
-							total: pMembers.length,
+							autoReleasePending: p.autoReleasePending === true,
+							allMembers: allPoolMembers,
+							liveMembers: pMembers,
 							active,
-							available: Math.max(0, pMembers.length - active),
 							queued,
-							members: pMembers,
-						};
+							liveWorkflows: allWorkflows,
+							openMemberTasks,
+							unmergedWorktrees,
+							runningBgTasks,
+							...(tempDept ? { temporaryDepartment: tempDept } : {}),
+							teamPaused: pauseState.teamPaused === true,
+						});
 					})
 			: [];
 

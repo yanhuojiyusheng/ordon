@@ -37,6 +37,7 @@ import {
 import { loadTeam, revivePool, saveTeamNow } from "../team/team.js";
 import { isPoolRole, type Member, type MemberPool, type PoolRole, type Team } from "../team/types.js";
 import { isUserDirectDispatch } from "./user-origin.js";
+import { poolContextPolicyLabel } from "./wf-snapshot.js";
 import {
 	acknowledgeHandover,
 	backlog as handoverBacklog,
@@ -1046,8 +1047,9 @@ export class RosterController {
 			for (const entry of createdOrUpdated) {
 				const list = entry.members.map((m) => `${this.host.codenameOf(m)}(${m})`).join(", ");
 				if (entry.isNew) {
+					const lifecycleLabel = entry.temporary ? "temporary" : "standing";
 					extraMessages.push(
-						`Created ${entry.temporary ? "temporary " : ""}${entry.role} pool "${entry.name}" (${entry.members.length} member(s): ${list}). Dispatch tasks directly with target: "${entry.name}".`,
+						`Created ${entry.temporary ? "temporary " : ""}${entry.role} pool "${entry.name}" (lifecycle: ${lifecycleLabel} · context: ${poolContextPolicyLabel(entry.role)} · ${entry.members.length} member(s): ${list}). Dispatch tasks directly with target: "${entry.name}".`,
 					);
 				} else {
 					const drained = this.host.drainPoolQueue(entry.name);

@@ -34,6 +34,7 @@ import {
 } from "./wf-changes.ts";
 import { resolveVisibleWorkflow, type ActorReadScope } from "./wf-read-model.ts";
 import {
+	formatPoolOrgMetadata,
 	relOutputPath,
 	serializeArchivedWorkflowDefinition,
 	serializeArchivedWorkflowForJson,
@@ -601,6 +602,7 @@ export function renderDiskManagerOrgOverviewText(input: {
 			else parts.push("idle");
 		}
 		if (p.queued > 0) parts.push(`${p.queued} queued`);
+		parts.push(...formatPoolOrgMetadata(p));
 		rows.push({ label, detail: parts.join(" · ") });
 	}
 	const directUnpooled = input.members.filter(

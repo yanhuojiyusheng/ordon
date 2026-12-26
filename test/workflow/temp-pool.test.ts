@@ -668,4 +668,168 @@ describe("recovery-temp-pool-release", () => {
 			rt.stop();
 		}
 	});
+
+	it("exposes orthogonal role/topology/lifecycle/context dimensions and temporary-pool release blockers across pool list, create, hire, and get_wf", async () => {
+		const dir = freshTemplateRepo("steward-pool-observability-");
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		trackRuntime(rt);
+		stubPool(rt);
+		rt.start();
+
+		// 1) Standing explorer pool created via `hire({ pools })` clearly displays `standing` + `reset per task` together.
+		const hireTool = createHireTool(() => rt);
+		const hireStanding = await hireTool.execute(
+			"hire-standing-pool",
+			{
+				pools: [
+					{
+						name: "acceptance",
+						role: "explorer",
+						members: [
+							{ name: "e1", codename: "Bea" },
+							{ name: "e2", codename: "Cal" },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const hireStandingText = (hireStanding.content[0] as { text: string }).text;
+		expect(hireStanding.isError, hireStandingText).not.toBe(true);
+		expect(hireStandingText).toContain("lifecycle: standing");
+		expect(hireStandingText).toContain("context: reset per task");
+
+		// 2) Standalone temporary explorer pool + a temporary department pool.
+		const hireTemp = await rt.hire([
+			{ name: "te1", codename: "Dex", role: "explorer", department: "", temporary: true },
+			{ name: "w1", codename: "Ada", role: "worker", department: "" },
+			{ name: "tm1", codename: "Mira", role: "manager", department: "audit-tf", temporary: true },
+			{ name: "tde1", codename: "Nora", role: "explorer", department: "audit-tf", temporary: true },
+		]);
+		expect(hireTemp.ok, hireTemp.message).toBe(true);
+
+		const createdTempPool = await rt.handlePoolAction("boss", {
+			action: "create",
+			name: "blind-burst",
+			role: "explorer",
+			temporary: true,
+			members: ["te1"],
+		});
+		expect(createdTempPool.ok, createdTempPool.message).toBe(true);
+		expect(createdTempPool.message).toContain("lifecycle: temporary");
+		expect(createdTempPool.message).toContain("context: reset per task");
+
+		const createdTempDeptPool = await rt.handlePoolAction("tm1", {
+			action: "create",
+			name: "tf-probes",
+			role: "explorer",
+			temporary: true,
+			members: ["tde1"],
+		});
+		expect(createdTempDeptPool.ok, createdTempDeptPool.message).toBe(true);
+
+		// Before any workflow runs, standalone temporary pool is idle-reusable (not armed yet) and accepting work.
+		const initialList = await rt.handlePoolAction("boss", { action: "list" });
+		expect(initialList.ok).toBe(true);
+		expect(initialList.message).toContain("- acceptance");
+		expect(initialList.message).toContain("role: explorer · topology: pool (boss direct) · lifecycle: standing");
+		expect(initialList.message).toContain("context: reset per task · accepting: yes · idle: 2/2 · queued: 0");
+		expect(initialList.message).toContain("- blind-burst");
+		expect(initialList.message).toContain("lifecycle: temporary");
+		expect(initialList.message).toContain("idle-reusable");
+		expect(initialList.message).toContain("held by: none (not armed yet; ready to reuse)");
+
+		// Single-pool filter on `pool({ action: "list", name })` + cross-tier & missing guards.
+		const single = await rt.handlePoolAction("boss", { action: "list", name: "acceptance" });
+		expect(single.ok).toBe(true);
+		expect(single.name).toBe("acceptance");
+		expect(single.message).toContain("- acceptance");
+		expect(single.message).not.toContain("- blind-burst");
+		expect((await rt.handlePoolAction("boss", { action: "list", name: "tf-probes" })).ok).toBe(false);
+		expect((await rt.handlePoolAction("boss", { action: "list", name: "ghost" })).ok).toBe(false);
+
+		// Pool inside a temporary department explicitly states it follows the temporary department lifecycle.
+		const deptList = await rt.handlePoolAction("tm1", { action: "list", name: "tf-probes" });
+		expect(deptList.ok, deptList.message).toBe(true);
+		expect(deptList.message).toContain('topology: pool (dept "audit-tf") · lifecycle: temporary');
+		expect(deptList.message).toContain('follows temporary department "audit-tf"');
+
+		// 3) Launch a live workflow referencing `blind-burst` -> `pool list` & `get_wf` (text + JSON) show exact live workflow reference and `accepting: yes`!
+		const wfRes = await rt.createWf("boss", {
+			name: "Held By Workflow",
+			nodes: {
+				fix: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] },
+				verify: { target: "blind-burst", goal: "Blind verify", independent: true },
+			},
+			edges: ["fix -> verify"],
+		});
+		expect(wfRes.ok, wfRes.message).toBe(true);
+		const wfId = wfRes.wfId!;
+
+		const heldList = await rt.handlePoolAction("boss", { action: "list", name: "blind-burst" });
+		expect(heldList.ok).toBe(true);
+		expect(heldList.message).toContain("accepting: yes");
+		expect(heldList.message).toContain(`held by: 1 live workflow (${wfId})`);
+
+		const bossOrgText = rt.getWfText("boss");
+		expect(bossOrgText).toContain("pool:acceptance");
+		expect(bossOrgText).toContain("standing · reset/task");
+		expect(bossOrgText).toContain("pool:blind-burst[temp]");
+		expect(bossOrgText).toContain("temporary · reset/task · accepting · held by 1 live wf");
+
+		const bossJson = JSON.parse(rt.getWfText("boss", { format: "json" })) as {
+			pools?: Array<{
+				name: string;
+				lifecycle: string;
+				contextPolicy: string;
+				acceptingWork: boolean;
+				release?: {
+					scope: string;
+					armed: boolean;
+					acceptingWork: boolean;
+					liveWorkflowIds: string[];
+					blockers: { liveWorkflows: number; queuedTasks: number; openTasks: number; unmergedWorktrees: number; runningBgTasks: number };
+					condition: string;
+				};
+			}>;
+		};
+		const accPool = bossJson.pools?.find((p) => p.name === "acceptance");
+		expect(accPool).toMatchObject({
+			name: "acceptance",
+			lifecycle: "standing",
+			contextPolicy: "reset_per_task",
+			acceptingWork: true,
+		});
+		expect(accPool?.release).toBeUndefined();
+
+		const burstPool = bossJson.pools?.find((p) => p.name === "blind-burst");
+		expect(burstPool).toMatchObject({
+			name: "blind-burst",
+			lifecycle: "temporary",
+			contextPolicy: "reset_per_task",
+			acceptingWork: true,
+			release: {
+				scope: "drain",
+				armed: false,
+				acceptingWork: true,
+				liveWorkflowIds: [wfId],
+				blockers: {
+					liveWorkflows: 1,
+					queuedTasks: 0,
+					openTasks: 0,
+					unmergedWorktrees: 0,
+					runningBgTasks: 0,
+				},
+			},
+		});
+
+		await rt.finishWf("boss", { wfId, outcome: "cancelled" });
+	});
 });

@@ -81,8 +81,10 @@ import {
 } from "./wf-query-core.js";
 import {
 	buildCapabilitiesSnapshot,
+	buildPoolSnapshot,
 	collectActiveWorkflowOwners,
 	computeOwnedWorkflowLoad,
+	findTemporaryDepartmentAncestor,
 	formatCapabilitiesText,
 	serializeIntegrationPreviewForJson,
 	serializeLiveWorkflowForJson,
@@ -571,26 +573,50 @@ function buildHostOverviewJsonSnapshot(
 
 	// 3) Visible pools in scope (direct-tier for Boss; own department for Manager)
 	const canManageScope = isBoss || actorMember?.role === "manager";
-	const pools: GetWfJsonPool[] = canManageScope
-		? poolsInScope(team, ownerDept).map((p) => {
-				const liveMembers = p.members.filter((m) => Boolean(team.members[m]) && !isUnavailable(m));
-				const active = liveMembers.filter((m) => allocatedTaskByMember.has(m)).length;
-				const queued = [...host.assignedTasks.values()].filter(
-					(t) => t.waitingPool === true && t.pool === p.name,
-				).length;
-				return {
-					name: p.name,
-					role: p.role,
-					department: p.department,
-					temporary: p.temporary === true,
-					total: liveMembers.length,
-					active,
-					available: Math.max(0, liveMembers.length - active),
-					queued,
-					members: [...liveMembers],
-				};
-			})
-		: [];
+	const scopedPools = canManageScope ? poolsInScope(team, ownerDept) : [];
+	const allWorktrees = scopedPools.some((p) => p.temporary === true) ? host.worktreeList() : [];
+	const pools: GetWfJsonPool[] = scopedPools.map((p) => {
+		const liveMembers = p.members.filter((m) => Boolean(team.members[m]) && !isUnavailable(m));
+		const active = liveMembers.filter((m) => allocatedTaskByMember.has(m)).length;
+		const queued = [...host.assignedTasks.values()].filter(
+			(t) => t.waitingPool === true && t.pool === p.name,
+		).length;
+		const memberSet = new Set(p.members);
+		const openMemberTasks = [...host.assignedTasks.values()].filter(
+			(t) => t.waitingPool !== true && memberSet.has(t.target),
+		).length;
+		const unmergedWorktrees = p.temporary
+			? allWorktrees.filter(
+					(wt) =>
+						Boolean(wt.owner) &&
+						memberSet.has(wt.owner!) &&
+						!isScratchWorktree(wt) &&
+						!isSnapshotWorktree(wt) &&
+						!isDepartmentWorktree(wt),
+				).length
+			: 0;
+		const runningBgTasks = p.temporary
+			? p.members.reduce((sum, m) => sum + host.runningBgTasksOf(m).length, 0)
+			: 0;
+		const tempDept = p.temporary ? findTemporaryDepartmentAncestor(team.departments, p.department) : undefined;
+		return buildPoolSnapshot({
+			name: p.name,
+			role: p.role,
+			department: p.department,
+			temporary: p.temporary === true,
+			autoReleasePending: p.autoReleasePending === true,
+			allMembers: p.members,
+			liveMembers,
+			active,
+			queued,
+			liveWorkflows: allLiveWorkflows,
+			openMemberTasks,
+			unmergedWorktrees,
+			runningBgTasks,
+			...(tempDept ? { temporaryDepartment: tempDept } : {}),
+			teamPaused: host.isPaused === true,
+		});
+	});
 
 	// 4) Direct child departments (hierarchically folded)
 	const deptReports = isBoss
@@ -1485,7 +1511,68 @@ export function getWfTextForHost(
 	const readyOutputsByDept = new Map(deptReports.map((r) => [r.department, r.readyUnits.length] as const));
 	const directlyOwnedWfs = visibleWfs.filter((wf) => actorScope.isDirectlyOwnedWorkflow(wf));
 	const wfLoad = computeOwnedWorkflowLoad(directlyOwnedWfs);
-	const activeWfOwners = collectActiveWorkflowOwners(Object.values(ledger.workflows));
+	const allLiveWorkflows = Object.values(ledger.workflows);
+	const activeWfOwners = collectActiveWorkflowOwners(allLiveWorkflows);
+	const ownerDept = actorScope.ownerDept;
+	const orgPools = actor === "boss" || actorMember?.role === "manager" ? poolsInScope(team, ownerDept) : [];
+	const orgWorktrees = orgPools.some((p) => p.temporary === true) ? host.worktreeList() : [];
+	const poolSnapshots = new Map<string, GetWfJsonPool>();
+	for (const p of orgPools) {
+		const liveMembers = p.members.filter(
+			(m) => Boolean(team.members[m]) && !host.stoppingMembers.has(m) && !host.pausedTarget(m),
+		);
+		const memberSet = new Set(p.members);
+		const busySet = new Set<string>();
+		let queued = 0;
+		let openMemberTasks = 0;
+		for (const t of host.assignedTasks.values()) {
+			if (t.waitingPool === true && t.pool === p.name) {
+				queued += 1;
+				continue;
+			}
+			if (memberSet.has(t.target)) {
+				openMemberTasks += 1;
+				if (t.waitingDependency !== true && (t.state === "active" || t.state === "queued") && t.reportedDone !== true) {
+					busySet.add(t.target);
+				}
+			}
+		}
+		const active = liveMembers.filter((m) => busySet.has(m)).length;
+		const unmergedWorktrees = p.temporary
+			? orgWorktrees.filter(
+					(wt) =>
+						Boolean(wt.owner) &&
+						memberSet.has(wt.owner!) &&
+						!isScratchWorktree(wt) &&
+						!isSnapshotWorktree(wt) &&
+						!isDepartmentWorktree(wt),
+				).length
+			: 0;
+		const runningBgTasks = p.temporary
+			? p.members.reduce((sum, m) => sum + host.runningBgTasksOf(m).length, 0)
+			: 0;
+		const tempDept = p.temporary ? findTemporaryDepartmentAncestor(team.departments, p.department) : undefined;
+		poolSnapshots.set(
+			p.name,
+			buildPoolSnapshot({
+				name: p.name,
+				role: p.role,
+				department: p.department,
+				temporary: p.temporary === true,
+				autoReleasePending: p.autoReleasePending === true,
+				allMembers: p.members,
+				liveMembers,
+				active,
+				queued,
+				liveWorkflows: allLiveWorkflows,
+				openMemberTasks,
+				unmergedWorktrees,
+				runningBgTasks,
+				...(tempDept ? { temporaryDepartment: tempDept } : {}),
+				teamPaused: host.isPaused === true,
+			}),
+		);
+	}
 	const orgOverview = formatOrgOverviewTree({
 		owner: actor,
 		team,
@@ -1499,6 +1586,8 @@ export function getWfTextForHost(
 		ownedWorktrees: wfLoad.ownedWorktrees,
 		activeWorkflowOwners: activeWfOwners.owners,
 		activeWorkflowDepartments: activeWfOwners.departments,
+		poolSnapshots,
+		teamPaused: host.isPaused === true,
 	});
 	// Tier-2 overview renders 1-line workflow summaries (full ASCII topology stays in Tier-3 `get_wf({ wfId })`).
 	const wfSection =

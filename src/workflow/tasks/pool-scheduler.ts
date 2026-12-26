@@ -34,6 +34,12 @@ import {
 } from "../task-deps.js";
 import { bumpTaskStateRevision, readTaskLedger } from "../task-store.js";
 import {
+	buildPoolSnapshot,
+	findTemporaryDepartmentAncestor,
+	formatPoolDetailCard,
+	poolContextPolicyLabel,
+} from "../wf-snapshot.js";
+import {
 	isDepartmentWorktree,
 	isScratchWorktree,
 	isSnapshotWorktree,
@@ -394,7 +400,20 @@ export async function handlePoolActionForHost(
 	if (!auth.ok) return { ok: false, message: auth.reason ?? "Refused: pool action unauthorized." };
 
 	if (params.action === "list") {
-		const scoped = poolsInScope(team0, scopeDept);
+		const filterName = params.name?.trim() || "";
+		let scoped = poolsInScope(team0, scopeDept);
+		if (filterName) {
+			const matched = resolvePoolInScope(team0, filterName, scopeDept);
+			if (!matched) {
+				const anywhere = poolBy(team0, filterName);
+				if (anywhere) {
+					const where = anywhere.department ? `department "${anywhere.department}"` : "boss direct tier";
+					return { ok: false, message: `Refused: pool "${anywhere.name}" belongs to ${where}, outside your tier.` };
+				}
+				return { ok: false, message: `Pool "${filterName}" not found in your tier.` };
+			}
+			scoped = [matched];
+		}
 		if (scoped.length === 0) {
 			return {
 				ok: true,
@@ -403,16 +422,48 @@ export async function handlePoolActionForHost(
 					: "No pools in the boss direct tier.",
 			};
 		}
-		const lines = scoped.map((p) => {
-			const idle = p.members.filter((m) => isPoolMemberIdle(host, m));
-			const busy = p.members.length - idle.length;
+		const liveWorkflows = Object.values(readWorkflowLedger(host.paths).workflows);
+		const allWorktrees = scoped.some((p) => p.temporary === true) ? host.worktreeList() : [];
+		const cards = scoped.map((p) => {
+			const liveMembers = p.members.filter(
+				(m) => Boolean(team0.members[m]) && !host.stoppingMembers.has(m) && !host.pausedTarget(m),
+			);
+			const idle = liveMembers.filter((m) => isPoolMemberIdle(host, m));
+			const busy = liveMembers.length - idle.length;
 			const queued = countWaitingPoolTasks(host.assignedTasks, p.name);
-			const tempTag = p.temporary ? " · temporary" : "";
-			const qTag = queued > 0 ? ` · queued:${queued}` : "";
-			const memberNames = p.members.map((m) => `${host.codenameOf(m)}(${m})`).join(", ") || "(empty)";
-			return `- ${p.name} [${p.role}${tempTag}] ${busy}/${p.members.length} busy${qTag} · members: ${memberNames}`;
+			const memberSet = new Set(p.members);
+			const openMemberTasks = [...host.assignedTasks.values()].filter(
+				(t) => t.waitingPool !== true && memberSet.has(t.target),
+			).length;
+			const unmergedWorktrees = p.temporary
+				? allWorktrees.filter((wt) => isBlockingPoolMemberWorktree(wt, memberSet)).length
+				: 0;
+			const runningBgTasks = p.temporary
+				? p.members.reduce((sum, m) => sum + host.runningBgTasksOf(m).length, 0)
+				: 0;
+			const tempDept = p.temporary
+				? findTemporaryDepartmentAncestor(team0.departments, p.department)
+				: undefined;
+			const snap = buildPoolSnapshot({
+				name: p.name,
+				role: p.role,
+				department: p.department,
+				temporary: p.temporary === true,
+				autoReleasePending: p.autoReleasePending === true,
+				allMembers: p.members,
+				liveMembers,
+				active: busy,
+				queued,
+				liveWorkflows,
+				openMemberTasks,
+				unmergedWorktrees,
+				runningBgTasks,
+				...(tempDept ? { temporaryDepartment: tempDept } : {}),
+				teamPaused: host.isPaused === true,
+			});
+			return formatPoolDetailCard(snap, (m) => `${host.codenameOf(m)}(${m})`);
 		});
-		return { ok: true, message: lines.join("\n") };
+		return { ok: true, ...(scoped.length === 1 && filterName ? { name: scoped[0]!.name } : {}), message: cards.join("\n") };
 	}
 
 	const rawName = params.name?.trim() ?? "";
@@ -509,11 +560,12 @@ export async function handlePoolActionForHost(
 		host.reload();
 		hooks.onChange();
 		const memberList = allMembers.map((m) => `${host.codenameOf(m)}(${m})`).join(", ");
+		const lifecycleLabel = temporary ? "temporary" : "standing";
 		return {
 			ok: true,
 			name: poolName,
 			members: allMembers,
-			message: `Created ${temporary ? "temporary " : ""}${role} pool "${poolName}" (${allMembers.length} member(s): ${memberList}). Dispatch tasks directly with target: "${poolName}".`,
+			message: `Created ${temporary ? "temporary " : ""}${role} pool "${poolName}" (lifecycle: ${lifecycleLabel} · context: ${poolContextPolicyLabel(role)} · ${allMembers.length} member(s): ${memberList}). Dispatch tasks directly with target: "${poolName}".`,
 		};
 	}
 
