@@ -23,6 +23,7 @@ import {
 	actingSuperiorOfDepartment,
 	activeManagerOfDepartment,
 	ancestorManagersOf,
+	departmentOf,
 	resolveDepartmentManagerTarget,
 } from "../../team/department.js";
 import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../../team/pool.js";
@@ -63,7 +64,11 @@ import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
 import { readTaskHistoryMap, type TaskHistoryRecord } from "../task-history.js";
 import type { NotificationGuard } from "../wait-barrier.js";
 import { computeActorReadScope } from "../wf-read-model.js";
-import { serializeArchivedWorkflowDefinition, serializeLiveWorkflowDefinition } from "../wf-snapshot.js";
+import {
+	describeWorkflowSettlementMechanics,
+	serializeArchivedWorkflowDefinition,
+	serializeLiveWorkflowDefinition,
+} from "../wf-snapshot.js";
 import {
 	checkpointWorktreeCommit,
 	createCommitSnapshotWorktree,
@@ -1560,6 +1565,27 @@ export function formatWorktreeSummaryLine(host: RuntimeHost, wf: GraphWorkflowRe
 	return parts.join(" · ");
 }
 
+/**
+ * Resolve the standing `dept-*` worktree ID for a non-pipeline manager workflow (prefers persisted
+ * `wf.workspace.worktreeId`, falling back to the live manager node's `host.departmentWorktreeOf(dept)`).
+ */
+export function resolveDepartmentWorktreeIdForWorkflow(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+): string | undefined {
+	if (wf.worktreeId) return undefined;
+	if (wf.workspace?.kind === "department" && wf.workspace.worktreeId?.trim()) {
+		return wf.workspace.worktreeId.trim();
+	}
+	const managerNode = wf.nodeOrder.map((id) => ownNode(wf, id)).find((n) => nodeIsNonReadOnlyManager(host, n));
+	if (!managerNode) return undefined;
+	const mgrMember = findMember(host.team, managerNode.assignedMember ?? managerNode.target ?? "");
+	const deptName = mgrMember ? departmentOf(mgrMember) : undefined;
+	if (!deptName) return undefined;
+	const deptWt = host.departmentWorktreeOf(deptName);
+	return deptWt && existsSync(deptWt.path) ? deptWt.taskId : undefined;
+}
+
 export function formatCompletedOrSettlementCard(
 	host: RuntimeHost,
 	wf: GraphWorkflowRecord,
@@ -1606,9 +1632,17 @@ export function formatCompletedOrSettlementCard(
 	}
 
 	if (awaitingSettlement) {
-		const settleCall = wf.worktreeId
-			? `finish_wf({ wfId: "${wf.id}", merge: true })`
-			: `finish_wf({ wfId: "${wf.id}" })`;
+		const deptWtId = resolveDepartmentWorktreeIdForWorkflow(host, wf);
+		const mech = describeWorkflowSettlementMechanics(
+			wf,
+			deptWtId ? { departmentWorktreeId: deptWtId } : undefined,
+		);
+		const settleCall =
+			mech.mergeMode === "worktree_then_finish_wf" && mech.mergeId
+				? `worktree({ action: "merge", id: "${mech.mergeId}" }) + finish_wf({ wfId: "${wf.id}" })`
+				: mech.mergeMode === "finish_wf"
+					? `finish_wf({ wfId: "${wf.id}", merge: true })`
+					: `finish_wf({ wfId: "${wf.id}" })`;
 		lines.push(
 			`[next] ${settleCall} | create_wf({ wfId: "${wf.id}", ... }) | finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`,
 		);
@@ -1663,11 +1697,18 @@ export function formatBlockedCard(
 		}
 	}
 	const isLoopBlocked = Boolean(node.blockedLoopEdges?.length) || /^loop limit reached on\b/i.test(reason);
-	lines.push(
-		isLoopBlocked
-			? `[next] update_wf({ wfId: "${wf.id}", extendCycles: 2 }) | create_wf({ wfId: "${wf.id}", ... }) | finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`
-			: `[next] create_wf({ wfId: "${wf.id}", ... }) | finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`,
-	);
+	const nextActions: string[] = [];
+	if (isLoopBlocked) {
+		nextActions.push(`update_wf({ wfId: "${wf.id}", extendCycles: 2 })`);
+		if (node.kind === "agent") {
+			nextActions.push(`update_wf({ wfId: "${wf.id}", nodeId: "${node.id}", target: "<executor>", extendCycles: 2 })`);
+		}
+	} else if (node.kind === "agent") {
+		nextActions.push(`update_wf({ wfId: "${wf.id}", nodeId: "${node.id}", target: "<executor>" })`);
+	}
+	nextActions.push(`create_wf({ wfId: "${wf.id}", ... })`);
+	nextActions.push(`finish_wf({ wfId: "${wf.id}", outcome: "cancelled" })`);
+	lines.push(`[next] ${nextActions.join(" | ")}`);
 	return lines.join("\n");
 }
 

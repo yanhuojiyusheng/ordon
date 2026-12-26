@@ -6,8 +6,18 @@ import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
+import { bossWorktreeParametersSchema } from "../../src/tools/boss/worktree.js";
+import {
+	bossCreateWfParametersSchema,
+	bossFinishWfParametersSchema,
+	bossUpdateWfParametersSchema,
+} from "../../src/tools/wf-schema.js";
 import { computeWorktreeContentDigest, computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.js";
 import { normalizeDeliverableFields } from "../../src/workflow/deliverable.js";
+import {
+	formatBlockedCard,
+	formatCompletedOrSettlementCard,
+} from "../../src/workflow/graph/context.js";
 import {
 	computeWorkflowContentDigest,
 	evaluateNodeContentFreshness,
@@ -17,9 +27,13 @@ import {
 import { renderWorkflowGraph } from "../../src/workflow/graph-render.js";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import type { RuntimeHost } from "../../src/workflow/runtime-types.js";
 import { renderAwaitingSettlementWorkflowsBlock } from "../../src/workflow/settlement-summary.js";
 import { readTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.js";
-import { serializeLiveWorkflowForJson } from "../../src/workflow/wf-snapshot.js";
+import {
+	describeWorkflowSettlementMechanics,
+	serializeLiveWorkflowForJson,
+} from "../../src/workflow/wf-snapshot.js";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 async function waitFor(pred: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -806,5 +820,163 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(unreadableJson.contentFreshness).toBe("unknown");
 		expect(unreadableJson.settlement?.runtimeChecks?.freshness).toBe("unknown");
 		expect(unreadableJson.settlement?.evaluation?.freshness).toBe("unknown");
+	});
+
+	it("emits exact Schema-aligned settlement mechanics in JSON, [WF DONE]/[WF BLOCKED] [next], and neutral AWAITING SETTLEMENT dossiers", () => {
+		const now = 1_700_000_000_000;
+		const deptId = "dept-u-64f269d00dd8";
+
+		const pipelineWf = makeWorkflowRecord({
+			id: "wf-pipe1",
+			worktreeId: "wf-pipe1",
+			status: "awaiting_settlement",
+		});
+		const deptWf: GraphWorkflowRecord = {
+			...makeWorkflowRecord({ id: "wf-dept1", status: "awaiting_settlement" }),
+			workspace: {
+				kind: "department",
+				worktreeId: deptId,
+				path: `/tmp/${deptId}`,
+				branch: `steward/${deptId}`,
+				commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			},
+		};
+		const plainWf = makeWorkflowRecord({ id: "wf-plain1", status: "awaiting_settlement" });
+		const completedWf = makeWorkflowRecord({ id: "wf-auto1", status: "completed" });
+
+		// 1) Pure mechanical descriptor covers all 4 cases accurately
+		expect(describeWorkflowSettlementMechanics(pipelineWf)).toEqual({
+			automatic: false,
+			mergeMode: "finish_wf",
+			mergeTool: "finish_wf",
+			mergeId: "wf-pipe1",
+			settleTool: "finish_wf",
+			settleId: "wf-pipe1",
+		});
+		expect(describeWorkflowSettlementMechanics(deptWf)).toEqual({
+			automatic: false,
+			mergeMode: "worktree_then_finish_wf",
+			mergeTool: "worktree",
+			mergeId: deptId,
+			settleTool: "finish_wf",
+			settleId: "wf-dept1",
+		});
+		expect(describeWorkflowSettlementMechanics(plainWf)).toEqual({
+			automatic: false,
+			mergeMode: "none",
+			settleTool: "finish_wf",
+			settleId: "wf-plain1",
+		});
+		expect(describeWorkflowSettlementMechanics(completedWf)).toEqual({
+			automatic: true,
+			mergeMode: "none",
+		});
+
+		// 2) JSON serialization (both standard and compact) exposes settlement mechanics automatically
+		const deptStdJson = serializeLiveWorkflowForJson(deptWf, { now });
+		expect(deptStdJson.settlement).toEqual({
+			automatic: false,
+			mergeMode: "worktree_then_finish_wf",
+			mergeTool: "worktree",
+			mergeId: deptId,
+			settleTool: "finish_wf",
+			settleId: "wf-dept1",
+		});
+		const deptCompactJson = serializeLiveWorkflowForJson(deptWf, { now, detail: "compact" });
+		expect(deptCompactJson.settlement).toEqual(deptStdJson.settlement);
+
+		const pipeCompactJson = serializeLiveWorkflowForJson(pipelineWf, { now, detail: "compact" });
+		expect(pipeCompactJson.settlement).toEqual({
+			automatic: false,
+			mergeMode: "finish_wf",
+			mergeTool: "finish_wf",
+			mergeId: "wf-pipe1",
+			settleTool: "finish_wf",
+			settleId: "wf-pipe1",
+		});
+
+		// 3) Neutral AWAITING SETTLEMENT dossier surfaces Workspace mechanics without prescriptive `merge: true`
+		const dossier = renderAwaitingSettlementWorkflowsBlock([
+			{ wf: deptWf },
+			{ wf: pipelineWf },
+		]).join("\n");
+		expect(dossier).toContain(`Workspace: department ${deptId} (merge: worktree({ action: "merge", id: "${deptId}" }), settle: finish_wf({ wfId: "wf-dept1" }))`);
+		expect(dossier).toContain('Workspace: pipeline wf-pipe1 (merge/settle: finish_wf({ wfId: "wf-pipe1" }))');
+		expect(dossier).not.toContain("merge: true");
+
+		// 4) [WF DONE] & [WF BLOCKED] cards emit exact Schema-validated tool calls in `[next]`
+		const dir = initGitRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		runtimes.push(rt);
+		const fakeHost = {
+			paths,
+			team,
+			cwd: dir,
+			codenameOf: (n: string) => team.members[n]?.codename ?? n,
+			worktreeOf: () => undefined,
+			departmentWorktreeOf: () => undefined,
+		} as unknown as RuntimeHost;
+
+		const deptDoneCard = formatCompletedOrSettlementCard(fakeHost, deptWf, true);
+		expect(deptDoneCard).toContain(
+			`[next] worktree({ action: "merge", id: "${deptId}" }) + finish_wf({ wfId: "wf-dept1" }) | create_wf({ wfId: "wf-dept1", ... }) | finish_wf({ wfId: "wf-dept1", outcome: "cancelled" })`,
+		);
+		const pipeDoneCard = formatCompletedOrSettlementCard(fakeHost, pipelineWf, true);
+		expect(pipeDoneCard).toContain(
+			'[next] finish_wf({ wfId: "wf-pipe1", merge: true }) | create_wf({ wfId: "wf-pipe1", ... }) | finish_wf({ wfId: "wf-pipe1", outcome: "cancelled" })',
+		);
+
+		const loopBlockedAgentWf: GraphWorkflowRecord = {
+			...pipelineWf,
+			id: "wf-blk-agent",
+			status: "blocked",
+			nodes: {
+				...pipelineWf.nodes,
+				work: { ...pipelineWf.nodes.work!, state: "blocked", blockedLoopEdges: ["e2"] },
+			},
+		};
+		const loopAgentCard = formatBlockedCard(fakeHost, loopBlockedAgentWf, loopBlockedAgentWf.nodes.work!, "loop limit reached on eval -> work (2/2)");
+		expect(loopAgentCard).toContain('update_wf({ wfId: "wf-blk-agent", extendCycles: 2 })');
+		expect(loopAgentCard).toContain('update_wf({ wfId: "wf-blk-agent", nodeId: "work", target: "<executor>", extendCycles: 2 })');
+
+		const nonLoopRunNode = {
+			id: "checks",
+			kind: "run" as const,
+			run: ["pnpm test"],
+			pipe: "summary" as const,
+			state: "blocked" as const,
+			activations: 1,
+			updatedAt: now,
+		};
+		const runBlockedCard = formatBlockedCard(fakeHost, loopBlockedAgentWf, nonLoopRunNode, "Run command failed");
+		expect(runBlockedCard).not.toContain("target:");
+
+		// 5) Schema-parity guard: every `<tool>({ key: ... })` call emitted in [next] / dossier must use ONLY real TypeBox schema keys!
+		const schemaKeysByTool: Record<string, Set<string>> = {
+			worktree: new Set(Object.keys(bossWorktreeParametersSchema.properties)),
+			finish_wf: new Set(Object.keys(bossFinishWfParametersSchema.properties)),
+			update_wf: new Set(Object.keys(bossUpdateWfParametersSchema.properties)),
+			create_wf: new Set(Object.keys(bossCreateWfParametersSchema.properties)),
+		};
+		const callRe = /\b(worktree|finish_wf|update_wf|create_wf)\(\{([^}]*)\}\)/g;
+		const keyRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*:/g;
+		const allEmittedText = [deptDoneCard, pipeDoneCard, loopAgentCard, runBlockedCard, dossier].join("\n");
+		let matchedCalls = 0;
+		for (const callMatch of allEmittedText.matchAll(callRe)) {
+			matchedCalls += 1;
+			const toolName = callMatch[1]!;
+			const body = callMatch[2]!;
+			const validKeys = schemaKeysByTool[toolName]!;
+			for (const km of body.matchAll(keyRe)) {
+				const key = km[1]!;
+				expect(validKeys.has(key), `suggested ${toolName}({ ${key}: ... }) uses nonexistent schema parameter "${key}"`).toBe(true);
+			}
+		}
+		expect(matchedCalls).toBeGreaterThanOrEqual(10);
 	});
 });

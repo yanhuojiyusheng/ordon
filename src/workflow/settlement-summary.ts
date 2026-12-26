@@ -25,7 +25,7 @@ import {
 	normalizeVerificationCommand,
 	type WorktreeVerificationEntry,
 } from "./verification.ts";
-import { relOutputPath as projectRelativePath } from "./wf-snapshot.ts";
+import { describeWorkflowSettlementMechanics, relOutputPath as projectRelativePath } from "./wf-snapshot.ts";
 import { shortContentDigest } from "./worktree-fingerprint.ts";
 
 export interface SettlementDiffInfo {
@@ -61,6 +61,8 @@ export interface SettlementWorkflowInput {
 	liveContentDigest?: string;
 	/** True when a worktree-backed workflow's live content could not be read (fail-closed `unknown`). */
 	contentDigestUnreadable?: boolean;
+	/** Optional live standing department worktree ID fallback (`dept-*`) when `wf.workspace` was not persisted. */
+	departmentWorktreeId?: string;
 }
 
 const ownNodeOf = (wf: GraphWorkflowRecord, id: string): GraphNodeRecord | undefined =>
@@ -401,6 +403,18 @@ export function renderAwaitingSettlementWorkflowsBlock(inputs: readonly Settleme
 				? " · Output: unknown (worktree unreadable)"
 				: "";
 		lines.push(`    Writers: ${writers}${outputPart}`);
+
+		const mech = describeWorkflowSettlementMechanics(
+			wf,
+			item.departmentWorktreeId ? { departmentWorktreeId: item.departmentWorktreeId } : undefined,
+		);
+		if (mech.mergeMode === "worktree_then_finish_wf" && mech.mergeId) {
+			lines.push(
+				`    Workspace: department ${mech.mergeId} (merge: worktree({ action: "merge", id: "${mech.mergeId}" }), settle: finish_wf({ wfId: "${wf.id}" }))`,
+			);
+		} else if (mech.mergeMode === "finish_wf" && wf.worktreeId) {
+			lines.push(`    Workspace: pipeline ${wf.worktreeId} (merge/settle: finish_wf({ wfId: "${wf.id}" }))`);
+		}
 
 		const observedChecks = formatRuntimeChecks(
 			wf,

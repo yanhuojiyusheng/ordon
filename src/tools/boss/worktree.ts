@@ -7,7 +7,7 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 import { inspectWorktreeDeliveryState, isDepartmentWorktree } from "../../workflow/worktree.js";
 import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.js";
 
-const parameters = Type.Object({
+export const bossWorktreeParametersSchema = Type.Object({
 	action: Type.Enum(["list", "show", "snapshot", "merge", "sync", "drop", "prune"], {
 		description:
 			"list=active worktrees, show=diffs or integration conflict preview, snapshot=materialize clean combined integration checkout (snap-*) for bg_task verification, merge=merge standing dept-* branch into base (use finish_wf for wf-*), sync=pull latest base branch commits into idle wf-*/dept-* worktree, drop=discard snapshot/orphan/non-workflow worktree, prune=clean stale/merged/idle snapshots",
@@ -78,6 +78,7 @@ const parameters = Type.Object({
 	),
 	dryRun: Type.Optional(Type.Boolean({ description: "prune: preview without deleting" })),
 });
+const parameters = bossWorktreeParametersSchema;
 
 export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
 	return {

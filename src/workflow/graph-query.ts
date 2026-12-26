@@ -25,6 +25,7 @@ import {
 	WF_NOT_FOUND_PREFIX,
 	type WorkflowEngineHooks,
 } from "./graph-engine.js";
+import { resolveDepartmentWorktreeIdForWorkflow } from "./graph/context.js";
 import {
 	computeWorkflowContentDigest,
 	isWorkflowVerificationStaleAfterSync,
@@ -322,6 +323,7 @@ function buildSettlementWorkflowInput(
 		});
 	}
 
+	const departmentWorktreeId = resolveDepartmentWorktreeIdForWorkflow(host, wf);
 	return {
 		wf,
 		formatMember: (name: string) => (name === "boss" ? "boss" : `${host.codenameOf(name)}(${name})`),
@@ -332,6 +334,7 @@ function buildSettlementWorkflowInput(
 		...(liveFingerprint ? { liveFingerprint } : {}),
 		...(liveContentDigest ? { liveContentDigest } : {}),
 		...(contentDigestUnreadable ? { contentDigestUnreadable: true } : {}),
+		...(departmentWorktreeId ? { departmentWorktreeId } : {}),
 	};
 }
 
@@ -540,8 +543,9 @@ function buildHostOverviewJsonSnapshot(
 			? visibleWfs.filter((wf) => actorScope.canOwnWorkflow(wf) && (wf.status === "awaiting_settlement" || wf.status === "blocked"))
 			: visibleWfs;
 	const settlementCtx = createHostSettlementQueryContext(host);
-	const workflows = filteredWfs.map((wf) =>
-		serializeLiveWorkflowForJson(wf, {
+	const workflows = filteredWfs.map((wf) => {
+		const deptWtId = wf.status === "awaiting_settlement" ? resolveDepartmentWorktreeIdForWorkflow(host, wf) : undefined;
+		return serializeLiveWorkflowForJson(wf, {
 			now,
 			projectRoot: host.paths.projectRoot,
 			membersRoot: host.paths.members,
@@ -550,9 +554,10 @@ function buildHostOverviewJsonSnapshot(
 			...((includeSettlementDetails && wf.status === "awaiting_settlement") || includeDiff
 				? { settlementInput: buildSettlementWorkflowInput(host, wf, settlementCtx) }
 				: {}),
+			...(deptWtId ? { departmentWorktreeId: deptWtId } : {}),
 			detail,
-		}),
-	);
+		});
+	});
 	const integrationPreview = includeIntegration
 		? attachHostIntegrationPreview(
 				host,

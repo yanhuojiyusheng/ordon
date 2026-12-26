@@ -1297,7 +1297,7 @@ function canonicalDiskPath(dir: string): string {
 function findDiskDeptWorktreeInfo(
 	stewardRoot: string,
 	deptName: string,
-): { path: string; branch?: string } | undefined {
+): { taskId?: string; path: string; branch?: string } | undefined {
 	const clean = deptName.trim();
 	if (!clean) return undefined;
 	const indexDir = join(stewardRoot, WORKTREE_INDEX_DIR_NAME);
@@ -1315,14 +1315,38 @@ function findDiskDeptWorktreeInfo(
 			const parsed = JSON.parse(text) as Record<string, unknown>;
 			if (parsed.kind !== "department") continue;
 			const dept = typeof parsed.department === "string" ? parsed.department.trim() : "";
+			const taskId = typeof parsed.taskId === "string" ? parsed.taskId.trim() : "";
 			const wtPath = typeof parsed.path === "string" ? parsed.path.trim() : "";
 			const branch = typeof parsed.branch === "string" ? parsed.branch.trim() : "";
 			const contained = wtPath ? diskStatePathInside(stewardRoot, wtPath) : undefined;
 			if (dept === clean && contained && existsSync(contained)) {
-				return { path: contained, ...(branch ? { branch } : {}) };
+				return { ...(taskId ? { taskId } : {}), path: contained, ...(branch ? { branch } : {}) };
 			}
 		} catch {
 			// Skip unreadable entries.
+		}
+	}
+	return undefined;
+}
+
+function resolveDiskDepartmentWorktreeIdForWorkflow(
+	stewardRoot: string,
+	diskTeam: DiskTeamJson,
+	wf: GraphWorkflowRecord,
+): string | undefined {
+	if (wf.worktreeId) return undefined;
+	if (wf.workspace?.kind === "department" && wf.workspace.worktreeId?.trim()) {
+		return wf.workspace.worktreeId.trim();
+	}
+	const rawMembers = diskTeam.members ?? {};
+	for (const id of wf.nodeOrder) {
+		const n = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
+		if (!n || n.kind !== "agent" || n.readOnly) continue;
+		const who = n.assignedMember ?? n.target;
+		const meta = who ? rawMembers[who] : undefined;
+		if (meta?.role === "manager" && meta.department?.trim()) {
+			const info = findDiskDeptWorktreeInfo(stewardRoot, meta.department.trim());
+			if (info?.taskId) return info.taskId;
 		}
 	}
 	return undefined;
@@ -1567,6 +1591,10 @@ function buildDiskSettlementWorkflowInput(
 		...(liveFingerprint ? { liveFingerprint } : {}),
 		...(liveContentDigest ? { liveContentDigest } : {}),
 		...(contentDigestUnreadable ? { contentDigestUnreadable: true } : {}),
+		...(() => {
+			const deptWtId = resolveDiskDepartmentWorktreeIdForWorkflow(stewardRoot, diskTeam, wf);
+			return deptWtId ? { departmentWorktreeId: deptWtId } : {};
+		})(),
 	};
 }
 
@@ -2860,8 +2888,12 @@ function buildDiskOverviewJsonSnapshot(input: {
 			? ownedWorkflows.filter((wf) => wf.status === "awaiting_settlement" || wf.status === "blocked")
 			: visibleWorkflows;
 	const diskSettlementCtx = createDiskSettlementQueryContext();
-	const workflows = filteredWfs.map((wf) =>
-		serializeLiveWorkflowForJson(wf, {
+	const workflows = filteredWfs.map((wf) => {
+		const deptWtId =
+			wf.status === "awaiting_settlement"
+				? resolveDiskDepartmentWorktreeIdForWorkflow(stewardRoot, diskTeam, wf)
+				: undefined;
+		return serializeLiveWorkflowForJson(wf, {
 			now,
 			...(projectRoot ? { projectRoot } : {}),
 			membersRoot,
@@ -2870,9 +2902,10 @@ function buildDiskOverviewJsonSnapshot(input: {
 			...((includeSettlementDetails && wf.status === "awaiting_settlement") || includeDiff
 				? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks, diskSettlementCtx) }
 				: {}),
+			...(deptWtId ? { departmentWorktreeId: deptWtId } : {}),
 			detail,
-		}),
-	);
+		});
+	});
 	const integrationPreview = includeIntegration
 		? attachDiskIntegrationPreview(
 				stewardRoot,

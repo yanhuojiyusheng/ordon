@@ -184,7 +184,29 @@ export interface GetWfJsonOutput {
 	path?: string;
 }
 
+export interface GetWfJsonSettlementMechanics {
+	/** True when the workflow auto-completes without calling `finish_wf`. */
+	automatic: boolean;
+	/** Mechanical merge path when accepting changes: `"finish_wf"` (`wt/<wfId>`), `"worktree_then_finish_wf"` (`dept-*`), or `"none"`. */
+	mergeMode: "finish_wf" | "worktree_then_finish_wf" | "none";
+	/** Exact tool name that performs the merge (omitted when `mergeMode === "none"`). */
+	mergeTool?: "finish_wf" | "worktree";
+	/** Exact target ID for `mergeTool` (`wf.id` for `finish_wf`, or `dept-*` worktreeId for `worktree({ action: "merge", id })`). */
+	mergeId?: string;
+	/** Exact tool required to settle/close the workflow (omitted when `automatic === true`). */
+	settleTool?: "finish_wf";
+	/** Exact workflow ID for `settleTool`. */
+	settleId?: string;
+}
+
 export interface GetWfJsonSettlement {
+	/** Objective settlement/merge mechanics for this workflow (never a prescriptive recommendation to merge). */
+	automatic?: boolean;
+	mergeMode?: "finish_wf" | "worktree_then_finish_wf" | "none";
+	mergeTool?: "finish_wf" | "worktree";
+	mergeId?: string;
+	settleTool?: "finish_wf";
+	settleId?: string;
 	diff?: { files: number; added: number; deleted: number; binary?: number; touchedFiles?: string[]; provenance: "observed" };
 	/** Set to `"unknown"` when the workflow has a worktree whose diff could not be observed. */
 	diffStatus?: "unknown";
@@ -1299,6 +1321,18 @@ export function toCompactJsonWorkflow(wf: GetWfJsonWorkflow, options?: { keepSli
 		...(risksCount ? { risksCount } : {}),
 		...(drift ? { drift } : {}),
 		...(diffSummary ? { diffSummary } : {}),
+		...(wf.status === "awaiting_settlement" && wf.settlement?.mergeMode !== undefined
+			? {
+					settlement: {
+						...(wf.settlement.automatic !== undefined ? { automatic: wf.settlement.automatic } : {}),
+						mergeMode: wf.settlement.mergeMode,
+						...(wf.settlement.mergeTool ? { mergeTool: wf.settlement.mergeTool } : {}),
+						...(wf.settlement.mergeId ? { mergeId: wf.settlement.mergeId } : {}),
+						...(wf.settlement.settleTool ? { settleTool: wf.settlement.settleTool } : {}),
+						...(wf.settlement.settleId ? { settleId: wf.settlement.settleId } : {}),
+					},
+				}
+			: {}),
 		...(wf.integration ? { integration: wf.integration } : {}),
 	};
 }
@@ -1313,6 +1347,8 @@ export function serializeLiveWorkflowForJson(
 		includeDeliverableBodies?: boolean;
 		includeNotesFor?: { actor: string; isOwner: boolean };
 		settlementInput?: SettlementWorkflowInput;
+		/** Optional live `dept-*` worktree ID fallback when `wf.workspace` was not persisted on a legacy manager workflow. */
+		departmentWorktreeId?: string;
 		liveContentDigest?: string;
 		contentDigestUnreadable?: boolean;
 		detail?: GetWfDetailLevel;
@@ -1448,6 +1484,12 @@ export function serializeLiveWorkflowForJson(
 		if (Object.keys(filtered).length > 0) notes = filtered;
 	}
 
+	const deptWtId = options.departmentWorktreeId ?? options.settlementInput?.departmentWorktreeId;
+	const settlementMechanics =
+		wf.status === "awaiting_settlement" || options.settlementInput
+			? describeWorkflowSettlementMechanics(wf, deptWtId ? { departmentWorktreeId: deptWtId } : undefined)
+			: undefined;
+
 	let settlement: GetWfJsonSettlement | undefined;
 	if (options.settlementInput) {
 		const s = options.settlementInput;
@@ -1458,6 +1500,7 @@ export function serializeLiveWorkflowForJson(
 			.filter((x): x is string => Boolean(x));
 		const selfReportedChecks = selfReports.length > 0 ? redactShort([...new Set(selfReports)].join(" ; "), 160) : undefined;
 		settlement = {
+			...(settlementMechanics ?? {}),
 			...(s.diff
 				? {
 						diff: {
@@ -1487,6 +1530,8 @@ export function serializeLiveWorkflowForJson(
 			...(selfReportedChecks ? { selfReportedChecks } : {}),
 			...(evaluation ? { evaluation } : {}),
 		};
+	} else if (settlementMechanics) {
+		settlement = { ...settlementMechanics };
 	}
 
 	const name = redactShort(wf.name, 80);
@@ -2018,4 +2063,50 @@ export function collectActiveWorkflowOwners(workflows: Iterable<GraphWorkflowRec
 		if (dept && wf.owner !== "boss") departments.add(dept);
 	}
 	return { owners, departments };
+}
+
+/**
+ * Derive exact, Schema-aligned mechanical settlement metadata for a workflow (`finish_wf` vs
+ * `worktree({ action: "merge", id }) + finish_wf` vs no-worktree `finish_wf` vs auto-completed).
+ *
+ * Pure and strip-types safe so Host `get_wf`, Rack `get_wf`, `[WF DONE]` cards, and `AWAITING SETTLEMENT`
+ * dossiers all agree 100% on the required merge/settle tool and target ID.
+ */
+export function describeWorkflowSettlementMechanics(
+	wf: Pick<GraphWorkflowRecord, "id" | "status" | "worktreeId" | "workspace">,
+	options?: { departmentWorktreeId?: string },
+): GetWfJsonSettlementMechanics {
+	if (wf.status === "completed" || wf.status === "cancelled") {
+		return { automatic: true, mergeMode: "none" };
+	}
+	if (wf.worktreeId?.trim()) {
+		return {
+			automatic: false,
+			mergeMode: "finish_wf",
+			mergeTool: "finish_wf",
+			mergeId: wf.id,
+			settleTool: "finish_wf",
+			settleId: wf.id,
+		};
+	}
+	const deptWtId =
+		(wf.workspace?.kind === "department" ? wf.workspace.worktreeId?.trim() : undefined) ||
+		options?.departmentWorktreeId?.trim() ||
+		undefined;
+	if (deptWtId) {
+		return {
+			automatic: false,
+			mergeMode: "worktree_then_finish_wf",
+			mergeTool: "worktree",
+			mergeId: deptWtId,
+			settleTool: "finish_wf",
+			settleId: wf.id,
+		};
+	}
+	return {
+		automatic: false,
+		mergeMode: "none",
+		settleTool: "finish_wf",
+		settleId: wf.id,
+	};
 }
