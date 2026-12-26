@@ -26,6 +26,9 @@
 
 ### Fixed
 
+- Nested review loops preserve their outer entry across definition exports. Changes queries keep baseline summaries that fit the requested budget and report omitted fields accurately.
+- Settling queued pool tasks retries deferred department cleanup. Moving a manager into a nested temporary department no longer triggers premature removal of the subtree.
+- After reload or rack failure, only the waiting task resumes its wait. Queued tasks for the same member still receive their own prompts.
 - Updating only `join` on a waiting agent or command now preserves its executable configuration. Cyclic workflows select entries within source cycles so downstream tasks cannot start prematurely.
 - `get_wf` changes JSON respects `maxChars` while retaining the scope and generation timestamp. Reports preserve numeric `tokenShare` statistics and common chained code expressions.
 - Department suspension and dissolution now check for unclaimed pool tasks. Moving a temporary department's manager triggers another release check.
