@@ -26,6 +26,11 @@
 
 ### Fixed
 
+- Updating only `join` on a waiting agent or command now preserves its executable configuration. Cyclic workflows select entries within source cycles so downstream tasks cannot start prematurely.
+- `get_wf` changes JSON respects `maxChars` while retaining the scope and generation timestamp. Reports preserve numeric `tokenShare` statistics and common chained code expressions.
+- Department suspension and dissolution now check for unclaimed pool tasks. Moving a temporary department's manager triggers another release check.
+- Snapshot cleanup protects active and draining reviews and defers deletion when the workflow ledger cannot be read.
+- Restored waits keep their own replies separate from subsequent assignments. Explorer prompt acknowledgements now allow time for extended context distillation.
 - **Preserve distinct external `#ref` workflow edges**: `create_wf` / `update_wf` no longer silently drop edges that share `from`/`to`/`when` but select different upstream nodes via `#ref` (e.g. `wf-a#scan -> fix` and `wf-a#tests -> fix` both survive), edge states now follow `(from, to, when, ref)` across in-flight `addEdges` / `removeEdges` edits, `removeEdges` matches an explicit `#ref`, exact duplicate edges stay idempotent, and redeclaring the same edge with conflicting annotations (`max`, `pipe`, `group`, `failFast`, `drain`) is refused with a clear error instead of silently keeping the first.
 - Fixed a Catch-22 lifecycle deadlock where a workflow step task left in `tasks.json` as `pending_review` after its owning workflow had already archived (`completed`) blocked Boss root closure while both `finish_wf(stepTaskId)` and `finish_wf(wfId)` refused to close it, and ensured in-flight `pending` step turns on still-open workflows are preserved during orphan sweeps so concurrent cascade cancellations remain consistent.
 
