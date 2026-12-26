@@ -1095,6 +1095,90 @@ it("stop re-validation failure after quiesce does not wake a mode=any waiting as
 	}
 });
 
+it("fire settles a boss mode=all wait barrier with one aggregate receipt and no WAIT OVER double wake", async () => {
+	// Red/green: after the stop is committed the ledger rows are gone; the roster finish callback's `checkWaitStalls()` ran
+	// before `notifyStoppedTasks`, misread the still-armed barrier as an orphan and steered `[steward WAIT OVER]`, then the
+	// deferred notification fired a second `stopped/cancelled` steer.
+	const f = makeRuntime("fire-barrier-single");
+	try {
+		f.openGate("w1");
+		const a = await f.runtime.talk("w1", "subtask A");
+		f.runtime.armWaitBarrier("boss", { tasks: [a.taskId], mode: "all" });
+		f.runtime.setBossState("waiting");
+		f.bossMsgs.length = 0;
+
+		const fired = await f.runtime.fire(["w1"]);
+		expect(fired.ok, `fire must succeed: ${fired.message}`).toBe(true);
+		expect(f.barrier("boss"), "the barrier must be settled and released").toBeFalsy();
+		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+		const msg = f.bossMsgs[0]!;
+		expect(msg.delivery, `the aggregate receipt keeps the queue delivery: ${JSON.stringify(msg)}`).toBe("queue");
+		expect(msg.text, `the receipt must be the merged batch receipt: ${msg.text}`).toContain("[steward batch receipt]");
+		expect(msg.text, `the receipt must carry the cancelled task: ${msg.text}`).toContain(a.taskId);
+		expect(msg.text, `the receipt must carry the cancelled closeout: ${msg.text}`).toContain("stopped/cancelled");
+		expect(msg.text, `no WAIT OVER double wake may be emitted: ${msg.text}`).not.toContain("WAIT OVER");
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("department suspend settles a boss mode=all wait barrier with one aggregate receipt and no WAIT OVER double wake", async () => {
+	const f = makeRuntime("suspend-barrier-single", [
+		{ name: "sm", codename: "Lead", role: "manager", department: "ops" },
+		{ name: "sw", codename: "Cy", role: "worker", department: "ops" },
+	]);
+	try {
+		f.openGate("sw");
+		const a = await f.runtime.talk("sw", "subtask A");
+		f.runtime.armWaitBarrier("boss", { tasks: [a.taskId], mode: "all" });
+		f.runtime.setBossState("waiting");
+		f.bossMsgs.length = 0;
+
+		const suspended = await f.runtime.suspendDepartment("ops");
+		expect(suspended.ok, `suspend must succeed: ${suspended.message}`).toBe(true);
+		expect(f.barrier("boss"), "the barrier must be settled and released").toBeFalsy();
+		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+		const msg = f.bossMsgs[0]!;
+		expect(msg.delivery, `the aggregate receipt keeps the queue delivery: ${JSON.stringify(msg)}`).toBe("queue");
+		expect(msg.text, `the receipt must be the merged batch receipt: ${msg.text}`).toContain("[steward batch receipt]");
+		expect(msg.text, `the receipt must carry the cancelled task: ${msg.text}`).toContain(a.taskId);
+		expect(msg.text, `the receipt must carry the cancelled closeout: ${msg.text}`).toContain("stopped/cancelled");
+		expect(msg.text, `no WAIT OVER double wake may be emitted: ${msg.text}`).not.toContain("WAIT OVER");
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("temporary release teardown settles a boss mode=all wait barrier with one aggregate receipt and no WAIT OVER double wake", async () => {
+	// Covers the shared `finalizeArchivedMemberTeardown` path used by temporary member auto-release and temporary pool release.
+	const f = makeRuntime("temp-release-barrier-single", [
+		{ name: "tw1", codename: "Tw", role: "worker", department: "", temporary: true },
+	]);
+	try {
+		f.openGate("tw1");
+		const a = await f.runtime.talk("tw1", "subtask A");
+		f.runtime.armWaitBarrier("boss", { tasks: [a.taskId], mode: "all" });
+		f.runtime.setBossState("waiting");
+		f.bossMsgs.length = 0;
+
+		const released = await f.runtime.fire(["tw1"], "boss", { archive: true });
+		expect(released.ok, `temporary release must succeed: ${released.message}`).toBe(true);
+		expect(f.barrier("boss"), "the barrier must be settled and released").toBeFalsy();
+		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+		const msg = f.bossMsgs[0]!;
+		expect(msg.delivery, `the aggregate receipt keeps the queue delivery: ${JSON.stringify(msg)}`).toBe("queue");
+		expect(msg.text, `the receipt must be the merged batch receipt: ${msg.text}`).toContain("[steward batch receipt]");
+		expect(msg.text, `the receipt must carry the cancelled task: ${msg.text}`).toContain(a.taskId);
+		expect(msg.text, `the receipt must carry the cancelled closeout: ${msg.text}`).toContain("stopped/cancelled");
+		expect(msg.text, `no WAIT OVER double wake may be emitted: ${msg.text}`).not.toContain("WAIT OVER");
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
 it("blind spot B: when task wrap-up exits early on an externally deleted row or an ownership rejection it fabricates no delivery but still releases the waiting barrier", async () => {
 	const f = makeRuntime("blindspot-b");
 	try {

@@ -477,6 +477,10 @@ export async function stopMemberWorkForHost<T>(
 			);
 			// The stop is final (roster re-validated and committed, ledger cleared): only now settle wait barriers and wake assigners.
 			host.notifyStoppedTasks(interrupted);
+			// `notifyWaitersTaskEnded` already runs `checkWaitStalls(wokenOwners)` for non-empty items (so those owners are settled
+			// and marked as woken, never re-woken as orphans); only when nothing was interrupted (e.g. firing an idle member) does
+			// that sweep never run, so trigger it here for other waiters. While paused/stopped `checkWaitStalls` is a no-op anyway.
+			if (interrupted.length === 0) host.checkWaitStalls();
 			return result;
 		} catch (error) {
 			// Stop/re-validation failure: the member is still on duty and not a byte of disk ledger changed, so same-generation tasks must be able to continue in this process;
@@ -734,7 +738,6 @@ export async function fireForHost(
 		// rescanning by target name here would unconditionally wipe records rewritten inside the stop window (and wipe others' new work).
 		if (actor !== "boss") host.markBossExternalStateChange();
 		host.broadcastMemberContexts(false);
-		host.checkWaitStalls();
 		host.onChange();
 		const list = fired.map((member) => `${member.codename}(${member.name})`).join(", ");
 		// Hand the identities back so the caller can remove pause snapshots: the caller must not guess via `locate` — these are the ones
@@ -1133,7 +1136,6 @@ export async function suspendDepartmentForHost(
 		// Ledger cleanup happens only in `clearStoppedLedger` (in-lock, after the roster commit, precisely by snapshot identity):
 		// rescanning by target name here would unconditionally wipe records rewritten inside the stop window (and wipe others' new work).
 		host.broadcastMemberContexts(false);
-		host.checkWaitStalls();
 		host.onChange();
 		const list = fired.map((member) => `${member.codename}(${member.name})`).join(", ");
 		// Like fire: hand the identities back so the caller can remove pause snapshots. The third point is "the ones actually hit on the pre-stop roster":

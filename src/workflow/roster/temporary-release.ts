@@ -121,7 +121,7 @@ function finalizeArchivedMemberTeardown(
 	});
 	if (options.markBossExternal) host.markBossExternalStateChange();
 	host.broadcastMemberContexts(false);
-	host.checkWaitStalls();
+	// The wait-stall sweep runs in stopMemberWorkForHost once waiters are notified, so a mode="all" barrier settles before being inspected.
 	host.onChange();
 }
 
