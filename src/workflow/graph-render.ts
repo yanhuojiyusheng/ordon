@@ -124,7 +124,10 @@ function describeNode(
 			parts.push(`join:${node.join}${node.cancelRest ? "+fast" : ""}`);
 		}
 	} else if (node.kind === "join") {
-		parts.push(`join: ${node.join ?? "all"}${node.cancelRest ? " (cancelRest)" : ""}`);
+		const extras: string[] = [];
+		if (node.cancelRest) extras.push("cancelRest");
+		if (node.onFail) extras.push(`onFail=${node.onFail}`);
+		parts.push(`join: ${node.join ?? "all"}${extras.length ? ` (${extras.join(", ")})` : ""}`);
 	} else {
 		const cmds = node.run ?? [];
 		parts.push(`run: ${clip(cmds[0] ?? "", 40)}${cmds.length > 1 ? ` (+${cmds.length - 1})` : ""}`);

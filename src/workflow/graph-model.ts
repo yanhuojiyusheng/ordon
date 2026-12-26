@@ -39,6 +39,10 @@ export type GraphNodeKind = (typeof GRAPH_NODE_KINDS)[number];
 /** Multi-input synchronization policy: `"all"` (every incoming branch must fire), `"any"` (1-of-N), or integer `K` (`1..MAX_GRAPH_NODES` quorum). */
 export type GraphJoinPolicy = "all" | "any" | number;
 
+/** Failure-handling policy on a `join` gate when its required threshold becomes unreachable while siblings are still running. */
+export const GRAPH_JOIN_ON_FAIL_MODES = ["collect", "cancel", "drain"] as const;
+export type GraphJoinOnFailMode = (typeof GRAPH_JOIN_ON_FAIL_MODES)[number];
+
 export function formatJoinPolicyLabel(join: GraphJoinPolicy, totalInputs?: number): string {
 	if (join === "all") return totalInputs !== undefined ? `all (${totalInputs})` : "all";
 	if (join === "any") return "any";
@@ -160,6 +164,7 @@ export interface GraphNodeInput {
 	refs?: string[];
 	join?: GraphJoinPolicy;
 	cancelRest?: boolean;
+	onFail?: GraphJoinOnFailMode;
 }
 
 export interface GraphEdgeObjectInput {
@@ -170,6 +175,7 @@ export interface GraphEdgeObjectInput {
 	pipe?: GraphPipeMode;
 	ref?: string;
 	failFast?: boolean;
+	drain?: boolean;
 	group?: string;
 	loopGroup?: string;
 }
@@ -186,6 +192,8 @@ export interface GraphEdge {
 	ref?: string;
 	/** Immediate sibling cancellation on back-edge trigger instead of draining parallel loop siblings. */
 	failFast?: boolean;
+	/** Immediate loop re-entry on fail while keeping running read-only siblings draining on their pinned `@cN` snapshot to steer late findings into the rework target. */
+	drain?: boolean;
 	/** Shared cycle budget group across multiple loop edges (e.g. expanded from `{a, b} -> fix (fail, max=2)`). */
 	loopGroup?: string;
 	/** Closes a cycle along the DFS tree from `entryNodes` / external inputs (drives loop-body reset on re-entry). */
@@ -282,6 +290,14 @@ export interface GraphNodeRecord {
 	join?: GraphJoinPolicy;
 	/** When true alongside `join`, cancels remaining in-flight upstream sibling branches on early pass (`race`/`quorum`) or early fail (`failFast`). */
 	cancelRest?: boolean;
+	/** Failure-remaining policy when `join` fails early: `"collect"` (wait for all), `"cancel"` (abort remaining), or `"drain"` (rework immediately while remaining finish on pinned `@cN` snapshot and steer late findings). */
+	onFail?: GraphJoinOnFailMode;
+	/** Ephemeral pinned `kind: "snapshot"` worktree id bound while a drain-enabled read-only evaluation is running. */
+	snapshotWorktreeId?: string;
+	/** Git commit SHA captured when `snapshotWorktreeId` was bound. */
+	snapshotCommit?: string;
+	/** Monotonic content revision (`cN`) captured when `snapshotWorktreeId` was bound. */
+	snapshotRev?: number;
 	/** Live step task bound to the current activation (agent nodes). */
 	taskId?: string;
 	/** Earlier step task ids from previous activations in this round. */
@@ -677,6 +693,24 @@ export interface GraphPendingLoopReentry {
 	sinceAt: number;
 }
 
+/**
+ * In-flight parallel read-only evaluation detached by `drain` / `onFail: "drain"` so speculative rework
+ * starts immediately on `wt/<wfId>` while this task finishes on its pinned `@cN` snapshot and steers any
+ * additional findings into `reworkTargetNodeId`.
+ */
+export interface GraphDrainingTask {
+	taskId: string;
+	nodeId: string;
+	reworkTargetNodeId: string;
+	reworkActivation: number;
+	member?: string;
+	sourceRev?: number;
+	sourceDigest?: string;
+	sourceCommit?: string;
+	snapshotWorktreeId?: string;
+	startedAt: number;
+}
+
 export interface GraphWorkflowRecord {
 	version: 3;
 	id: string;
@@ -730,6 +764,8 @@ export interface GraphWorkflowRecord {
 	retiredLoopRuns?: number;
 	/** Deferred loop re-entries waiting for in-flight parallel siblings to finish before re-entering `targetNodeId` once with merged feedback. */
 	pendingLoopReentries?: Record<string, GraphPendingLoopReentry>;
+	/** Detached parallel read-only evaluations still draining on pinned `@cN` snapshots after an immediate `drain` loop re-entry. */
+	drainingTasks?: GraphDrainingTask[];
 	edgeSeq: number;
 	activitySeq: number;
 	notifiedSeq?: number;
@@ -790,6 +826,7 @@ export interface GraphArchivedNode {
 	integration?: AcceptanceIntegrationMode;
 	join?: GraphJoinPolicy;
 	cancelRest?: boolean;
+	onFail?: GraphJoinOnFailMode;
 }
 
 /** Archived edge with its static bound (`max`) plus optional runtime extension (`extraMax`) and final token/run counters. */
@@ -803,6 +840,7 @@ export interface GraphArchivedEdge {
 	pipe?: GraphPipeMode;
 	ref?: string;
 	failFast?: boolean;
+	drain?: boolean;
 	loopGroup?: string;
 	token?: GraphEdgeToken;
 	runs?: number;
@@ -850,6 +888,7 @@ export function archivedTopologyOf(
 			nodes[id] = {
 				join: n.join ?? "all",
 				...(n.cancelRest ? { cancelRest: true } : {}),
+				...(n.onFail ? { onFail: n.onFail } : {}),
 				...(n.title ? { title: n.title } : {}),
 				...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
 			};
@@ -861,6 +900,7 @@ export function archivedTopologyOf(
 				...(n.integration !== undefined ? { integration: n.integration } : {}),
 				...(n.join !== undefined ? { join: n.join } : {}),
 				...(n.cancelRest ? { cancelRest: true } : {}),
+				...(n.onFail ? { onFail: n.onFail } : {}),
 			};
 			continue;
 		}
@@ -879,6 +919,7 @@ export function archivedTopologyOf(
 			...(n.refs?.length ? { refs: [...n.refs] } : {}),
 			...(n.join !== undefined ? { join: n.join } : {}),
 			...(n.cancelRest ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 		};
 	}
 	return {
@@ -898,6 +939,7 @@ export function archivedTopologyOf(
 				...(e.pipe && e.pipe !== "summary" ? { pipe: e.pipe } : {}),
 				...(e.ref ? { ref: e.ref } : {}),
 				...(e.failFast ? { failFast: true } : {}),
+				...(e.drain ? { drain: true } : {}),
 				...(e.loopGroup ? { loopGroup: e.loopGroup } : {}),
 				...(st && st.token !== "none" ? { token: st.token } : {}),
 				...(prog.runs > 0 ? { runs: prog.runs } : {}),
@@ -918,6 +960,7 @@ export interface ParsedEdge {
 	pipe?: GraphPipeMode;
 	ref?: string;
 	failFast?: boolean;
+	drain?: boolean;
 	loopGroup?: string;
 	/** Internal marker connecting multiple edges expanded from a single set-arrow `max=N` rule. */
 	autoLoopGroupKey?: string;
@@ -1047,13 +1090,17 @@ function parseEndpointGroup(
 function parseAnnotation(
 	raw: string,
 	source: string,
-): Pick<ParsedEdge, "when" | "max" | "pipe" | "failFast" | "loopGroup"> {
-	const out: Pick<ParsedEdge, "when" | "max" | "pipe" | "failFast" | "loopGroup"> = {};
+): Pick<ParsedEdge, "when" | "max" | "pipe" | "failFast" | "drain" | "loopGroup"> {
+	const out: Pick<ParsedEdge, "when" | "max" | "pipe" | "failFast" | "drain" | "loopGroup"> = {};
 	for (const part of raw.split(",")) {
 		const token = part.trim();
 		if (!token) continue;
 		if (token === "failFast") {
 			out.failFast = true;
+			continue;
+		}
+		if (token === "drain") {
+			out.drain = true;
 			continue;
 		}
 		const eq = token.indexOf("=");
@@ -1077,11 +1124,17 @@ function parseAnnotation(
 				else {
 					throw new Error(`Edge "${source}": failFast must be true or false (got "${value}").`);
 				}
+			} else if (key === "drain") {
+				if (value === "true") out.drain = true;
+				else if (value === "false") out.drain = false;
+				else {
+					throw new Error(`Edge "${source}": drain must be true or false (got "${value}").`);
+				}
 			} else if (key === "group") {
 				out.loopGroup = validateLoopGroupId(value, source);
 			} else {
 				throw new Error(
-					`Edge "${source}": unknown annotation "${key}" (use max=N, pipe=..., failFast, group=..., or pass/fail/always).`,
+					`Edge "${source}": unknown annotation "${key}" (use max=N, pipe=..., failFast, drain, group=..., or pass/fail/always).`,
 				);
 			}
 			continue;
@@ -1090,6 +1143,11 @@ function parseAnnotation(
 			throw new Error(`Edge "${source}" declares two outcomes ("${out.when}" and "${token}").`);
 		}
 		out.when = token;
+	}
+	if (out.failFast === true && out.drain === true) {
+		throw new Error(
+			`Edge "${source}" cannot combine failFast (cancel running siblings) and drain (keep siblings running on snapshot).`,
+		);
 	}
 	return out;
 }
@@ -1117,6 +1175,11 @@ export function parseGraphEdge(input: GraphEdgeInput, autoLoopGroupKey?: string)
 		if (input.pipe !== undefined && !PIPE_SET.has(input.pipe)) {
 			throw new Error(`Edge "${edgeLabel}": pipe must be summary | full | none.`);
 		}
+		if (input.failFast === true && input.drain === true) {
+			throw new Error(
+				`Edge "${edgeLabel}" cannot combine failFast (cancel running siblings) and drain (keep siblings running on snapshot).`,
+			);
+		}
 		const rawGroup = input.group ?? input.loopGroup;
 		const loopGroup = rawGroup !== undefined ? validateLoopGroupId(String(rawGroup), edgeLabel) : undefined;
 		const explicitRef = input.ref?.trim();
@@ -1134,6 +1197,7 @@ export function parseGraphEdge(input: GraphEdgeInput, autoLoopGroupKey?: string)
 					...(input.pipe ? { pipe: input.pipe } : {}),
 					...(ref ? { ref } : {}),
 					...(input.failFast === true ? { failFast: true } : {}),
+					...(input.drain === true ? { drain: true } : {}),
 					...(loopGroup ? { loopGroup } : {}),
 					...(assignAuto ? { autoLoopGroupKey } : {}),
 				});
@@ -1145,7 +1209,7 @@ export function parseGraphEdge(input: GraphEdgeInput, autoLoopGroupKey?: string)
 	const source = input.trim();
 	if (!source) throw new Error("Edge string must not be empty.");
 	let body = source;
-	let annotation: Pick<ParsedEdge, "when" | "max" | "pipe" | "failFast" | "loopGroup"> = {};
+	let annotation: Pick<ParsedEdge, "when" | "max" | "pipe" | "failFast" | "drain" | "loopGroup"> = {};
 	const open = source.lastIndexOf("(");
 	if (open >= 0) {
 		if (!source.endsWith(")")) throw new Error(`Edge "${source}": annotation must end with ")".`);
@@ -1191,6 +1255,7 @@ export function parseGraphEdge(input: GraphEdgeInput, autoLoopGroupKey?: string)
 								...(annotation.max !== undefined ? { max: annotation.max } : {}),
 								...(annotation.pipe !== undefined ? { pipe: annotation.pipe } : {}),
 								...(annotation.failFast === true ? { failFast: true } : {}),
+								...(annotation.drain === true ? { drain: true } : {}),
 								...(annotation.loopGroup !== undefined ? { loopGroup: annotation.loopGroup } : {}),
 								...(assignAuto ? { autoLoopGroupKey } : {}),
 							}
@@ -1299,6 +1364,8 @@ function validateJoinPolicy(nodeId: string, raw: unknown): GraphJoinPolicy {
 	);
 }
 
+const ON_FAIL_SET = new Set<string>(GRAPH_JOIN_ON_FAIL_MODES);
+
 function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext): GraphNodeRecord {
 	if (!input || typeof input !== "object" || Array.isArray(input)) {
 		throw new Error(`Node "${id}" must be an object.`);
@@ -1315,6 +1382,21 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		throw new Error(
 			`Node "${id}": cancelRest requires an explicit join policy ("all", "any", or quorum integer K).`,
 		);
+	}
+	let onFailMode: GraphJoinOnFailMode | undefined;
+	if (input.onFail !== undefined) {
+		if (typeof input.onFail !== "string" || !ON_FAIL_SET.has(input.onFail)) {
+			throw new Error(`Node "${id}": onFail must be "collect", "cancel", or "drain" (got ${JSON.stringify(input.onFail)}).`);
+		}
+		if (input.join === undefined) {
+			throw new Error(`Node "${id}": onFail requires an explicit join policy ("all", "any", or quorum integer K).`);
+		}
+		if (input.cancelRest === true && input.onFail === "collect") {
+			throw new Error(
+				`Node "${id}": cannot combine cancelRest: true with onFail: "collect" (use onFail: "drain" to cancel on early pass while draining on early fail, or omit onFail).`,
+			);
+		}
+		onFailMode = input.onFail as GraphJoinOnFailMode;
 	}
 	const joinPolicy = input.join !== undefined ? validateJoinPolicy(id, input.join) : undefined;
 	const hasRun = input.run !== undefined;
@@ -1348,7 +1430,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 			] as const).filter((k) => input[k] !== undefined);
 			if (stray.length) {
 				throw new Error(
-					`Join node "${id}" only accepts join, cancelRest, title, and pipe (got ${stray.join(", ")}); add target or run to make it an agent or command node.`,
+					`Join node "${id}" only accepts join, cancelRest, onFail, title, and pipe (got ${stray.join(", ")}); add target or run to make it an agent or command node.`,
 				);
 			}
 			const title = input.title?.trim() || undefined;
@@ -1358,6 +1440,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 				pipe: input.pipe ?? "summary",
 				join: joinPolicy,
 				...(input.cancelRest === true ? { cancelRest: true } : {}),
+				...(onFailMode ? { onFail: onFailMode } : {}),
 				...(title ? { title } : {}),
 			};
 		}
@@ -1396,6 +1479,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 			...(input.integration ? { integration: input.integration } : {}),
 			...(joinPolicy !== undefined ? { join: joinPolicy } : {}),
 			...(input.cancelRest === true ? { cancelRest: true } : {}),
+			...(onFailMode ? { onFail: onFailMode } : {}),
 		};
 	}
 
@@ -1438,6 +1522,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		...(independent ? { independent: true } : {}),
 		...(joinPolicy !== undefined ? { join: joinPolicy } : {}),
 		...(input.cancelRest === true ? { cancelRest: true } : {}),
+		...(onFailMode ? { onFail: onFailMode } : {}),
 	};
 }
 
@@ -1832,16 +1917,22 @@ function compileSingleComponent(
 				`Edge "${e.from} -> ${e.to}" declares group="${e.loopGroup}" without max=N; add max=1..${MAX_LOOP_BOUND}.`,
 			);
 		}
-		if (e.failFast === true) {
+		if (e.failFast === true && e.drain === true) {
+			throw new Error(
+				`Edge "${e.from} -> ${e.to}" cannot combine failFast and drain.`,
+			);
+		}
+		if (e.failFast === true || e.drain === true) {
+			const flagName = e.drain === true ? "drain" : "failFast";
 			if (!compSet.has(e.from)) {
 				throw new Error(
-					`Edge "${e.from} -> ${e.to}" has failFast on an external input edge; failFast is only valid on cycle/loop edges.`,
+					`Edge "${e.from} -> ${e.to}" has ${flagName} on an external input edge; ${flagName} is only valid on cycle/loop edges.`,
 				);
 			}
 			const reachFromTo = bfsReach([e.to], internalAdj);
 			if (!reachFromTo.has(e.from)) {
 				throw new Error(
-					`Edge "${e.from} -> ${e.to}" has failFast outside a cycle; failFast is only valid on cycle/loop edges.`,
+					`Edge "${e.from} -> ${e.to}" has ${flagName} outside a cycle; ${flagName} is only valid on cycle/loop edges.`,
 				);
 			}
 		}
@@ -2051,6 +2142,7 @@ export function compileWorkflowComponents(
 			...(p.pipe ? { pipe: p.pipe } : {}),
 			...(p.ref ? { ref: p.ref } : {}),
 			...(p.failFast === true ? { failFast: true } : {}),
+			...(p.drain === true ? { drain: true } : {}),
 			...(p.loopGroup ? { loopGroup: p.loopGroup } : {}),
 			...(p.autoLoopGroupKey ? { autoLoopGroupKey: p.autoLoopGroupKey } : {}),
 			back: false,
@@ -2138,9 +2230,18 @@ export function edgeMatchesOutcome(
 	return false;
 }
 
-/** No node is executing (agents dispatched / run commands in flight). */
-export function isWorkflowQuiescent(wf: Pick<GraphWorkflowRecord, "nodes">): boolean {
+/** No node is executing (agents dispatched / run commands in flight / detached snapshot-draining tasks running). */
+export function isWorkflowQuiescent(
+	wf: Pick<GraphWorkflowRecord, "nodes"> & { drainingTasks?: readonly GraphDrainingTask[] },
+): boolean {
+	if (wf.drainingTasks && wf.drainingTasks.length > 0) return false;
 	return !Object.values(wf.nodes).some((n) => n.state === "running");
+}
+
+/** True when `wf` configures `drain` loop re-entry or `onFail: "drain"` join gates, requiring pinned `@cN` read-only snapshots. */
+export function workflowUsesDrainSnapshots(wf: Pick<GraphWorkflowRecord, "nodes" | "edges">): boolean {
+	if (wf.edges.some((e) => e.drain === true)) return true;
+	return Object.values(wf.nodes).some((n) => n.onFail === "drain");
 }
 
 // ---------------------------------------------------------------------------
@@ -2362,6 +2463,18 @@ function sanitizeStoredNode(
 	) {
 		node.join = n.join;
 	}
+	if (typeof n.onFail === "string" && ON_FAIL_SET.has(n.onFail)) {
+		node.onFail = n.onFail as GraphJoinOnFailMode;
+	}
+	if (typeof n.snapshotWorktreeId === "string" && n.snapshotWorktreeId.trim()) {
+		node.snapshotWorktreeId = n.snapshotWorktreeId.trim();
+	}
+	if (typeof n.snapshotCommit === "string" && n.snapshotCommit.trim()) {
+		node.snapshotCommit = n.snapshotCommit.trim();
+	}
+	if (typeof n.snapshotRev === "number" && Number.isFinite(n.snapshotRev) && n.snapshotRev > 0) {
+		node.snapshotRev = Math.floor(n.snapshotRev);
+	}
 	if (typeof n.artifactRev === "number" && Number.isFinite(n.artifactRev) && n.artifactRev > 0) {
 		node.artifactRev = Math.floor(n.artifactRev);
 	}
@@ -2479,6 +2592,7 @@ function sanitizeStoredEdge(raw: unknown, wfKey: string): { ok: true; edge: Grap
 	if (typeof e.pipe === "string" && STORED_VALID_PIPES.has(e.pipe)) edge.pipe = e.pipe as GraphPipeMode;
 	if (typeof e.ref === "string") edge.ref = e.ref;
 	if (e.failFast === true) edge.failFast = true;
+	if (e.drain === true && !edge.failFast) edge.drain = true;
 	if (typeof e.loopGroup === "string" && !storedPrototypeUnsafe(e.loopGroup) && LOOP_GROUP_ID_RE.test(e.loopGroup)) {
 		edge.loopGroup = e.loopGroup;
 	}
@@ -2783,6 +2897,41 @@ export function sanitizeStoredWorkflow(
 		}
 		if (hasPending) pendingLoopReentries = cleanPending;
 	}
+	let drainingTasks: GraphDrainingTask[] | undefined;
+	if (Array.isArray(rec.drainingTasks)) {
+		const cleanDraining: GraphDrainingTask[] = [];
+		for (const item of rec.drainingTasks) {
+			if (!storedIsPlainObject(item)) continue;
+			const dt = item as Partial<GraphDrainingTask>;
+			if (
+				typeof dt.taskId !== "string" ||
+				!dt.taskId.trim() ||
+				typeof dt.nodeId !== "string" ||
+				!Object.hasOwn(nodes, dt.nodeId) ||
+				typeof dt.reworkTargetNodeId !== "string" ||
+				!Object.hasOwn(nodes, dt.reworkTargetNodeId)
+			) {
+				continue;
+			}
+			cleanDraining.push({
+				taskId: dt.taskId.trim(),
+				nodeId: dt.nodeId,
+				reworkTargetNodeId: dt.reworkTargetNodeId,
+				reworkActivation: Math.max(1, Math.floor(storedFiniteOr(dt.reworkActivation, 1))),
+				...(typeof dt.member === "string" && dt.member.trim() ? { member: dt.member.trim() } : {}),
+				...(typeof dt.sourceRev === "number" && Number.isFinite(dt.sourceRev) && dt.sourceRev > 0
+					? { sourceRev: Math.floor(dt.sourceRev) }
+					: {}),
+				...(typeof dt.sourceDigest === "string" && dt.sourceDigest.trim() ? { sourceDigest: dt.sourceDigest.trim() } : {}),
+				...(typeof dt.sourceCommit === "string" && dt.sourceCommit.trim() ? { sourceCommit: dt.sourceCommit.trim() } : {}),
+				...(typeof dt.snapshotWorktreeId === "string" && dt.snapshotWorktreeId.trim()
+					? { snapshotWorktreeId: dt.snapshotWorktreeId.trim() }
+					: {}),
+				startedAt: storedFiniteOr(dt.startedAt, now),
+			});
+		}
+		if (cleanDraining.length > 0) drainingTasks = cleanDraining;
+	}
 
 	const wfWorkspace = sanitizeStoredWorkspaceRef(rec.workspace);
 	return {
@@ -2824,6 +2973,7 @@ export function sanitizeStoredWorkflow(
 				? { retiredLoopRuns: Math.floor(rec.retiredLoopRuns) }
 				: {}),
 			...(pendingLoopReentries ? { pendingLoopReentries } : {}),
+			...(drainingTasks ? { drainingTasks } : {}),
 			edgeSeq: storedFiniteOr(rec.edgeSeq, edges.length),
 			activitySeq: storedFiniteOr(rec.activitySeq, 0),
 			...(typeof rec.notifiedSeq === "number" && Number.isFinite(rec.notifiedSeq) ? { notifiedSeq: rec.notifiedSeq } : {}),

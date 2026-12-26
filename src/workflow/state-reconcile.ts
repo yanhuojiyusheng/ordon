@@ -296,7 +296,11 @@ export function inspectRuntimeStateForHost(host: RuntimeHost): StateReconcileRep
 				const inPending = Boolean(tid && host.pending.has(tid));
 				if (!liveRow && !inPending) {
 					const matchingRow = [...liveTasks.values()].find(
-						(r) => r.workflowId === wf.id && r.workflowNodeId === node.id,
+						(r) =>
+							r.workflowId === wf.id &&
+							r.workflowNodeId === node.id &&
+							!node.historyTaskIds?.includes(r.taskId) &&
+							!wf.drainingTasks?.some((d) => d.taskId === r.taskId),
 					);
 					const hist = tid ? taskHistory.get(tid) : undefined;
 					findings.push({

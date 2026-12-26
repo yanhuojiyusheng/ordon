@@ -62,6 +62,15 @@ export function classifyOrphanWorkflowStepTask(
 				detailZh: `工作流 ${wfId} 已处于终态 ${liveWf.status}，但步骤任务 ${rec.taskId} 仍滞留在 ${rec.state}`,
 			};
 		}
+		// An in-flight detached snapshot-draining task is still actively owned by `liveWf.drainingTasks` until it settles.
+		if (
+			liveWf.status === "running" &&
+			!rec.reportedDone &&
+			rec.state !== "pending_review" &&
+			liveWf.drainingTasks?.some((d) => d.taskId === rec.taskId)
+		) {
+			return undefined;
+		}
 		const node = rec.workflowNodeId ? ownNode(liveWf, rec.workflowNodeId) : undefined;
 		if (!node) {
 			// While the step task is still actively executing in this process's `host.pending`,

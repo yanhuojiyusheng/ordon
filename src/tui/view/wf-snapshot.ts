@@ -51,9 +51,14 @@ function runLabel(run: readonly string[] | undefined): string {
 	return `$ ${first}${more}`;
 }
 
-function joinLabel(join: "all" | "any" | number | undefined, cancelRest: boolean | undefined): string {
+function joinLabel(
+	join: "all" | "any" | number | undefined,
+	cancelRest: boolean | undefined,
+	onFail: "collect" | "cancel" | "drain" | undefined,
+): string {
 	const policy = join === "any" ? "any" : typeof join === "number" ? `quorum ${join}` : "all";
-	return cancelRest ? `⋈ ${policy} · fast` : `⋈ ${policy}`;
+	const suffix = onFail === "drain" ? " · drain" : cancelRest || onFail === "cancel" ? " · fast" : "";
+	return `⋈ ${policy}${suffix}`;
 }
 
 interface Labeler {
@@ -230,10 +235,11 @@ function liveWorkflow(
 			id,
 			kind: n.kind,
 			state: n.state,
-			label: n.kind === "run" ? runLabel(n.run) : n.kind === "join" ? joinLabel(n.join, n.cancelRest) : agentLabel,
+			label: n.kind === "run" ? runLabel(n.run) : n.kind === "join" ? joinLabel(n.join, n.cancelRest, n.onFail) : agentLabel,
 			...(n.target ? { target: n.target, targetLabel: poolInfo ? poolInfo.name : L.codename(executor) } : {}),
 			...(n.join !== undefined ? { join: n.join } : {}),
 			...(n.cancelRest ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 			...(n.bindingVersion && n.bindingVersion > 1 ? { bindingVersion: n.bindingVersion } : {}),
 			...(handingOffTo ? { handingOffTo } : {}),
 			...(attempts ? { attempts } : {}),
@@ -340,10 +346,11 @@ function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWork
 			id: n.id,
 			kind: n.kind,
 			state: n.state,
-			label: n.kind === "run" ? runLabel(desc?.run) : n.kind === "join" ? joinLabel(desc?.join, desc?.cancelRest) : agentLabel,
+			label: n.kind === "run" ? runLabel(desc?.run) : n.kind === "join" ? joinLabel(desc?.join, desc?.cancelRest, desc?.onFail) : agentLabel,
 			...(desc?.target ? { target: desc.target, targetLabel: poolInfo ? poolInfo.name : L.codename(executor) } : {}),
 			...(desc?.join !== undefined ? { join: desc.join } : {}),
 			...(desc?.cancelRest ? { cancelRest: true } : {}),
+			...(desc?.onFail ? { onFail: desc.onFail } : {}),
 			...(n.bindingVersion && n.bindingVersion > 1 ? { bindingVersion: n.bindingVersion } : {}),
 			...(attempts ? { attempts } : {}),
 			...(poolInfo ? { pool: poolInfo.name } : {}),

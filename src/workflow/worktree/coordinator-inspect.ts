@@ -398,7 +398,7 @@ export function createIntegrationSnapshot(
 	const busy = options.busySnapshotIds ?? new Set<string>();
 	const existingOwnerSnaps = state
 		.worktreeList()
-		.filter((entry) => isSnapshotWorktree(entry) && (entry.owner ?? "boss") === owner)
+		.filter((entry) => isSnapshotWorktree(entry) && Boolean(entry.snapshotMeta) && (entry.owner ?? "boss") === owner)
 		.sort((a, b) => a.createdAt - b.createdAt);
 	let evictedSnapshotId: string | undefined;
 	if (existingOwnerSnaps.length >= MAX_SNAPSHOT_WORKTREES_PER_OWNER) {

@@ -134,6 +134,25 @@ export function reconcileTerminalWorkflowForHost(
  * matching the node's workflow/node binding (dispatch pre-allocation crash) is rebound instead of being lost.
  */
 export function reconcileGhostAgentNodesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks, wf: GraphWorkflowRecord): void {
+	if (wf.drainingTasks?.length) {
+		const stillLiveDraining = wf.drainingTasks.filter(
+			(d) => host.assignedTasks.has(d.taskId) || host.pending.has(d.taskId),
+		);
+		if (stillLiveDraining.length !== wf.drainingTasks.length) {
+			mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+				const liveWf = ownWorkflow(ledger, wf.id);
+				if (!liveWf || !liveWf.drainingTasks?.length) return;
+				const filtered = liveWf.drainingTasks.filter(
+					(d) => host.assignedTasks.has(d.taskId) || host.pending.has(d.taskId),
+				);
+				if (filtered.length === liveWf.drainingTasks.length) return;
+				if (filtered.length > 0) liveWf.drainingTasks = filtered;
+				else delete liveWf.drainingTasks;
+				liveWf.updatedAt = Date.now();
+				markDirty();
+			});
+		}
+	}
 	const runningAgents = Object.values(wf.nodes).filter((node) => node.kind === "agent" && node.state === "running");
 	if (runningAgents.length === 0) return;
 	let historyMap: ReadonlyMap<string, TaskHistoryRecord> | undefined;
@@ -153,7 +172,11 @@ export function reconcileGhostAgentNodesForHost(host: RuntimeHost, hooks: Workfl
 		if (taskId && (host.assignedTasks.has(taskId) || host.pending.has(taskId))) continue;
 		try {
 			const liveRow = [...host.assignedTasks.values()].find(
-				(rec) => rec.workflowId === wf.id && rec.workflowNodeId === node.id,
+				(rec) =>
+					rec.workflowId === wf.id &&
+					rec.workflowNodeId === node.id &&
+					!node.historyTaskIds?.includes(rec.taskId) &&
+					!wf.drainingTasks?.some((d) => d.taskId === rec.taskId),
 			);
 			if (liveRow) {
 				if (taskId !== liveRow.taskId) {

@@ -645,6 +645,14 @@ function isValidArchivedTopology(raw: unknown): boolean {
 			return false;
 		}
 		if (node.cancelRest !== undefined && typeof node.cancelRest !== "boolean") return false;
+		if (
+			node.onFail !== undefined &&
+			node.onFail !== "collect" &&
+			node.onFail !== "cancel" &&
+			node.onFail !== "drain"
+		) {
+			return false;
+		}
 	}
 	if (!Array.isArray(raw.edges)) return false;
 	for (const edge of raw.edges) {
@@ -657,6 +665,7 @@ function isValidArchivedTopology(raw: unknown): boolean {
 		if (edge.pipe !== undefined && typeof edge.pipe !== "string") return false;
 		if (edge.ref !== undefined && typeof edge.ref !== "string") return false;
 		if (edge.failFast !== undefined && typeof edge.failFast !== "boolean") return false;
+		if (edge.drain !== undefined && typeof edge.drain !== "boolean") return false;
 		if (edge.loopGroup !== undefined && typeof edge.loopGroup !== "string") return false;
 		if (edge.token !== undefined && (typeof edge.token !== "string" || !VALID_EDGE_TOKENS.has(edge.token))) return false;
 		if (edge.runs !== undefined && !isFiniteNumber(edge.runs)) return false;

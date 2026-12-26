@@ -50,6 +50,7 @@ export function resolveWorkflowCodeDefinition(wf: ViewWorkflow): GetWfDefinition
 			nodes[n.id] = {
 				join: n.join ?? "all",
 				...(n.cancelRest ? { cancelRest: true } : {}),
+				...(n.onFail ? { onFail: n.onFail } : {}),
 				...(n.title ? { title: n.title } : {}),
 			};
 			continue;
@@ -59,6 +60,7 @@ export function resolveWorkflowCodeDefinition(wf: ViewWorkflow): GetWfDefinition
 				run: n.run?.length ? [...n.run] : [n.label.replace(/^\$\s*/, "")],
 				...(n.join !== undefined ? { join: n.join } : {}),
 				...(n.cancelRest ? { cancelRest: true } : {}),
+				...(n.onFail ? { onFail: n.onFail } : {}),
 			};
 			continue;
 		}
@@ -70,6 +72,7 @@ export function resolveWorkflowCodeDefinition(wf: ViewWorkflow): GetWfDefinition
 			...(n.readOnly ? { readOnly: true } : {}),
 			...(n.join !== undefined ? { join: n.join } : {}),
 			...(n.cancelRest ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 		};
 	}
 	const edges = wf.edges.map(fallbackEdgeDsl);
@@ -459,6 +462,7 @@ export function buildWorkflowCodeLines(wf: ViewWorkflow, contentWidth: number, o
 			if (nodeDef.integration !== undefined) propList.push({ kind: "scalar", key: "integration", value: nodeDef.integration });
 			if (nodeDef.join !== undefined) propList.push({ kind: "scalar", key: "join", value: nodeDef.join });
 			if (nodeDef.cancelRest === true) propList.push({ kind: "scalar", key: "cancelRest", value: true });
+			if (nodeDef.onFail !== undefined) propList.push({ kind: "scalar", key: "onFail", value: nodeDef.onFail });
 			if (nodeDef.readOnly === true) propList.push({ kind: "scalar", key: "readOnly", value: true });
 			if (nodeDef.independent === true) propList.push({ kind: "scalar", key: "independent", value: true });
 			if (nodeDef.isolate !== undefined) propList.push({ kind: "scalar", key: "isolate", value: nodeDef.isolate });

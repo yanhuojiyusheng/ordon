@@ -36,10 +36,12 @@ import {
 	formatContentRev,
 	isWorkflowQuiescent,
 	isWriteNode,
+	latestWorkflowContentRevision,
 	lookupWorkflowContentRev,
 	nodeRequiresExplicitVerdict,
 	validateNodeId,
 	workflowHasMutableContent,
+	workflowUsesDrainSnapshots,
 	type GraphNodeInput,
 	type GraphNodeRecord,
 	type GraphWorkflowHistoryRecord,
@@ -63,8 +65,11 @@ import type { NotificationGuard } from "../wait-barrier.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import { serializeArchivedWorkflowDefinition, serializeLiveWorkflowDefinition } from "../wf-snapshot.js";
 import {
+	checkpointWorktreeCommit,
+	createCommitSnapshotWorktree,
 	currentBranch,
 	formatDeliverWorktreeDiffDetailed,
+	git,
 	headCommitOf,
 	isDepartmentWorktree,
 	isScratchWorktree,
@@ -169,6 +174,7 @@ export function cloneLiveWorkflowDefinitionNodes(existing: GraphWorkflowRecord):
 			...(origNode?.integration !== undefined ? { integration: origNode.integration } : {}),
 			...(defNode.join !== undefined ? { join: defNode.join } : {}),
 			...(defNode.cancelRest === true ? { cancelRest: true } : {}),
+			...(defNode.onFail ? { onFail: defNode.onFail } : {}),
 			...(defNode.title !== undefined ? { title: defNode.title } : {}),
 			...(defNode.context !== undefined ? { context: defNode.context } : {}),
 			...(defNode.files !== undefined ? { files: [...defNode.files] } : {}),
@@ -225,11 +231,13 @@ export function mergePartialWorkflowNodes(
 			const nextIntegration = patch.integration ?? base.integration;
 			const nextJoin = patch.join ?? base.join;
 			const nextCancelRest = patch.cancelRest ?? base.cancelRest;
+			const nextOnFail = patch.onFail ?? base.onFail;
 			merged[nid] = {
 				run: Array.isArray(patch.run) ? [...patch.run] : patch.run,
 				...(nextIntegration !== undefined ? { integration: nextIntegration } : {}),
 				...(nextJoin !== undefined ? { join: nextJoin } : {}),
 				...(nextCancelRest !== undefined ? { cancelRest: nextCancelRest } : {}),
+				...(nextOnFail !== undefined ? { onFail: nextOnFail } : {}),
 			};
 			continue;
 		}
@@ -259,6 +267,7 @@ export function mergePartialWorkflowNodes(
 		if (patch.integration !== undefined) next.integration = patch.integration;
 		if (patch.join !== undefined) next.join = patch.join;
 		if (patch.cancelRest !== undefined) next.cancelRest = patch.cancelRest;
+		if (patch.onFail !== undefined) next.onFail = patch.onFail;
 		merged[nid] = next;
 	}
 	return merged;
@@ -292,6 +301,7 @@ export function cloneArchivedWorkflowDefinitionNodes(hist: GraphWorkflowHistoryR
 			...(origNode?.integration !== undefined ? { integration: origNode.integration } : {}),
 			...(defNode.join !== undefined ? { join: defNode.join } : {}),
 			...(defNode.cancelRest === true ? { cancelRest: true } : {}),
+			...(defNode.onFail ? { onFail: defNode.onFail } : {}),
 			...(defNode.title !== undefined ? { title: defNode.title } : {}),
 			...(defNode.files !== undefined ? { files: [...defNode.files] } : {}),
 			...(defNode.writeScope !== undefined ? { writeScope: [...defNode.writeScope] } : {}),
@@ -991,11 +1001,89 @@ export function buildUpstreamPipeBlock(
 	return entries.length ? `[UPSTREAM]\n${entries.join("\n")}` : undefined;
 }
 
+export interface PinnedDrainSnapshotInfo {
+	record: WorktreeRecord;
+	commit: string;
+	rev?: number;
+}
+
+/**
+ * Materialize or reuse a shared immutable detached-HEAD `kind: "snapshot"` worktree for the current
+ * pipeline worktree commit (`snap-<wfId>-<sha10>`) when `wf` uses `drain` / `onFail: "drain"`.
+ */
+export function ensureWorkflowDrainSnapshot(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+): PinnedDrainSnapshotInfo | undefined {
+	if (!workflowUsesDrainSnapshots(wf)) return undefined;
+	const ownWtId = wf.worktreeId ?? wf.parentWorktreeId;
+	if (!ownWtId) return undefined;
+	const wt = host.worktreeOf(ownWtId);
+	if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return undefined;
+
+	// Ensure uncommitted project edits are checkpointed onto HEAD so the detached snapshot reflects the exact live content.
+	checkpointWorktreeCommit(wt.path, `steward(${wf.id}/snapshot): pin drain evaluation snapshot`);
+	const commit = headCommitOf(wt.path);
+	if (!commit) return undefined;
+
+	const liveDigest = computeWorkflowContentDigest(wf, { worktreePath: wt.path });
+	const rev = lookupWorkflowContentRev(wf, liveDigest) ?? latestWorkflowContentRevision(wf)?.rev;
+	const snapshotId = `snap-${wf.id}-${commit.slice(0, 10)}`;
+	const existing = host.worktreeOf(snapshotId);
+	if (existing && isSnapshotWorktree(existing) && existsSync(existing.path)) {
+		return { record: existing, commit, ...(rev !== undefined ? { rev } : {}) };
+	}
+	try {
+		const created = createCommitSnapshotWorktree({
+			root: wt.root || host.cwd,
+			stateRoot: wt.stateRoot ?? host.cwd,
+			teamName: host.paths.teamName,
+			snapshotId,
+			sourceDir: wt.path,
+			commitSha: commit,
+			baseBranch: wt.base,
+			baseCommit: wt.baseCommit ?? commit,
+			workflowId: wf.id,
+			owner: wf.owner,
+			...(wf.ownerDepartment ? { department: wf.ownerDepartment } : {}),
+			...(wt.parentPath ? { parentPath: wt.parentPath } : {}),
+		});
+		return { record: created, commit, ...(rev !== undefined ? { rev } : {}) };
+	} catch (error) {
+		host.onWarning(
+			`Workflow ${wf.id}: could not create pinned drain snapshot (${error instanceof Error ? error.message : String(error)}); falling back to pipeline worktree.`,
+		);
+		return undefined;
+	}
+}
+
+/** Return project-relative paths modified in `worktreeDir` (including uncommitted edits) compared to `sinceCommit`. */
+export function listChangedFilesSinceCommit(worktreeDir: string, sinceCommit: string | undefined): string[] {
+	if (!sinceCommit || !existsSync(worktreeDir)) return [];
+	const out = new Set<string>();
+	const tracked = git(worktreeDir, ["diff", "--name-only", sinceCommit, "--"]);
+	if (tracked.ok && tracked.stdout.trim()) {
+		for (const line of tracked.stdout.split(/\r?\n/)) {
+			const clean = line.trim();
+			if (clean && !clean.startsWith(".pi/steward")) out.add(clean);
+		}
+	}
+	const untracked = git(worktreeDir, ["ls-files", "--others", "--exclude-standard"]);
+	if (untracked.ok && untracked.stdout.trim()) {
+		for (const line of untracked.stdout.split(/\r?\n/)) {
+			const clean = line.trim();
+			if (clean && !clean.startsWith(".pi/steward")) out.add(clean);
+		}
+	}
+	return [...out];
+}
+
 export function buildWorkflowWorktreeSubjectBlock(
 	host: RuntimeHost,
 	wf: GraphWorkflowRecord,
 	files: string[],
 	wfHistoryMap?: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
+	pinnedSnapshot?: PinnedDrainSnapshotInfo,
 ): string | undefined {
 	let wt: WorktreeRecord | undefined;
 	let wsRef: GraphWorkspaceRef | undefined;
@@ -1025,14 +1113,24 @@ export function buildWorkflowWorktreeSubjectBlock(
 	}
 	if (!wt) return undefined;
 	const lines = [`[WORKFLOW WORKTREE] ${wf.id}${wf.contributors.length ? ` · writers: ${wf.contributors.join(", ")}` : ""}`];
-	const commitNote = wsRef?.commit
-		? resolvedLive?.drifted && resolvedLive.liveHead
-			? `, recorded commit: ${wsRef.commit.slice(0, 8)}, live HEAD: ${resolvedLive.liveHead.slice(0, 8)} (drifted)`
-			: `, commit: ${wsRef.commit.slice(0, 8)}`
-		: "";
-	lines.push(`Worktree: ${wt.path} (branch: ${wt.branch}, base: ${wt.base}${commitNote})`);
-	const diff = formatDeliverWorktreeDiffDetailed(wt);
-	if (diff?.text) lines.push(clipText(redactCommandSecrets(diff.text), 2_400, "\n… [diff truncated]"));
+	if (pinnedSnapshot && existsSync(pinnedSnapshot.record.path)) {
+		const revTag = formatContentRev(pinnedSnapshot.rev);
+		const snapTag = revTag ? `pinned snapshot @${revTag}` : "pinned snapshot";
+		lines.push(
+			`Worktree: ${pinnedSnapshot.record.path} (${snapTag}, commit: ${pinnedSnapshot.commit.slice(0, 8)}, source branch: ${wt.branch}, base: ${wt.base})`,
+		);
+		const diff = formatDeliverWorktreeDiffDetailed(pinnedSnapshot.record);
+		if (diff?.text) lines.push(clipText(redactCommandSecrets(diff.text), 2_400, "\n… [diff truncated]"));
+	} else {
+		const commitNote = wsRef?.commit
+			? resolvedLive?.drifted && resolvedLive.liveHead
+				? `, recorded commit: ${wsRef.commit.slice(0, 8)}, live HEAD: ${resolvedLive.liveHead.slice(0, 8)} (drifted)`
+				: `, commit: ${wsRef.commit.slice(0, 8)}`
+			: "";
+		lines.push(`Worktree: ${wt.path} (branch: ${wt.branch}, base: ${wt.base}${commitNote})`);
+		const diff = formatDeliverWorktreeDiffDetailed(wt);
+		if (diff?.text) lines.push(clipText(redactCommandSecrets(diff.text), 2_400, "\n… [diff truncated]"));
+	}
 	// Attach latest write node's deliverable as read-only reference if present.
 	const lastWrite = [...wf.nodeOrder]
 		.reverse()
@@ -1680,6 +1778,7 @@ export function workflowParticipantMembers(host: RuntimeHost, wf: GraphWorkflowR
 		if (team.members[candidate]) names.add(candidate);
 	};
 	for (const c of wf.contributors) add(c);
+	for (const d of wf.drainingTasks ?? []) add(d.member);
 	for (const n of Object.values(wf.nodes)) {
 		add(n.assignedMember);
 		if (n.kind === "agent") add(n.target);
@@ -1712,6 +1811,9 @@ export function evictStaleWorkflowNotifications(host: RuntimeHost, wf: GraphWork
 	for (const n of Object.values(wf.nodes)) {
 		if (n.taskId) ids.add(n.taskId);
 		for (const hid of n.historyTaskIds ?? []) ids.add(hid);
+	}
+	for (const d of wf.drainingTasks ?? []) {
+		if (d.taskId) ids.add(d.taskId);
 	}
 	for (const round of wf.roundsHistory ?? []) {
 		for (const ns of round.nodeSummary) {

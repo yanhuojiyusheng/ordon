@@ -432,6 +432,76 @@ export function createSnapshotWorktree(options: {
 }
 
 /**
+ * Materialize an immutable detached-HEAD `kind: "snapshot"` worktree pinned to an existing commit
+ * (`commitSha`) of a workflow's pipeline worktree so `drain`-enabled read-only evaluators remain
+ * isolated from concurrent speculative rework on `wt/<wfId>`.
+ *
+ * Intentionally omits `snapshotMeta` (which tracks multi-workflow `merge-tree` integration previews)
+ * and binds `ownerTaskId: options.workflowId` so lifecycle closeout can sweep all pinned snapshots of `workflowId`.
+ */
+export function createCommitSnapshotWorktree(options: {
+	root: string;
+	stateRoot?: string;
+	teamName?: string;
+	snapshotId: string;
+	sourceDir: string;
+	commitSha: string;
+	baseBranch: string;
+	baseCommit: string;
+	workflowId: string;
+	owner: string;
+	department?: string;
+	parentPath?: string;
+}): WorktreeRecord {
+	const repo = repoRoot(options.root);
+	if (!repo) {
+		throw new WorktreeError("not inside a git repository; cannot create commit snapshot.", "不在 git 仓库中，无法创建提交快照。");
+	}
+	const anchor = options.stateRoot ?? repo;
+	const teamName = options.teamName ?? DEFAULT_TEAM;
+	const checkoutPath = worktreePath(anchor, options.snapshotId, teamName);
+	mkdirSync(dirname(checkoutPath), { recursive: true });
+	const added = git(options.sourceDir, ["worktree", "add", "--detach", checkoutPath, options.commitSha]);
+	if (!added.ok) {
+		throw new WorktreeError(
+			`failed to materialize pinned workflow snapshot worktree: ${added.stderr || added.stdout || "git worktree add failed"}`,
+			`落盘工作流固定快照工作树失败：${added.stderr || added.stdout || "git worktree add 失败"}`,
+		);
+	}
+	const canonicalCheckout = canonicalDir(checkoutPath);
+	const canonicalRepo = canonicalDir(repo);
+	const canonicalParent = options.parentPath ? canonicalDir(options.parentPath) : undefined;
+	const record: WorktreeRecord = {
+		taskId: options.snapshotId,
+		root: repo,
+		stateRoot: anchor,
+		path: canonicalCheckout,
+		branch: "",
+		base: options.baseBranch,
+		baseCommit: options.baseCommit,
+		createdAt: Date.now(),
+		owner: options.owner,
+		assigner: options.owner,
+		ownerTaskId: options.workflowId,
+		...(options.department !== undefined ? { department: options.department.trim() } : {}),
+		kind: "snapshot",
+		...(canonicalParent && canonicalParent !== canonicalRepo ? { parentPath: canonicalParent } : {}),
+	};
+	try {
+		withStateLock(stewardPaths(anchor, teamName), () => {
+			writeJsonAtomic(recordFile(record.path, record.taskId), record);
+		});
+		projectWorktreeNodeModules(repo, record.path);
+	} catch (error) {
+		git(repo, ["worktree", "remove", "--force", record.path]);
+		rmSync(record.path, { recursive: true, force: true });
+		rmSync(recordFile(record.path, record.taskId), { force: true });
+		throw error;
+	}
+	return record;
+}
+
+/**
  * Fast-forward / align a standing department main-branch worktree onto `targetDir`'s current HEAD
  * after a full linear merge leaves zero unlanded project changes.
  *

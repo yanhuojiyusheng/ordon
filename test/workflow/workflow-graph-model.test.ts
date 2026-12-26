@@ -952,6 +952,74 @@ describe("v3 edge parser & connected component compiler", () => {
 				},
 				compileOpts(),
 			),
-		).toThrow(/Join node "bad" only accepts join, cancelRest, title, and pipe/);
+		).toThrow(/Join node "bad" only accepts join, cancelRest, onFail, title, and pipe/);
+
+		// `onFail: "drain"` on join nodes and `drain` on loop edges
+		const [drainComp] = compileWorkflowComponents(
+			{
+				nodes: {
+					fix: { target: "w1", goal: "Fix", writeScope: ["src/a.ts"] },
+					r1: { target: "r1", goal: "R1" },
+					r2: { target: "r2", goal: "R2" },
+					gate: { join: "all", onFail: "drain" },
+				},
+				edges: ["fix -> {r1, r2} -> gate", "gate -> fix (fail, max=2)"],
+			},
+			compileOpts(),
+		);
+		expect(drainComp?.nodes.gate?.onFail).toBe("drain");
+
+		const [edgeDrainComp] = compileWorkflowComponents(
+			{
+				nodes: {
+					fix: { target: "w1", goal: "Fix", writeScope: ["src/a.ts"] },
+					r1: { target: "r1", goal: "R1" },
+					r2: { target: "r2", goal: "R2" },
+				},
+				edges: ["fix -> {r1, r2}", "{r1, r2} -> fix (fail, max=2, drain)"],
+			},
+			compileOpts(),
+		);
+		expect(edgeDrainComp?.edges.filter((e) => e.back).every((e) => e.drain === true && e.loopGroup === "g1")).toBe(true);
+
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: { fix: { target: "w1", goal: "Fix" }, r1: { target: "r1", goal: "R1" } },
+					edges: ["fix -> r1", "r1 -> fix (fail, max=2, failFast, drain)"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/cannot combine failFast.*and drain/);
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: { a: { target: "r1", goal: "A" }, b: { target: "r2", goal: "B" } },
+					edges: ["a -> b (pass, drain)"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/drain outside a cycle/);
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: { a: { target: "r1", goal: "A", onFail: "drain" } },
+				},
+				compileOpts(),
+			),
+		).toThrow(/onFail requires an explicit join policy/);
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: {
+						a: { target: "r1", goal: "A" },
+						b: { target: "r2", goal: "B" },
+						g: { join: "all", cancelRest: true, onFail: "collect" },
+					},
+					edges: ["{a, b} -> g"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/cannot combine cancelRest: true with onFail: "collect"/);
 	});
 });

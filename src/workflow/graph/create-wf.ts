@@ -386,7 +386,8 @@ function formatWorkflowPreview(
 			if (node.kind === "join") {
 				const policy = node.join === "any" ? "any" : typeof node.join === "number" ? `quorum=${node.join}` : "all";
 				const fast = node.cancelRest ? ", cancelRest" : "";
-				lines.push(`    ${padId}  -> join (${policy}${fast}, 0-token barrier)`);
+				const failMode = node.onFail ? `, onFail=${node.onFail}` : "";
+				lines.push(`    ${padId}  -> join (${policy}${fast}${failMode}, 0-token barrier)`);
 				continue;
 			}
 			if (node.kind === "run") {
@@ -423,7 +424,7 @@ function formatWorkflowPreview(
 				const fromTag = e.ref ? `${e.from}#${e.ref}` : e.from;
 				const guardTag = e.whenInferred ? `${e.when} [default]` : e.when;
 				const maxTag = e.max !== undefined ? `, max=${e.max}` : "";
-				const fastTag = e.failFast ? ", failFast" : "";
+				const fastTag = e.failFast ? ", failFast" : e.drain ? ", drain" : "";
 				const groupTag = e.loopGroup ? `, group=${e.loopGroup}` : "";
 				const pipeTag = `, pipe=${e.pipe ?? "summary"}`;
 				const flags: string[] = [];

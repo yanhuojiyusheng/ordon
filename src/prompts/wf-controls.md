@@ -1,5 +1,5 @@
 - **`create_wf` topology**: Each manual hop burns a full turn — encode known handoffs immediately in `{ nodes, edges }` (no `owner`/`boss`): parallelize probes, join findings, grow via `update_wf`; **outputs & fail logs/verdicts auto-pipe** (0 wake-ups). Use `{ target, goal }` only for {{singleShortcutScope}}:
   - **Parallel subgraphs**: Disconnected nodes/subgraphs in one `{ nodes, edges }` call (own `wfId`s, disjoint `writeScope`).
-  - **Chains, sets & joins**: `draft -> polish`; `"{p1, p2} -> synth (always)"`; 0-token `{ join: "all"|"any"|K, cancelRest? }` barrier/quorum/race; `<wfId>[/node|#ref] -> next` or `refs`.
-  - **Gates & loops**: 0-token `{ run }` + review (`work -> check -> eval`, `"{check, eval} -> work (fail, max=2, failFast?)"` shared budget; slow: `bg_task`).
+  - **Chains, sets & joins**: `draft -> polish`; `"{p1, p2} -> synth (always)"`; 0-token `{ join: "all"|"any"|K, cancelRest?, onFail? }` barrier/quorum/race; `<wfId>[/node|#ref] -> next` or `refs`.
+  - **Gates & loops**: 0-token `{ run }` + review (`work -> check -> eval`, `"{check, eval} -> work (fail, max=2, failFast|drain)"` shared budget; slow: `bg_task`).
   - **Adapt**: `update_wf` amends contracts, waiting `nodes`/`addEdges`/`removeEdges`, `extendCycles`, or `target`; `wfId` reworks (never `talk`); `fromWfId` clones.

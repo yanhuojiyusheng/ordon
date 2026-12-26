@@ -17,6 +17,8 @@ import {
 	isTerminalNodeState,
 	isVerdictNode,
 	isWorkflowQuiescent,
+	latestWorkflowContentRevision,
+	lookupWorkflowContentRev,
 	loopBody,
 	MAX_TOTAL_LOOP_RUNS,
 	nodeBindingVersion,
@@ -24,6 +26,7 @@ import {
 	recordWorkflowContentRevision,
 	workflowHasMutableContent,
 	type CompiledComponent,
+	type GraphDrainingTask,
 	type GraphEdge,
 	type GraphEdgeState,
 	type GraphEdgeToken,
@@ -52,6 +55,23 @@ export interface SiblingFailureNotice {
 	targetNodeId: string;
 	summary: string;
 	exhausted?: boolean;
+	/** True when the sibling was detached onto a pinned `@cN` snapshot while `targetNodeId` already started rework. */
+	draining?: boolean;
+	snapshotRev?: number;
+}
+
+export interface LateDrainFeedbackEffect {
+	fromNodeId: string;
+	fromMember?: string;
+	fromLabel: string;
+	reworkTargetNodeId: string;
+	liveExecutor?: string;
+	liveReworkTaskId?: string;
+	summary: string;
+	deliverablePath?: string;
+	sourceRev?: number;
+	sourceCommit?: string;
+	snapshotWorktreeId?: string;
 }
 
 /** Side effects collected under the ledger lock and executed after it is released. */
@@ -62,6 +82,8 @@ export interface Effects {
 	cancelTasks: Array<{ nodeId: string; taskId: string }>;
 	blocked: Array<{ nodeId: string; reason: string }>;
 	siblingNotices: SiblingFailureNotice[];
+	lateDrainFeedback: LateDrainFeedbackEffect[];
+	cleanupSnapshotIds: string[];
 }
 
 export const newEffects = (): Effects => ({
@@ -71,6 +93,8 @@ export const newEffects = (): Effects => ({
 	cancelTasks: [],
 	blocked: [],
 	siblingNotices: [],
+	lateDrainFeedback: [],
+	cleanupSnapshotIds: [],
 });
 
 export interface ExternalLiveTaskView {
@@ -169,8 +193,33 @@ export function loopGroupState(wf: GraphWorkflowRecord, groupId: string): GraphL
 	return gst;
 }
 
+function maybeQueueSnapshotCleanup(wf: GraphWorkflowRecord, snapId: string | undefined, fx: Effects): void {
+	if (!snapId) return;
+	const stillUsedByNode = Object.values(wf.nodes).some(
+		(n) => n.state === "running" && n.snapshotWorktreeId === snapId,
+	);
+	if (stillUsedByNode) return;
+	const stillUsedByDrain = Boolean(wf.drainingTasks?.some((d) => d.snapshotWorktreeId === snapId));
+	if (stillUsedByDrain) return;
+	if (!fx.cleanupSnapshotIds.includes(snapId)) {
+		fx.cleanupSnapshotIds.push(snapId);
+	}
+}
+
+function releaseNodeSnapshotRef(wf: GraphWorkflowRecord, node: GraphNodeRecord, fx: Effects): void {
+	const snapId = node.snapshotWorktreeId;
+	delete node.snapshotWorktreeId;
+	delete node.snapshotCommit;
+	delete node.snapshotRev;
+	maybeQueueSnapshotCleanup(wf, snapId, fx);
+}
+
 function preemptRunningSiblings(ctx: TransitionCtx, wf: GraphWorkflowRecord, siblings: readonly GraphNodeRecord[], fx: Effects): void {
 	for (const sib of siblings) {
+		const prevSnap = sib.snapshotWorktreeId;
+		delete sib.snapshotWorktreeId;
+		delete sib.snapshotCommit;
+		delete sib.snapshotRev;
 		if (sib.state === "running" && sib.kind === "run") {
 			fx.abortRuns.push(sib.id);
 		}
@@ -192,6 +241,83 @@ function preemptRunningSiblings(ctx: TransitionCtx, wf: GraphWorkflowRecord, sib
 		clearRoundOutcome(sib);
 		sib.updatedAt = ctx.now;
 		skipOutgoing(wf, sib.id);
+		maybeQueueSnapshotCleanup(wf, prevSnap, fx);
+	}
+}
+
+/**
+ * Detach running parallel read-only siblings into `wf.drainingTasks` so speculative rework starts immediately
+ * on `wt/<wfId>` while each detached sibling finishes on its pinned `@cN` snapshot and steers late findings.
+ */
+function detachRunningSiblingsToDrain(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	siblings: readonly GraphNodeRecord[],
+	reworkTargetNodeId: string,
+	reworkActivation: number,
+	triggerNode: GraphNodeRecord,
+	triggerSummary: string,
+	fx: Effects,
+): void {
+	const fromLabel = nodeDisplayLabel(ctx.codenameOf, triggerNode);
+	for (const sib of siblings) {
+		if (sib.state !== "running") continue;
+		if (sib.kind === "run") {
+			const prevSnap = sib.snapshotWorktreeId;
+			delete sib.snapshotWorktreeId;
+			delete sib.snapshotCommit;
+			delete sib.snapshotRev;
+			fx.abortRuns.push(sib.id);
+			sib.state = "waiting";
+			clearRoundOutcome(sib);
+			sib.updatedAt = ctx.now;
+			maybeQueueSnapshotCleanup(wf, prevSnap, fx);
+			continue;
+		}
+		if (sib.kind === "agent" && sib.taskId) {
+			const sourceRev =
+				sib.snapshotRev ??
+				lookupWorkflowContentRev(wf, sib.startArtifactDigest) ??
+				latestWorkflowContentRevision(wf)?.rev;
+			const sourceCommit = sib.snapshotCommit ?? wf.workspace?.commit;
+			const snapId = sib.snapshotWorktreeId;
+			const drainEntry: GraphDrainingTask = {
+				taskId: sib.taskId,
+				nodeId: sib.id,
+				reworkTargetNodeId,
+				reworkActivation,
+				...(sib.assignedMember ? { member: sib.assignedMember } : {}),
+				...(sourceRev !== undefined ? { sourceRev } : {}),
+				...(sib.startArtifactDigest ? { sourceDigest: sib.startArtifactDigest } : {}),
+				...(sourceCommit ? { sourceCommit } : {}),
+				...(snapId ? { snapshotWorktreeId: snapId } : {}),
+				startedAt: ctx.now,
+			};
+			wf.drainingTasks = [...(wf.drainingTasks ?? []), drainEntry];
+			if (sib.assignedMember) {
+				fx.siblingNotices.push({
+					nodeId: sib.id,
+					member: sib.assignedMember,
+					taskId: sib.taskId,
+					fromNodeId: triggerNode.id,
+					fromLabel,
+					targetNodeId: reworkTargetNodeId,
+					summary: triggerSummary || `${triggerNode.id} returned fail`,
+					draining: true,
+					...(sourceRev !== undefined ? { snapshotRev: sourceRev } : {}),
+				});
+			}
+			sib.historyTaskIds = [...(sib.historyTaskIds ?? []), sib.taskId];
+			delete sib.taskId;
+			delete sib.assignedMember;
+			delete sib.pendingHandoff;
+			delete sib.snapshotWorktreeId;
+			delete sib.snapshotCommit;
+			delete sib.snapshotRev;
+			sib.state = "waiting";
+			clearRoundOutcome(sib);
+			sib.updatedAt = ctx.now;
+		}
 	}
 }
 
@@ -629,6 +755,10 @@ export function reenterLoop(
 	for (const id of resetSet) {
 		const n = ownNodeEntry(wf, id);
 		if (!n || id === targetNodeId) continue;
+		const prevSnap = n.snapshotWorktreeId;
+		delete n.snapshotWorktreeId;
+		delete n.snapshotCommit;
+		delete n.snapshotRev;
 		if (n.state === "running" && n.kind === "run") {
 			fx.abortRuns.push(id);
 		}
@@ -647,6 +777,7 @@ export function reenterLoop(
 		delete n.enteredVia;
 		delete n.enteredViaEdges;
 		n.updatedAt = ctx.now;
+		maybeQueueSnapshotCleanup(wf, prevSnap, fx);
 	}
 	if (wf.pendingLoopReentries) {
 		for (const pendingTarget of Object.keys(wf.pendingLoopReentries)) {
@@ -993,6 +1124,70 @@ export function routeCompletion(
 				);
 				return;
 			}
+			if (back.drain === true && !isExhausted) {
+				// `drain` back-edge (`immediate` + `drain`): re-enter `back.to` immediately while detaching running
+				// parallel read-only siblings onto their pinned `@cN` snapshot to steer late findings on completion.
+				const pendingItems: Array<{ edge: GraphEdge; detail: string; sender?: string; exhausted?: boolean }> = [];
+				if (existingPending) {
+					for (const pe of existingPending.entries) {
+						const peEdge = edgeById.get(pe.edgeId);
+						if (!peEdge || !peEdge.back || peEdge.to !== back.to || peEdge.id === back.id) continue;
+						const peProg = effectiveEdgeProgress(wf, peEdge);
+						pendingItems.push({
+							edge: peEdge,
+							detail: pe.feedback,
+							...(pe.triggerSender ? { sender: pe.triggerSender } : {}),
+							exhausted: pe.exhausted === true || (peProg.max !== undefined && peProg.runs >= peProg.max),
+						});
+					}
+				}
+				if (!pendingItems.some((item) => item.exhausted === true)) {
+					if (existingPending && wf.pendingLoopReentries) {
+						delete wf.pendingLoopReentries[back.to];
+						if (Object.keys(wf.pendingLoopReentries).length === 0) delete wf.pendingLoopReentries;
+					}
+					const nextActivation = (ownNodeEntry(wf, back.to)?.activations ?? 0) + 1;
+					detachRunningSiblingsToDrain(
+						ctx,
+						wf,
+						siblings.running,
+						back.to,
+						nextActivation,
+						node,
+						detail,
+						fx,
+					);
+					const allFiring = [
+						...pendingItems.map((p) => ({ edge: p.edge, detail: p.detail, sender: p.sender })),
+						{ edge: back, detail, sender: triggerSender },
+					];
+					const chargedGroups = new Set<string>();
+					let effectiveSender: string | undefined;
+					for (const item of allFiring) {
+						const itemSt = edgeState(wf, item.edge);
+						itemSt.runs += 1;
+						itemSt.token = "fired";
+						if (item.edge.loopGroup && !chargedGroups.has(item.edge.loopGroup)) {
+							chargedGroups.add(item.edge.loopGroup);
+							loopGroupState(wf, item.edge.loopGroup).runs += 1;
+						}
+						if (item.sender) effectiveSender = item.sender;
+					}
+					const mergedFeedback = allFiring
+						.map((item) => formatLoopFeedbackBlock(wf, item.edge, item.detail))
+						.join("\n\n");
+					reenterLoop(
+						ctx,
+						wf,
+						back.to,
+						allFiring.map((item) => item.edge),
+						fx,
+						mergedFeedback,
+						effectiveSender,
+					);
+					return;
+				}
+			}
 			const entry: GraphPendingLoopEntry = {
 				edgeId: back.id,
 				fromNodeId: node.id,
@@ -1131,21 +1326,11 @@ export function skipOutgoing(wf: GraphWorkflowRecord, nodeId: string): void {
 	}
 }
 
-/**
- * Cancel/skip remaining pending upstream branches feeding `joinNodeId` when `cancelRest: true` resolves early.
- * Only preempts upstream running/waiting nodes that exclusively serve `joinNodeId` (preserving shared ancestors
- * that also feed other active/waiting downstream branches).
- */
-function preemptJoinPendingUpstream(
-	ctx: TransitionCtx,
+function collectExclusiveJoinPendingUpstream(
 	wf: GraphWorkflowRecord,
 	joinNodeId: string,
 	pendingEdges: readonly GraphEdge[],
-	fx: Effects,
-): void {
-	for (const pe of pendingEdges) {
-		edgeState(wf, pe).token = "skipped";
-	}
+): Set<string> {
 	const rev = new Map<string, string[]>();
 	for (const e of wf.edges) {
 		if (e.back) continue;
@@ -1173,9 +1358,6 @@ function preemptJoinPendingUpstream(
 			}
 		}
 	}
-	if (candidates.size === 0) return;
-
-	// Fixed-point prune: drop any candidate that still has a live forward edge to a non-skipped branch outside `candidates` + `joinNodeId`.
 	let pruned = true;
 	while (pruned) {
 		pruned = false;
@@ -1193,6 +1375,26 @@ function preemptJoinPendingUpstream(
 			}
 		}
 	}
+	return candidates;
+}
+
+/**
+ * Cancel/skip remaining pending upstream branches feeding `joinNodeId` when `cancelRest: true` resolves early.
+ * Only preempts upstream running/waiting nodes that exclusively serve `joinNodeId` (preserving shared ancestors
+ * that also feed other active/waiting downstream branches).
+ */
+function preemptJoinPendingUpstream(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	joinNodeId: string,
+	pendingEdges: readonly GraphEdge[],
+	fx: Effects,
+): void {
+	for (const pe of pendingEdges) {
+		edgeState(wf, pe).token = "skipped";
+	}
+	const candidates = collectExclusiveJoinPendingUpstream(wf, joinNodeId, pendingEdges);
+	if (candidates.size === 0) return;
 
 	const runningVictims: GraphNodeRecord[] = [];
 	for (const uid of candidates) {
@@ -1209,6 +1411,49 @@ function preemptJoinPendingUpstream(
 	}
 	if (runningVictims.length > 0) {
 		preemptRunningSiblings(ctx, wf, runningVictims, fx);
+	}
+}
+
+function detachJoinPendingUpstreamToDrain(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	joinNode: GraphNodeRecord,
+	pendingEdges: readonly GraphEdge[],
+	reworkTargetNodeId: string,
+	reworkActivation: number,
+	triggerNode: GraphNodeRecord,
+	triggerSummary: string,
+	fx: Effects,
+): void {
+	for (const pe of pendingEdges) {
+		edgeState(wf, pe).token = "skipped";
+	}
+	const candidates = collectExclusiveJoinPendingUpstream(wf, joinNode.id, pendingEdges);
+	if (candidates.size === 0) return;
+	const runningDrainers: GraphNodeRecord[] = [];
+	for (const uid of candidates) {
+		const u = ownNodeEntry(wf, uid);
+		if (!u) continue;
+		if (u.state === "running") {
+			runningDrainers.push(u);
+		} else if (u.state === "waiting") {
+			u.state = "skipped";
+			clearRoundOutcome(u);
+			u.updatedAt = ctx.now;
+			skipOutgoing(wf, u.id);
+		}
+	}
+	if (runningDrainers.length > 0) {
+		detachRunningSiblingsToDrain(
+			ctx,
+			wf,
+			runningDrainers,
+			reworkTargetNodeId,
+			reworkActivation,
+			triggerNode,
+			triggerSummary,
+			fx,
+		);
 	}
 }
 
@@ -1256,15 +1501,52 @@ function evaluateExplicitJoinNode(
 				: Math.min(total, Math.max(1, Math.floor(policy)));
 	const thresholdMet = firedEdges.length >= required;
 	const thresholdImpossible = firedEdges.length + pendingEdges.length < required;
-	const canResolve =
-		node.cancelRest === true ? thresholdMet || thresholdImpossible : pendingEdges.length === 0;
+	const effectiveOnFail = node.onFail ?? (node.cancelRest === true ? "cancel" : "collect");
+	const winImmediate = node.cancelRest === true && thresholdMet;
+	const failImmediate = effectiveOnFail !== "collect" && thresholdImpossible;
+	const canResolve = winImmediate || failImmediate || pendingEdges.length === 0;
 	if (!canResolve) return false;
 
-	if (pendingEdges.length > 0) {
+	const policyLabel = policy === "all" ? "all" : policy === "any" ? "any" : `quorum ${required}`;
+
+	if (!thresholdMet && pendingEdges.length > 0 && effectiveOnFail === "drain") {
+		const failOut = wf.edges.find((e) => e.from === node.id && (e.when === "fail" || e.when === "always"));
+		const failProg = failOut ? effectiveEdgeProgress(wf, failOut) : undefined;
+		const canReenterNow = Boolean(
+			failOut &&
+				(failProg?.max === undefined || failProg.runs < failProg.max) &&
+				totalRoundLoopRuns(wf) < MAX_TOTAL_LOOP_RUNS,
+		);
+		if (!canReenterNow) {
+			// Loop budget exhausted (or no fail route): wait for remaining branches to finish so all findings collect into [WF BLOCKED].
+			return false;
+		}
+		let firstFailedNode: GraphNodeRecord = node;
+		let firstFailedSummary = "";
+		for (const se of skippedEdges) {
+			const src = ownNodeEntry(wf, se.from);
+			if (src && src.state !== "skipped") {
+				firstFailedNode = src;
+				firstFailedSummary = (src.outputSummary ?? src.blockReason ?? "").trim();
+				break;
+			}
+		}
+		const nextAct = (ownNodeEntry(wf, failOut!.to)?.activations ?? 0) + 1;
+		detachJoinPendingUpstreamToDrain(
+			ctx,
+			wf,
+			node,
+			pendingEdges,
+			failOut!.to,
+			nextAct,
+			firstFailedNode,
+			firstFailedSummary,
+			fx,
+		);
+	} else if (pendingEdges.length > 0) {
 		preemptJoinPendingUpstream(ctx, wf, node.id, pendingEdges, fx);
 	}
 
-	const policyLabel = policy === "all" ? "all" : policy === "any" ? "any" : `quorum ${required}`;
 	delete node.enteredVia;
 	delete node.enteredViaEdges;
 
@@ -1533,6 +1815,7 @@ export function applyRunOutcomeInLock(
 	const failReason = apply(node, wf, ctx.now);
 	const ok = node.verdict === "pass";
 	const detail = ok ? node.outputSummary : failReason || node.outputSummary;
+	releaseNodeSnapshotRef(wf, node, fx);
 	node.updatedAt = ctx.now;
 	routeCompletion(ctx, wf, node, fx, failReason);
 	advanceInLock(ctx, wf, fx);
@@ -1569,12 +1852,89 @@ export type TaskDeliveredTransitionResult =
 			handoffTo?: string;
 	  };
 
+const MAX_LATE_DRAIN_NOTES_PER_KEY = 12;
+
+function appendWorkflowLateDrainNote(wf: GraphWorkflowRecord, recipientKey: string, noteLine: string): void {
+	if (!recipientKey) return;
+	wf.notes ??= Object.create(null) as Record<string, string[]>;
+	const existing = Object.hasOwn(wf.notes, recipientKey) ? wf.notes[recipientKey]! : [];
+	wf.notes[recipientKey] = [noteLine, ...existing].slice(0, MAX_LATE_DRAIN_NOTES_PER_KEY);
+}
+
+function applyDrainedTaskDeliveredInLock(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	drainIdx: number,
+	input: TaskDeliveredTransitionInput,
+	fx: Effects,
+): TaskDeliveredTransitionResult {
+	const list = wf.drainingTasks ?? [];
+	const drainEntry = list[drainIdx]!;
+	const remaining = list.filter((_, i) => i !== drainIdx);
+	if (remaining.length > 0) wf.drainingTasks = remaining;
+	else delete wf.drainingTasks;
+
+	const origNode = ownNodeEntry(wf, drainEntry.nodeId);
+	const verdict: "pass" | "fail" = input.explicitVerdict === "fail" ? "fail" : "pass";
+	if (origNode) {
+		finalizeNodeAttempt(origNode, input.taskId, {
+			status: verdict === "fail" ? "failed" : "done",
+			finishedAt: ctx.now,
+			executor: input.senderName,
+			verdict,
+			deliverablePath: input.deliverablePath,
+			artifactRev: drainEntry.sourceRev,
+		});
+	}
+	maybeQueueSnapshotCleanup(wf, drainEntry.snapshotWorktreeId, fx);
+
+	if (verdict === "fail") {
+		const reworkNode = ownNodeEntry(wf, drainEntry.reworkTargetNodeId);
+		const reworkStillRunning = Boolean(reworkNode && reworkNode.state === "running");
+		const revTag = formatContentRev(drainEntry.sourceRev) ?? (drainEntry.sourceCommit ? drainEntry.sourceCommit.slice(0, 8) : "snapshot");
+		const cleanSummary = clipText(redactCommandSecrets((input.summary || input.body || "failed").trim()), 320, "…");
+		const noteRecipient = reworkNode?.assignedMember ?? reworkNode?.target ?? wf.owner;
+		appendWorkflowLateDrainNote(
+			wf,
+			noteRecipient,
+			`[late @${revTag} · ${drainEntry.nodeId}(${input.senderLabel})] ${cleanSummary}${input.deliverablePath ? ` (${input.deliverablePath})` : ""}`,
+		);
+		fx.lateDrainFeedback.push({
+			fromNodeId: drainEntry.nodeId,
+			fromMember: input.senderName,
+			fromLabel: input.senderLabel,
+			reworkTargetNodeId: drainEntry.reworkTargetNodeId,
+			...(reworkStillRunning && reworkNode?.assignedMember ? { liveExecutor: reworkNode.assignedMember } : {}),
+			...(reworkStillRunning && reworkNode?.taskId ? { liveReworkTaskId: reworkNode.taskId } : {}),
+			summary: input.summary || input.body,
+			...(input.deliverablePath ? { deliverablePath: input.deliverablePath } : {}),
+			...(drainEntry.sourceRev !== undefined ? { sourceRev: drainEntry.sourceRev } : {}),
+			...(drainEntry.sourceCommit ? { sourceCommit: drainEntry.sourceCommit } : {}),
+			...(drainEntry.snapshotWorktreeId ? { snapshotWorktreeId: drainEntry.snapshotWorktreeId } : {}),
+		});
+	}
+
+	wf.updatedAt = ctx.now;
+	advanceInLock(ctx, wf, fx);
+	return {
+		status: "routed",
+		wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
+		verdict,
+	};
+}
+
 export function applyTaskDeliveredInLock(
 	ctx: TransitionCtx,
 	wf: GraphWorkflowRecord,
 	input: TaskDeliveredTransitionInput,
 	fx: Effects,
 ): TaskDeliveredTransitionResult {
+	if (wf.status === "running" && wf.drainingTasks?.length) {
+		const drainIdx = wf.drainingTasks.findIndex((d) => d.taskId === input.taskId);
+		if (drainIdx >= 0) {
+			return applyDrainedTaskDeliveredInLock(ctx, wf, drainIdx, input, fx);
+		}
+	}
 	const node = ownNodeEntry(wf, input.workflowNodeId);
 	if (
 		!node ||
@@ -1658,7 +2018,8 @@ export function applyTaskDeliveredInLock(
 	else delete node.deliverableBrief;
 	node.evaluatedVersion = input.deliverableVersion;
 	if (workflowHasMutableContent(wf)) {
-		const endDigest = input.preEndDigest;
+		const pinnedOnSnapshot = Boolean(node.snapshotWorktreeId);
+		const endDigest = pinnedOnSnapshot ? (node.startArtifactDigest ?? input.preEndDigest) : input.preEndDigest;
 		if (node.readOnly) {
 			const startDigest = node.startArtifactDigest;
 			if (startDigest && endDigest && startDigest !== endDigest) {
@@ -1697,6 +2058,7 @@ export function applyTaskDeliveredInLock(
 		node.workspace = ws;
 		wf.workspace = ws;
 	}
+	releaseNodeSnapshotRef(wf, node, fx);
 	if (node.state !== "running") return "refreshed";
 	let failReason: string | undefined;
 	const needsVerdict = nodeRequiresExplicitVerdict(wf, node);
@@ -1766,10 +2128,35 @@ export function applyTaskFailedInLock(
 	fx: Effects,
 	now: number,
 ): { wf: { id: string; owner: string; ownerDepartment: string }; senderName?: string; handoffTo?: string } | undefined {
+	if (wf.status === "running" && wf.drainingTasks?.length) {
+		const drainIdx = wf.drainingTasks.findIndex((d) => d.taskId === input.taskId);
+		if (drainIdx >= 0) {
+			const drainEntry = wf.drainingTasks[drainIdx]!;
+			const remaining = wf.drainingTasks.filter((_, i) => i !== drainIdx);
+			if (remaining.length > 0) wf.drainingTasks = remaining;
+			else delete wf.drainingTasks;
+			const origNode = ownNodeEntry(wf, drainEntry.nodeId);
+			if (origNode) {
+				finalizeNodeAttempt(origNode, input.taskId, {
+					status: "failed",
+					finishedAt: now,
+					executor: input.senderName ?? drainEntry.member,
+					deliverablePath: input.reportPath,
+				});
+			}
+			maybeQueueSnapshotCleanup(wf, drainEntry.snapshotWorktreeId, fx);
+			wf.updatedAt = now;
+			return {
+				wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
+				senderName: input.senderName ?? drainEntry.member,
+			};
+		}
+	}
 	const cur = ownNodeEntry(wf, input.workflowNodeId);
 	if (!cur || wf.status !== "running" || cur.state !== "running" || cur.taskId !== input.taskId) {
 		return undefined;
 	}
+	releaseNodeSnapshotRef(wf, cur, fx);
 	const executor = input.senderName ?? cur.assignedMember;
 	if (executor) cur.assignedMember = executor;
 	// Cooperative handoff fallback: if the outgoing executor fails/times out/aborts while handing off,
@@ -1863,8 +2250,61 @@ export function applyTaskSettledInLock(
 ): boolean {
 	if (wf.status !== "running") return false;
 	let dirty = false;
+	if (wf.drainingTasks?.length) {
+		const drainIdx = wf.drainingTasks.findIndex((d) => d.taskId === taskId);
+		if (drainIdx >= 0) {
+			const drainEntry = wf.drainingTasks[drainIdx]!;
+			const remaining = wf.drainingTasks.filter((_, i) => i !== drainIdx);
+			if (remaining.length > 0) wf.drainingTasks = remaining;
+			else delete wf.drainingTasks;
+			const origNode = ownNodeEntry(wf, drainEntry.nodeId);
+			if (origNode) {
+				finalizeNodeAttempt(origNode, taskId, {
+					status: outcome === "cancelled" ? "cancelled" : hist?.deliverableVerdict === "fail" ? "failed" : "done",
+					finishedAt: ctx.now,
+					executor: hist?.target ?? drainEntry.member,
+					...(hist?.deliverableVerdict ? { verdict: hist.deliverableVerdict } : {}),
+					...(hist?.deliverablePath || hist?.reportPath
+						? { deliverablePath: hist.deliverablePath || hist.reportPath }
+						: {}),
+					...(drainEntry.sourceRev !== undefined ? { artifactRev: drainEntry.sourceRev } : {}),
+				});
+			}
+			maybeQueueSnapshotCleanup(wf, drainEntry.snapshotWorktreeId, fx);
+			if (outcome === "done" && hist?.deliverableVerdict === "fail") {
+				const reworkNode = ownNodeEntry(wf, drainEntry.reworkTargetNodeId);
+				const reworkStillRunning = Boolean(reworkNode && reworkNode.state === "running");
+				const senderLabel = hist.targetLabel ?? drainEntry.member ?? drainEntry.nodeId;
+				const revTag =
+					formatContentRev(drainEntry.sourceRev) ??
+					(drainEntry.sourceCommit ? drainEntry.sourceCommit.slice(0, 8) : "snapshot");
+				const cleanSummary = clipText(redactCommandSecrets((hist.summary || "failed").trim()), 320, "…");
+				const delivPath = hist.deliverablePath || hist.reportPath;
+				appendWorkflowLateDrainNote(
+					wf,
+					reworkNode?.assignedMember ?? reworkNode?.target ?? wf.owner,
+					`[late @${revTag} · ${drainEntry.nodeId}(${senderLabel})] ${cleanSummary}${delivPath ? ` (${delivPath})` : ""}`,
+				);
+				fx.lateDrainFeedback.push({
+					fromNodeId: drainEntry.nodeId,
+					...(hist.target ?? drainEntry.member ? { fromMember: hist.target ?? drainEntry.member } : {}),
+					fromLabel: senderLabel,
+					reworkTargetNodeId: drainEntry.reworkTargetNodeId,
+					...(reworkStillRunning && reworkNode?.assignedMember ? { liveExecutor: reworkNode.assignedMember } : {}),
+					...(reworkStillRunning && reworkNode?.taskId ? { liveReworkTaskId: reworkNode.taskId } : {}),
+					summary: hist.summary ?? "failed",
+					...(delivPath ? { deliverablePath: delivPath } : {}),
+					...(drainEntry.sourceRev !== undefined ? { sourceRev: drainEntry.sourceRev } : {}),
+					...(drainEntry.sourceCommit ? { sourceCommit: drainEntry.sourceCommit } : {}),
+					...(drainEntry.snapshotWorktreeId ? { snapshotWorktreeId: drainEntry.snapshotWorktreeId } : {}),
+				});
+			}
+			dirty = true;
+		}
+	}
 	for (const node of Object.values(wf.nodes)) {
 		if (node.taskId !== taskId) continue;
+		releaseNodeSnapshotRef(wf, node, fx);
 		if (outcome === "cancelled" && !isTerminalNodeState(node.state)) {
 			// When a host-driven `effective: "now"` cutover (or cooperative handoff) owns this cancellation,
 			// do not cancel the workflow node or skip outgoing edges — the handoff controller re-dispatches it.
@@ -1976,6 +2416,7 @@ export function applyReworkRoundInLock(
 	delete wf.loopGroupStates;
 	delete wf.retiredLoopRuns;
 	delete wf.pendingLoopReentries;
+	delete wf.drainingTasks;
 	wf.edgeSeq = component.edgeSeq;
 	wf.entryNodes = [...component.entryNodes];
 	wf.outputNodes = [...component.outputNodes];
@@ -2018,8 +2459,14 @@ export function applyCancelWorkflowInLock(
 			}
 		}
 	}
+	for (const d of wf.drainingTasks ?? []) {
+		if (d.taskId && !tasksToCancel.includes(d.taskId) && isTaskLive(d.taskId)) {
+			tasksToCancel.push(d.taskId);
+		}
+	}
 	wf.status = "cancelled";
 	delete wf.pendingLoopReentries;
+	delete wf.drainingTasks;
 	wf.updatedAt = now;
 	return { snapshot: structuredClone(wf), tasksToCancel, runsToAbort };
 }

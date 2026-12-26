@@ -361,6 +361,7 @@ export interface ViewWfNode {
 	target?: string;
 	join?: "all" | "any" | number;
 	cancelRest?: boolean;
+	onFail?: "collect" | "cancel" | "drain";
 	/** Monotonic execution-binding version (`>= 2` once rebound via `update_wf({ target })`). */
 	bindingVersion?: number;
 	/** Target display label while a cooperative handoff (`effective: "handoff"`) is waiting for the outgoing attempt to wrap up. */

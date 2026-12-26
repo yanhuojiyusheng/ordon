@@ -24,6 +24,7 @@ import {
 	lookupWorkflowContentRev,
 	nodeRequiresExplicitVerdict,
 	type GraphEdge,
+	type GraphJoinOnFailMode,
 	type GraphJoinPolicy,
 	type GraphNodeRecord,
 	type GraphTopologyRevision,
@@ -138,6 +139,7 @@ export interface GetWfJsonNode {
 	target?: string;
 	join?: GraphJoinPolicy;
 	cancelRest?: boolean;
+	onFail?: GraphJoinOnFailMode;
 	assignedMember?: string;
 	bindingVersion?: number;
 	handingOffTo?: string;
@@ -1386,6 +1388,7 @@ export function serializeLiveWorkflowForJson(
 			...(n.target ? { target: n.target } : {}),
 			...(n.join !== undefined ? { join: n.join } : {}),
 			...(n.cancelRest ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 			...(n.assignedMember ? { assignedMember: n.assignedMember } : {}),
 			...(n.bindingVersion && n.bindingVersion > 1 ? { bindingVersion: n.bindingVersion } : {}),
 			...(n.pendingHandoff ? { handingOffTo: n.pendingHandoff.toTarget } : {}),
@@ -1548,6 +1551,7 @@ export interface GetWfDefinitionNode {
 	integration?: string;
 	join?: GraphJoinPolicy;
 	cancelRest?: boolean;
+	onFail?: GraphJoinOnFailMode;
 }
 
 export interface GetWfDefinitionPayload {
@@ -1592,12 +1596,13 @@ function formatWriteScopeShorthand(entries: readonly WriteScopeEntry[] | undefin
 }
 
 function formatEdgeArrowDsl(
-	edge: Pick<GraphEdge, "from" | "to" | "when" | "max" | "pipe" | "ref" | "failFast" | "loopGroup">,
+	edge: Pick<GraphEdge, "from" | "to" | "when" | "max" | "pipe" | "ref" | "failFast" | "drain" | "loopGroup">,
 ): string {
 	const fromPart = edge.ref ? `${edge.from}#${edge.ref}` : edge.from;
 	const mods: string[] = [edge.when];
 	if (edge.max !== undefined) mods.push(`max=${edge.max}`);
 	if (edge.failFast) mods.push("failFast");
+	if (edge.drain) mods.push("drain");
 	if (edge.loopGroup) mods.push(`group=${edge.loopGroup}`);
 	if (edge.pipe && edge.pipe !== "summary") mods.push(`pipe=${edge.pipe}`);
 	return `${fromPart} -> ${edge.to} (${mods.join(", ")})`;
@@ -1627,6 +1632,7 @@ export function serializeLiveWorkflowDefinition(wf: GraphWorkflowRecord): GetWfD
 			nodes[id] = {
 				join: n.join ?? "all",
 				...(n.cancelRest === true ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 				...(n.title ? { title: redactCommandSecrets(n.title) } : {}),
 				...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
 			};
@@ -1638,6 +1644,7 @@ export function serializeLiveWorkflowDefinition(wf: GraphWorkflowRecord): GetWfD
 				...(n.integration ? { integration: n.integration } : {}),
 				...(n.join !== undefined ? { join: n.join } : {}),
 				...(n.cancelRest === true ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 			};
 			continue;
 		}
@@ -1657,6 +1664,7 @@ export function serializeLiveWorkflowDefinition(wf: GraphWorkflowRecord): GetWfD
 			...(n.refs?.length ? { refs: [...n.refs] } : {}),
 			...(n.join !== undefined ? { join: n.join } : {}),
 			...(n.cancelRest === true ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 		};
 	}
 
@@ -1711,6 +1719,7 @@ export function serializeArchivedWorkflowDefinition(hist: GraphWorkflowHistoryRe
 			nodes[id] = {
 				join: n.join,
 				...(n.cancelRest === true ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 				...(n.title ? { title: redactCommandSecrets(n.title) } : {}),
 				...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
 			};
@@ -1720,6 +1729,7 @@ export function serializeArchivedWorkflowDefinition(hist: GraphWorkflowHistoryRe
 				...(n.integration ? { integration: n.integration } : {}),
 				...(n.join !== undefined ? { join: n.join } : {}),
 				...(n.cancelRest === true ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 			};
 		} else {
 			if (n.goal === undefined) hasLegacySkeletonNode = true;
@@ -1737,6 +1747,7 @@ export function serializeArchivedWorkflowDefinition(hist: GraphWorkflowHistoryRe
 				...(n.refs?.length ? { refs: [...n.refs] } : {}),
 				...(n.join !== undefined ? { join: n.join } : {}),
 				...(n.cancelRest === true ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 			};
 		}
 	}
@@ -1916,6 +1927,7 @@ export function serializeArchivedWorkflowForJson(
 				...(topoNode?.target ? { target: topoNode.target } : {}),
 				...(topoNode?.join !== undefined ? { join: topoNode.join } : {}),
 				...(topoNode?.cancelRest ? { cancelRest: true } : {}),
+				...(topoNode?.onFail ? { onFail: topoNode.onFail } : {}),
 				...(n.assignedMember ? { assignedMember: n.assignedMember } : {}),
 				readOnly: n.kind === "run" || n.kind === "join" ? true : Boolean(topoNode?.readOnly),
 				...(n.verdict ? { verdict: n.verdict } : {}),

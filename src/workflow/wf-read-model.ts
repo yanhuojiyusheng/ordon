@@ -183,6 +183,7 @@ export interface WorkflowStepRowLike {
 
 export interface WorkflowStepLiveRef {
 	status: string;
+	drainingTasks?: ReadonlyArray<{ taskId: string }>;
 	nodes: Record<
 		string,
 		| {
@@ -236,6 +237,23 @@ export function classifyWorkflowStepRow(
 	}
 
 	const node = liveWf && wfNodeId ? liveWf.nodes[wfNodeId] : undefined;
+	const isDrainingLive = Boolean(
+		liveWf &&
+			liveWf.status === "running" &&
+			taskId &&
+			liveWf.drainingTasks?.some((d) => d.taskId === taskId),
+	);
+	if (isDrainingLive) {
+		const delivered = state === "pending_review" || rec.reportedDone === true;
+		return {
+			workflowTerminal: false,
+			stepSuperseded: delivered,
+			suppressedFromQueues: delivered,
+			isFailedPending,
+			autoClosing: delivered,
+			workflowManagedInFlight: !delivered,
+		};
+	}
 	const workflowTerminal =
 		(liveWf !== undefined && (liveWf.status === "completed" || liveWf.status === "cancelled")) ||
 		(!liveWf && rec.reportedDone === true);

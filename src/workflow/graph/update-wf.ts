@@ -534,7 +534,7 @@ function edgeSemanticKey(edge: Pick<GraphEdge, "from" | "to" | "when">): string 
 }
 
 function formatGraphEdgeLabel(
-	edge: Pick<GraphEdge, "from" | "to" | "when" | "max" | "pipe" | "ref" | "failFast" | "loopGroup">,
+	edge: Pick<GraphEdge, "from" | "to" | "when" | "max" | "pipe" | "ref" | "failFast" | "drain" | "loopGroup">,
 	fromNode?: Pick<GraphNodeRecord, "kind" | "readOnly">,
 ): string {
 	const src = edge.ref ? `${edge.from}/${edge.ref}` : edge.from;
@@ -542,6 +542,7 @@ function formatGraphEdgeLabel(
 	if (edge.when !== "always" || isVerdictNode(fromNode)) mods.push(edge.when);
 	if (edge.max !== undefined) mods.push(`max=${edge.max}`);
 	if (edge.failFast) mods.push("failFast");
+	if (edge.drain) mods.push("drain");
 	if (edge.loopGroup) mods.push(`group=${edge.loopGroup}`);
 	if (edge.pipe) mods.push(`pipe=${edge.pipe}`);
 	return mods.length > 0 ? `${src} -> ${edge.to} (${mods.join(", ")})` : `${src} -> ${edge.to}`;
@@ -679,6 +680,7 @@ export function planInFlightGraphTransition(
 				prev.edge.pipe !== newEdge.pipe ||
 				prev.edge.ref !== newEdge.ref ||
 				prev.edge.failFast !== newEdge.failFast ||
+				prev.edge.drain !== newEdge.drain ||
 				prev.edge.loopGroup !== newEdge.loopGroup ||
 				prev.edge.back !== newEdge.back
 			) {

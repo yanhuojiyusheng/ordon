@@ -47,7 +47,7 @@ const REGISTERED_LOCK_CALL_SITES: Readonly<Record<string, number>> = {
 	"workflow/token-trace.ts": 1,
 	"workflow/usage-accounting.ts": 4,
 	"workflow/verification-store.ts": 3,
-	"workflow/worktree/lifecycle.ts": 3,
+	"workflow/worktree/lifecycle.ts": 4,
 	"workflow/worktree/locks.ts": 2,
 	"workflow/worktree/records.ts": 1,
 };

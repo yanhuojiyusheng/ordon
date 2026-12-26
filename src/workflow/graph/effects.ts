@@ -16,6 +16,7 @@ import { sanitizeDeliverableDecisionBrief } from "../deliverable.js";
 import {
 	archivedTopologyOf,
 	finalizeNodeAttempt,
+	formatContentRev,
 	isTerminalNodeState,
 	nodeRequiresExplicitVerdict,
 	recordNodeAttemptStart,
@@ -57,6 +58,7 @@ import {
 	buildWfHistoryMap,
 	buildWorkflowWorktreeSubjectBlock,
 	createTransitionCtx,
+	ensureWorkflowDrainSnapshot,
 	ensureWorkflowPipelineWorktree,
 	evictStaleWorkflowNotifications,
 	firstBlockedNonBossRunCommand,
@@ -66,6 +68,7 @@ import {
 	formatGateFailureDetail,
 	formatGateSummary,
 	hasPendingExternal,
+	listChangedFilesSinceCommit,
 	nodeIsNonReadOnlyManager,
 	nodeUsesPipelineWorktree,
 	notifyWorkflowOwner,
@@ -92,6 +95,7 @@ import {
 	settleQuiescenceInLock,
 	summarizeRoundNodes,
 	type Effects,
+	type LateDrainFeedbackEffect,
 	type PreSampledWorktreeStatus,
 	type SiblingFailureNotice,
 } from "./transitions.js";
@@ -203,6 +207,36 @@ export async function releaseTemporaryParticipantsForWorkflow(
  * keeps any member still referenced by another open workflow, and passes this workflow id so its already-removed
  * ledger row never counts as an open reference), settle participant pools, then sweep deferred holds.
  */
+async function cleanupWorkflowDrainSnapshots(
+	host: RuntimeHost,
+	wfId: string,
+	onlySnapshotIds?: readonly string[],
+): Promise<void> {
+	if (onlySnapshotIds) {
+		const liveWf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+		for (const snapId of onlySnapshotIds) {
+			if (!snapId) continue;
+			if (liveWf && liveWf.status === "running") {
+				const usedByNode = Object.values(liveWf.nodes).some(
+					(n) => n.state === "running" && n.snapshotWorktreeId === snapId,
+				);
+				const usedByDrain = Boolean(liveWf.drainingTasks?.some((d) => d.snapshotWorktreeId === snapId));
+				if (usedByNode || usedByDrain) continue;
+			}
+			const rec = host.worktreeOf(snapId);
+			if (rec && isSnapshotWorktree(rec) && !rec.snapshotMeta) {
+				await host.settleWorktree(snapId, "drop", { force: true }).catch(() => {});
+			}
+		}
+		return;
+	}
+	for (const rec of host.worktrees.worktreeList()) {
+		if (isSnapshotWorktree(rec) && !rec.snapshotMeta && rec.ownerTaskId === wfId) {
+			await host.settleWorktree(rec.taskId, "drop", { force: true }).catch(() => {});
+		}
+	}
+}
+
 export async function finishArchivedWorkflowCloseout(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
@@ -210,6 +244,7 @@ export async function finishArchivedWorkflowCloseout(
 	actor: string,
 ): Promise<string[]> {
 	evictStaleWorkflowNotifications(host, wf);
+	await cleanupWorkflowDrainSnapshots(host, wf.id);
 	await triggerDownstreamWorkflows(host, hooks, wf.id);
 	const tempNotes = await releaseTemporaryParticipantsForWorkflow(host, wf, actor);
 	const sweepNotes =
@@ -313,11 +348,54 @@ async function cancelLoopReentryTask(
 function formatSiblingFailureNotice(wfId: string, item: SiblingFailureNotice): string {
 	const budgetNote = item.exhausted ? " (loop budget reached)" : "";
 	const summary = clipText(redactCommandSecrets(item.summary || "failed"), 400, "…");
+	if (item.draining) {
+		const revLabel = formatContentRev(item.snapshotRev);
+		const snapTag = revLabel ? ` @${revLabel}` : "";
+		return [
+			`[PARALLEL SIBLING FAILED · DRAINING ON SNAPSHOT${snapTag} · ${wfId}/${item.fromNodeId}]`,
+			`Parallel branch "${item.fromNodeId}" (${item.fromLabel}) already reported fail and immediately started rework on "${item.targetNodeId}".`,
+			`Already reported: ${summary}`,
+			`Your review continues on the pinned${snapTag} snapshot; skip duplicating the findings above and deliver() any distinct remaining issues so they can be steered into "${item.targetNodeId}".`,
+		].join("\n");
+	}
 	return [
 		`[PARALLEL SIBLING FAILED · ${wfId}/${item.fromNodeId}]`,
 		`Parallel branch "${item.fromNodeId}" (${item.fromLabel}) already reported fail on this round${budgetNote}; re-entry to "${item.targetNodeId}" is waiting for in-flight parallel branches to finish so findings are merged cleanly.`,
 		`Already reported: ${summary}`,
 		`Do not duplicate the findings above; finish checking your remaining scope and call deliver() when done.`,
+	].join("\n");
+}
+
+function formatLateDrainFeedbackCard(
+	host: RuntimeHost,
+	wfId: string,
+	wf: GraphWorkflowRecord | undefined,
+	item: LateDrainFeedbackEffect,
+): string {
+	const revTag =
+		formatContentRev(item.sourceRev) ??
+		(item.sourceCommit ? item.sourceCommit.slice(0, 8) : "snapshot");
+	const commitPart = item.sourceCommit ? ` (commit ${item.sourceCommit.slice(0, 8)})` : "";
+	const wtId = wf?.worktreeId ?? wf?.parentWorktreeId;
+	const wt = wtId ? host.worktreeOf(wtId) : undefined;
+	const changedFiles =
+		wt && !isDepartmentWorktree(wt) && existsSync(wt.path)
+			? listChangedFilesSinceCommit(wt.path, item.sourceCommit)
+			: [];
+	const versionLine =
+		changedFiles.length > 0
+			? (() => {
+					const shown = changedFiles.slice(0, 8).join(", ");
+					const more = changedFiles.length > 8 ? `, +${changedFiles.length - 8} more` : "";
+					return `Version check: this report ran on snapshot @${revTag}${commitPart}, and [${shown}${more}] changed since @${revTag} — verify whether each @${revTag} issue still exists before editing.`;
+				})()
+			: `Version check: this report ran on snapshot @${revTag}${commitPart} (no project files modified since @${revTag} yet) — incorporate applicable fixes in your current pass.`;
+	return [
+		`[LATE PARALLEL REVIEW · ${wfId}/${item.fromNodeId} @${revTag}]`,
+		`Parallel branch "${item.fromNodeId}" (${item.fromLabel}) finished draining on snapshot @${revTag} and reported additional issues:`,
+		`Summary: ${clipText(redactCommandSecrets(item.summary || "failed"), 420, "…")}`,
+		...(item.deliverablePath ? [`Deliverable: ${item.deliverablePath}`] : []),
+		versionLine,
 	].join("\n");
 }
 
@@ -406,11 +484,17 @@ async function dispatchAgent(
 			});
 			if (refsRes.ok && refsRes.block) parts.push(refsRes.block);
 		}
+		let pinnedSnapshot: ReturnType<typeof ensureWorkflowDrainSnapshot>;
+		let pinnedPreStartDigest: string | undefined;
 		if (node.readOnly) {
 			for (const c of refreshedWf.contributors) {
 				if (!excludeTargets.includes(c)) excludeTargets.push(c);
 			}
-			const subjectBlock = buildWorkflowWorktreeSubjectBlock(host, refreshedWf, files, wfHistoryMap);
+			pinnedSnapshot = ensureWorkflowDrainSnapshot(host, refreshedWf);
+			if (pinnedSnapshot && workflowHasMutableContent(refreshedWf)) {
+				pinnedPreStartDigest = sampleWorkflowLiveDigest(host, refreshedWf);
+			}
+			const subjectBlock = buildWorkflowWorktreeSubjectBlock(host, refreshedWf, files, wfHistoryMap, pinnedSnapshot);
 			if (subjectBlock) parts.push(subjectBlock);
 		} else if (assignedWorktreeId && nodeIsNonReadOnlyManager(host, refreshedNode)) {
 			parts.push(
@@ -454,9 +538,10 @@ async function dispatchAgent(
 		// Sample the live content digest BEFORE entering `mutateWorkflowLedger` so git subprocesses and untracked-file
 		// SHA-256 scans never execute inside the 500ms `state.sqlite` lock.
 		const preStartDigest =
-			node.readOnly === true && workflowHasMutableContent(refreshedWf)
+			pinnedPreStartDigest ??
+			(node.readOnly === true && workflowHasMutableContent(refreshedWf)
 				? sampleWorkflowLiveDigest(host, refreshedWf)
-				: undefined;
+				: undefined);
 		const bound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 			const liveWf = ownWorkflow(ledger, wfId);
 			const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
@@ -471,6 +556,11 @@ async function dispatchAgent(
 			}
 			cur.taskId = res.taskId;
 			delete cur.handoffContext;
+			if (pinnedSnapshot) {
+				cur.snapshotWorktreeId = pinnedSnapshot.record.taskId;
+				cur.snapshotCommit = pinnedSnapshot.commit;
+				if (pinnedSnapshot.rev !== undefined) cur.snapshotRev = pinnedSnapshot.rev;
+			}
 			if (cur.readOnly === true && workflowHasMutableContent(liveWf) && preStartDigest) {
 				recordWorkflowContentRevision(liveWf, preStartDigest, Date.now());
 				cur.startArtifactDigest = preStartDigest;
@@ -493,6 +583,9 @@ async function dispatchAgent(
 		});
 		if (!bound) {
 			await cancelStrandedDispatchTask(host, hooks, wf, node.id, res.taskId);
+			if (pinnedSnapshot) {
+				await cleanupWorkflowDrainSnapshots(host, wfId, [pinnedSnapshot.record.taskId]);
+			}
 		}
 		return {
 			...(res.warnings?.length ? { warnings: res.warnings } : {}),
@@ -1003,14 +1096,68 @@ export async function executeEffects(
 		}
 		for (const item of fx.siblingNotices) {
 			const liveWf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
-			const liveSib = liveWf ? ownNode(liveWf, item.nodeId) : undefined;
-			if (!liveWf || liveWf.status !== "running" || !liveSib || liveSib.state !== "running") continue;
-			if (item.taskId && liveSib.taskId && liveSib.taskId !== item.taskId) continue;
-			const recipient = liveSib.assignedMember ?? item.member;
+			if (!liveWf || liveWf.status !== "running") continue;
+			let recipient: string | undefined;
+			if (item.draining) {
+				const drainHit = item.taskId
+					? liveWf.drainingTasks?.find((d) => d.taskId === item.taskId)
+					: undefined;
+				if (!drainHit) continue;
+				recipient = drainHit.member ?? item.member;
+			} else {
+				const liveSib = ownNode(liveWf, item.nodeId);
+				if (!liveSib || liveSib.state !== "running") continue;
+				if (item.taskId && liveSib.taskId && liveSib.taskId !== item.taskId) continue;
+				recipient = liveSib.assignedMember ?? item.member;
+			}
 			if (!recipient) continue;
 			const notice = formatSiblingFailureNotice(wfId, item);
 			void host.pool.say(recipient, notice, { spawn: false }).catch(() => {});
 		}
+		for (const item of fx.lateDrainFeedback) {
+			const liveWf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+			const card = formatLateDrainFeedbackCard(host, wfId, liveWf, item);
+			if (item.liveReworkTaskId) {
+				const liveRow = host.assignedTasks.get(item.liveReworkTaskId);
+				if (liveRow?.waitingPool && liveRow.brief) {
+					try {
+						host.mutateAssignedTasks((tasks, markDirty) => {
+							const cur = tasks.get(item.liveReworkTaskId!);
+							if (!cur || !cur.waitingPool || !cur.brief) return;
+							cur.brief = {
+								...cur.brief,
+								context: cur.brief.context ? `${cur.brief.context}\n\n${card}` : card,
+							};
+							markDirty();
+						});
+					} catch {
+						// Best-effort pool-brief enrichment; wf.notes already holds the durable note.
+					}
+				}
+			}
+			const liveRework = liveWf ? ownNode(liveWf, item.reworkTargetNodeId) : undefined;
+			const targetExecutor =
+				(liveRework?.state === "running" ? liveRework.assignedMember : undefined) ?? item.liveExecutor;
+			if (targetExecutor) {
+				void host.pool.say(targetExecutor, card, { spawn: false }).catch(() => {});
+				const revTag =
+					formatContentRev(item.sourceRev) ??
+					(item.sourceCommit ? item.sourceCommit.slice(0, 8) : "snapshot");
+				host.emitViz({
+					kind: "message",
+					from: item.fromMember ?? "system",
+					fromLabel: item.fromLabel,
+					to: targetExecutor,
+					toLabel: host.codenameOf(targetExecutor),
+					messageKind: "talk",
+					taskId: wfId,
+					summary: `[${wfId}/${item.fromNodeId} @${revTag} -> ${item.reworkTargetNodeId}] ${clipText(redactCommandSecrets(item.summary || "late review"), 72, "…")}`,
+				});
+			}
+		}
+	}
+	if (fx.cleanupSnapshotIds.length > 0) {
+		await cleanupWorkflowDrainSnapshots(host, wfId, fx.cleanupSnapshotIds);
 	}
 	const inlineNotes: string[] = [];
 	if (warnings.length > 0) {
@@ -1248,13 +1395,17 @@ export function onWorkflowTaskDeliveredForHost(
 	const summaryLine = clipText(redactCommandSecrets(input.summary || input.body), MAX_UPSTREAM_SUMMARY_CHARS, "…");
 	const before = ownWorkflow(readWorkflowLedger(host.paths), input.workflowId);
 	const nodeBefore = before ? ownNode(before, input.workflowNodeId) : undefined;
+	const isDrainingTask = Boolean(
+		before && before.status === "running" && before.drainingTasks?.some((d) => d.taskId === input.taskId),
+	);
 	if (
 		!before ||
-		!nodeBefore ||
 		before.status !== "running" ||
-		nodeBefore.kind !== "agent" ||
-		nodeBefore.historyTaskIds?.includes(input.taskId) ||
-		(nodeBefore.taskId !== undefined && nodeBefore.taskId !== input.taskId)
+		(!isDrainingTask &&
+			(!nodeBefore ||
+				nodeBefore.kind !== "agent" ||
+				nodeBefore.historyTaskIds?.includes(input.taskId) ||
+				(nodeBefore.taskId !== undefined && nodeBefore.taskId !== input.taskId)))
 	) {
 		return { suppressDefaultReceipt: false };
 	}
@@ -1265,7 +1416,7 @@ export function onWorkflowTaskDeliveredForHost(
 	// never execute inside the 500ms `state.sqlite` lock (for non-Git write nodes, include the new deliverablePath
 	// in the pre-lock view so artifact hashing matches the post-update node record identically).
 	const digestView: GraphWorkflowRecord =
-		input.deliverablePath && nodeBefore.outputPath !== input.deliverablePath
+		!isDrainingTask && nodeBefore && input.deliverablePath && nodeBefore.outputPath !== input.deliverablePath
 			? {
 					...before,
 					nodes: {
@@ -1274,8 +1425,14 @@ export function onWorkflowTaskDeliveredForHost(
 					},
 				}
 			: before;
-	const preEndDigest = workflowHasMutableContent(digestView) ? sampleWorkflowLiveDigest(host, digestView) : undefined;
-	const preWorkspace = !nodeBefore.readOnly ? sampleNodeWorkspaceRef(host, before, input.sender.name) : undefined;
+	const preEndDigest =
+		!isDrainingTask && workflowHasMutableContent(digestView)
+			? sampleWorkflowLiveDigest(host, digestView)
+			: undefined;
+	const preWorkspace =
+		!isDrainingTask && nodeBefore && !nodeBefore.readOnly
+			? sampleNodeWorkspaceRef(host, before, input.sender.name)
+			: undefined;
 	const safeBrief = input.deliverableBrief ? sanitizeDeliverableDecisionBrief(input.deliverableBrief) : undefined;
 	const fx = newEffects();
 	const routed = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
@@ -1380,12 +1537,19 @@ export function onWorkflowTaskFailedForHost(
 ): boolean {
 	const wf = ownWorkflow(readWorkflowLedger(host.paths), input.workflowId);
 	const node = wf ? ownNode(wf, input.workflowNodeId) : undefined;
-	if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.taskId !== input.taskId) {
+	const isDrainingTask = Boolean(
+		wf && wf.status === "running" && wf.drainingTasks?.some((d) => d.taskId === input.taskId),
+	);
+	if (
+		!wf ||
+		wf.status !== "running" ||
+		(!isDrainingTask && (!node || node.state !== "running" || node.taskId !== input.taskId))
+	) {
 		return false;
 	}
-	const isPendingHandoff = node.pendingHandoff?.fromTaskId === input.taskId;
+	const isPendingHandoff = Boolean(!isDrainingTask && node && node.pendingHandoff?.fromTaskId === input.taskId);
 	let preEndDigest: string | undefined;
-	if (isPendingHandoff) {
+	if (isPendingHandoff && node) {
 		const sender = input.senderName ?? node.assignedMember ?? "member";
 		if (wf.worktreeId && !node.readOnly) {
 			checkpointSharedWorktreeForStep({
@@ -1472,6 +1636,7 @@ export function onWorkflowTaskSettledForHost(
 			(wf) =>
 				wf.status === "running" &&
 				(Object.values(wf.nodes).some((n) => n.taskId === taskId) ||
+					Boolean(wf.drainingTasks?.some((d) => d.taskId === taskId)) ||
 					wf.edges.some((e) => e.from === taskId && !ownNode(wf, e.from))),
 		)
 		.map((wf) => wf.id);

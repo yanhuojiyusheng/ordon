@@ -119,6 +119,7 @@ export {
 } from "./worktree/records.js";
 
 export {
+	createCommitSnapshotWorktree,
 	createSnapshotWorktree,
 	createWorktree,
 	realignDepartmentWorktreeToBase,

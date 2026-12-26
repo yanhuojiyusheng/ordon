@@ -3467,4 +3467,188 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("supports immediate+drain (join: 'all', onFail: 'drain'): starts rework immediately while slow sibling drains on an immutable @c1 snapshot and steers version-tagged findings", async () => {
+		const h = makeHarness("steward-graph-immediate-drain-join-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+		]);
+		const steeredMessages: Array<{ member: string; text: string }> = [];
+		h.rt.pool.say = async (member: string, text: string) => {
+			steeredMessages.push({ member, text });
+		};
+		let cancelledR2 = 0;
+		const realFinish = h.rt.finishTask.bind(h.rt);
+		h.rt.finishTask = async (actor, taskId, options) => {
+			if (options?.outcome === "cancelled" && h.rt.assignedTasks.get(taskId)?.target === "r2") {
+				cancelledR2 += 1;
+			}
+			return realFinish(actor, taskId, options);
+		};
+
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				repair: { target: "w1", goal: "Fix both a.ts and b.ts", writeScope: ["a.ts", "b.ts"] },
+				reviewA: { target: "r1", goal: "Audit a.ts" },
+				reviewB: { target: "r2", goal: "Audit b.ts" },
+				revGate: { join: "all", onFail: "drain" },
+			},
+			edges: [
+				"repair -> {reviewA, reviewB} -> revGate",
+				"revGate -> repair (fail, max=2)",
+			],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		// 1. Round 1 (`@c1`): repair writes v1 to both a.ts and b.ts and delivers.
+		await h.waitForMemberRunning("w1");
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		expect(
+			h.deliverAs("w1", wf().nodes.repair!.taskId!, "initial fix v1", {
+				onBeforeDeliver: () => {
+					writeFileSync(join(wtPath, "a.ts"), "export const a = 'v1-buggy';\n", "utf8");
+					writeFileSync(join(wtPath, "b.ts"), "export const b = 'v1-buggy';\n", "utf8");
+				},
+			}).ok,
+		).toBe(true);
+
+		// 2. Both reviewers launch in parallel and are pinned to the SAME immutable `@c1` snapshot directory (distinct from `wtPath`)!
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		const r1Task1 = wf().nodes.reviewA!.taskId!;
+		const r2Task1 = wf().nodes.reviewB!.taskId!;
+		const snapId1 = wf().nodes.reviewB!.snapshotWorktreeId!;
+		expect(snapId1).toMatch(new RegExp(`^snap-${wfId}-`));
+		expect(wf().nodes.reviewA!.snapshotWorktreeId).toBe(snapId1);
+		const snapRec1 = h.rt.worktreeOf(snapId1)!;
+		expect(snapRec1).toBeTruthy();
+		expect(snapRec1.path).not.toBe(wtPath);
+		expect(readFileSync(join(snapRec1.path, "a.ts"), "utf8")).toContain("v1-buggy");
+
+		// 3. `reviewA` fails FIRST while `reviewB` is STILL running!
+		//    - `repair` (#2) MUST start immediately (no waiting for `reviewB`)!
+		//    - `reviewB` MUST NOT be cancelled; it stays tracked in `wf().drainingTasks` and gets a draining notice!
+		expect(h.deliverAs("r1", r1Task1, "a.ts has broken edge case", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("w1");
+		expect(cancelledR2).toBe(0);
+		expect(wf().nodes.repair!.activations).toBe(2);
+		expect(wf().drainingTasks).toHaveLength(1);
+		expect(wf().drainingTasks?.[0]?.taskId).toBe(r2Task1);
+		await waitFor(
+			() => steeredMessages.some((m) => m.member === "r2" && m.text.includes("DRAINING ON SNAPSHOT @c1")),
+			10_000,
+			"draining notice sent to r2",
+		);
+
+		// 4. `repair` (#2) begins editing `a.ts` in `wtPath` while `reviewB` is still reading `snapRec1.path`:
+		//    verify ZERO torn read (`snapRec1.path/a.ts` stays `'v1-buggy'`!).
+		writeFileSync(join(wtPath, "a.ts"), "export const a = 'v2-fixed';\n", "utf8");
+		expect(readFileSync(join(snapRec1.path, "a.ts"), "utf8")).toContain("v1-buggy");
+
+		// 5. `reviewB` finishes draining on `@c1` and reports `fail` on `b.ts`!
+		//    - Steers `[LATE PARALLEL REVIEW · .../reviewB @c1]` into `w1` (`repair` #2), listing `[a.ts] changed since @c1`!
+		//    - Charges ZERO extra loop runs (stays at 1/2)!
+		//    - Automatically cleans up `@c1` snapshot worktree `snapId1` from disk!
+		expect(h.deliverAs("r2", r2Task1, "b.ts has off-by-one error", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(
+			() => steeredMessages.some((m) => m.member === "w1" && m.text.includes("[LATE PARALLEL REVIEW")),
+			10_000,
+			"late parallel review steered into running worker",
+		);
+		const lateCard = steeredMessages.find((m) => m.member === "w1" && m.text.includes("[LATE PARALLEL REVIEW"))!.text;
+		expect(lateCard).toContain("@c1");
+		expect(lateCard).toContain("b.ts has off-by-one error");
+		expect(lateCard).toContain("[a.ts] changed since @c1");
+		expect(wf().drainingTasks).toBeUndefined();
+		const loopEdge = wf().edges.find((e) => e.from === "revGate" && e.to === "repair")!;
+		expect(wf().edgeStates[loopEdge.id]?.runs).toBe(1);
+		await waitFor(() => !existsSync(snapRec1.path), 10_000, "@c1 snapshot auto-cleaned after last drainer");
+		expect(h.rt.worktreeOf(snapId1)).toBeUndefined();
+
+		// 6. `repair` (#2) incorporates both fixes and delivers `@c2` -> `reviewA` & `reviewB` pass on `@c2` -> settles cleanly!
+		expect(
+			h.deliverAs("w1", wf().nodes.repair!.taskId!, "fixed both a.ts and b.ts", {
+				onBeforeDeliver: () => {
+					writeFileSync(join(wtPath, "b.ts"), "export const b = 'v2-fixed';\n", "utf8");
+				},
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		const snapId2 = wf().nodes.reviewA!.snapshotWorktreeId!;
+		expect(snapId2).not.toBe(snapId1);
+		const snapPath2 = h.rt.worktreeOf(snapId2)!.path;
+		expect(readFileSync(join(snapPath2, "b.ts"), "utf8")).toContain("v2-fixed");
+
+		expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "a.ts clean", { verdict: "pass" }).ok).toBe(true);
+		expect(h.deliverAs("r2", wf().nodes.reviewB!.taskId!, "b.ts clean", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => wf().status === "awaiting_settlement", 10_000, "workflow awaiting settlement");
+		await waitFor(() => !existsSync(snapPath2), 10_000, "@c2 snapshot auto-cleaned");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("supports 1-line edge drain shorthand ('{r1, r2} -> fix (fail, max=2, drain)') and safely records late @c1 notes without rolling back @c2 when rework finishes first", async () => {
+		const h = makeHarness("steward-graph-edge-drain-fast-rework-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+		]);
+
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w1", goal: "Fix code", writeScope: ["a.ts"] },
+				r1: { target: "r1", goal: "Fast check" },
+				r2: { target: "r2", goal: "Deep check" },
+			},
+			edges: [
+				"fix -> {r1, r2}",
+				"{r1, r2} -> fix (fail, max=2, drain)",
+			],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		// Round 1 (`@c1`)
+		await h.waitForMemberRunning("w1");
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		expect(
+			h.deliverAs("w1", wf().nodes.fix!.taskId!, "v1", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 2;\n", "utf8"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		const r2TaskOld = wf().nodes.r2!.taskId!;
+
+		// `r1` fails -> `fix` #2 starts immediately while `r2` (`r2TaskOld`) drains on `@c1`.
+		expect(h.deliverAs("r1", wf().nodes.r1!.taskId!, "r1 fail", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("w1");
+
+		// `fix` #2 finishes BEFORE `r2TaskOld` finishes! `@c2` launches `r1` #2 (and queues `r2` #2 behind `r2TaskOld`).
+		expect(
+			h.deliverAs("w1", wf().nodes.fix!.taskId!, "v2 fast fix", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 3;\n", "utf8"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		expect(h.deliverAs("r1", wf().nodes.r1!.taskId!, "r1 pass on c2", { verdict: "pass" }).ok).toBe(true);
+
+		// Now `r2TaskOld` (`@c1`) finishes with `fail`! It must NOT roll `@c2` back to `fix` #3; instead it records
+		// a durable `[late @c1 · r2(Felix)]` workflow note and lets `r2` #2 run on `@c2`!
+		expect(h.deliverAs("r2", r2TaskOld, "stale @c1 observation", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("r2");
+		expect(wf().nodes.fix!.activations).toBe(2);
+		expect(wf().loopGroupStates?.g1?.runs).toBe(1);
+		expect(wf().notes?.w1?.[0]).toContain("[late @c1 · r2(Felix)] stale @c1 observation");
+
+		// `r2` #2 passes on `@c2` -> workflow settles cleanly!
+		expect(h.deliverAs("r2", wf().nodes.r2!.taskId!, "r2 pass on c2", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => wf().status === "awaiting_settlement", 10_000, "awaiting settlement on c2");
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
 });

@@ -14,6 +14,7 @@ import {
 	MAX_RUN_COMMANDS,
 	MAX_WORKFLOW_REFS,
 	type GraphEdgeInput,
+	type GraphJoinOnFailMode,
 	type GraphJoinPolicy,
 	type GraphNodeInput,
 	type GraphPipeMode,
@@ -114,6 +115,12 @@ export const wfNodeInputSchema = Type.Object(
 					"With join: cancel remaining in-flight upstream branches as soon as join passes (race/quorum) or fails (fail-fast)",
 			}),
 		),
+		onFail: Type.Optional(
+			Type.Enum(["collect", "cancel", "drain"], {
+				description:
+					'With join: failure handling while siblings are still running — "collect" (wait for all), "cancel" (abort remaining), or "drain" (re-enter rework immediately while remaining finish on pinned @cN snapshot and steer late findings)',
+			}),
+		),
 		pipe: Type.Optional(pipeSchema),
 	},
 	{
@@ -144,6 +151,12 @@ export const wfEdgeObjectSchema = Type.Object({
 			description: "Cycle edge: cancel running parallel loop siblings and re-enter immediately on fail",
 		}),
 	),
+	drain: Type.Optional(
+		Type.Boolean({
+			description:
+				"Cycle edge: re-enter rework immediately on fail while running read-only siblings finish on a pinned @cN snapshot and steer late findings into the rework step",
+		}),
+	),
 	group: Type.Optional(
 		Type.String({
 			minLength: 1,
@@ -156,7 +169,7 @@ export const wfEdgeInputSchema = Type.Union([
 	Type.String({
 		minLength: 1,
 		description:
-			'Arrow DSL: "a -> b -> c", set fan-out/in "{a, b} -> {c, d}", or "{g1, g2} -> fix (fail, max=1..5, failFast, pipe=summary|full|none)" (from = nodeId or upstream <wfId>[/<nodeId>]; grouped max=N shares one loop budget)',
+			'Arrow DSL: "a -> b -> c", set fan-out/in "{a, b} -> {c, d}", or "{g1, g2} -> fix (fail, max=1..5, failFast|drain, pipe=summary|full|none)" (from = nodeId or upstream <wfId>[/<nodeId>]; grouped max=N shares one loop budget)',
 	}),
 	wfEdgeObjectSchema,
 ]);
@@ -803,6 +816,7 @@ export function normalizeCreateWfRequest(
 					...(def.integration !== undefined ? { integration: def.integration } : {}),
 					...(def.join !== undefined ? { join: def.join as GraphJoinPolicy } : {}),
 					...(def.cancelRest !== undefined ? { cancelRest: def.cancelRest } : {}),
+					...(def.onFail !== undefined ? { onFail: def.onFail as GraphJoinOnFailMode } : {}),
 				};
 			}
 			const coercedEdges: GraphEdgeInput[] =
@@ -905,6 +919,7 @@ export function normalizeCreateWfRequest(
 				...(def.integration !== undefined ? { integration: def.integration } : {}),
 				...(def.join !== undefined ? { join: def.join as GraphJoinPolicy } : {}),
 				...(def.cancelRest !== undefined ? { cancelRest: def.cancelRest } : {}),
+				...(def.onFail !== undefined ? { onFail: def.onFail as GraphJoinOnFailMode } : {}),
 			};
 		}
 		const coercedEdges: GraphEdgeInput[] =
