@@ -124,6 +124,7 @@ function describeNode(
 		parts.push(`run: ${clip(cmds[0] ?? "", 40)}${cmds.length > 1 ? ` (+${cmds.length - 1})` : ""}`);
 	}
 	if (extra) parts.push(extra);
+	if (node.pendingHandoff) parts.push(`handing off → ${node.pendingHandoff.toTarget}`);
 	if (node.taskId) parts.push(node.taskId);
 	if (node.verdict) parts.push(node.verdict);
 	const revSuffix = formatNodeRevisionSuffix(wf, node, liveDigest);

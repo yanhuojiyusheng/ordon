@@ -15,9 +15,12 @@ import { computeIntegrationDrift, runIntegrationCandidateChecks } from "../accep
 import { sanitizeDeliverableDecisionBrief } from "../deliverable.js";
 import {
 	archivedTopologyOf,
+	finalizeNodeAttempt,
 	isTerminalNodeState,
 	nodeRequiresExplicitVerdict,
+	recordNodeAttemptStart,
 	recordWorkflowContentRevision,
+	updateNodeAttemptExecutor,
 	workflowHasMutableContent,
 	type GraphNodeRecord,
 	type GraphWorkflowHistoryRecord,
@@ -223,8 +226,14 @@ function markNodeBlocked(
 		const node = wf ? ownNode(wf, nodeId) : undefined;
 		if (!wf || wf.status !== "running" || !node || isTerminalNodeState(node.state)) return false;
 		if (clearPreallocatedTaskId && node.taskId === clearPreallocatedTaskId) {
+			finalizeNodeAttempt(node, clearPreallocatedTaskId, {
+				status: "failed",
+				finishedAt: Date.now(),
+				executor: node.assignedMember,
+			});
 			delete node.taskId;
 		}
+		delete node.pendingHandoff;
 		node.state = "blocked";
 		node.blockReason = reason;
 		node.updatedAt = Date.now();
@@ -347,8 +356,14 @@ async function dispatchAgent(
 		const liveWf = ownWorkflow(ledger, wfId);
 		const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
 		if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
+		const now = Date.now();
 		cur.taskId = preallocatedTaskId;
-		cur.updatedAt = Date.now();
+		recordNodeAttemptStart(cur, {
+			taskId: preallocatedTaskId,
+			boundTarget: cur.target ?? "",
+			startedAt: now,
+		});
+		cur.updatedAt = now;
 		markDirty();
 		return true;
 	});
@@ -361,6 +376,8 @@ async function dispatchAgent(
 		if (pipe) parts.push(pipe);
 		if (item.feedback) parts.push(`[LOOP FEEDBACK]\n${item.feedback}`);
 		const refreshedWf = ownWorkflow(readWorkflowLedger(host.paths), wfId) ?? wf;
+		const refreshedNode = ownNode(refreshedWf, node.id) ?? node;
+		if (refreshedNode.handoffContext?.trim()) parts.push(refreshedNode.handoffContext.trim());
 		const priorRoundBlock = buildPriorRoundBlock(host, refreshedWf, node);
 		if (priorRoundBlock) parts.push(priorRoundBlock);
 		if (node.refs?.length && !node.independent) {
@@ -440,17 +457,21 @@ async function dispatchAgent(
 				return false;
 			}
 			cur.taskId = res.taskId;
+			delete cur.handoffContext;
 			if (cur.readOnly === true && workflowHasMutableContent(liveWf) && preStartDigest) {
 				recordWorkflowContentRevision(liveWf, preStartDigest, Date.now());
 				cur.startArtifactDigest = preStartDigest;
 			}
-			if (!cur.assignedMember && !res.waitingPool && res.target && !res.target.startsWith("pool:")) {
-				cur.assignedMember = res.target;
+			const resolvedExecutor =
+				!res.waitingPool && res.target && !res.target.startsWith("pool:") ? res.target : undefined;
+			if (!cur.assignedMember && resolvedExecutor) {
+				cur.assignedMember = resolvedExecutor;
 			}
-			if (!res.waitingPool && res.target && !res.target.startsWith("pool:")) {
+			updateNodeAttemptExecutor(cur, res.taskId, resolvedExecutor ?? "", preallocatedTaskId);
+			if (resolvedExecutor) {
 				const targetPool = cur.target ? resolvePoolInScope(host.team, cur.target, liveWf.ownerDepartment) : undefined;
 				if (targetPool) {
-					recordWorkflowPoolRoute(liveWf, targetPool.name, node.id, res.target);
+					recordWorkflowPoolRoute(liveWf, targetPool.name, node.id, resolvedExecutor);
 				}
 			}
 			cur.updatedAt = Date.now();

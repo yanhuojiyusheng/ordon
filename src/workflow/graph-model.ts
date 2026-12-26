@@ -48,6 +48,45 @@ export const GRAPH_NODE_STATES = [
 ] as const;
 export type GraphNodeState = (typeof GRAPH_NODE_STATES)[number];
 
+export const GRAPH_NODE_ATTEMPT_STATUSES = [
+	"running",
+	"handing_off",
+	"done",
+	"failed",
+	"handed_off",
+	"cancelled",
+] as const;
+export type GraphNodeAttemptStatus = (typeof GRAPH_NODE_ATTEMPT_STATUSES)[number];
+
+/** Maximum per-node execution attempts retained in the active node record. */
+export const MAX_NODE_ATTEMPTS = 32;
+
+/** Immutable per-activation execution record decoupling WHO ran each attempt from the node's current binding. */
+export interface GraphNodeAttempt {
+	attempt: number;
+	taskId: string;
+	bindingVersion: number;
+	boundTarget: string;
+	executor?: string;
+	status: GraphNodeAttemptStatus;
+	startedAt: number;
+	finishedAt?: number;
+	verdict?: "pass" | "fail";
+	deliverablePath?: string;
+	artifactRev?: number;
+	handoffNote?: string;
+}
+
+/** Active cooperative handoff marker while the outgoing executor finishes wrapping up before transferring to `toTarget`. */
+export interface GraphNodeHandoffState {
+	fromTaskId: string;
+	fromExecutor?: string;
+	toTarget: string;
+	toBindingVersion: number;
+	requestedAt: number;
+	note?: string;
+}
+
 export const GRAPH_EDGE_OUTCOMES = ["always", "pass", "fail"] as const;
 export type GraphEdgeOutcome = (typeof GRAPH_EDGE_OUTCOMES)[number];
 
@@ -163,6 +202,14 @@ export interface GraphNodeRecord {
 	historyTaskIds?: string[];
 	/** Actual member who executed this node (important when `target` is a pool). */
 	assignedMember?: string;
+	/** Monotonic execution-binding version (starts at 1; incremented on each `update_wf` target rebind). */
+	bindingVersion?: number;
+	/** Immutable per-activation execution history (capped at `MAX_NODE_ATTEMPTS`). */
+	attempts?: GraphNodeAttempt[];
+	/** Active cooperative handoff state while the outgoing attempt wraps up before switching to the rebound target. */
+	pendingHandoff?: GraphNodeHandoffState;
+	/** Transient M13-redacted handoff context injected once into the next attempt's prompt, then cleared. */
+	handoffContext?: string;
 	activations: number;
 	evaluatedVersion?: number;
 	verdict?: "pass" | "fail";
@@ -329,6 +376,8 @@ export interface GraphRoundNodeSummary {
 	kind: GraphNodeKind;
 	state: GraphNodeState;
 	assignedMember?: string;
+	bindingVersion?: number;
+	attempts?: GraphNodeAttempt[];
 	taskId?: string;
 	historyTaskIds?: string[];
 	verdict?: "pass" | "fail";
@@ -337,6 +386,142 @@ export interface GraphRoundNodeSummary {
 	outputPath?: string;
 	risksCount?: number;
 	deliverableBrief?: DeliverableDecisionBrief;
+}
+
+/** Current binding version of a workflow node (defaults to 1). */
+export function nodeBindingVersion(node: Pick<GraphNodeRecord, "bindingVersion">): number {
+	return typeof node.bindingVersion === "number" && Number.isFinite(node.bindingVersion) && node.bindingVersion >= 1
+		? Math.floor(node.bindingVersion)
+		: 1;
+}
+
+/** Record the start of a new execution attempt on `node` (idempotent per `taskId`, capped at `MAX_NODE_ATTEMPTS`). */
+export function recordNodeAttemptStart(
+	node: GraphNodeRecord,
+	input: {
+		taskId: string;
+		boundTarget: string;
+		executor?: string;
+		startedAt: number;
+		handoffNote?: string;
+	},
+): GraphNodeAttempt {
+	const list = node.attempts ? [...node.attempts] : [];
+	const existing = list.find((a) => a.taskId === input.taskId);
+	if (existing) {
+		if (input.executor && !existing.executor) existing.executor = input.executor;
+		if (input.handoffNote && !existing.handoffNote) existing.handoffNote = input.handoffNote;
+		node.attempts = list;
+		return existing;
+	}
+	const prevMax = list.reduce((m, a) => Math.max(m, a.attempt), 0);
+	const nextAttempt = Math.max(prevMax + 1, node.activations > 0 ? node.activations : 1);
+	const entry: GraphNodeAttempt = {
+		attempt: nextAttempt,
+		taskId: input.taskId,
+		bindingVersion: nodeBindingVersion(node),
+		boundTarget: input.boundTarget,
+		...(input.executor ? { executor: input.executor } : {}),
+		status: "running",
+		startedAt: input.startedAt,
+		...(input.handoffNote ? { handoffNote: input.handoffNote } : {}),
+	};
+	list.push(entry);
+	node.attempts = list.length > MAX_NODE_ATTEMPTS ? list.slice(-MAX_NODE_ATTEMPTS) : list;
+	return entry;
+}
+
+/** Update the concrete executing member on an attempt once claimed (e.g. from a pool) or rebound. */
+export function updateNodeAttemptExecutor(
+	node: GraphNodeRecord,
+	taskId: string,
+	executor: string,
+	replaceTaskId?: string,
+): void {
+	if (!node.attempts?.length) return;
+	for (let i = node.attempts.length - 1; i >= 0; i -= 1) {
+		const a = node.attempts[i]!;
+		if (a.taskId === taskId || (replaceTaskId && a.taskId === replaceTaskId)) {
+			if (replaceTaskId && a.taskId === replaceTaskId) a.taskId = taskId;
+			if (executor) a.executor = executor;
+			return;
+		}
+	}
+}
+
+/** Mark the active attempt as cooperatively handing off before cutting over to a new target. */
+export function markNodeAttemptHandingOff(node: GraphNodeRecord, taskId: string, note?: string): void {
+	if (!node.attempts?.length) return;
+	for (let i = node.attempts.length - 1; i >= 0; i -= 1) {
+		const a = node.attempts[i]!;
+		if (a.taskId === taskId && a.status === "running") {
+			a.status = "handing_off";
+			if (note) a.handoffNote = note;
+			return;
+		}
+	}
+}
+
+/** Finalize an execution attempt with its terminal status and observed metadata. */
+export function finalizeNodeAttempt(
+	node: GraphNodeRecord,
+	taskId: string,
+	input: {
+		status: "done" | "failed" | "handed_off" | "cancelled";
+		finishedAt: number;
+		executor?: string;
+		verdict?: "pass" | "fail";
+		deliverablePath?: string;
+		artifactRev?: number;
+		handoffNote?: string;
+	},
+): void {
+	if (!node.attempts?.length) return;
+	for (let i = node.attempts.length - 1; i >= 0; i -= 1) {
+		const a = node.attempts[i]!;
+		if (a.taskId !== taskId) continue;
+		if (a.status !== "running" && a.status !== "handing_off") return;
+		a.status = input.status;
+		a.finishedAt = input.finishedAt;
+		if (input.executor) a.executor = input.executor;
+		if (input.verdict) a.verdict = input.verdict;
+		if (input.deliverablePath) a.deliverablePath = input.deliverablePath;
+		if (typeof input.artifactRev === "number" && Number.isFinite(input.artifactRev) && input.artifactRev > 0) {
+			a.artifactRev = Math.floor(input.artifactRev);
+		}
+		if (input.handoffNote) a.handoffNote = input.handoffNote;
+		return;
+	}
+}
+
+/** Remove stale pool affinity entries tied to `nodeId` (and the bare pool key if no other node targets that pool). */
+export function clearWorkflowPoolRouteForNode(
+	wf: Pick<GraphWorkflowRecord, "poolRoutes" | "nodes">,
+	nodeId: string,
+): void {
+	if (!wf.poolRoutes) return;
+	const suffix = `:${nodeId}`;
+	const touchedPools = new Set<string>();
+	for (const key of Object.keys(wf.poolRoutes)) {
+		if (!Object.hasOwn(wf.poolRoutes, key)) continue;
+		if (key.endsWith(suffix)) {
+			const poolName = key.slice(0, -suffix.length);
+			delete wf.poolRoutes[key];
+			if (poolName) touchedPools.add(poolName);
+		}
+	}
+	for (const poolName of touchedPools) {
+		const stillUsed = Object.values(wf.nodes).some(
+			(n) =>
+				n.id !== nodeId &&
+				n.kind === "agent" &&
+				(n.target === poolName || n.target === `pool:${poolName}`),
+		);
+		if (!stillUsed && Object.hasOwn(wf.poolRoutes, poolName)) {
+			delete wf.poolRoutes[poolName];
+		}
+	}
+	if (Object.keys(wf.poolRoutes).length === 0) delete wf.poolRoutes;
 }
 
 export interface GraphRoundArchive {
@@ -1742,6 +1927,73 @@ function sanitizeStoredNode(
 	if (n.verdict === "pass" || n.verdict === "fail") node.verdict = n.verdict;
 	const gateResults = sanitizeStoredGateResults(n.gateResults);
 	if (gateResults) node.gateResults = gateResults;
+	if (typeof n.bindingVersion === "number" && Number.isFinite(n.bindingVersion) && n.bindingVersion >= 1) {
+		node.bindingVersion = Math.floor(n.bindingVersion);
+	}
+	if (typeof n.handoffContext === "string" && n.handoffContext.trim()) {
+		node.handoffContext = n.handoffContext;
+	}
+	if (storedIsPlainObject(n.pendingHandoff)) {
+		const ph = n.pendingHandoff as Partial<GraphNodeHandoffState>;
+		if (typeof ph.fromTaskId === "string" && ph.fromTaskId && typeof ph.toTarget === "string" && ph.toTarget) {
+			node.pendingHandoff = {
+				fromTaskId: ph.fromTaskId,
+				...(typeof ph.fromExecutor === "string" && ph.fromExecutor ? { fromExecutor: ph.fromExecutor } : {}),
+				toTarget: ph.toTarget,
+				toBindingVersion:
+					typeof ph.toBindingVersion === "number" && Number.isFinite(ph.toBindingVersion) && ph.toBindingVersion >= 1
+						? Math.floor(ph.toBindingVersion)
+						: (node.bindingVersion ?? 1),
+				requestedAt: storedFiniteOr(ph.requestedAt, now),
+				...(typeof ph.note === "string" && ph.note.trim() ? { note: ph.note } : {}),
+			};
+		}
+	}
+	if (Array.isArray(n.attempts)) {
+		const validStatuses = new Set<string>(GRAPH_NODE_ATTEMPT_STATUSES);
+		const sanitizedAttempts: GraphNodeAttempt[] = [];
+		for (const rawAttempt of n.attempts) {
+			if (!storedIsPlainObject(rawAttempt)) continue;
+			const a = rawAttempt as Partial<GraphNodeAttempt>;
+			if (
+				typeof a.attempt !== "number" ||
+				!Number.isFinite(a.attempt) ||
+				a.attempt < 1 ||
+				typeof a.taskId !== "string" ||
+				!a.taskId ||
+				typeof a.boundTarget !== "string" ||
+				typeof a.status !== "string" ||
+				!validStatuses.has(a.status)
+			) {
+				continue;
+			}
+			sanitizedAttempts.push({
+				attempt: Math.floor(a.attempt),
+				taskId: a.taskId,
+				bindingVersion:
+					typeof a.bindingVersion === "number" && Number.isFinite(a.bindingVersion) && a.bindingVersion >= 1
+						? Math.floor(a.bindingVersion)
+						: 1,
+				boundTarget: a.boundTarget,
+				...(typeof a.executor === "string" && a.executor ? { executor: a.executor } : {}),
+				status: a.status as GraphNodeAttemptStatus,
+				startedAt: storedFiniteOr(a.startedAt, now),
+				...(typeof a.finishedAt === "number" && Number.isFinite(a.finishedAt) ? { finishedAt: a.finishedAt } : {}),
+				...(a.verdict === "pass" || a.verdict === "fail" ? { verdict: a.verdict } : {}),
+				...(typeof a.deliverablePath === "string" && a.deliverablePath ? { deliverablePath: a.deliverablePath } : {}),
+				...(typeof a.artifactRev === "number" && Number.isFinite(a.artifactRev) && a.artifactRev > 0
+					? { artifactRev: Math.floor(a.artifactRev) }
+					: {}),
+				...(typeof a.handoffNote === "string" && a.handoffNote.trim() ? { handoffNote: a.handoffNote } : {}),
+			});
+		}
+		if (sanitizedAttempts.length > 0) {
+			node.attempts =
+				sanitizedAttempts.length > MAX_NODE_ATTEMPTS
+					? sanitizedAttempts.slice(-MAX_NODE_ATTEMPTS)
+					: sanitizedAttempts;
+		}
+	}
 	return { ok: true, node };
 }
 

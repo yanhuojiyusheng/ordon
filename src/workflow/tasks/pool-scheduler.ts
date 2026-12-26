@@ -20,7 +20,7 @@ import { dissolvePoolRecord, loadTeam, revivePool, saveTeamNow } from "../../tea
 import { isPoolRole, type MemberPool, type Team } from "../../team/types.js";
 import type { PoolToolParams } from "../../tools/pool-schema.js";
 import { makeStoredBrief, resolveTaskGoal, toTaskContract, type TaskBrief, type WriteScopeEntry } from "../brief.js";
-import type { GraphWorkflowRecord } from "../graph-model.js";
+import { updateNodeAttemptExecutor, type GraphWorkflowRecord } from "../graph-model.js";
 import { mutateWorkflowLedger, ownNode, ownWorkflow, readWorkflowLedger } from "../graph-store.js";
 import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
 import { makeTaskId } from "../report.js";
@@ -1123,6 +1123,7 @@ export function drainPoolQueueForHost(
 						const cur = ownNode(liveWf, row.workflowNodeId);
 						if (cur && cur.taskId === row.taskId) {
 							cur.assignedMember = memberName;
+							updateNodeAttemptExecutor(cur, row.taskId, memberName);
 							cur.updatedAt = Date.now();
 						}
 					}

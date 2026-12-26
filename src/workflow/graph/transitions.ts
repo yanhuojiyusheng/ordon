@@ -12,6 +12,7 @@ import type { DeliverableDecisionBrief, DeliverableVerdict } from "../deliverabl
 import {
 	edgeMatchesOutcome,
 	effectiveEdgeMax,
+	finalizeNodeAttempt,
 	isTerminalNodeState,
 	isVerdictNode,
 	isWorkflowQuiescent,
@@ -163,6 +164,8 @@ export function summarizeRoundNodes(wf: GraphWorkflowRecord): GraphRoundNodeSumm
 			kind: n.kind,
 			state: n.state,
 			...(n.assignedMember ? { assignedMember: n.assignedMember } : {}),
+			...(n.bindingVersion && n.bindingVersion > 1 ? { bindingVersion: n.bindingVersion } : {}),
+			...(n.attempts?.length ? { attempts: n.attempts.map((a) => ({ ...a })) } : {}),
 			...(n.taskId ? { taskId: n.taskId } : {}),
 			...(n.historyTaskIds?.length ? { historyTaskIds: n.historyTaskIds } : {}),
 			...(n.verdict ? { verdict: n.verdict } : {}),
@@ -574,10 +577,14 @@ export function reenterLoop(
 			fx.abortRuns.push(id);
 		}
 		if (n.kind === "agent" && n.taskId) {
-			if (n.state === "running") fx.cancelTasks.push({ nodeId: n.id, taskId: n.taskId });
+			if (n.state === "running") {
+				fx.cancelTasks.push({ nodeId: n.id, taskId: n.taskId });
+				finalizeNodeAttempt(n, n.taskId, { status: "cancelled", finishedAt: ctx.now, executor: n.assignedMember });
+			}
 			n.historyTaskIds = [...(n.historyTaskIds ?? []), n.taskId];
 			delete n.taskId;
 			delete n.assignedMember;
+			delete n.pendingHandoff;
 		}
 		n.state = "waiting";
 		clearRoundOutcome(n);
@@ -623,6 +630,12 @@ export function reenterLoop(
 	}
 	if (target.state === "running" && target.kind === "agent" && target.taskId) {
 		fx.cancelTasks.push({ nodeId: target.id, taskId: target.taskId });
+		finalizeNodeAttempt(target, target.taskId, {
+			status: "cancelled",
+			finishedAt: ctx.now,
+			executor: target.assignedMember,
+		});
+		delete target.pendingHandoff;
 	}
 	target.state = "waiting";
 	target.enteredVia = backs[backs.length - 1]!.id;
@@ -1248,6 +1261,13 @@ export function applyTaskDeliveredInLock(
 			const reason = `Node "${node.id}" drives conditional/gate workflow routing and completed without an explicit deliver({ verdict: "pass" | "fail" }).`;
 			node.state = "blocked";
 			node.blockReason = reason;
+			finalizeNodeAttempt(node, input.taskId, {
+				status: "failed",
+				finishedAt: ctx.now,
+				executor: input.senderName,
+				deliverablePath: node.outputPath,
+				artifactRev: node.artifactRev,
+			});
 			fx.blocked.push({ nodeId: node.id, reason });
 			advanceInLock(ctx, wf, fx);
 			return {
@@ -1270,6 +1290,14 @@ export function applyTaskDeliveredInLock(
 			node.state = "done";
 		}
 	}
+	finalizeNodeAttempt(node, input.taskId, {
+		status: node.state === "failed" ? "failed" : "done",
+		finishedAt: ctx.now,
+		executor: input.senderName,
+		verdict: node.verdict,
+		deliverablePath: node.outputPath,
+		artifactRev: node.artifactRev,
+	});
 	routeCompletion(ctx, wf, node, fx, failReason);
 	advanceInLock(ctx, wf, fx);
 	return {
@@ -1302,6 +1330,12 @@ export function applyTaskFailedInLock(
 	cur.state = "blocked";
 	cur.blockReason = input.reason;
 	cur.updatedAt = now;
+	finalizeNodeAttempt(cur, input.taskId, {
+		status: "failed",
+		finishedAt: now,
+		executor: input.senderName ?? cur.assignedMember,
+		deliverablePath: cur.outputPath,
+	});
 	fx.blocked.push({ nodeId: cur.id, reason: input.reason });
 	return {
 		wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
@@ -1335,6 +1369,12 @@ export function applyTaskSettledInLock(
 			node.state = "cancelled";
 			node.blockReason = `Cancelled: task ${taskId} was cancelled`;
 			node.updatedAt = ctx.now;
+			delete node.pendingHandoff;
+			finalizeNodeAttempt(node, taskId, {
+				status: "cancelled",
+				finishedAt: ctx.now,
+				executor: node.assignedMember,
+			});
 			skipOutgoing(wf, node.id);
 			dirty = true;
 		} else if (outcome === "done" && node.state === "running") {
@@ -1363,6 +1403,12 @@ export function applyTaskSettledInLock(
 				node.state = "blocked";
 				node.blockReason = reason;
 				node.updatedAt = ctx.now;
+				finalizeNodeAttempt(node, taskId, {
+					status: "failed",
+					finishedAt: ctx.now,
+					executor: node.assignedMember,
+					deliverablePath: node.outputPath,
+				});
 				fx.blocked.push({ nodeId: node.id, reason });
 				dirty = true;
 				continue;
@@ -1381,6 +1427,14 @@ export function applyTaskSettledInLock(
 				node.state = "done";
 			}
 			node.updatedAt = ctx.now;
+			finalizeNodeAttempt(node, taskId, {
+				status: node.state === "failed" ? "failed" : "done",
+				finishedAt: ctx.now,
+				executor: node.assignedMember,
+				verdict: node.verdict,
+				deliverablePath: node.outputPath,
+				artifactRev: node.artifactRev,
+			});
 			routeCompletion(ctx, wf, node, fx, failReason);
 			dirty = true;
 		}
@@ -1450,6 +1504,14 @@ export function applyCancelWorkflowInLock(
 			n.state = "cancelled";
 			n.blockReason = reason;
 			n.updatedAt = now;
+			delete n.pendingHandoff;
+			if (n.taskId) {
+				finalizeNodeAttempt(n, n.taskId, {
+					status: "cancelled",
+					finishedAt: now,
+					executor: n.assignedMember,
+				});
+			}
 		}
 	}
 	wf.status = "cancelled";

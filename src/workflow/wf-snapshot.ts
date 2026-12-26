@@ -103,12 +103,30 @@ export interface GetWfJsonCapabilities {
 	tools: GetWfJsonCapabilityTool[];
 }
 
+export interface GetWfJsonNodeAttempt {
+	attempt: number;
+	taskId: string;
+	bindingVersion: number;
+	boundTarget: string;
+	executor?: string;
+	status: string;
+	startedAt: number;
+	finishedAt?: number;
+	verdict?: "pass" | "fail";
+	deliverablePath?: string;
+	artifactRev?: string;
+	handoffNote?: string;
+}
+
 export interface GetWfJsonNode {
 	id: string;
 	kind: "agent" | "run";
 	state: string;
 	target?: string;
 	assignedMember?: string;
+	bindingVersion?: number;
+	handingOffTo?: string;
+	attempts?: GetWfJsonNodeAttempt[];
 	readOnly: boolean;
 	verdict?: "pass" | "fail";
 	taskId?: string;
@@ -1280,12 +1298,36 @@ export function serializeLiveWorkflowForJson(
 					? "unknown"
 					: evaluateNodeContentFreshness(wf, n, effectiveDigest)
 				: undefined;
+		const attempts: GetWfJsonNodeAttempt[] | undefined = n.attempts?.length
+			? n.attempts.map((a) => {
+					const aPath = relOutputPath(a.deliverablePath, options.projectRoot);
+					const aRev = formatContentRev(a.artifactRev);
+					const aNote = redactShort(a.handoffNote, 160);
+					return {
+						attempt: a.attempt,
+						taskId: a.taskId,
+						bindingVersion: a.bindingVersion,
+						boundTarget: a.boundTarget,
+						...(a.executor ? { executor: a.executor } : {}),
+						status: a.status,
+						startedAt: a.startedAt,
+						...(a.finishedAt !== undefined ? { finishedAt: a.finishedAt } : {}),
+						...(a.verdict ? { verdict: a.verdict } : {}),
+						...(aPath ? { deliverablePath: aPath } : {}),
+						...(aRev ? { artifactRev: aRev } : {}),
+						...(aNote ? { handoffNote: aNote } : {}),
+					};
+				})
+			: undefined;
 		nodes.push({
 			id: n.id,
 			kind: n.kind,
 			state: n.state,
 			...(n.target ? { target: n.target } : {}),
 			...(n.assignedMember ? { assignedMember: n.assignedMember } : {}),
+			...(n.bindingVersion && n.bindingVersion > 1 ? { bindingVersion: n.bindingVersion } : {}),
+			...(n.pendingHandoff ? { handingOffTo: n.pendingHandoff.toTarget } : {}),
+			...(attempts ? { attempts } : {}),
 			readOnly: n.kind === "run" ? true : n.readOnly === true,
 			...(n.verdict ? { verdict: n.verdict } : {}),
 			...(n.taskId ? { taskId: n.taskId } : {}),
