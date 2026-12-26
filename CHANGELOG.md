@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Restructured the shared `org-axioms.md` prompt partial around a scannable pre-dispatch decision checklist (`Independent work → parallel branches`, `Known handoffs → workflow edges`, `Interchangeable executors → pools`, `Recurring local decisions → managers`, `Repeated capabilities → standing teams`, `One-off bursts → temporary: true`), emphasizing independent ongoing decision loops as the primary department criterion while keeping `directSpanRemindThreshold` as a secondary span guardrail.
+- Surfaced six objective direct-coordination metrics symmetrically across Host and Rack `get_wf` (`[ORG]`, `detail: "compact"`, and `format: "json"` `capacity` + `departments`) without touching the prefix-cache-frozen `[STEWARD ACTIVE]` block: directly owned live workflows (`ownedWorkflows`), workflows awaiting decision (`awaitingDecision`), reworking workflows (`reworkingWorkflows`), owned isolated worktrees (`ownedWorktrees`), explicit idle capacity on partially active departments/pools (`availableStaff` / `X active · Y idle`, plus `[DEPTS]` in compact overviews), and subordinate manager activity (`managerActive`, `managersActive / managersTotal`), plus a matching `[ORG]` header on Manager disk-side `get_wf()` text overviews.
+
 ## [0.8.11] - 2026-12-26
 
 ### New Features
