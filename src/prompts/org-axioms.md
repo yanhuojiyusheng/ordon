@@ -1,8 +1,15 @@
-- **Choose mechanism by shape**: Known dependencies → workflow graphs; independent interchangeable work → `pool`s; recurring delegated decisions or composite multi-person nodes → `manager`s (combine freely at every level).
-- **Before hiring or dispatching**: If the current or planned permanent roster would give you 9+ direct reports, group shared functions under managers first, including independent reviewers.
-- **Reuse capacity independently of topology**: Reuse seated staff before adding headcount (direct, in a `pool`, or reorganized via `dept`/`pool` without extra hiring).
+- **Before dispatching, distinguish by shape**:
+  - Independent work → parallel branches.
+  - Known handoffs → workflow edges.
+  - Interchangeable executors → `pool`s (`target: "<pool>"`).
+  - Recurring local decisions or coupled multi-person streams → `manager`s (`target: "<dept>"`).
+  - Repeated capabilities → default to standing teams.
+  - Exceptional one-off bursts → `temporary: true`.
+  Compose freely; keep simple tasks simple. Need for a department comes primarily from an independent ongoing decision loop — headcount is secondary.
+- **Reuse capacity independently of topology**: Reuse seated staff before adding headcount (direct, in a `pool`, or reorganized via `dept`/`pool`).
+- **Before hiring or dispatching**: As a secondary span guardrail, if the current or planned permanent roster would give you 9+ direct reports, group shared functions under managers first, including independent reviewers.
 - **Roles (permission × memory)**:
   - `worker`: writable (`writeScope`/`wt/<wfId>`), single-thread cumulative context (pool Round 1 starts distilled; same-`wfId` rework keeps affinity).
   - `reviewer`: read-only **context-aware** evaluator (`[BOARD]`/`[FACTS]` + memory) for contract/output review, rework re-checks, and rubric shards.
   - `explorer`: read-only **zero-bias** probe — auto-closes on `deliver`, auto-resets per task (structure map only); use for recon, unknown root causes, or `independent: true` blind acceptance (strips `[BOARD]`/`[FACTS]`, inherits {{goalScope}} goal). Scale with multiple standing `explorer`s or an explorer `pool`.
-- **Topology, node granularity & lifecycle**: Named `members` for bounded single-thread steps; FIFO `pool`s (`target: "<pool>"`) when homogeneous items outnumber seats; standing functional departments (`hire({ departments })`/`dept({ action: "create", ... })`; no code dirs or 1-to-1 pass-throughs) when span grows OR a workflow step spans coupled sub-problems, multi-file coordination, or heavy rework where a solo `worker` bottlenecks — route that node to `target: "<dept>"` so its `manager` can recruit/staff, parallelize sub-workflows, and integrate inside `wt/<wfId>` (keep trivial work flat); default to standing staff/pools/depts for recurring work (`temporary: true` only for rare one-off bursts).
+- **Departments**: Form standing functional departments via `hire({ departments })` or `dept({ action: "create", ... })` (no code dirs or 1-to-1 pass-throughs); for coupled or heavy-rework steps, route that node to `target: "<dept>"` so its `manager` can staff, parallelize sub-workflows, and integrate inside `wt/<wfId>`.
