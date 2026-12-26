@@ -348,6 +348,7 @@ export function createIntegrationSnapshot(
 		units?: readonly string[];
 		errors?: ReadonlyMap<string, string>;
 		busySnapshotIds?: ReadonlySet<string>;
+		workflowSnapshotIds?: ReadonlySet<string>;
 	},
 ): CreateIntegrationSnapshotResult {
 	const targetDir = integrationTargetDir(state, ids, options.targetDir);
@@ -396,6 +397,7 @@ export function createIntegrationSnapshot(
 	}
 
 	const busy = options.busySnapshotIds ?? new Set<string>();
+	const workflowBusy = options.workflowSnapshotIds ?? new Set<string>();
 	const existingOwnerSnaps = state
 		.worktreeList()
 		.filter((entry) => isSnapshotWorktree(entry) && Boolean(entry.snapshotMeta) && (entry.owner ?? "boss") === owner)
@@ -429,13 +431,25 @@ export function createIntegrationSnapshot(
 			}
 		}
 		if (remaining >= MAX_SNAPSHOT_WORKTREES_PER_OWNER) {
-			const idsText = existingOwnerSnaps
-				.map((s) => `${s.taskId}${busy.has(s.taskId) ? " (running bg_task)" : ""}`)
+			const busySnaps = existingOwnerSnaps.filter((s) => busy.has(s.taskId));
+			const idsList = existingOwnerSnaps
+				.map(
+					(s) =>
+						`${s.taskId}${busy.has(s.taskId) ? (workflowBusy.has(s.taskId) ? " (in use by running workflow)" : " (running bg_task)") : ""}`,
+				)
 				.join(", ");
+			const bgBusy = busySnaps.some((s) => !workflowBusy.has(s.taskId));
+			const workflowBusyFound = busySnaps.some((s) => workflowBusy.has(s.taskId));
+			const waitHint =
+				bgBusy && workflowBusyFound
+					? "Wait for the running workflow step and bg_task to finish, or drop a snapshot first."
+					: workflowBusyFound
+						? "Wait for the running workflow step (or draining task) to finish, or drop a snapshot first."
+						: "Wait for a running bg_task to finish or drop a snapshot first.";
 			return {
 				ok: false,
 				preview,
-				message: `Refused: ${owner} already has ${remaining} active integration snapshot(s) (${idsText}), reaching the limit of ${MAX_SNAPSHOT_WORKTREES_PER_OWNER}, and none are idle to evict. Wait for a running bg_task to finish or drop a snapshot first.`,
+				message: `Refused: ${owner} already has ${remaining} active integration snapshot(s) (${idsList}), reaching the limit of ${MAX_SNAPSHOT_WORKTREES_PER_OWNER}, and none are idle to evict. ${waitHint}`,
 			};
 		}
 	}

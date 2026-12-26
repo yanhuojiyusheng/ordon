@@ -422,6 +422,7 @@ export function pruneWorktrees(
 		includeSquashed?: boolean;
 		dryRun?: boolean;
 		busySnapshotIds?: ReadonlySet<string>;
+		workflowSnapshotIds?: ReadonlySet<string>;
 	} = {},
 ): {
 	ok: boolean;
@@ -437,6 +438,16 @@ export function pruneWorktrees(
 	messageZh?: string;
 } {
 	const dryRun = options.dryRun === true;
+	const busySnapshotKept = (taskId: string): { reason: string; reasonZh: string } =>
+		options.workflowSnapshotIds?.has(taskId)
+			? {
+					reason: "integration snapshot is in use by a running workflow node or draining task",
+					reasonZh: "集成快照仍被运行中的 workflow 节点或排空任务使用",
+				}
+			: {
+					reason: "integration snapshot is running a bg_task",
+					reasonZh: "集成快照仍有正在运行的 bg_task",
+				};
 	const inFlightIds = new Set(readTasks(state.paths).map((task) => task.taskId));
 	const openTaskLedger = readTaskLedger(state.paths);
 	for (const row of openTaskLedger.values()) {
@@ -476,11 +487,7 @@ export function pruneWorktrees(
 		if (options.filter && !options.filter(record)) continue;
 		if (isSnapshotWorktree(record)) {
 			if (options.busySnapshotIds?.has(record.taskId)) {
-				kept.push({
-					taskId: record.taskId,
-					reason: "integration snapshot is running a bg_task",
-					reasonZh: "集成快照仍有正在运行的 bg_task",
-				});
+				kept.push({ taskId: record.taskId, ...busySnapshotKept(record.taskId) });
 				continue;
 			}
 		} else if (isScratchWorktree(record)) {
@@ -504,11 +511,7 @@ export function pruneWorktrees(
 			if (!current) continue;
 			if (isSnapshotWorktree(current)) {
 				if (options.busySnapshotIds?.has(current.taskId)) {
-					kept.push({
-						taskId: current.taskId,
-						reason: "integration snapshot is running a bg_task",
-						reasonZh: "集成快照仍有正在运行的 bg_task",
-					});
+					kept.push({ taskId: current.taskId, ...busySnapshotKept(current.taskId) });
 					continue;
 				}
 				if (dryRun) {

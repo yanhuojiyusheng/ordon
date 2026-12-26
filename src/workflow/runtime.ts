@@ -3548,7 +3548,9 @@ export class StewardRuntime {
 				...(commit ? { commit } : {}),
 				...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
 				...(options.requester ? { requester: options.requester } : {}),
-				...(action === "drop" ? { busySnapshotIds: this.runningSnapshotIds() } : {}),
+				...(action === "drop"
+					? { busySnapshotIds: this.runningSnapshotIds(), workflowSnapshotIds: this.workflowSnapshotIds() }
+					: {}),
 				isMemberActive,
 				shouldRebind: (member, record) => {
 					try {
@@ -3620,6 +3622,26 @@ export class StewardRuntime {
 			const wt = this.worktreeOf(task.taskId);
 			if (wt && isSnapshotWorktree(wt)) busy.add(wt.taskId);
 		}
+		for (const id of this.workflowSnapshotIds()) busy.add(id);
+		return busy;
+	}
+
+	/** Pinned `@cN` snapshots still referenced by a running workflow node or a detached draining task (whose node already returned to `waiting`). */
+	private workflowSnapshotIds(): Set<string> {
+		const busy = new Set<string>();
+		try {
+			for (const wf of Object.values(readWorkflowLedger(this.paths).workflows)) {
+				if (wf.status === "completed" || wf.status === "cancelled") continue;
+				for (const node of Object.values(wf.nodes)) {
+					if (node.state === "running" && node.snapshotWorktreeId) busy.add(node.snapshotWorktreeId);
+				}
+				for (const drain of wf.drainingTasks ?? []) {
+					if (drain.snapshotWorktreeId) busy.add(drain.snapshotWorktreeId);
+				}
+			}
+		} catch {
+			// Best-effort workflow liveness check; worktree locks still guard the actual drop.
+		}
 		return busy;
 	}
 
@@ -3637,6 +3659,7 @@ export class StewardRuntime {
 		const res = this.worktrees.createIntegrationSnapshot(ids, {
 			...options,
 			busySnapshotIds: this.runningSnapshotIds(),
+			workflowSnapshotIds: this.workflowSnapshotIds(),
 		});
 		if (res.ok) {
 			incrementOpsCounters(this.paths, {
@@ -3948,9 +3971,11 @@ export class StewardRuntime {
 	}
 
 	pruneWorktrees(options?: Parameters<WorktreeCoordinator["pruneWorktrees"]>[0]): ReturnType<WorktreeCoordinator["pruneWorktrees"]> {
+		const hasCustomBusy = options?.busySnapshotIds !== undefined;
 		const result = this.worktrees.pruneWorktrees({
 			...options,
 			busySnapshotIds: options?.busySnapshotIds ?? this.runningSnapshotIds(),
+			workflowSnapshotIds: options?.workflowSnapshotIds ?? (hasCustomBusy ? new Set<string>() : this.workflowSnapshotIds()),
 		});
 		if (!result.dryRun) {
 			let prunedSnapshots = 0;

@@ -74,8 +74,10 @@ export function precheckSettle(
 		linear?: boolean;
 		/** Verified ancestor commit SHA/ref on a department branch to promote incrementally (implies `keepWorktree: true`). */
 		commit?: string;
-		/** Snapshot worktree IDs currently occupied by a running `bg_task` (refused on `drop`). */
+		/** Snapshot worktree IDs currently in use (running `bg_task` or workflow node/drain task) and refused on `drop`. */
 		busySnapshotIds?: ReadonlySet<string>;
+		/** Subset of `busySnapshotIds` held by a running workflow node or detached draining task; selects workflow-specific refusal wording. */
+		workflowSnapshotIds?: ReadonlySet<string>;
 	} = {},
 ): BilingualMessage | undefined {
 	const record = state.worktreeOf(taskId);
@@ -94,6 +96,12 @@ export function precheckSettle(
 			};
 		}
 		if (action === "drop" && options.busySnapshotIds?.has(taskId)) {
+			if (options.workflowSnapshotIds?.has(taskId)) {
+				return {
+					en: `refusing to drop integration snapshot ${taskId}: a running workflow node or draining task is still using it. Wait for that step to finish (or finish/cancel the workflow) first.`,
+					zh: `拒绝丢弃集成快照 ${taskId}：仍有运行中的 workflow 节点或排空（drain）任务在使用它，请等待该步骤结束（或 finish/cancel 该 workflow）后再清理。`,
+				};
+			}
 			return {
 				en: `refusing to drop integration snapshot ${taskId}: a background command (bg_task) is still running inside it. Wait for it to finish or cancel it via bg_task({ action: "cancel" }) first.`,
 				zh: `拒绝丢弃集成快照 ${taskId}：其中仍有正在运行的后台任务（bg_task），请等待结束或先取消后再清理。`,
@@ -240,6 +248,7 @@ export async function executeSettleWorktree(
 		keepWorktree?: boolean;
 		commit?: string;
 		busySnapshotIds?: ReadonlySet<string>;
+		workflowSnapshotIds?: ReadonlySet<string>;
 		shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 	} = {},
 ): Promise<WorktreeReply> {

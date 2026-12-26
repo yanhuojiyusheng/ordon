@@ -3799,4 +3799,67 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		await waitFor(() => wf().status === "awaiting_settlement", 10_000, "awaiting settlement on c2");
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("protects a pinned @cN snapshot from prune/drop while a read-only node runs or drains, and reclaims it after release", async () => {
+		const h = makeHarness("steward-graph-drain-snapshot-busy-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				repair: { target: "w1", goal: "Fix code", writeScope: ["a.ts"] },
+				reviewA: { target: "r1", goal: "Audit a.ts" },
+				reviewB: { target: "r2", goal: "Audit a.ts deep" },
+				revGate: { join: "all", onFail: "drain" },
+			},
+			edges: ["repair -> {reviewA, reviewB} -> revGate", "revGate -> repair (fail, max=2)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		await h.waitForMemberRunning("w1");
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		expect(
+			h.deliverAs("w1", wf().nodes.repair!.taskId!, "v1", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 'v1';\n", "utf8"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		const snapId = wf().nodes.reviewA!.snapshotWorktreeId!;
+		const snapPath = h.rt.worktreeOf(snapId)!.path;
+		expect(wf().nodes.reviewB!.snapshotWorktreeId).toBe(snapId);
+
+		// Stage 1: read-only nodes are still `running` on the pinned snapshot.
+		expect(h.rt.pruneWorktrees().prunedIds).not.toContain(snapId);
+		expect(h.rt.worktreeOf(snapId)).toBeDefined();
+		const dropRunning = await h.rt.settleWorktree(snapId, "drop", { force: false });
+		expect(dropRunning.ok).toBe(false);
+		expect(dropRunning.message).not.toMatch(/bg_task/i);
+		expect(dropRunning.message).toMatch(/workflow|drain/i);
+		expect(h.rt.worktreeOf(snapId)).toBeDefined();
+
+		// Stage 2: `reviewA` fails -> `reviewB` moves into `drainingTasks` while its node returns to `waiting`.
+		const r2DrainTask = wf().nodes.reviewB!.taskId!;
+		expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "a.ts broken", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("w1");
+		expect(wf().nodes.reviewB!.state).toBe("waiting");
+		expect(wf().nodes.reviewB!.snapshotWorktreeId).toBeUndefined();
+		expect(wf().drainingTasks?.some((d) => d.snapshotWorktreeId === snapId)).toBe(true);
+
+		expect(h.rt.pruneWorktrees().prunedIds).not.toContain(snapId);
+		expect(h.rt.worktreeOf(snapId)).toBeDefined();
+		const dropDraining = await h.rt.settleWorktree(snapId, "drop", { force: false });
+		expect(dropDraining.ok).toBe(false);
+		expect(dropDraining.message).not.toMatch(/bg_task/i);
+		expect(dropDraining.message).toMatch(/workflow|drain/i);
+		expect(h.rt.worktreeOf(snapId)).toBeDefined();
+
+		// Release: the draining reviewer finishes -> protection lifts and the snapshot is reclaimable.
+		expect(h.deliverAs("r2", r2DrainTask, "late @c1 review", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => !h.rt.worktreeOf(snapId), 10_000, "pinned snapshot released after drain finishes");
+		expect(existsSync(snapPath)).toBe(false);
+	});
 });

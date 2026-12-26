@@ -385,6 +385,7 @@ export class WorktreeCoordinator {
 			units?: readonly string[];
 			errors?: ReadonlyMap<string, string>;
 			busySnapshotIds?: ReadonlySet<string>;
+			workflowSnapshotIds?: ReadonlySet<string>;
 		},
 	): CreateIntegrationSnapshotResult {
 		return createIntegrationSnapshot(this.state, ids, options);
