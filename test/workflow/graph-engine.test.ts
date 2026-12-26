@@ -2588,8 +2588,8 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		// explicitly instead of silently archiving without merging the department branch!
 		const badMerge = await h.rt.finishWf("boss", { wfId: bossWfId, merge: true });
 		expect(badMerge.ok, "finish_wf(merge:true) on manager workflow without pipeline worktree must fail closed").toBe(false);
-		expect(badMerge.message).toContain("worktree");
-		expect(badMerge.message).toContain("eng");
+		expect(badMerge.message).toContain('worktree({ action: "merge", id: "dept-eng" })');
+		expect(badMerge.message).not.toMatch(/worktree\(\{[^}]*\bdept\s*:/);
 		expect(readWorkflowLedger(h.paths).workflows[bossWfId]?.status).toBe("awaiting_settlement");
 		// Settling without merge: true succeeds cleanly.
 		expect((await h.rt.finishWf("boss", { wfId: bossWfId })).ok).toBe(true);

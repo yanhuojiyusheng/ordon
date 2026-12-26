@@ -413,7 +413,7 @@ export async function finishWfForHost(
 						ok: false,
 						outcome: entryOutcome,
 						message: deptWt
-							? `Refused: workflow "${entry.wfId}" ran on standing department branch "${deptWt.branch}" (dept "${deptName}"), not an isolated pipeline worktree, so finish_wf({ merge: true }) cannot merge it. Merge department "${deptName}" via worktree({ action: "merge", dept: "${deptName}" }) first, then settle with finish_wf({ wfId: "${entry.wfId}" }) (without merge: true).`
+							? `Refused: workflow "${entry.wfId}" ran on standing department branch "${deptWt.branch}" (dept "${deptName}"), not an isolated pipeline worktree, so finish_wf({ merge: true }) cannot merge it. Merge department "${deptName}" via worktree({ action: "merge", id: "${deptWt.taskId}" }) first, then settle with finish_wf({ wfId: "${entry.wfId}" }) (without merge: true).`
 							: `Refused: workflow "${entry.wfId}" has no isolated pipeline worktree to merge (manager workflow${deptName ? ` for dept "${deptName}"` : ""}). Settle with finish_wf({ wfId: "${entry.wfId}" }) without merge: true.`,
 					});
 					continue;
