@@ -52,7 +52,7 @@ function isLinuxZombieProcess(pid: number): boolean {
  * - Cross-process: `kill(pid, 0)` still hits (including `EPERM`) and it is not a Linux zombie → treated as alive; `ESRCH` or a zombie state counts as exited.
  * - Old records lacking a valid `ownerPid` are cleaned up as orphans under the old semantics.
  */
-function claimOwnerAlive(claim: WorktreeClaim | undefined, selfInstanceId?: string): boolean {
+export function claimOwnerAlive(claim: WorktreeClaim | undefined, selfInstanceId?: string): boolean {
 	const pid = claim?.ownerPid;
 	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
 	if (pid === process.pid) {

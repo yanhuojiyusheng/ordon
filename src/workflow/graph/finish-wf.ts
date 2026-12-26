@@ -38,6 +38,7 @@ import {
 	staleWorkflowActor,
 } from "./context.js";
 import { archiveWorkflow, finishArchivedWorkflowCloseout } from "./effects.js";
+import { closeOrphanedWorkflowStepTasksForHost } from "./orphan-tasks.js";
 import {
 	collectDescendantOpenWorkflowIds,
 	terminalArchiveBlockedBy,
@@ -581,6 +582,22 @@ export async function finishWfForHost(
 		// Not in workflows.json -> check Boss root (or direct task row) in tasks.json
 		const row = host.assignedTasks.get(entry.wfId);
 		if (row?.workflowId) {
+			// Break Catch-22 deadlock: if this step task's owning workflow is already archived (or moved past this step),
+			// reconcile and close the orphaned step row idempotently instead of redirecting to an already-archived workflow.
+			const reconciledStep = closeOrphanedWorkflowStepTasksForHost(host, {
+				taskIds: new Set([entry.wfId]),
+				allowReportedInFlight: true,
+			});
+			if (reconciledStep.closed.length > 0) {
+				const item = reconciledStep.closed[0]!;
+				results.push({
+					wfId: entry.wfId,
+					ok: true,
+					outcome: entryOutcome,
+					message: `Reconciled orphaned step task "${item.taskId}" (${item.reason} on ${item.workflowId}); closed as ${item.outcome}.`,
+				});
+				continue;
+			}
 			results.push({
 				wfId: entry.wfId,
 				ok: false,
@@ -590,6 +607,10 @@ export async function finishWfForHost(
 			continue;
 		}
 		if (row && row.target === "boss") {
+			// Before validating open child tasks for Boss root closure, idempotently sweep any orphaned/superseded
+			// workflow step tasks whose owning workflow already archived or moved past them.
+			closeOrphanedWorkflowStepTasksForHost(host, { allowReportedInFlight: true });
+			host.reloadAssignedTasks();
 			const openWfs = Object.values(readWorkflowLedger(host.paths).workflows).filter(
 				(w) => w.status === "running" || w.status === "awaiting_settlement" || w.status === "blocked",
 			);
@@ -662,9 +683,23 @@ export async function finishWfForHost(
 			continue;
 		}
 
-		// Already auto-completed read-only workflow in history? Give a clear helpful message.
+		// Already auto-completed read-only workflow in history? Reconcile any lingering step rows idempotently first.
 		const archived = readWorkflowHistoryMap(host.paths).get(entry.wfId);
 		if (archived) {
+			const reconciled = closeOrphanedWorkflowStepTasksForHost(host, {
+				workflowIds: new Set([entry.wfId]),
+				allowReportedInFlight: true,
+			});
+			if (reconciled.closed.length > 0) {
+				const ids = reconciled.closed.map((c) => c.taskId).join(", ");
+				results.push({
+					wfId: entry.wfId,
+					ok: true,
+					outcome: entryOutcome,
+					message: `Workflow "${entry.wfId}" was already ${archived.status} and archived; reconciled and closed ${reconciled.closed.length} orphaned step task(s): ${ids}.`,
+				});
+				continue;
+			}
 			results.push({
 				wfId: entry.wfId,
 				ok: false,

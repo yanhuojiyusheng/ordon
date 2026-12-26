@@ -52,6 +52,12 @@ import {
 	type WorkflowEngineHooks,
 } from "./graph-engine.js";
 import { getWfTextForHost } from "./graph-query.js";
+import {
+	inspectRuntimeStateForHost,
+	reconcileRuntimeStateForHost,
+	type StateReconcileReport,
+	type StateReconcileResult,
+} from "./state-reconcile.js";
 import { collectWorkflowVerificationIds } from "./settlement-summary.js";
 import { clearTaskVerification } from "./verification-store.js";
 import { WfChangesTracker } from "./wf-changes.js";
@@ -2713,6 +2719,16 @@ export class StewardRuntime {
 
 	getWfText(actor = "boss", params: BossGetWfParams | MemberGetWfParams = {}): string {
 		return getWfTextForHost(this.host, this.workflowEngineHooks(), actor, params);
+	}
+
+	/** Read-only cross-ledger consistency inspection (`tasks.json` / `workflows.json` / history / worktrees). */
+	inspectState(): StateReconcileReport {
+		return inspectRuntimeStateForHost(this.host);
+	}
+
+	/** Preview (`apply: false`, default) or idempotently apply (`apply: true`) safe cross-ledger state repairs. */
+	reconcileState(options: { apply?: boolean } = {}): Promise<StateReconcileResult> {
+		return reconcileRuntimeStateForHost(this.host, this.workflowEngineHooks(), options);
 	}
 
 	onWorkflowTaskDelivered(input: WorkflowDeliveryInput): WorkflowDeliveryOutcome {

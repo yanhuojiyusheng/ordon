@@ -29,6 +29,7 @@ import {
 	launchRun,
 	onWorkflowTaskSettledForHost,
 } from "./effects.js";
+import { closeOrphanedWorkflowStepTasksForHost } from "./orphan-tasks.js";
 import { advanceInLock, newEffects } from "./transitions.js";
 import type { WorkflowEngineHooks } from "./types.js";
 
@@ -72,7 +73,7 @@ export function terminalArchiveBlockedBy(host: RuntimeHost, wf: GraphWorkflowRec
  * finish the archive idempotently now (no duplicate history line, no lost row on failure), or demote a cancelled row
  * whose tasks/worktree still need the explicit cancel pass. Returns true when the row was archived.
  */
-function reconcileTerminalWorkflowForHost(
+export function reconcileTerminalWorkflowForHost(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
 	wf: GraphWorkflowRecord,
@@ -132,7 +133,7 @@ function reconcileTerminalWorkflowForHost(
  * otherwise marked blocked with an explicit reason, so the workflow can be reworked or finished. A live ledger row
  * matching the node's workflow/node binding (dispatch pre-allocation crash) is rebound instead of being lost.
  */
-function reconcileGhostAgentNodesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks, wf: GraphWorkflowRecord): void {
+export function reconcileGhostAgentNodesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks, wf: GraphWorkflowRecord): void {
 	const runningAgents = Object.values(wf.nodes).filter((node) => node.kind === "agent" && node.state === "running");
 	if (runningAgents.length === 0) return;
 	let historyMap: ReadonlyMap<string, TaskHistoryRecord> | undefined;
@@ -232,7 +233,7 @@ function reconcileGhostAgentNodesForHost(host: RuntimeHost, hooks: WorkflowEngin
  * `onWorkflowTaskSettled` wake was lost (crash or thrown callback), the edge token stayed `none` forever. `advanceInLock`
  * resolves terminal sources (fired/skipped) and activates waiting joins; `executeEffects` dispatches them and settles quiescence.
  */
-function reconcileRunningWorkflowEdgesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string): void {
+export function reconcileRunningWorkflowEdgesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string): void {
 	const wfHistoryMap = buildWfHistoryMap(host);
 	const taskHistoryMap = buildTaskHistoryMap(host);
 	const now = Date.now();
@@ -266,7 +267,7 @@ function reconcileRunningWorkflowEdgesForHost(host: RuntimeHost, hooks: Workflow
 	});
 }
 
-/** Relaunch `run` nodes that were executing when the process restarted, reconcile terminal-but-unarchived rows, resolve running agent nodes whose task vanished, re-evaluate external edges, and settle any workflow left quiescent in `running` after a crash or busy lock between Tx 1 and Tx 2. */
+/** Relaunch `run` nodes that were executing when the process restarted, reconcile terminal-but-unarchived rows, resolve running agent nodes whose task vanished, re-evaluate external edges, close orphaned/superseded workflow step rows, and settle any workflow left quiescent in `running` after a crash or busy lock between Tx 1 and Tx 2. */
 export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks): void {
 	host.reloadAssignedTasks();
 	const ledger = readWorkflowLedger(host.paths);
@@ -322,6 +323,15 @@ export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: Work
 				`workflow ${wf.id} quiescence recovery check skipped (kept for a later resume): ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
+	}
+	// Startup consistency pass: sweep any lingering `tasks.json` step tasks belonging to already-archived
+	// workflows or superseded live workflow nodes (e.g. crash/reload between `deliver()` and turn-end cleanup).
+	const swept = closeOrphanedWorkflowStepTasksForHost(host);
+	if (swept.closed.length > 0) {
+		const summary = swept.closed.map((c) => `${c.taskId}(${c.workflowId})`).join(", ");
+		host.onWarning(
+			`Startup state reconciliation closed ${swept.closed.length} orphaned workflow step task(s): ${summary}`,
+		);
 	}
 }
 

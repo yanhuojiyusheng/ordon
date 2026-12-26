@@ -1533,6 +1533,8 @@ export async function executeTaskBodyForHost(
 		return;
 	}
 	const assignedBeforeStart = host.assignedTasks.get(taskId);
+	const startedAsLinkedReview = Boolean(assignedBeforeStart?.reviewOf);
+	const startedAsWorkflowStep = Boolean(assignedBeforeStart?.workflowId);
 	const deliveredBeforeStart =
 		assignedBeforeStart?.reportedDone === true &&
 		(pending.reworkPrompt === undefined || assignedBeforeStart.state === "pending_review");
@@ -1832,8 +1834,8 @@ export async function executeTaskBodyForHost(
 	}
 	if (active() && !pending.settledByFinish) {
 		const preSettleRow = host.assignedTasks.get(taskId);
-		const wasLinkedReviewTask = Boolean(preSettleRow?.reviewOf);
-		const wasWorkflowStepTask = Boolean(preSettleRow?.workflowId);
+		const wasLinkedReviewTask = Boolean(preSettleRow?.reviewOf || startedAsLinkedReview);
+		const wasWorkflowStepTask = Boolean(preSettleRow?.workflowId || startedAsWorkflowStep);
 		const settleRes = settleTaskOutcomeForHost(host, hooks, {
 			taskId,
 			pending,

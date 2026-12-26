@@ -78,6 +78,7 @@ import {
 	workflowParticipantMembers,
 	workflowParticipantPools,
 } from "./context.js";
+import { closeOrphanedWorkflowStepTasksForHost } from "./orphan-tasks.js";
 import {
 	advanceInLock,
 	applyRunOutcomeInLock,
@@ -163,6 +164,10 @@ export function archiveWorkflow(
 	for (const vid of verIdsToClear) {
 		clearTaskVerification(host.paths, vid);
 	}
+	// Idempotent terminal propagation: once a workflow is durably archived in `workflow-history.jsonl`,
+	// close any non-pending lingering step tasks in `tasks.json` belonging to it so archived workflows
+	// never strand `pending_review` rows that block Boss root closure.
+	closeOrphanedWorkflowStepTasksForHost(host, { workflowIds: new Set([wf.id]) });
 	return { ok: true };
 }
 
