@@ -190,7 +190,7 @@ export const wfCreateNodeInputSchema = Type.Object(
 			Type.String({
 				minLength: 1,
 				description:
-					'Preset name from top-level presets to inherit Agent defaults, shared instructions, and files from (Agent steps only; scalars follow node > preset > cloned base; instructions prepend to node\'s effective context; preset files/refs prepend before node.files/refs — or cloned base when omitted — while non-empty node patches replace cloned base and files:[]/refs:[]/context:"" clear)',
+					'Preset name from top-level presets to inherit Agent defaults, shared instructions, and files from (Agent steps only; scalars follow node > preset > cloned base; instructions prepend to node\'s effective context; preset files/refs prepend before node.files/refs — or cloned base when omitted — while non-empty node patches replace cloned base; context:"" clears inherited template context while keeping preset instructions/context, whereas files:[]/refs:[] clear both preset and inherited lists)',
 			}),
 		),
 		...wfNodeInputProps,
