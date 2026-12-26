@@ -2609,6 +2609,11 @@ export class StewardRuntime {
 		this.drainPoolQueue(poolName);
 		if (poolName) markTemporaryPoolAutoReleasePending(this.host, poolName);
 		await sweepTemporaryPoolsForHost(this.host, this.poolSchedulerHooks());
+		// A pool owned by a temporary department never dissolves on its own (`sweepTemporaryPoolsForHost` skips
+		// department-owned pools), so settling or cancelling the queued unclaimed pool ticket that held the department's
+		// deferred release must retry those holds here — the same retry trigger as bg_task cancellation — or the held
+		// department (and its departure-marked or empty-shell roster) lingers until restart or an unrelated sweep.
+		await this.retryDeferredTemporaryReleases();
 	}
 
 	private workflowEngineHooks(): WorkflowEngineHooks {
