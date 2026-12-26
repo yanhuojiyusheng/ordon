@@ -1,6 +1,6 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { extractAssistantAction } from "../../src/rack/trace-extract.ts";
+import { classifyTriggerFromMessages, extractAssistantAction } from "../../src/rack/trace-extract.ts";
 import { aggregatePreCrashTraceUsage } from "../../src/workflow/task-usage.ts";
 import { readTokenTrace, summarizeTokenTrace, tokenTraceCacheStats, type TokenTraceRecord } from "../../src/workflow/token-trace.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -398,5 +398,201 @@ describe("token-trace-read-cache", () => {
 			rotated.length === 1 && rotated[0]!.ts === 2,
 			`after rotation the current generation must be read, actual ${JSON.stringify(rotated.map((r) => r.ts))}`,
 		).toBeTruthy();
+	});
+});
+
+describe("token-trace-multi-tool-error-attribution", () => {
+	const turn = (overrides: {
+		ts?: number;
+		turnIndex?: number;
+		trigger: TokenTraceRecord["trigger"];
+		toolCalls?: TokenTraceRecord["action"]["toolCalls"];
+	}): TokenTraceRecord => ({
+		version: 1,
+		kind: "turn",
+		ts: overrides.ts ?? 1_760_000_000_000,
+		turnIndex: overrides.turnIndex ?? 0,
+		agent: { name: "boss", codename: "Boss", role: "boss", department: "" },
+		trigger: overrides.trigger,
+		action: { stopReason: "toolUse", textChars: 0, thinkingChars: 0, toolCalls: overrides.toolCalls ?? [] },
+		usage: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 100, total: 1100, cost: 0.01 },
+		compression: { kind: "none" },
+		durationMs: 100,
+	});
+
+	it("token trace multi-tool error: classifies every adjacent toolResult into chronological {name, chars} only for multi-result wakes while keeping from/prevToolResultChars", () => {
+		const mixed = classifyTriggerFromMessages([
+			{ role: "system", content: "base" },
+			{ role: "assistant", content: "calling tools" },
+			{ role: "toolResult", toolName: "read", isError: false, content: "1234567" },
+			{ role: "toolResult", toolName: "edit", isError: true, content: "x".repeat(100) },
+			{ role: "toolResult", toolName: "read", isError: false, content: "123" },
+		]);
+		expect(mixed).toEqual({
+			kind: "tool_result",
+			from: "edit",
+			prevToolResults: [
+				{ name: "read", chars: 7 },
+				{ name: "edit", chars: 100 },
+				{ name: "read", chars: 3 },
+			],
+			isError: true,
+			prevToolResultChars: 110,
+		});
+
+		// Duplicate failing tools keep one entry per result in prevToolResults, while the display `from` stays deduped.
+		const multiErr = classifyTriggerFromMessages([
+			{ role: "system", content: "base" },
+			{ role: "toolResult", toolName: "worktree", isError: true, content: "conflict" },
+			{ role: "toolResult", toolName: "worktree", isError: true, content: "conflict 2" },
+			{ role: "toolResult", toolName: "finish_task", isError: true, content: "unmerged" },
+		]);
+		expect(multiErr).toEqual({
+			kind: "tool_result",
+			from: "worktree,finish_task",
+			prevToolResults: [
+				{ name: "worktree", chars: "conflict".length },
+				{ name: "worktree", chars: "conflict 2".length },
+				{ name: "finish_task", chars: "unmerged".length },
+			],
+			isError: true,
+			prevToolResultChars: "conflict".length + "conflict 2".length + "unmerged".length,
+		});
+
+		// Single-result wakes stay lean: no structured field, `from` + `prevToolResultChars` already describe the one result.
+		expect(
+			classifyTriggerFromMessages([
+				{ role: "system", content: "base" },
+				{ role: "toolResult", toolName: "read", isError: true, content: "12345" },
+			]),
+		).toEqual({ kind: "tool_result", from: "read", isError: true, prevToolResultChars: 5 });
+		expect(
+			classifyTriggerFromMessages([
+				{ role: "system", content: "base" },
+				{ role: "toolResult", toolName: "read", content: "12345" },
+			]),
+		).toEqual({ kind: "tool_result", from: "read", prevToolResultChars: 5 });
+	});
+
+	it("token trace multi-tool error: attributes each real result to its own tool (read 7 / edit 100 -> read avg 7, edit avg 100) and conserves the trigger total", () => {
+		const summary = summarizeTokenTrace([
+			turn({
+				turnIndex: 0,
+				trigger: { kind: "user", from: "user" },
+				toolCalls: [
+					{ name: "read", argsChars: 10 },
+					{ name: "edit", argsChars: 20 },
+				],
+			}),
+			// Mixed success (read 7) + failure (edit 100): `from` still names only the failing tool for display/key compat.
+			turn({
+				turnIndex: 1,
+				trigger: {
+					kind: "tool_result",
+					from: "edit",
+					prevToolResults: [
+						{ name: "read", chars: 7 },
+						{ name: "edit", chars: 100 },
+					],
+					isError: true,
+					prevToolResultChars: 107,
+				},
+			}),
+		]);
+		expect(summary.byTool.some((t) => t.tool.includes(","))).toBe(false);
+		expect(summary.byTool.every((t) => t.calls > 0)).toBe(true);
+		expect(summary.byTool.map((t) => t.tool).sort()).toEqual(["edit", "read"]);
+		expect(summary.byTool.find((t) => t.tool === "read")?.avgPrevResultChars).toBeCloseTo(7, 9);
+		expect(summary.byTool.find((t) => t.tool === "edit")?.avgPrevResultChars).toBeCloseTo(100, 9);
+		// Per-result conservation: 7 (read) + 100 (edit) == prevToolResultChars, counted once per result.
+		expect(7 + 100).toBe(107);
+		const trigger = summary.byTrigger.find((g) => g.triggerKey === "tool_result:edit");
+		expect(trigger).toMatchObject({ kind: "tool_result", from: "edit", turns: 1, errors: 1 });
+		expect(trigger?.avgPrevToolResultChars).toBeCloseTo(107, 9);
+	});
+
+	it("token trace multi-tool error: repeated tools average their own results, legacy multi-tool totals are not fabricated per tool, and single-tool/rotation behavior stays intact", () => {
+		const summary = summarizeTokenTrace([
+			turn({
+				turnIndex: 0,
+				trigger: { kind: "user", from: "user" },
+				toolCalls: [
+					{ name: "read", argsChars: 10 },
+					{ name: "edit", argsChars: 20 },
+				],
+			}),
+			// Repeated tool: two read results (5 and 9) average to 7 over 2 results.
+			turn({
+				turnIndex: 1,
+				trigger: {
+					kind: "tool_result",
+					from: "read",
+					prevToolResults: [
+						{ name: "read", chars: 5 },
+						{ name: "read", chars: 9 },
+					],
+					prevToolResultChars: 14,
+				},
+			}),
+			// Legacy multi-tool record: comma-joined `from` + total only, so no per-tool attribution (never fabricate 25/25).
+			turn({ turnIndex: 2, trigger: { kind: "tool_result", from: "read,edit", isError: true, prevToolResultChars: 50 } }),
+			// Legacy single-tool record: attributed to its tool as before.
+			turn({ turnIndex: 3, trigger: { kind: "tool_result", from: "read", isError: true, prevToolResultChars: 33 } }),
+			// Rotation/record loss: trigger.from has no retained tool call at all -> never a zero-call bucket.
+			turn({ turnIndex: 4, trigger: { kind: "tool_result", from: "grep", prevToolResultChars: 42 } }),
+		]);
+
+		expect(summary.byTool.map((t) => t.tool).sort()).toEqual(["edit", "read"]);
+		expect(summary.byTool.every((t) => t.calls > 0)).toBe(true);
+		// read: (5 + 9 + 33) / 3 = 47 / 3; edit: no attributed result (legacy multi-tool total skipped, stays 0).
+		expect(summary.byTool.find((t) => t.tool === "read")?.avgPrevResultChars).toBeCloseTo(47 / 3, 9);
+		expect(summary.byTool.find((t) => t.tool === "edit")?.avgPrevResultChars).toBe(0);
+		// byTrigger keeps every tool_result turn's own total (including legacy multi-tool and rotation-lost ones).
+		expect(summary.byTrigger.reduce((sum, g) => sum + (g.kind === "tool_result" ? g.turns : 0), 0)).toBe(4);
+		const legacyKey = summary.byTrigger.find((g) => g.triggerKey === "tool_result:read,edit");
+		expect(legacyKey).toMatchObject({ kind: "tool_result", from: "read,edit", turns: 1, errors: 1 });
+		expect(legacyKey?.avgPrevToolResultChars).toBeCloseTo(50, 9);
+		const readTrigger = summary.byTrigger.find((g) => g.triggerKey === "tool_result:read");
+		expect(readTrigger).toMatchObject({ from: "read", turns: 2, errors: 1 });
+		expect(readTrigger?.avgPrevToolResultChars).toBeCloseTo((14 + 33) / 2, 9);
+		const grepTrigger = summary.byTrigger.find((g) => g.triggerKey === "tool_result:grep");
+		expect(grepTrigger).toMatchObject({ from: "grep", turns: 1 });
+		expect(grepTrigger?.avgPrevToolResultChars).toBeCloseTo(42, 9);
+	});
+
+	it("token trace multi-tool error: prevToolResults survives JSONL normalization and is deep-copied out of the parse cache", () => {
+		const { paths } = freshProject("token-trace-prev-tool-results-roundtrip");
+		writeFileSync(
+			paths.tokenTrace,
+			`${JSON.stringify(
+				turn({
+					turnIndex: 0,
+					trigger: {
+						kind: "tool_result",
+						from: "read,edit",
+						prevToolResults: [
+							{ name: " read ", chars: 7 },
+							{ name: "", chars: 5 },
+							{ name: "edit", chars: 100 },
+						],
+						isError: true,
+						prevToolResultChars: 107,
+					},
+				}),
+			)}\n`,
+			"utf8",
+		);
+		const first = readTokenTrace(paths);
+		expect(first[0]!.trigger.prevToolResults).toEqual([
+			{ name: "read", chars: 7 },
+			{ name: "edit", chars: 100 },
+		]);
+		first[0]!.trigger.prevToolResults![0]!.chars = 999;
+		first[0]!.trigger.prevToolResults!.push({ name: "ghost", chars: 1 });
+		const second = readTokenTrace(paths);
+		expect(second[0]!.trigger.prevToolResults, "parse cache must not leak mutated prevToolResults").toEqual([
+			{ name: "read", chars: 7 },
+			{ name: "edit", chars: 100 },
+		]);
 	});
 });

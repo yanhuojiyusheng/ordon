@@ -64,9 +64,23 @@ export interface TokenTraceUsage {
 	};
 }
 
+export interface TokenTraceToolResult {
+	/** Producing tool name of one prior-turn `toolResult` message. */
+	name: string;
+	/** Character length of that message's text content (M13-safe: numeric length only). */
+	chars: number;
+}
+
 export interface TokenTraceTrigger {
 	kind: TokenTraceTriggerKind;
+	/** Display compatibility string: for multi-tool error turns, the failing tool names comma-joined in chronological order. */
 	from?: string;
+	/**
+	 * Per-result `{ name, chars }` breakdown (chronological, duplicates preserved) emitted only when the wake followed
+	 * multiple `toolResult` messages, so aggregation averages each tool's own result lengths; single-result triggers keep
+	 * just `from` + `prevToolResultChars`, and legacy records may lack this field entirely.
+	 */
+	prevToolResults?: TokenTraceToolResult[];
 	isError?: boolean;
 	prevToolResultChars?: number;
 	/** Total character count of fresh inbound message(s) delivered in this wake (M13-safe: numeric length only). */
@@ -680,24 +694,28 @@ export function classifyTriggerFromMessages(messages: readonly unknown[]): Token
 	if (tail.role === "toolResult" || tail.role === "tool") {
 		let prevToolResultChars = 0;
 		const errorTools: string[] = [];
+		const results: TokenTraceToolResult[] = [];
 		let lastToolName = "";
 		for (let i = index; i >= 0; i -= 1) {
 			const item = asRecord(messages[i]);
 			if (!item) continue;
 			if (item.customType === "steward-context" || item.role === "system") continue;
 			if (item.role !== "toolResult" && item.role !== "tool") break;
-			prevToolResultChars += textLengthOfContent(item.content);
+			const chars = textLengthOfContent(item.content);
+			prevToolResultChars += chars;
 			const name = (typeof item.toolName === "string" ? item.toolName : typeof item.name === "string" ? item.name : "").trim();
 			if (!lastToolName && name) lastToolName = name;
 			if (item.isError === true) {
 				errorTools.push(name || "tool");
 			}
+			results.push({ name: name || "tool", chars });
 		}
 		const anyError = errorTools.length > 0;
 		const failedFrom = anyError ? [...new Set(errorTools.reverse())].join(",") : "";
 		return {
 			kind: "tool_result",
 			from: anyError ? failedFrom : (lastToolName || "tool"),
+			...(results.length > 1 ? { prevToolResults: results.reverse() } : {}),
 			...(anyError ? { isError: true } : {}),
 			prevToolResultChars,
 		};

@@ -10,6 +10,7 @@ import {
 	type TokenTraceCompressionKind,
 	type TokenTraceKind,
 	type TokenTraceToolCall,
+	type TokenTraceToolResult,
 	type TokenTraceTrigger,
 	type TokenTraceTriggerKind,
 	type TokenTraceUsage,
@@ -34,6 +35,7 @@ export {
 	type TokenTraceCompressionKind,
 	type TokenTraceKind,
 	type TokenTraceToolCall,
+	type TokenTraceToolResult,
 	type TokenTraceTrigger,
 	type TokenTraceTriggerKind,
 	type TokenTraceUsage,
@@ -437,9 +439,20 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 	};
 
 	const rawTrigger = (obj.trigger as Record<string, unknown> | undefined) ?? {};
+	const prevToolResults: TokenTraceToolResult[] = [];
+	if (Array.isArray(rawTrigger.prevToolResults)) {
+		for (const rawResult of rawTrigger.prevToolResults) {
+			if (!rawResult || typeof rawResult !== "object" || Array.isArray(rawResult)) continue;
+			const rr = rawResult as Record<string, unknown>;
+			const name = typeof rr.name === "string" ? rr.name.trim() : "";
+			if (!name) continue;
+			prevToolResults.push({ name, chars: Math.max(0, num(rr.chars)) });
+		}
+	}
 	const trigger: TokenTraceTrigger = {
 		kind: typeof rawTrigger.kind === "string" ? (rawTrigger.kind as TokenTraceTriggerKind) : "unknown",
 		...(typeof rawTrigger.from === "string" && rawTrigger.from ? { from: rawTrigger.from } : {}),
+		...(prevToolResults.length > 0 ? { prevToolResults } : {}),
 		...(rawTrigger.isError === true ? { isError: true } : {}),
 		...(typeof rawTrigger.prevToolResultChars === "number" && Number.isFinite(rawTrigger.prevToolResultChars)
 			? { prevToolResultChars: Math.max(0, rawTrigger.prevToolResultChars) }
@@ -633,7 +646,10 @@ function cloneTraceRecord(r: TokenTraceRecord): TokenTraceRecord {
 		...r,
 		agent: { ...r.agent },
 		...(r.model ? { model: { ...r.model } } : {}),
-		trigger: { ...r.trigger },
+		trigger: {
+			...r.trigger,
+			...(r.trigger.prevToolResults ? { prevToolResults: r.trigger.prevToolResults.map((res) => ({ ...res })) } : {}),
+		},
 		action: {
 			...r.action,
 			toolCalls: r.action.toolCalls.map((tc) => ({ ...tc })),
@@ -1104,9 +1120,24 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 
 		// 6) Aggregate by tool and communication edge
 		if (r.trigger.kind === "tool_result" && r.trigger.from && r.trigger.prevToolResultChars !== undefined) {
-			const producerAcc = ensureToolAcc(r.trigger.from);
-			producerAcc.prevResultSum += r.trigger.prevToolResultChars;
-			producerAcc.prevResultCount += 1;
+			// Attribute prior-turn tool-result volume by real result: each `prevToolResults` entry adds its own
+			// chars and one result to its producing tool (different lengths, repeated tools, success/failure mixed).
+			// Single-tool triggers keep the legacy `from` + total attribution; legacy multi-tool triggers only know
+			// the comma-joined total, so keep that in byTrigger without fabricating per-tool averages.
+			const results = r.trigger.prevToolResults;
+			if (results && results.length > 0) {
+				for (const res of results) {
+					const producerTool = res.name.trim();
+					if (!producerTool) continue;
+					const producerAcc = ensureToolAcc(producerTool);
+					producerAcc.prevResultSum += res.chars;
+					producerAcc.prevResultCount += 1;
+				}
+			} else if (!r.trigger.from.includes(",")) {
+				const producerAcc = ensureToolAcc(r.trigger.from);
+				producerAcc.prevResultSum += r.trigger.prevToolResultChars;
+				producerAcc.prevResultCount += 1;
+			}
 		}
 		const calls = r.action.toolCalls;
 		if (calls.length > 0) {
@@ -1248,7 +1279,10 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 		}))
 		.sort((a, b) => b.cost - a.cost || b.usage.total - a.usage.total);
 
+	// Only real called tools belong in byTool: rotation/record-loss leftovers (calls===0) would otherwise render as
+	// "<tool> 0 calls" rows and distort the tool ranking without contributing any real call statistics.
 	const byTool: ToolTraceSummary[] = [...toolMap.values()]
+		.filter((t) => t.calls > 0)
 		.map(({ prevResultSum, prevResultCount, ...rest }) => ({
 			...rest,
 			avgOutputTokens: rest.calls > 0 ? rest.totalOutputTokens / rest.calls : 0,

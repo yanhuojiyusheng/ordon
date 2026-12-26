@@ -2401,6 +2401,11 @@ it("token-trace: multi-tool error attributes the failing tool (not the last tool
 	expect(bossBatch).toEqual({
 		kind: "tool_result",
 		from: "board",
+		prevToolResults: [
+			{ name: "create_task", chars: 2 },
+			{ name: "board", chars: 14 },
+			{ name: "hire", chars: 5 },
+		],
 		isError: true,
 		prevToolResultChars: 2 + 14 + 5,
 	});
@@ -2413,6 +2418,11 @@ it("token-trace: multi-tool error attributes the failing tool (not the last tool
 		{ role: "toolResult", toolName: "finish_task", isError: true, content: "unmerged" },
 	]);
 	expect(multiErr.from).toBe("worktree,finish_task");
+	expect(multiErr.prevToolResults).toEqual([
+		{ name: "worktree", chars: "conflict".length },
+		{ name: "worktree", chars: "conflict 2".length },
+		{ name: "finish_task", chars: "unmerged".length },
+	]);
 	expect(multiErr.isError).toBe(true);
 
 	// 2) Mid-conversation `role: "system"` delta patch (e.g. toolsAdded: [compress]) must not mask preceding toolResult as unknown.
@@ -2428,6 +2438,10 @@ it("token-trace: multi-tool error attributes the failing tool (not the last tool
 	expect(withMidSystemPatch).toEqual({
 		kind: "tool_result",
 		from: "bash",
+		prevToolResults: [
+			{ name: "bash", chars: 4 },
+			{ name: "bash", chars: 4 },
+		],
 		prevToolResultChars: 8,
 	});
 
