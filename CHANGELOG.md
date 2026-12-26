@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.10] - 2026-12-26
+
 ### Added
 
 - Added team-scoped Linux `bwrap` toolchain caches (`.pi/steward/sandbox-cache/<team>/<member>`, preventing cross-team cache collisions between same-named members), non-blocking rename-then-async-remove reclamation on temporary member/department/pool release (`finalizeArchivedMemberTeardown`) and `/steward team clear` / `delete` (`wipeStewardState` / `deleteTeamState`), and optional `/steward clear --cache` / `--all` CLI flags (`clearProjectSandboxCacheDir`) with GB-scale freed-space reporting.
