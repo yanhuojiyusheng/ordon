@@ -1546,9 +1546,14 @@ export async function executeTaskBodyForHost(
 	}
 
 	// A restored-wait stamp is bound to one task id: only the task the member was actually waiting on may re-enter
-	// `resumeWait`. Consume (clear) the stamp here so it can never leak into another attempt or a queued sibling.
-	let activeResumeWait = pending.resumeWait?.taskId === taskId ? pending.resumeWait : undefined;
-	delete pending.resumeWait;
+	// `resumeWait`. Consume (clear) the stamp through a helper so the property read is never narrowed away by the
+	// earlier `delete` across awaits, and so it can never leak into another attempt or a queued sibling.
+	const consumeResumeWait = (): QueuedTask["resumeWait"] => {
+		const stamp = pending.resumeWait;
+		delete pending.resumeWait;
+		return stamp?.taskId === taskId ? stamp : undefined;
+	};
+	let activeResumeWait = consumeResumeWait();
 	let startedAt = pending.started?.at ?? Date.now();
 	let releaseMainWriter: (() => void) | undefined;
 	let isolation: ReturnType<RuntimeHost["isolateFor"]> = { isolation: false, reason: "" };
@@ -1759,8 +1764,7 @@ export async function executeTaskBodyForHost(
 			const waitDeadlineAt = host.tracker.waitDeadlineOf(target);
 			const statusTaskId = statusBeforeCrash?.taskId;
 			// A crash handler may have stamped this task while it was running: take it over (only when owned) and clear it.
-			const pendingStamp = pending.resumeWait?.taskId === taskId ? pending.resumeWait : undefined;
-			delete pending.resumeWait;
+			const pendingStamp = consumeResumeWait();
 			const seedResumeWait = activeResumeWait ?? pendingStamp;
 			// The waiting state is member-level, so bind it to this task: keep re-entering `resumeWait` only when this
 			// attempt already held a restored wait, or the member was waiting on this exact task (never a queued sibling).
