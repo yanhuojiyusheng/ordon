@@ -36,7 +36,8 @@ import {
 } from "../suspend.js";
 import { appendTaskHistory } from "../task-history.js";
 import { readTasks } from "../task-journal.js";
-import type { UnifiedTaskRecord } from "../task-store.js";
+import { queuedPoolTasksInDepartments, type QueuedPoolTasksInDepartment } from "../tasks/pool-scheduler.js";
+import { readTaskLedger, type UnifiedTaskRecord } from "../task-store.js";
 import { inspectWorktreeValidity, type WorktreeRecord } from "../worktree.js";
 import { scheduleTemporaryDepartmentReleaseSweep } from "./temporary-release.js";
 
@@ -783,6 +784,29 @@ function dissolvedWorktreeNotice(host: RuntimeHost, department: string): string 
 }
 
 /**
+ * Queued (unclaimed) pool tickets owned by pools of `department`. Dissolving or suspending a department removes its
+ * pools too, so these block the operation with the same refusal semantics as `pool({ action: "dissolve" })`.
+ */
+function queuedPoolTasksBlockingDepartment(
+	host: RuntimeHost,
+	team: Team,
+	department: string,
+): QueuedPoolTasksInDepartment[] {
+	return queuedPoolTasksInDepartments(readTaskLedger(host.paths), team, [department]);
+}
+
+function queuedPoolTasksRefusalMessage(
+	action: "Dissolve" | "Suspend",
+	department: string,
+	blocked: ReadonlyArray<QueuedPoolTasksInDepartment>,
+): string {
+	const total = blocked.reduce((sum, item) => sum + item.count, 0);
+	const detail = blocked.map((item) => `${item.pool}: ${item.count}`).join(", ");
+	const tail = action === "Dissolve" ? "dissolving" : "putting the department on temporary leave";
+	return `${action} rejected: department "${department}" still has ${total} queued unclaimed pool task(s) (${detail}); cancel or settle them before ${tail}.`;
+}
+
+/**
  * Dissolves only "empty shell departments" (for the model's `dept({ action: "dissolve" })` to safely retire historical empty departments):
  * must satisfy all of ① 0 members on duty, ② 0 sub-departments, ③ no backlog messages in handover.json,
  * ④ if a main-branch worktree exists, no downstream dependencies and no unmerged changes (an empty department's worktree is cleaned automatically).
@@ -842,6 +866,15 @@ export async function dissolveEmptyDepartmentForHost(
 			message: `Dissolve rejected: department "${department}" still has ${snapBacklogCount} undelivered handover message(s) in handover.json; appoint a manager via dept({ action: "lead", department: "${department}", manager }) to handle them first.`,
 		};
 	}
+	let snapQueuedPools: QueuedPoolTasksInDepartment[];
+	try {
+		snapQueuedPools = queuedPoolTasksBlockingDepartment(host, host.team, department);
+	} catch (error) {
+		return { ok: false, message: `Dissolve rejected: cannot read the task ledger to check queued pool tasks (${(error as Error).message})` };
+	}
+	if (snapQueuedPools.length > 0) {
+		return { ok: false, message: queuedPoolTasksRefusalMessage("Dissolve", department, snapQueuedPools) };
+	}
 
 	let cleanedWorktreeId: string | undefined;
 	const deptWt = host.departmentWorktreeOf(department);
@@ -898,6 +931,10 @@ export async function dissolveEmptyDepartmentForHost(
 			if (readHandover(host.paths, target.name).length > 0) {
 				throw new Error(`Dissolve rejected: department "${target.name}" has undelivered handover messages; appoint a manager to handle them first`);
 			}
+			const liveQueuedPools = queuedPoolTasksBlockingDepartment(host, disk, target.name);
+			if (liveQueuedPools.length > 0) {
+				throw new Error(queuedPoolTasksRefusalMessage("Dissolve", target.name, liveQueuedPools));
+			}
 			dissolveDepartment(disk, target.name);
 		});
 	} catch (error) {
@@ -936,6 +973,15 @@ export async function suspendDepartmentForHost(
 	host.reload();
 	const dept = host.team.departments.find((d) => d.name === department);
 	if (!dept) return { ok: false, message: `No department "${department}"` };
+	let snapQueuedPools: QueuedPoolTasksInDepartment[];
+	try {
+		snapQueuedPools = queuedPoolTasksBlockingDepartment(host, host.team, dept.name);
+	} catch (error) {
+		return { ok: false, message: `Suspend rejected: cannot read the task ledger to check queued pool tasks (${(error as Error).message})` };
+	}
+	if (snapQueuedPools.length > 0) {
+		return { ok: false, message: queuedPoolTasksRefusalMessage("Suspend", dept.name, snapQueuedPools) };
+	}
 	const names = membersOf(host.team, department).map((member) => member.name);
 	if (names.length === 0) {
 		// This outer "is it empty" judgement comes from the snapshot at `reload()`. Concurrently someone may have just put people into this department,
@@ -953,6 +999,10 @@ export async function suspendDepartmentForHost(
 					throw new Error(`Roster of "${department}" was just changed concurrently (it already has members); this dissolve did not run, please re-confirm the roster`);
 				}
 				promotedChildDepartments = childDepartments(disk, department).map((child) => child.name);
+				const liveQueuedPools = queuedPoolTasksBlockingDepartment(host, disk, department);
+				if (liveQueuedPools.length > 0) {
+					throw new Error(queuedPoolTasksRefusalMessage("Suspend", department, liveQueuedPools));
+				}
 				dissolveDepartment(disk, department);
 			});
 		} catch (error) {
@@ -1001,6 +1051,10 @@ export async function suspendDepartmentForHost(
 			const deptRec = disk.departments.find((entry) => entry.name === department);
 			manager = deptRec?.manager;
 			const deptTemp = deptRec?.temporary === true;
+			const liveQueuedPools = queuedPoolTasksBlockingDepartment(host, disk, department);
+			if (liveQueuedPools.length > 0) {
+				throw new Error(queuedPoolTasksRefusalMessage("Suspend", department, liveQueuedPools));
+			}
 			promotedChildDepartments = childDepartments(disk, department).map((child) => child.name);
 			fired = fireMembers(disk, host.paths, names);
 			for (const member of fired) {

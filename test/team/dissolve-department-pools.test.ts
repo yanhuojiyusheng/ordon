@@ -1,9 +1,10 @@
 
 import { describe, expect, it } from "vitest";
-import { validateNewPoolName } from "../../src/team/pool.ts";
+import { poolBy, validateNewPoolName } from "../../src/team/pool.ts";
 import { departmentBy } from "../../src/team/department.ts";
 import { loadTeam } from "../../src/team/team.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
@@ -29,6 +30,38 @@ function makeRuntime(dir: string): StewardRuntime {
 	rt.pool.abort = async () => {};
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
 	return rt;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() > deadline) throw new Error("waitFor timed out");
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+/** Gate `runTask` turns for the given members so pool queue states are deterministic. */
+function installGatedRunner(rt: StewardRuntime, gatedMembers: ReadonlySet<string>): Map<string, () => void> {
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		if (!gatedMembers.has(member)) return { status: "done", text: "done" };
+		const activeRow = [...readTaskLedger(rt.paths).values()].find((r) => r.target === member && r.state === "active");
+		const key = `${member}:${activeRow?.taskId ?? "x"}`;
+		await new Promise<void>((resolve) => {
+			gates.set(key, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+	return gates;
+}
+
+async function sweepDeferred(rt: StewardRuntime): Promise<string[]> {
+	const roster = (
+		rt as unknown as {
+			roster: { sweepDeferredTemporaryReleases(options?: { actor?: string }): Promise<string[]> };
+		}
+	).roster;
+	return roster.sweepDeferredTemporaryReleases({ actor: "boss" });
 }
 
 describe("Department dissolution cleans up its pools", () => {
@@ -208,5 +241,130 @@ describe("Department dissolution cleans up its pools", () => {
 		expect(departmentBy(after, "idle")).toBeUndefined();
 		expect(after.pools ?? []).toEqual([]);
 		expect(validateNewPoolName(after, "idlepool").ok).toBe(true);
+	});
+
+	it("dept dissolve refuses while one of its pools still has a queued unclaimed task", async () => {
+		const dir = freshGitRepo("dissolve-pools-queued-dept");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "m1", codename: "Mina", role: "manager", department: "ops" },
+			{ name: "w1", codename: "Wren", role: "worker", department: "ops" },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		const created = await rt.handlePoolAction("m1", {
+			action: "create",
+			name: "opspool",
+			role: "worker",
+			members: ["w1"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const gates = installGatedRunner(rt, new Set(["w1"]));
+		const t1 = await rt.createTask("opspool", "Pool task 1", "m1", undefined, { readOnly: true });
+		await waitFor(() => gates.has(`w1:${t1.taskId}`));
+		const t2 = await rt.createTask("opspool", "Pool task 2", "m1", undefined, { readOnly: true });
+		expect(t2.waitingPool, "the second pool task must wait in the pool queue").toBe(true);
+
+		// Empty the department: firing w1 cancels its running task, while the queued pool row stays in the ledger.
+		expect((await rt.fire(["w1"], "boss")).ok).toBe(true);
+		expect((await rt.moveMembers("", ["m1"])).ok).toBe(true);
+
+		const refused = await rt.dissolveEmptyDepartment("ops");
+		expect(refused.ok, "dept dissolve must refuse while its pool has queued unclaimed tasks").toBe(false);
+		expect(refused.message).toContain("queued unclaimed pool task");
+		expect(refused.message).toContain("opspool");
+		const mid = loadTeam(rt.paths);
+		expect(departmentBy(mid, "ops")).toBeDefined();
+		expect(poolBy(mid, "opspool")).toBeDefined();
+		expect(readTaskLedger(rt.paths).get(t2.taskId)?.waitingPool).toBe(true);
+
+		// Cancelling the queued task unblocks the dissolve.
+		const cancelled = await rt.finishTask("boss", t2.taskId, { outcome: "cancelled" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+		const dissolved = await rt.dissolveEmptyDepartment("ops");
+		expect(dissolved.ok, dissolved.message).toBe(true);
+		const after = loadTeam(rt.paths);
+		expect(departmentBy(after, "ops")).toBeUndefined();
+		expect(poolBy(after, "opspool")).toBeUndefined();
+	});
+
+	it("suspendDepartment refuses while a pool in the department still has a queued unclaimed task", async () => {
+		const dir = freshGitRepo("dissolve-pools-queued-suspend");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "m1", codename: "Mina", role: "manager", department: "ops" },
+			{ name: "w1", codename: "Wren", role: "worker", department: "ops" },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		const created = await rt.handlePoolAction("m1", {
+			action: "create",
+			name: "opspool",
+			role: "worker",
+			members: ["w1"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const gates = installGatedRunner(rt, new Set(["w1"]));
+		const t1 = await rt.createTask("opspool", "Pool task 1", "m1", undefined, { readOnly: true });
+		await waitFor(() => gates.has(`w1:${t1.taskId}`));
+		const t2 = await rt.createTask("opspool", "Pool task 2", "m1", undefined, { readOnly: true });
+		expect(t2.waitingPool, "the second pool task must wait in the pool queue").toBe(true);
+
+		const refused = await rt.suspendDepartment("ops", "pause");
+		expect(refused.ok, "suspend must refuse while the department pool has queued unclaimed tasks").toBe(false);
+		expect(refused.message).toContain("queued unclaimed pool task");
+		expect(refused.message).toContain("opspool");
+		const mid = loadTeam(rt.paths);
+		expect(mid.members.m1).toBeDefined();
+		expect(mid.members.w1).toBeDefined();
+		expect(departmentBy(mid, "ops")).toBeDefined();
+		expect(poolBy(mid, "opspool")).toBeDefined();
+
+		const cancelled = await rt.finishTask("boss", t2.taskId, { outcome: "cancelled" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+		const suspended = await rt.suspendDepartment("ops", "pause");
+		expect(suspended.ok, suspended.message).toBe(true);
+		const after = loadTeam(rt.paths);
+		expect(departmentBy(after, "ops")).toBeUndefined();
+		expect(poolBy(after, "opspool")).toBeUndefined();
+		expect(after.members.m1).toBeUndefined();
+		expect(after.members.w1).toBeUndefined();
+	});
+
+	it("temporary department auto-dissolve waits for a queued unclaimed pool task to settle", async () => {
+		const dir = freshGitRepo("dissolve-pools-queued-temp-dept");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "tm1", codename: "Tina", role: "manager", department: "taskforce", temporary: true, departmentTemporary: true },
+			{ name: "tw1", codename: "Toby", role: "worker", department: "taskforce", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		const created = await rt.handlePoolAction("tm1", {
+			action: "create",
+			name: "tfpool",
+			role: "worker",
+			temporary: true,
+			members: ["tw1"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const gates = installGatedRunner(rt, new Set(["tw1"]));
+		const t1 = await rt.createTask("tfpool", "Temp pool task 1", "tm1", undefined, { readOnly: true });
+		await waitFor(() => gates.has(`tw1:${t1.taskId}`));
+		const t2 = await rt.createTask("tfpool", "Temp pool task 2", "tm1", undefined, { readOnly: true });
+		expect(t2.waitingPool, "the second temp-pool task must wait in the pool queue").toBe(true);
+
+		// Firing the temporary manager and the only pool member cancels the running task, leaving the queued row behind.
+		expect((await rt.fire(["tm1"], "boss")).ok).toBe(true);
+		expect((await rt.fire(["tw1"], "boss")).ok).toBe(true);
+		await sweepDeferred(rt);
+		const mid = loadTeam(rt.paths);
+		expect(departmentBy(mid, "taskforce"), "the queued pool task must keep the temporary department alive").toBeDefined();
+		expect(poolBy(mid, "tfpool")).toBeDefined();
+		expect(readTaskLedger(rt.paths).get(t2.taskId)?.waitingPool).toBe(true);
+
+		const cancelled = await rt.finishTask("boss", t2.taskId, { outcome: "cancelled" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+		await sweepDeferred(rt);
+		const after = loadTeam(rt.paths);
+		expect(departmentBy(after, "taskforce")).toBeUndefined();
+		expect(poolBy(after, "tfpool")).toBeUndefined();
 	});
 });

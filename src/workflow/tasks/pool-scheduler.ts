@@ -325,13 +325,42 @@ function callerScopeDepartment(team: Team, actor: string): { ok: true; departmen
 	return { ok: true, department: dept };
 }
 
+/** Minimal ledger row shape needed to count queued pool tickets (kept structural so pure callers need no full record). */
+export type WaitingPoolTaskRow = Pick<AssignedTaskRecord, "waitingPool" | "pool">;
+
 /** Count currently waiting (unclaimed) pool tasks for a pool name. */
-export function countWaitingPoolTasks(tasks: ReadonlyMap<string, AssignedTaskRecord>, poolName: string): number {
+export function countWaitingPoolTasks(tasks: ReadonlyMap<string, WaitingPoolTaskRow>, poolName: string): number {
 	let count = 0;
 	for (const rec of tasks.values()) {
 		if (rec.waitingPool === true && rec.pool === poolName) count += 1;
 	}
 	return count;
+}
+
+export interface QueuedPoolTasksInDepartment {
+	pool: string;
+	count: number;
+}
+
+/**
+ * Queued (unclaimed) pool tasks for every pool owned by one of `departments` (`""` = boss-direct tier).
+ *
+ * Dissolving a department also dissolves its pools; callers that delete a department/pool must refuse while any of
+ * its pools still has queued unclaimed tickets, matching the `pool dissolve` refusal semantics.
+ */
+export function queuedPoolTasksInDepartments(
+	tasks: ReadonlyMap<string, WaitingPoolTaskRow>,
+	team: Pick<Team, "pools">,
+	departments: readonly string[],
+): QueuedPoolTasksInDepartment[] {
+	const scopes = new Set(departments.map((name) => name.trim()));
+	const blocked: QueuedPoolTasksInDepartment[] = [];
+	for (const pool of team.pools ?? []) {
+		if (!scopes.has((pool.department ?? "").trim())) continue;
+		const count = countWaitingPoolTasks(tasks, pool.name);
+		if (count > 0) blocked.push({ pool: pool.name, count });
+	}
+	return blocked;
 }
 
 /**

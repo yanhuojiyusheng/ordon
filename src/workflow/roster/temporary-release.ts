@@ -28,6 +28,7 @@ import {
 	writeDepartmentArchive,
 } from "../suspend.js";
 import { readTaskLedger, type UnifiedTaskRecord } from "../task-store.js";
+import { queuedPoolTasksInDepartments } from "../tasks/pool-scheduler.js";
 import {
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
@@ -659,6 +660,26 @@ export async function autoDissolveTemporaryDepartmentForHost(
 			};
 		}
 
+		// Queued unclaimed pool tickets of this subtree's pools (even an empty pool) must settle first: dissolving the
+		// department also dissolves its pools, which would orphan those queued rows.
+		let queuedPools: ReturnType<typeof queuedPoolTasksInDepartments>;
+		try {
+			queuedPools = queuedPoolTasksInDepartments(readTaskLedger(host.paths), host.team, [...subtreeDeptNames]);
+		} catch {
+			// An unreadable ledger is fail-closed: keep the department alive instead of risk orphaning queued pool rows.
+			return { released: false };
+		}
+		if (queuedPools.length > 0) {
+			setDepartmentAutoReleasePending(host, hooks, deptName, true);
+			const total = queuedPools.reduce((sum, item) => sum + item.count, 0);
+			const detail = queuedPools.map((item) => `${item.pool}: ${item.count}`).join(", ");
+			return {
+				released: false,
+				deferred: true,
+				note: `[temp hold] Temporary department "${deptName}" still has ${total} queued unclaimed pool task(s) (${detail}); auto-dissolve deferred until they settle.`,
+			};
+		}
+
 		const runningBgOwners = memberNames.filter((n) => host.hasRunningBgTasks(n));
 		if (runningBgOwners.length > 0) {
 			setDepartmentAutoReleasePending(host, hooks, deptName, true);
@@ -774,6 +795,9 @@ export async function autoDissolveTemporaryDepartmentForHost(
 							throw new Error(`temporary department "${d.name}" received members concurrently`);
 						}
 					}
+					if (queuedPoolTasksInDepartments(readTaskLedger(host.paths), disk, [...subtreeDeptNames]).length > 0) {
+						throw new Error(`temporary department "${deptName}" still has queued pool task(s); auto-dissolve skipped`);
+					}
 					for (const d of subtreeDepts) {
 						if (departmentBy(disk, d.name)) dissolveDepartment(disk, d.name, now);
 					}
@@ -839,6 +863,9 @@ export async function autoDissolveTemporaryDepartmentForHost(
 						if (rec.generation !== undefined && rec.generation !== expectedGen) continue;
 					}
 					throw new Error(`temporary department "${deptName}" has new open task ${rec.taskId}; auto-dissolve skipped`);
+				}
+				if (queuedPoolTasksInDepartments(liveLedger, disk, [...liveSubtreeNames]).length > 0) {
+					throw new Error(`temporary department "${deptName}" still has queued pool task(s); auto-dissolve skipped`);
 				}
 				for (const liveWf of Object.values(readWorkflowLedger(host.paths).workflows)) {
 					if (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement" && liveWf.status !== "blocked") {
