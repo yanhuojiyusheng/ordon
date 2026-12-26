@@ -50,7 +50,8 @@ function scanSummary(members: Record<string, unknown>, sessions: Record<string, 
 		);
 		return JSON.parse(out).summary as {
 			byEdge: AttributedEdge[];
-			byTrigger: Array<{ triggerKey: string; turns: number }>;
+			byTool: Array<{ tool: string; calls: number; avgPrevResultChars: number }>;
+			byTrigger: Array<{ triggerKey: string; turns: number; errors: number }>;
 		};
 	} finally {
 		rmSync(project, { recursive: true, force: true });
@@ -254,5 +255,200 @@ describe("analyze-tokens offline trigger attribution", () => {
 		);
 		const offlineCounts = new Map(summary.byTrigger.map((entry) => [entry.triggerKey, entry.turns]));
 		expect(Object.fromEntries(offlineCounts)).toEqual(Object.fromEntries(liveCounts));
+	});
+});
+
+function traceTurn(overrides: {
+	turnIndex: number;
+	trigger: Record<string, unknown>;
+	toolCalls?: Array<{ name: string; argsChars: number }>;
+}) {
+	return {
+		version: 1,
+		kind: "turn",
+		ts: 1_760_000_000_000 + overrides.turnIndex,
+		turnIndex: overrides.turnIndex,
+		agent: { name: "boss", codename: "Boss", role: "boss", department: "" },
+		trigger: overrides.trigger,
+		action: { stopReason: "toolUse", textChars: 0, thinkingChars: 0, toolCalls: overrides.toolCalls ?? [] },
+		usage: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 100, total: 1100, cost: 0.01 },
+		compression: { kind: "none" },
+		durationMs: 100,
+	};
+}
+
+function runAnalyzeFile(records: unknown[], extraArgs: string[] = []): string {
+	const dir = mkdtempSync(join(tmpdir(), "analyze-tokens-file-"));
+	try {
+		const file = join(dir, "trace.jsonl");
+		writeFileSync(file, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`);
+		return execFileSync("node", [script, "--file", file, ...extraArgs], { cwd: root, encoding: "utf8" });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+function runAnalyzeJson(records: unknown[]) {
+	return JSON.parse(runAnalyzeFile(records, ["--top", "5", "--json"])).summary as {
+		byTool: Array<{ tool: string; calls: number; avgPrevResultChars: number }>;
+		byTrigger: Array<{ triggerKey: string; turns: number; errors: number }>;
+	};
+}
+
+function toolReportSection(report: string): string {
+	const start = report.indexOf("[4] Tool output");
+	expect(start, "human report must include the [4] tool table").toBeGreaterThanOrEqual(0);
+	const candidates = ["\n[5] ", "\n[6] "]
+		.map((marker) => report.indexOf(marker, start))
+		.filter((idx) => idx > start);
+	const end = candidates.length > 0 ? Math.min(...candidates) : report.length;
+	return report.slice(start, end);
+}
+
+describe("analyze-tokens multi-tool result attribution", () => {
+	const toolLines = (report: string) => toolReportSection(report).split("\n");
+
+	it("attributes prevToolResults per real tool and never prints a comma-joined ghost row", () => {
+		const records = [
+			traceTurn({
+				turnIndex: 0,
+				trigger: { kind: "user", from: "user" },
+				toolCalls: [
+					{ name: "read", argsChars: 10 },
+					{ name: "edit", argsChars: 20 },
+				],
+			}),
+			traceTurn({
+				turnIndex: 1,
+				trigger: {
+					kind: "tool_result",
+					from: "read,edit",
+					prevToolResults: [
+						{ name: "read", chars: 20 },
+						{ name: "edit", chars: 18 },
+					],
+					isError: true,
+					prevToolResultChars: 38,
+				},
+			}),
+		];
+		const report = runAnalyzeFile(records, ["--top", "5"]);
+		const section = toolReportSection(report);
+		expect(section, "no comma-joined ghost tool row").not.toContain("read,edit");
+		expect(section, "no zero-call ghost rows").not.toMatch(/\b0 calls\b/);
+		const lines = toolLines(report);
+		const readLine = lines.find((line) => /^\s+read\s+\d+ calls\b/.test(line));
+		const editLine = lines.find((line) => /^\s+edit\s+\d+ calls\b/.test(line));
+		expect(readLine, "read row present").toBeTruthy();
+		expect(editLine, "edit row present").toBeTruthy();
+		expect(readLine).toMatch(/\b1 calls\b.*avg prev result\s+20ch/);
+		expect(editLine).toMatch(/\b1 calls\b.*avg prev result\s+18ch/);
+
+		const summary = runAnalyzeJson(records);
+		expect(summary.byTool.map((t) => t.tool).sort()).toEqual(["edit", "read"]);
+		expect(summary.byTool.every((t) => t.calls > 0)).toBe(true);
+		expect(summary.byTool.find((t) => t.tool === "read")?.avgPrevResultChars).toBeCloseTo(20, 9);
+		expect(summary.byTool.find((t) => t.tool === "edit")?.avgPrevResultChars).toBeCloseTo(18, 9);
+		expect(summary.byTrigger).toEqual(
+			expect.arrayContaining([expect.objectContaining({ triggerKey: "tool_result:read,edit", turns: 1, errors: 1 })]),
+		);
+	});
+
+	it("keeps legacy multi-tool totals out of per-tool averages and drops rotation-lost ghost buckets", () => {
+		const records = [
+			traceTurn({
+				turnIndex: 0,
+				trigger: { kind: "user", from: "user" },
+				toolCalls: [
+					{ name: "read", argsChars: 10 },
+					{ name: "edit", argsChars: 20 },
+				],
+			}),
+			traceTurn({
+				turnIndex: 1,
+				trigger: { kind: "tool_result", from: "read,edit", isError: true, prevToolResultChars: 50 },
+			}),
+			traceTurn({ turnIndex: 2, trigger: { kind: "tool_result", from: "grep", prevToolResultChars: 42 } }),
+		];
+		const section = toolReportSection(runAnalyzeFile(records, ["--top", "5"]));
+		expect(section).not.toContain("read,edit");
+		expect(section).not.toContain("grep");
+		expect(section).not.toMatch(/\b0 calls\b/);
+
+		const summary = runAnalyzeJson(records);
+		expect(summary.byTool.map((t) => t.tool).sort()).toEqual(["edit", "read"]);
+		expect(summary.byTool.every((t) => t.calls > 0)).toBe(true);
+		// Legacy multi-tool totals cannot be split accurately: no fabricated per-tool averages.
+		expect(summary.byTool.every((t) => t.avgPrevResultChars === 0)).toBe(true);
+		expect(summary.byTrigger).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ triggerKey: "tool_result:read,edit", turns: 1, errors: 1 }),
+				expect.objectContaining({ triggerKey: "tool_result:grep", turns: 1 }),
+			]),
+		);
+	});
+
+	it("keeps single-tool legacy attribution unchanged", () => {
+		const records = [
+			traceTurn({ turnIndex: 0, trigger: { kind: "user", from: "user" }, toolCalls: [{ name: "read", argsChars: 10 }] }),
+			traceTurn({ turnIndex: 1, trigger: { kind: "tool_result", from: "read", isError: true, prevToolResultChars: 33 } }),
+		];
+		const report = runAnalyzeFile(records, ["--top", "5"]);
+		const readLine = toolLines(report).find((line) => /^\s+read\s+\d+ calls\b/.test(line));
+		expect(readLine).toMatch(/avg prev result\s+33ch/);
+		const summary = runAnalyzeJson(records);
+		expect(summary.byTool).toEqual([expect.objectContaining({ tool: "read", calls: 1, avgPrevResultChars: 33 })]);
+	});
+
+	it("offline --sessions classifier emits prevToolResults for multi-result wakes and stays lean for single-result wakes", () => {
+		const summary = scanSummary(
+			{ lead1: { codename: "Leah", role: "boss" } },
+			{
+				"Leah-lead1": [
+					{ type: "message", message: { role: "user", content: [{ type: "text", text: "[from boss]\nNew task t-1" }] } },
+					{
+						type: "message",
+						message: {
+							role: "assistant",
+							content: [
+								{ type: "toolCall", name: "read", arguments: {} },
+								{ type: "toolCall", name: "edit", arguments: {} },
+							],
+							usage: { input: 100, output: 20, totalTokens: 120, cost: 0.01 },
+						},
+					},
+					{ type: "message", message: { role: "toolResult", toolName: "read", isError: false, content: [{ type: "text", text: "1234567" }] } },
+					{ type: "message", message: { role: "toolResult", toolName: "edit", isError: true, content: [{ type: "text", text: "x".repeat(100) }] } },
+					{
+						type: "message",
+						message: {
+							role: "assistant",
+							content: [{ type: "toolCall", name: "bash", arguments: {} }],
+							usage: { input: 110, output: 20, totalTokens: 130, cost: 0.011 },
+						},
+					},
+					{ type: "message", message: { role: "toolResult", toolName: "bash", isError: false, content: [{ type: "text", text: "12345" }] } },
+					{
+						type: "message",
+						message: {
+							role: "assistant",
+							content: [{ type: "text", text: "done" }],
+							usage: { input: 120, output: 10, totalTokens: 130, cost: 0.012 },
+						},
+					},
+				],
+			},
+		);
+		expect(summary.byTool.map((t) => t.tool).sort()).toEqual(["bash", "edit", "read"]);
+		expect(summary.byTool.every((t) => t.calls > 0)).toBe(true);
+		expect(summary.byTool.find((t) => t.tool === "read")?.avgPrevResultChars).toBeCloseTo(7, 9);
+		expect(summary.byTool.find((t) => t.tool === "edit")?.avgPrevResultChars).toBeCloseTo(100, 9);
+		expect(summary.byTool.find((t) => t.tool === "bash")?.avgPrevResultChars).toBeCloseTo(5, 9);
+		expect(summary.byTrigger).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ triggerKey: "tool_result:edit", turns: 1, errors: 1 }),
+				expect.objectContaining({ triggerKey: "tool_result:bash", turns: 1 }),
+			]),
+		);
 	});
 });

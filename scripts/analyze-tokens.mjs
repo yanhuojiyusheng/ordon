@@ -378,21 +378,25 @@ function classifyTrigger(messages) {
 	if (tail.role === "toolResult" || tail.role === "tool") {
 		let prevToolResultChars = 0;
 		const errorTools = [];
+		const results = [];
 		let lastTool = "";
 		for (let i = idx; i >= 0; i -= 1) {
 			const item = asObj(messages[i]);
 			if (!item || item.customType === "steward-context" || item.role === "system") continue;
 			if (item.role !== "toolResult" && item.role !== "tool") break;
-			prevToolResultChars += textLenOfContent(item.content);
+			const chars = textLenOfContent(item.content);
+			prevToolResultChars += chars;
 			const name = (typeof item.toolName === "string" ? item.toolName : typeof item.name === "string" ? item.name : "").trim();
 			if (!lastTool && name) lastTool = name;
 			if (item.isError === true) errorTools.push(name || "tool");
+			results.push({ name: name || "tool", chars });
 		}
 		const isError = errorTools.length > 0;
 		const failedFrom = isError ? [...new Set(errorTools.reverse())].join(",") : "";
 		return {
 			kind: "tool_result",
 			from: isError ? failedFrom : (lastTool || "tool"),
+			...(results.length > 1 ? { prevToolResults: results.reverse() } : {}),
 			...(isError ? { isError: true } : {}),
 			prevToolResultChars,
 		};
@@ -1115,9 +1119,23 @@ function summarize(records, topN = 10, meta = {}) {
 		tr.cost += nonNeg(r.usage.cost);
 
 		if (r.trigger?.kind === "tool_result" && r.trigger.from && r.trigger.prevToolResultChars !== undefined) {
-			const pt = ensureTool(r.trigger.from);
-			pt.prevSum += nonNeg(r.trigger.prevToolResultChars);
-			pt.prevCount += 1;
+			// Mirror src/workflow/token-trace.ts: attribute each real result to its producing tool when
+			// `prevToolResults` is present; single-tool triggers keep the legacy total attribution; legacy
+			// multi-tool comma triggers have only a total, so never fabricate per-tool averages.
+			const results = Array.isArray(r.trigger.prevToolResults) ? r.trigger.prevToolResults : [];
+			if (results.length > 0) {
+				for (const res of results) {
+					const producerTool = typeof res?.name === "string" ? res.name.trim() : "";
+					if (!producerTool) continue;
+					const pt = ensureTool(producerTool);
+					pt.prevSum += nonNeg(res.chars);
+					pt.prevCount += 1;
+				}
+			} else if (!r.trigger.from.includes(",")) {
+				const pt = ensureTool(r.trigger.from);
+				pt.prevSum += nonNeg(r.trigger.prevToolResultChars);
+				pt.prevCount += 1;
+			}
 		}
 		const calls = r.action?.toolCalls ?? [];
 		if (calls.length > 0) {
@@ -1198,6 +1216,7 @@ function summarize(records, topN = 10, meta = {}) {
 	const byRole = [...roleMap.values()].map((r) => ({ ...r, cacheHitRate: cacheRate(r.usage) })).sort((a, b) => b.cost - a.cost);
 	const byModel = [...modelMap.values()].map((m) => ({ ...m, cacheHitRate: cacheRate(m.usage) })).sort((a, b) => b.cost - a.cost);
 	const byTool = [...toolMap.values()]
+		.filter((t) => t.calls > 0)
 		.map(({ prevSum, prevCount, ...rest }) => ({
 			...rest,
 			avgOutputTokens: rest.calls > 0 ? rest.totalOutputTokens / rest.calls : 0,
