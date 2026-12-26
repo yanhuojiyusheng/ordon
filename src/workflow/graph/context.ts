@@ -1586,6 +1586,8 @@ export function formatWorktreeSummaryLine(host: RuntimeHost, wf: GraphWorkflowRe
 /**
  * Resolve the standing `dept-*` worktree ID for a non-pipeline manager workflow (prefers persisted
  * `wf.workspace.worktreeId`, falling back to the live manager node's `host.departmentWorktreeOf(dept)`).
+ * Composite pipelines (`nodeOrder > 1`, inherited/owned pipeline worktree) run their managers inside
+ * `wt/<wfId>` (`nodeUsesPipelineWorktree`), so those nodes must not surface a `dept-*` merge target.
  */
 export function resolveDepartmentWorktreeIdForWorkflow(
 	host: RuntimeHost,
@@ -1595,7 +1597,9 @@ export function resolveDepartmentWorktreeIdForWorkflow(
 	if (wf.workspace?.kind === "department" && wf.workspace.worktreeId?.trim()) {
 		return wf.workspace.worktreeId.trim();
 	}
-	const managerNode = wf.nodeOrder.map((id) => ownNode(wf, id)).find((n) => nodeIsNonReadOnlyManager(host, n));
+	const managerNode = wf.nodeOrder
+		.map((id) => ownNode(wf, id))
+		.find((n) => n !== undefined && nodeIsNonReadOnlyManager(host, n) && !nodeUsesPipelineWorktree(host, n, wf));
 	if (!managerNode) return undefined;
 	const mgrMember = findMember(host.team, managerNode.assignedMember ?? managerNode.target ?? "");
 	const deptName = mgrMember ? departmentOf(mgrMember) : undefined;

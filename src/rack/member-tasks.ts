@@ -1346,6 +1346,9 @@ function resolveDiskDepartmentWorktreeIdForWorkflow(
 	for (const id of wf.nodeOrder) {
 		const n = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
 		if (!n || n.kind !== "agent" || n.readOnly) continue;
+		// Mirror `nodeUsesPipelineWorktree`: composite pipelines (`nodeOrder > 1`) and inherited parent
+		// worktrees run their managers inside `wt/<wfId>`, never the standing `dept-*` branch.
+		if (n.isolate !== false && (wf.parentWorktreeId || wf.nodeOrder.length > 1)) continue;
 		const who = n.assignedMember ?? n.target;
 		const meta = who ? rawMembers[who] : undefined;
 		if (meta?.role === "manager" && meta.department?.trim()) {

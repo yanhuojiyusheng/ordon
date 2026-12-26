@@ -25,7 +25,8 @@ import {
 	type GetWfJsonSnapshot,
 } from "../../src/workflow/wf-snapshot.ts";
 import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
-import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
+import { appendWorkflowHistory, mutateWorkflowLedger, readWorkflowLedger } from "../../src/workflow/graph-store.js";
+import { normalizeDeliverableFields } from "../../src/workflow/deliverable.js";
 import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
@@ -784,4 +785,133 @@ it("allows Managers to query their own archived workflow via Rack disk and Host 
 		{} as never,
 	);
 	expect(leafDenied.isError).toBe(true);
+});
+
+it("reports pipeline wt settlement instead of a dept-* merge for composite workflows whose manager node runs inside wt/<wfId> (Host and Rack JSON)", async () => {
+	const dir = freshGitRepo("get-wf-json-composite-mgr");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "e1", codename: "Nova", role: "explorer", department: "" },
+		{ name: "mgr", codename: "Lead", role: "manager", department: "eng" },
+		{ name: "ew1", codename: "Owen", role: "worker", department: "eng" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "[REDACTED]",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+	const gates: Array<(result: { status: "done" | "failed"; text: string }) => void> = [];
+	rt.pool.runTask = async () =>
+		await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+			gates.push(resolve);
+		});
+
+	expect(rt.ensureDepartmentWorktree("eng").ok).toBe(true);
+	expect(rt.departmentWorktreeOf("eng")?.taskId).toBe("dept-eng");
+
+	const created = await rt.createWf("boss", {
+		nodes: {
+			probe: { target: "e1", goal: "Survey workspace", readOnly: true },
+			mgrStep: { target: "eng", goal: "Implement inside pipeline", writeScope: ["a.ts"] },
+		},
+		edges: ["probe -> mgrStep"],
+	});
+	expect(created.ok, created.message).toBe(true);
+	const wfId = created.wfId!;
+
+	const readHost = (): GetWfJsonSnapshot =>
+		JSON.parse(rt.getWfText("boss", { wfId, format: "json", include: ["diff"] })) as GetWfJsonSnapshot;
+	const readRack = (): GetWfJsonSnapshot =>
+		JSON.parse(
+			readMemberTasksFromDisk(paths.root, "boss", "manager", wfId, 1, undefined, undefined, undefined, "json", ["diff"]),
+		) as GetWfJsonSnapshot;
+	const deliverStep = async (memberName: string, taskId: string, summary: string, verdict?: "pass" | "fail"): Promise<void> => {
+		const sender = rt.reload().members[memberName]!;
+		const res = await rt.handleMemberRpc(memberName, {
+			kind: "deliver",
+			requestId: `req-${taskId}-${memberName}`,
+			generation: sender.generation ?? 1,
+			taskId,
+			expectedVersion: 1,
+			fields: normalizeDeliverableFields({ summary, ...(verdict ? { verdict } : {}) }),
+			body: `### Summary\n${summary}`,
+		});
+		expect(res.ok, res.text).toBe(true);
+	};
+
+	try {
+		// 1) Probe running: conditional settlement with no worktree yet; the pending manager step will run in wt/<wfId>.
+		await waitFor(() => Boolean(readWorkflowLedger(paths).workflows[wfId]?.nodes.probe?.taskId), 5_000, "probe dispatched");
+		await waitFor(() => gates.length >= 1, 5_000, "probe gate");
+		const atProbe = readWorkflowLedger(paths).workflows[wfId]!;
+		expect(atProbe.status).toBe("running");
+		expect(atProbe.worktreeId).toBeUndefined();
+		expect(atProbe.nodes.probe?.state).toBe("running");
+		expect(atProbe.nodes.mgrStep?.state).toBe("waiting");
+
+		for (const snap of [readHost(), readRack()]) {
+			expect(snap.workflow?.status).toBe("running");
+			expect(snap.workflow?.settlement).toMatchObject({
+				automatic: false,
+				readyToSettle: false,
+				settlementMode: "conditional",
+				mergeMode: "none",
+			});
+			expect(snap.workflow?.settlement?.mergeId).toBeUndefined();
+		}
+
+		// 2) Probe done -> manager step starts inside the shared pipeline worktree (wt/<wfId>), never `dept-*`.
+		const probeTaskId = atProbe.nodes.probe!.taskId!;
+		await deliverStep("e1", probeTaskId, "probe done", "pass");
+		gates[0]!({ status: "done", text: "probe done" });
+		await waitFor(() => Boolean(readWorkflowLedger(paths).workflows[wfId]?.nodes.mgrStep?.taskId), 5_000, "mgrStep dispatched");
+		await waitFor(() => readWorkflowLedger(paths).workflows[wfId]?.worktreeId === wfId, 5_000, "pipeline worktree allocated");
+		await waitFor(() => gates.length >= 2, 5_000, "mgr gate");
+		const atMgr = readWorkflowLedger(paths).workflows[wfId]!;
+		expect(atMgr.worktreeId).toBe(wfId);
+		expect(atMgr.nodes.mgrStep?.state).toBe("running");
+
+		for (const snap of [readHost(), readRack()]) {
+			expect(snap.workflow?.settlement).toMatchObject({
+				automatic: false,
+				readyToSettle: false,
+				settlementMode: "manual",
+				mergeMode: "finish_wf",
+			});
+			expect(snap.workflow?.settlement?.mergeId).toBeUndefined();
+		}
+
+		// 3) Manager step completes -> awaiting settlement merges via finish_wf on wt/<wfId>, not worktree(dept-eng).
+		const mgrTaskId = atMgr.nodes.mgrStep!.taskId!;
+		await deliverStep("mgr", mgrTaskId, "manager done");
+		gates[1]!({ status: "done", text: "manager done" });
+		await waitFor(() => readWorkflowLedger(paths).workflows[wfId]?.status === "awaiting_settlement", 5_000, "awaiting settlement");
+		for (const snap of [readHost(), readRack()]) {
+			expect(snap.workflow?.settlement).toMatchObject({
+				automatic: false,
+				readyToSettle: true,
+				settlementMode: "manual",
+				mergeMode: "finish_wf",
+				mergeTool: "finish_wf",
+				mergeId: wfId,
+				settleTool: "finish_wf",
+				settleId: wfId,
+			});
+			expect(snap.workflow?.settlement?.mergeId).not.toBe("dept-eng");
+		}
+	} finally {
+		for (const resolve of gates) resolve({ status: "done", text: "cleanup" });
+	}
 });
