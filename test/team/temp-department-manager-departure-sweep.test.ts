@@ -465,4 +465,119 @@ describe("temporary department manager departure resolves in the live session", 
 		expect(after.members.ppm).toBeUndefined();
 		expect(after.members.pps).toBeUndefined();
 	});
+	it("dept create moving a shielded child's manager to an external temporary department releases child and parent in the scheduled sweep", async () => {
+		const dir = freshGitRepo("external-create");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "xm", codename: "XLead", role: "manager", department: "xpar-tf", temporary: true, departmentTemporary: true },
+			{ name: "xs", codename: "XParentStaff", role: "worker", department: "xpar-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+		expect((await rt.createDepartment("xsub-tf", "xm", { parent: "xpar-tf", temporary: true })).ok).toBe(true);
+
+		// Move the child manager out to a brand-new external temporary department (dept create path).
+		const created = await rt.createDepartment("xext-tf", "xm", { temporary: true });
+		expect(created.ok, created.message).toBe(true);
+
+		await waitFor(
+			() => {
+				const team = rt.reload();
+				return departmentBy(team, "xsub-tf") === undefined && departmentBy(team, "xpar-tf") === undefined;
+			},
+			3_000,
+			"scheduled sweep releases vacated child plus now-unshielded parent",
+		);
+		const after = rt.reload();
+		expect(departmentBy(after, "xsub-tf"), "vacated child temporary department released").toBeUndefined();
+		expect(departmentBy(after, "xpar-tf"), "now-unshielded parent temporary department released in the same sweep").toBeUndefined();
+		expect(departmentBy(after, "xext-tf"), "external target temporary department survives").toBeDefined();
+		expect(departmentBy(after, "xext-tf")?.manager, "moved manager keeps the external department seat").toBe("xm");
+		expect(after.members.xm?.department, "manager stays in the external temporary department").toBe("xext-tf");
+		expect(after.members.xs, "departure-marked parent staff is released").toBeUndefined();
+	});
+
+	it("dept lead moving a shielded child's manager to an external temporary department releases child and parent in the scheduled sweep", async () => {
+		const dir = freshGitRepo("external-lead");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "ym", codename: "YLead", role: "manager", department: "ypar-tf", temporary: true, departmentTemporary: true },
+			{ name: "ys", codename: "YParentStaff", role: "worker", department: "ypar-tf", temporary: true, departmentTemporary: true },
+			{ name: "ye", codename: "YExtLead", role: "manager", department: "yext-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+		expect((await rt.createDepartment("ysub-tf", "ym", { parent: "ypar-tf", temporary: true })).ok).toBe(true);
+
+		// Re-appoint the child manager to an existing external temporary department (dept lead path).
+		const lead = await rt.appointManager("yext-tf", "ym");
+		expect(lead.ok, lead.message).toBe(true);
+
+		await waitFor(
+			() => {
+				const team = rt.reload();
+				return departmentBy(team, "ysub-tf") === undefined && departmentBy(team, "ypar-tf") === undefined;
+			},
+			3_000,
+			"scheduled sweep releases vacated child plus now-unshielded parent (dept lead)",
+		);
+		const after = rt.reload();
+		expect(departmentBy(after, "ysub-tf"), "vacated child temporary department released").toBeUndefined();
+		expect(departmentBy(after, "ypar-tf"), "now-unshielded parent temporary department released in the same sweep").toBeUndefined();
+		expect(departmentBy(after, "yext-tf"), "external target temporary department survives").toBeDefined();
+		expect(departmentBy(after, "yext-tf")?.manager, "appointed manager leads the external department").toBe("ym");
+		expect(after.members.ym?.department).toBe("yext-tf");
+		expect(after.members.ye?.role, "replaced external manager is demoted, not fired").toBe("worker");
+		expect(after.members.ys, "departure-marked parent staff is released").toBeUndefined();
+	});
+
+	it("dept move taking a shielded child's manager out releases child and parent in the scheduled sweep", async () => {
+		const dir = freshGitRepo("external-move");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "zm", codename: "ZLead", role: "manager", department: "zpar-tf", temporary: true, departmentTemporary: true },
+			{ name: "zs", codename: "ZParentStaff", role: "worker", department: "zpar-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+		expect((await rt.createDepartment("zsub-tf", "zm", { parent: "zpar-tf", temporary: true })).ok).toBe(true);
+
+		const moved = await rt.moveMembers("", ["zm"]);
+		expect(moved.ok, moved.message).toBe(true);
+
+		await waitFor(
+			() => {
+				const team = rt.reload();
+				return departmentBy(team, "zsub-tf") === undefined && departmentBy(team, "zpar-tf") === undefined;
+			},
+			3_000,
+			"scheduled sweep releases vacated child plus now-unshielded parent (dept move)",
+		);
+		const after = rt.reload();
+		expect(after.members.zm?.department, "moved manager is boss-direct").toBe("");
+		expect(after.members.zs, "departure-marked parent staff is released").toBeUndefined();
+	});
+
+	it("fire removing a shielded child's manager releases child and parent in the scheduled sweep", async () => {
+		const dir = freshGitRepo("external-fire");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "fm", codename: "FLead", role: "manager", department: "fpar-tf", temporary: true, departmentTemporary: true },
+			{ name: "fs", codename: "FParentStaff", role: "worker", department: "fpar-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+		expect((await rt.createDepartment("fsub-tf", "fm", { parent: "fpar-tf", temporary: true })).ok).toBe(true);
+
+		const fired = await rt.fire(["fm"]);
+		expect(fired.ok, fired.message).toBe(true);
+
+		await waitFor(
+			() => {
+				const team = rt.reload();
+				return departmentBy(team, "fsub-tf") === undefined && departmentBy(team, "fpar-tf") === undefined;
+			},
+			3_000,
+			"scheduled sweep releases vacated child plus now-unshielded parent (fire)",
+		);
+		const after = rt.reload();
+		expect(after.members.fm, "fired manager left the roster").toBeUndefined();
+		expect(after.members.fs, "departure-marked parent staff is released").toBeUndefined();
+	});
 });

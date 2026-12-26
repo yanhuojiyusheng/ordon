@@ -1002,6 +1002,17 @@ export function scheduleTemporaryDepartmentReleaseSweep(
 	timer.unref?.();
 }
 
+/** Expand a filtered sweep's department scope to its temporary ancestors so a released child can unshield/release them in the same sweep. */
+function expandTemporaryDepartmentFilter(team: Team, requested: ReadonlySet<string>): Set<string> {
+	const expanded = new Set(requested);
+	for (const name of requested) {
+		for (const ancestor of departmentAncestors(team, name)) {
+			if (ancestor.temporary === true) expanded.add(ancestor.name);
+		}
+	}
+	return expanded;
+}
+
 /** Re-check all held or manager-departure-marked temporary departments and deferred members after a worktree settles or a `bg_task` finishes. */
 export async function sweepDeferredTemporaryReleasesForHost(
 	host: RuntimeHost,
@@ -1011,13 +1022,14 @@ export async function sweepDeferredTemporaryReleasesForHost(
 	if (host.stopped || host.closing) return [];
 	host.reload();
 	const notes: string[] = [];
-	const deptFilter = options.departments ? new Set(options.departments) : undefined;
+	const requestedDeptFilter = options.departments ? new Set(options.departments) : undefined;
 	const memberFilter = options.members ? new Set(options.members) : undefined;
 	// Re-evaluate until stable: releasing a shielded child can unshield its temporary parent, which must release in
 	// the same sweep/retry instead of waiting for a second event.
 	const maxPasses = Math.max(1, host.team.departments.length + 2);
 	for (let pass = 0; pass < maxPasses; pass += 1) {
 		host.reload();
+		const deptFilter = requestedDeptFilter ? expandTemporaryDepartmentFilter(host.team, requestedDeptFilter) : undefined;
 		const pendingDepts = host.team.departments
 			.filter((d) => temporaryDepartmentNeedsRelease(host.team, d) && (!deptFilter || deptFilter.has(d.name)))
 			.sort((a, b) => departmentDepth(host.team, b.name) - departmentDepth(host.team, a.name));
