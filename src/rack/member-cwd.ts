@@ -51,6 +51,17 @@ export function projectRootFromStewardRoot(stewardRoot: string | undefined): str
 	return match[1] || "/";
 }
 
+/** Derive the team name from a steward state directory (`.pi/steward/teams/<name>` → `<name>`, flat `.pi/steward` → `"default"`). */
+export function teamNameFromStewardRoot(stewardRoot: string | undefined): string | undefined {
+	const raw = stewardRoot?.trim();
+	if (!raw) return undefined;
+	const normalized = resolve(raw).replace(/\\/g, "/");
+	const teamMatch = /\/(?:\.pi\/steward|\.steward)\/teams\/([^/]+)(?:\/|$)/.exec(normalized);
+	if (teamMatch?.[1]) return teamMatch[1];
+	if (/\/(?:\.pi\/steward|\.steward)(?:\/|$)/.test(normalized)) return "default";
+	return undefined;
+}
+
 /** Derive the main project root from a worktree working directory (`<root>/.pi/steward/.../{worktrees/<id>,members/<dir>/worktrees/<id>,departments/<deptId>/worktree}`). */
 export function inferWorktreeProjectRoot(cwd: string | undefined): string | undefined {
 	const raw = cwd?.trim();

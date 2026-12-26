@@ -66,6 +66,8 @@ export interface ExecutionPolicyInput {
 	actor: ExecutionActor;
 	cwd: string;
 	repoRoot?: string;
+	/** Active team name used to scope `.pi/steward/sandbox-cache/<team>/<member>` cleanly across teams. */
+	teamName?: string;
 	/** Explicit worktree-lock / isolation-directory flag known by the host/session (e.g. Rack `worktreeLock`, bg_task bound to a worktree). */
 	hasWorktreeLock?: boolean;
 	/** Explicit task id bound to this execution (e.g. `bg_task({ taskId })`). */
@@ -107,6 +109,7 @@ export interface ExecutionPolicy {
 	actor: ExecutionActor;
 	cwd: string;
 	repoRoot?: string;
+	teamName?: string;
 	isolated: boolean;
 	taskWorktreeId?: string;
 	ownWorktreesDir?: string;
@@ -220,6 +223,7 @@ export function deriveExecutionPolicy(input: ExecutionPolicyInput): ExecutionPol
 		actor: input.actor,
 		cwd: input.cwd,
 		...(input.repoRoot ? { repoRoot: input.repoRoot } : {}),
+		...(input.teamName ? { teamName: input.teamName } : {}),
 		isolated,
 		...(taskWorktreeId ? { taskWorktreeId } : {}),
 		...(input.ownWorktreesDir ? { ownWorktreesDir: input.ownWorktreesDir } : {}),
@@ -297,6 +301,7 @@ export function authorizeExecutionToolCall(
 	const rawBashCommand =
 		record.toolName === "bash" && typeof toolArgs?.command === "string" ? toolArgs.command : undefined;
 	const cacheKey = policy.actor.kind === "member" ? policy.actor.name : "boss";
+	const teamOpt = policy.teamName ? { teamName: policy.teamName } : {};
 	const checkSandbox = policy.sandboxAvailable ?? sandboxAvailable;
 	const projectRoot = policy.repoRoot ?? resolveWorktreeMainRoot(policy.cwd) ?? findNearestGitRoot(policy.cwd) ?? policy.cwd;
 	// Pre-build the Linux `bwrap` worktree sandbox argv once when active: guarantees zero-TOCTOU kernel
@@ -311,6 +316,7 @@ export function authorizeExecutionToolCall(
 					projectRoot,
 					...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
 					cacheKey,
+					...teamOpt,
 				})
 			: undefined;
 
@@ -354,6 +360,7 @@ export function authorizeExecutionToolCall(
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
 				...(policy.repoRoot ? { repoRoot: policy.repoRoot } : {}),
 				cacheKey,
+				...teamOpt,
 			});
 			if (roBlocked) return roBlocked;
 			applyNonInteractiveShellGuard(record, { closeStdin: true, defaultTimeoutSeconds });
@@ -367,6 +374,7 @@ export function authorizeExecutionToolCall(
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
 				...(policy.repoRoot ? { repoRoot: policy.repoRoot } : {}),
 				cacheKey,
+				...teamOpt,
 			});
 			if (roleBlocked) return roleBlocked;
 			applyNonInteractiveShellGuard(record, { closeStdin: true, defaultTimeoutSeconds });
@@ -380,6 +388,7 @@ export function authorizeExecutionToolCall(
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
 				...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
 				cacheKey,
+				...teamOpt,
 			});
 		} else if (worktreeSandboxArgv && toolArgs) {
 			toolArgs.command = shellJoin(worktreeSandboxArgv);
@@ -410,6 +419,7 @@ export function authorizeShellCommand(
 		input: { command },
 	};
 	const cacheKey = policy.actor.kind === "member" ? policy.actor.name : "boss";
+	const teamOpt = policy.teamName ? { teamName: policy.teamName } : {};
 	const checkSandbox = policy.sandboxAvailable ?? sandboxAvailable;
 	const projectRoot = policy.repoRoot ?? resolveWorktreeMainRoot(policy.cwd) ?? findNearestGitRoot(policy.cwd) ?? policy.cwd;
 	const prebuiltWorktreeSandboxArgv =
@@ -421,6 +431,7 @@ export function authorizeShellCommand(
 					projectRoot,
 					...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
 					cacheKey,
+					...teamOpt,
 				})
 			: undefined;
 	const canKernelWorktreeSandbox = Boolean(prebuiltWorktreeSandboxArgv);
@@ -449,7 +460,7 @@ export function authorizeShellCommand(
 		const canReadOnlySandbox =
 			policy.enableReadonlySandbox &&
 			checkSandbox(policy.cwd) &&
-			Boolean(sandboxCommand(command, policy.cwd, { projectRoot, cacheKey }));
+			Boolean(sandboxCommand(command, policy.cwd, { projectRoot, cacheKey, ...teamOpt }));
 		if (!canReadOnlySandbox && command.trim() && !isReadOnlyCommand(command, policy.cwd)) {
 			return { allow: false, reason: blockReason };
 		}
@@ -470,6 +481,7 @@ export function authorizeShellCommand(
 						projectRoot,
 						...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
 						cacheKey,
+						...teamOpt,
 					});
 		if (canKernelWorktreeSandbox && !sandboxArgv) {
 			return { allow: false, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON };
@@ -478,6 +490,7 @@ export function authorizeShellCommand(
 		sandboxArgv = sandboxCommand(nextCmd, policy.cwd, {
 			projectRoot,
 			cacheKey,
+			...teamOpt,
 		});
 	}
 	return { allow: true, command: nextCmd, ...(sandboxArgv ? { sandboxArgv } : {}) };

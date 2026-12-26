@@ -174,6 +174,7 @@ import {
 	ROLE_PREAMBLES,
 	stabilizeMemberSystemPromptOptions,
 	stripSystemCwdSections,
+	teamNameFromStewardRoot,
 } from "./member-cwd.ts";
 import {
 	actingVacantDeptsOf,
@@ -712,6 +713,7 @@ function createWorktreeGuardExtension(
 	hasWorktreeLock: boolean,
 	role: string,
 	projectRoot: string | undefined,
+	teamName: string | undefined,
 	enableReadonlySandbox: boolean,
 	listOwnOpenTasks: () => ExecutionTaskSnapshot[],
 	ownWorktreesDir?: string,
@@ -730,6 +732,7 @@ function createWorktreeGuardExtension(
 				actor: { kind: "member", name, role, generation },
 				cwd,
 				...(projectRoot ? { repoRoot: projectRoot } : {}),
+				...(teamName ? { teamName } : {}),
 				hasWorktreeLock,
 				...(ownWorktreesDir ? { ownWorktreesDir } : {}),
 				openTasks,
@@ -1779,6 +1782,7 @@ async function openMemberSession(
 	}
 	const stewardRoot = resolveStewardRoot({ stewardRoot: cmd.stewardRoot, sessionFile, cwd });
 	const projectRoot = projectRootFromStewardRoot(stewardRoot);
+	const teamName = teamNameFromStewardRoot(stewardRoot);
 	const hasWorktreeLock = typeof cmd.worktreeLock === "string" && cmd.worktreeLock.trim().length > 0;
 	const spawnedTaskWorktreeId = worktreeTaskIdFromCwd(cwd);
 	if (!spawnedTaskWorktreeId || memberDeliveredFrozenTasks.get(name) !== spawnedTaskWorktreeId) {
@@ -1831,7 +1835,7 @@ async function openMemberSession(
 			sessionPi = pi;
 		}),
 		createRoleToolGateExtension(role),
-		createWorktreeGuardExtension(name, generation, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox, listOwnOpenTasks, ownWorktreesDir),
+		createWorktreeGuardExtension(name, generation, cwd, hasWorktreeLock, role, projectRoot, teamName, enableReadonlySandbox, listOwnOpenTasks, ownWorktreesDir),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),
 	];
 	const allowedSkills = isValidSkillList(cmd.skills) ? normalizeSkillNames(cmd.skills) : [];

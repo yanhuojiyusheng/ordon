@@ -695,6 +695,7 @@ export function launchRun(
 									projectRoot: host.cwd,
 									...(ownerOwnWorktreesDir ? { ownWorktreesDir: ownerOwnWorktreesDir } : {}),
 									cacheKey: wf.owner,
+									teamName: host.paths.teamName,
 								})
 							: undefined
 				: !allowNonGitFallback
@@ -703,6 +704,7 @@ export function launchRun(
 								? sandboxCommand(cmd, dir, {
 										projectRoot: host.cwd,
 										cacheKey: wf.owner,
+										teamName: host.paths.teamName,
 									})
 								: undefined
 					: undefined

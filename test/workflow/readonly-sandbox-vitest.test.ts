@@ -4,9 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { guardReadOnlyTaskBashCall } from "../../src/rack/worktree-guard.js";
+import { teamNameFromStewardRoot } from "../../src/rack/member-cwd.js";
 import {
 	ephemeralNodeModulesMounts,
 	hostCredentialMaskMounts,
+	reclaimMemberSandboxCache,
+	reclaimTeamSandboxCache,
 	resolveSafeStewardCacheDir,
 	resolveSafeStewardTmpDir,
 	sandboxAvailable,
@@ -380,6 +383,78 @@ it("sandboxCommand & worktreeSandboxCommand wire isolated per-member sandbox-cac
 			}
 		}
 	} finally {
+		rmSync(repo, { recursive: true, force: true });
+	}
+});
+
+it("team-scopes sandbox-cache/<team>/<member>, extracts teamNameFromStewardRoot, and reclaims departed member/team caches safely without cross-team collisions", async () => {
+	expect(teamNameFromStewardRoot("/repo/.pi/steward/teams/default")).toBe("default");
+	expect(teamNameFromStewardRoot("/repo/.pi/steward/teams/perf")).toBe("perf");
+	expect(teamNameFromStewardRoot("/repo/.steward/teams/alpha")).toBe("alpha");
+	expect(teamNameFromStewardRoot("/repo/.pi/steward")).toBe("default");
+	expect(teamNameFromStewardRoot("/some/other/dir")).toBeUndefined();
+
+	const repo = mkdtempSync(join(tmpdir(), "steward-bwrap-team-cache-"));
+	const wt = join(repo, "wt");
+	mkdirSync(wt, { recursive: true });
+	const outside = mkdtempSync(join(tmpdir(), "steward-bwrap-team-cache-out-"));
+	writeFileSync(join(outside, "keep.txt"), "DO_NOT_DELETE", "utf8");
+	try {
+		const realRepo = realpathSync(repo);
+		const cacheRoot = join(realRepo, ".pi", "steward", "sandbox-cache");
+
+		// Same member name `w1` across two teams gets distinct directories.
+		const defW1 = resolveSafeStewardCacheDir(repo, "w1", "default")!;
+		const perfW1 = resolveSafeStewardCacheDir(repo, "w1", "perf")!;
+		const perfW2 = resolveSafeStewardCacheDir(repo, "w2", "perf")!;
+		expect(defW1).toBe(join(cacheRoot, "default", "w1"));
+		expect(perfW1).toBe(join(cacheRoot, "perf", "w1"));
+		writeFileSync(join(defW1, "stamp"), "default-w1");
+		writeFileSync(join(perfW1, "stamp"), "perf-w1");
+		writeFileSync(join(perfW2, "stamp"), "perf-w2");
+
+		if (process.platform === "linux") {
+			const roArgv = sandboxCommand("true", wt, { projectRoot: repo, cacheKey: "w1", teamName: "perf" });
+			if (roArgv) {
+				expect(roArgv.some((v, i) => v === "--bind" && roArgv[i + 1] === perfW1 && roArgv[i + 2] === perfW1)).toBe(true);
+				expect(roArgv.some((v, i) => v === "--bind" && roArgv[i + 1] === defW1)).toBe(false);
+			}
+			const wtArgv = worktreeSandboxCommand("true", wt, { projectRoot: repo, cacheKey: "w1", teamName: "default" });
+			if (wtArgv) {
+				expect(wtArgv.some((v, i) => v === "--bind" && wtArgv[i + 1] === defW1 && wtArgv[i + 2] === defW1)).toBe(true);
+				expect(wtArgv.some((v, i) => v === "--bind" && wtArgv[i + 1] === perfW1)).toBe(false);
+			}
+		}
+
+		// Reclaiming perf's `w1` immediately detaches `perf/w1` without touching `default/w1` or `perf/w2`.
+		expect(reclaimMemberSandboxCache(repo, "w1", "perf")).toBe(true);
+		expect(existsSync(perfW1)).toBe(false);
+		expect(readFileSync(join(defW1, "stamp"), "utf8")).toBe("default-w1");
+		expect(readFileSync(join(perfW2, "stamp"), "utf8")).toBe("perf-w2");
+		// Calling reclaim again on an already-removed leaf is a safe no-op.
+		expect(reclaimMemberSandboxCache(repo, "w1", "perf")).toBe(false);
+
+		// Symlinked leaf under sandbox-cache is unlinked without touching external target; symlinked parent fails closed.
+		const linkLeaf = join(cacheRoot, "perf", "sym-member");
+		symlinkSync(outside, linkLeaf);
+		expect(reclaimMemberSandboxCache(repo, "sym-member", "perf")).toBe(true);
+		expect(existsSync(linkLeaf)).toBe(false);
+		expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("DO_NOT_DELETE");
+
+		const symTeam = join(cacheRoot, "evil-team");
+		symlinkSync(outside, symTeam);
+		expect(reclaimMemberSandboxCache(repo, "keep.txt", "evil-team")).toBe(false);
+		expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("DO_NOT_DELETE");
+
+		// Reclaiming team `perf` removes `perf/` (including `w2`) without touching `default/w1`.
+		expect(reclaimTeamSandboxCache(repo, "perf")).toBe(true);
+		expect(existsSync(join(cacheRoot, "perf"))).toBe(false);
+		expect(readFileSync(join(defW1, "stamp"), "utf8")).toBe("default-w1");
+
+		// Allow background async rm to finish cleanly before temp-dir teardown.
+		await new Promise((r) => setTimeout(r, 40));
+	} finally {
+		rmSync(outside, { recursive: true, force: true });
 		rmSync(repo, { recursive: true, force: true });
 	}
 });

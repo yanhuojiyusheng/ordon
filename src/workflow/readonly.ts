@@ -1,4 +1,17 @@
-import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+	accessSync,
+	constants,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	statSync,
+} from "node:fs";
+import { rm as rmAsync } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -1251,7 +1264,7 @@ export function stewardTmpMount(
 	return ["--bind", safeTmp, safeTmp];
 }
 
-function sanitizeSandboxCacheKey(raw: string | undefined): string {
+export function sanitizeSandboxCacheKey(raw: string | undefined): string {
 	const cleaned = (raw ?? "shared")
 		.trim()
 		.replace(/[^a-zA-Z0-9._-]+/g, "_")
@@ -1261,18 +1274,23 @@ function sanitizeSandboxCacheKey(raw: string | undefined): string {
 }
 
 /**
- * Safely resolves (and creates if absent) `<projectRoot>/.pi/steward/sandbox-cache/<cacheKey>` for
- * cross-command per-member build/test caches inside Linux `bwrap` sandboxes (Go, Cargo, mypy, ruff,
+ * Safely resolves (and creates if absent) `<projectRoot>/.pi/steward/sandbox-cache/[<teamName>/]<cacheKey>`
+ * for cross-command per-member build/test caches inside Linux `bwrap` sandboxes (Go, Cargo, mypy, ruff,
  * uv, pip, Gradle, npm, XDG).
  *
  * Stored OUTSIDE `.pi/steward/tmp/` so shared scratch mounts (`stewardTmpMount`) never grant one
  * member write access to another member's or Boss's cache (e.g. `gradle/init.d/*`). Each sandbox
- * bind-mounts ONLY its own `<cacheKey>` leaf directory.
+ * bind-mounts ONLY its own leaf directory, and passing `teamName` isolates same-named members across
+ * teams in the same repository (e.g. `default/w1` vs `perf/w1`).
  *
- * Fail-closed: walks `.pi`, `steward`, `sandbox-cache`, `<cacheKey>` one segment at a time and
- * refuses any symbolic link or non-directory.
+ * Fail-closed: walks `.pi`, `steward`, `sandbox-cache`, `[<teamName>]`, `<cacheKey>` one segment at
+ * a time and refuses any symbolic link or non-directory.
  */
-export function resolveSafeStewardCacheDir(projectRoot: string, cacheKey?: string): string | undefined {
+export function resolveSafeStewardCacheDir(
+	projectRoot: string,
+	cacheKey?: string,
+	teamName?: string,
+): string | undefined {
 	const raw = projectRoot.trim();
 	if (!raw) return undefined;
 	let rootReal: string;
@@ -1285,8 +1303,12 @@ export function resolveSafeStewardCacheDir(projectRoot: string, cacheKey?: strin
 	}
 	if (rootReal === "/") return undefined;
 	const safeKey = sanitizeSandboxCacheKey(cacheKey);
+	const safeTeam = teamName?.trim() ? sanitizeSandboxCacheKey(teamName) : undefined;
+	const segments = safeTeam
+		? ([".pi", "steward", "sandbox-cache", safeTeam, safeKey] as const)
+		: ([".pi", "steward", "sandbox-cache", safeKey] as const);
 	let cur = rootReal;
-	for (const seg of [".pi", "steward", "sandbox-cache", safeKey] as const) {
+	for (const seg of segments) {
 		const next = join(cur, seg);
 		try {
 			const st = lstatSync(next);
@@ -1316,6 +1338,95 @@ export function resolveSafeStewardCacheDir(projectRoot: string, cacheKey?: strin
 	} catch {
 		return undefined;
 	}
+}
+
+function walkExistingSafeDirSegments(projectRoot: string, segments: readonly string[]): string | undefined {
+	const raw = projectRoot.trim();
+	if (!raw) return undefined;
+	let cur: string;
+	try {
+		const rootAbs = resolve(raw);
+		if (!statSync(rootAbs).isDirectory()) return undefined;
+		cur = realpathSync(rootAbs);
+	} catch {
+		return undefined;
+	}
+	if (cur === "/") return undefined;
+	for (const seg of segments) {
+		const next = join(cur, seg);
+		try {
+			const st = lstatSync(next);
+			if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
+			cur = next;
+		} catch {
+			return undefined;
+		}
+	}
+	try {
+		return realpathSync(cur) === cur ? cur : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function detachAndRemoveCacheLeaf(parentDir: string, leafName: string, trashPrefix: string): boolean {
+	const leafPath = join(parentDir, leafName);
+	let st: ReturnType<typeof lstatSync>;
+	try {
+		st = lstatSync(leafPath);
+	} catch {
+		return false;
+	}
+	if (st.isSymbolicLink()) {
+		try {
+			rmSync(leafPath, { force: true });
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	// Atomically detach the cache directory in O(1) first so an immediate re-hire of the same member/team name
+	// gets a fresh directory without racing the async recursive deletion (which may take seconds on multi-GB
+	// Cargo/Gradle caches and must never block the event loop or state locks).
+	const trashPath = join(parentDir, `.removing-${trashPrefix}-${Date.now()}-${randomUUID().slice(0, 8)}`);
+	try {
+		renameSync(leafPath, trashPath);
+		void rmAsync(trashPath, { recursive: true, force: true }).catch(() => {});
+		return true;
+	} catch {
+		void rmAsync(leafPath, { recursive: true, force: true }).catch(() => {});
+		return true;
+	}
+}
+
+/**
+ * Best-effort, symlink-safe, non-blocking reclamation of a departed member's sandbox cache directory
+ * (`<projectRoot>/.pi/steward/sandbox-cache/[<teamName>/]<member>`). Never creates missing dirs, never follows
+ * symlinks, and deletes asynchronously after an atomic O(1) rename-aside so multi-GB build caches never stall
+ * the event loop or race a subsequent hire with the same name.
+ */
+export function reclaimMemberSandboxCache(projectRoot: string, cacheKey: string, teamName?: string): boolean {
+	if (!cacheKey.trim()) return false;
+	const safeKey = sanitizeSandboxCacheKey(cacheKey);
+	const safeTeam = teamName?.trim() ? sanitizeSandboxCacheKey(teamName) : undefined;
+	const parentSegments = safeTeam
+		? ([".pi", "steward", "sandbox-cache", safeTeam] as const)
+		: ([".pi", "steward", "sandbox-cache"] as const);
+	const parentDir = walkExistingSafeDirSegments(projectRoot, parentSegments);
+	if (!parentDir) return false;
+	return detachAndRemoveCacheLeaf(parentDir, safeKey, safeKey);
+}
+
+/**
+ * Best-effort, symlink-safe, non-blocking reclamation of an entire team's sandbox cache directory
+ * (`<projectRoot>/.pi/steward/sandbox-cache/<teamName>`) when a team is wiped or deleted.
+ */
+export function reclaimTeamSandboxCache(projectRoot: string, teamName: string): boolean {
+	if (!teamName.trim()) return false;
+	const safeTeam = sanitizeSandboxCacheKey(teamName);
+	const cacheRoot = walkExistingSafeDirSegments(projectRoot, [".pi", "steward", "sandbox-cache"]);
+	if (!cacheRoot) return false;
+	return detachAndRemoveCacheLeaf(cacheRoot, safeTeam, `team-${safeTeam}`);
 }
 
 /**
@@ -1510,7 +1621,14 @@ function buildTmpAndRebindMounts(
 export function sandboxCommand(
 	command: string,
 	cwd?: string,
-	options?: { useTmpOverlay?: boolean; projectRoot?: string; homeDir?: string; agentDir?: string; cacheKey?: string },
+	options?: {
+		useTmpOverlay?: boolean;
+		projectRoot?: string;
+		homeDir?: string;
+		agentDir?: string;
+		cacheKey?: string;
+		teamName?: string;
+	},
 ): string[] | undefined {
 	if (process.platform !== "linux") return undefined;
 	const bwrap = findOnPath("bwrap");
@@ -1528,7 +1646,7 @@ export function sandboxCommand(
 	const stewardTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
 	const rawCacheDir =
 		target !== "/" && options?.projectRoot
-			? resolveSafeStewardCacheDir(options.projectRoot, options.cacheKey)
+			? resolveSafeStewardCacheDir(options.projectRoot, options.cacheKey, options.teamName)
 			: undefined;
 	const cacheMounts =
 		rawCacheDir && !(mountTmpfs && !reboundProjectRoot && isCoveredByTmpfs(rawCacheDir))
@@ -1689,7 +1807,13 @@ export function shellJoin(argv: string[]): string {
 export function rewriteReadOnlyBashToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { enabled?: boolean; sandboxAvailable?: (dir: string) => boolean; projectRoot?: string; cacheKey?: string } = {},
+	options: {
+		enabled?: boolean;
+		sandboxAvailable?: (dir: string) => boolean;
+		projectRoot?: string;
+		cacheKey?: string;
+		teamName?: string;
+	} = {},
 ): boolean {
 	if (options.enabled === false) return false;
 	if (record.toolName !== "bash") return false;
@@ -1701,6 +1825,7 @@ export function rewriteReadOnlyBashToolCall(
 	const argv = sandboxCommand(command, cwd, {
 		...(options.projectRoot ? { projectRoot: options.projectRoot } : {}),
 		...(options.cacheKey ? { cacheKey: options.cacheKey } : {}),
+		...(options.teamName ? { teamName: options.teamName } : {}),
 	});
 	if (!argv) return false;
 	args.command = shellJoin(argv);
@@ -1841,6 +1966,7 @@ export function worktreeSandboxCommand(
 		homeDir?: string;
 		agentDir?: string;
 		cacheKey?: string;
+		teamName?: string;
 	},
 ): string[] | undefined {
 	if (process.platform !== "linux") return undefined;
@@ -1864,7 +1990,7 @@ export function worktreeSandboxCommand(
 	const tmpMounts = stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
 	const stewardTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
 	const rawCacheDir = options?.projectRoot
-		? resolveSafeStewardCacheDir(options.projectRoot, options.cacheKey)
+		? resolveSafeStewardCacheDir(options.projectRoot, options.cacheKey, options.teamName)
 		: undefined;
 	const cacheMounts =
 		rawCacheDir && !(mountTmpfs && !reboundProjectRoot && isCoveredByTmpfs(rawCacheDir))
@@ -1932,6 +2058,7 @@ export function rewriteWorktreeSandboxBashToolCall(
 		writableGitDir?: string;
 		ownWorktreesDir?: string;
 		cacheKey?: string;
+		teamName?: string;
 	} = {},
 ): boolean {
 	if (options.enabled === false) return false;
@@ -1946,6 +2073,7 @@ export function rewriteWorktreeSandboxBashToolCall(
 		...(options.writableGitDir ? { writableGitDir: options.writableGitDir } : {}),
 		...(options.ownWorktreesDir ? { ownWorktreesDir: options.ownWorktreesDir } : {}),
 		...(options.cacheKey ? { cacheKey: options.cacheKey } : {}),
+		...(options.teamName ? { teamName: options.teamName } : {}),
 	});
 	if (!argv) return false;
 	args.command = shellJoin(argv);

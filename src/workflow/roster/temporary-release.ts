@@ -19,6 +19,7 @@ import type { Department, Member, Team } from "../../team/types.js";
 import type { GraphWorkflowRecord } from "../graph-model.js";
 import { readWorkflowLedger } from "../graph-store.js";
 import { clearDepartmentHandover } from "../handover.js";
+import { reclaimMemberSandboxCache } from "../readonly.js";
 import type { StoppedAssigned, StoppedTargetIdentity } from "../runtime-roster.js";
 import type { RuntimeHost } from "../runtime-types.js";
 import {
@@ -103,6 +104,9 @@ function finalizeArchivedMemberTeardown(
 	}
 	const firedNames = new Set(fired.map((m) => m.name));
 	host.worktrees.cleanupScratchWorktrees((entry) => Boolean(entry.owner && firedNames.has(entry.owner)));
+	for (const member of fired) {
+		reclaimMemberSandboxCache(host.cwd, member.name, host.paths.teamName);
+	}
 	host.emitViz({
 		kind: "roster_event",
 		action: "fired",

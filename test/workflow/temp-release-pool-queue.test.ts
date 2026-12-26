@@ -1,8 +1,11 @@
 
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { departmentBy } from "../../src/team/department.ts";
 import { poolBy } from "../../src/team/pool.ts";
 import { loadTeam } from "../../src/team/team.ts";
+import { resolveSafeStewardCacheDir } from "../../src/workflow/readonly.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
@@ -437,5 +440,37 @@ describe("Temporary auto-release respects queued pool tasks", () => {
 
 		// Cancel the live workflow so runtime stops cleanly.
 		await rt.finishWf("boss", { wfId: wf.wfId!, outcome: "cancelled" });
+	});
+
+	it("auto-reclaims a temporary member's team-scoped sandbox-cache on release without touching another team's cache", async () => {
+		const dir = freshGitRepo("temp-member-reclaim-sandbox-cache");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "temp_cache_w", codename: "TempCache", role: "reviewer", temporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+
+		// Populate sandbox-cache for both the active team (`default`) and a sibling team (`perf`) with the same member name.
+		const ownCache = resolveSafeStewardCacheDir(dir, "temp_cache_w", rt.paths.teamName)!;
+		const otherTeamCache = resolveSafeStewardCacheDir(dir, "temp_cache_w", "perf")!;
+		mkdirSync(join(ownCache, "cargo-target"), { recursive: true });
+		writeFileSync(join(ownCache, "cargo-target", "artifact.bin"), "heavy-cache");
+		mkdirSync(join(otherTeamCache, "cargo-target"), { recursive: true });
+		writeFileSync(join(otherTeamCache, "cargo-target", "artifact.bin"), "other-team-cache");
+
+		const gates = installGatedRunner(rt, new Set(["temp_cache_w"]));
+		const task = await rt.createTask("temp_cache_w", "Quick audit", "boss", undefined, { readOnly: true });
+		await waitFor(() => gates.has(`temp_cache_w:${task.taskId}`));
+		gates.get(`temp_cache_w:${task.taskId}`)?.();
+		await waitFor(() => readTaskLedger(rt.paths).get(task.taskId)?.state !== "active");
+
+		const fin = await rt.finishTask("boss", task.taskId, { outcome: "done" });
+		expect(fin.ok, fin.message).toBe(true);
+		expect(loadTeam(rt.paths).members.temp_cache_w).toBeUndefined();
+
+		// Released member's cache under `default` is detached immediately; sibling team `perf` keeps its cache intact.
+		expect(existsSync(ownCache)).toBe(false);
+		expect(readFileSync(join(otherTeamCache, "cargo-target", "artifact.bin"), "utf8")).toBe("other-team-cache");
+		await new Promise((r) => setTimeout(r, 40));
 	});
 });

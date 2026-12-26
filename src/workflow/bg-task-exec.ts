@@ -266,6 +266,7 @@ export function runBgTaskForHost(
 			actor: { kind: "member", name: member!.name, role: member!.role, generation: member!.generation ?? 1 },
 			cwd: targetDir,
 			repoRoot: host.cwd,
+			teamName: host.paths.teamName,
 			hasWorktreeLock: true,
 			...(boundTaskId ? { boundTaskId } : {}),
 			ownWorktreesDir,

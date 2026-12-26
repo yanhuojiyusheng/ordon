@@ -223,6 +223,7 @@ export function guardReadOnlyTaskBashCall(
 		sandboxAvailable?: (dir: string) => boolean;
 		repoRoot?: string;
 		cacheKey?: string;
+		teamName?: string;
 	} = {},
 ): { block: true; reason: string } | undefined {
 	return guardReadOnlyBashWithFallback(record, cwd, READONLY_TASK_BASH_BLOCK_REASON, options);
@@ -247,6 +248,7 @@ export function guardReadOnlyRoleBashCall(
 		sandboxAvailable?: (dir: string) => boolean;
 		repoRoot?: string;
 		cacheKey?: string;
+		teamName?: string;
 	},
 ): { block: true; reason: string } | undefined {
 	const blockReason = options.role === "manager" ? MANAGER_ROOT_BASH_BLOCK_REASON : READONLY_ROLE_BASH_BLOCK_REASON;
@@ -263,6 +265,7 @@ function guardReadOnlyBashWithFallback(
 		sandboxAvailable?: (dir: string) => boolean;
 		repoRoot?: string;
 		cacheKey?: string;
+		teamName?: string;
 	} = {},
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
@@ -277,6 +280,7 @@ function guardReadOnlyBashWithFallback(
 			...(options.sandboxAvailable ? { sandboxAvailable: options.sandboxAvailable } : {}),
 			projectRoot,
 			...(options.cacheKey ? { cacheKey: options.cacheKey } : {}),
+			...(options.teamName ? { teamName: options.teamName } : {}),
 		});
 	if (!sandboxed && command.trim() && !isReadOnlyCommand(command, cwd)) {
 		return { block: true, reason: blockReason };

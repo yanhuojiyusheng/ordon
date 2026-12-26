@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { reclaimTeamSandboxCache } from "../workflow/readonly.ts";
 import { readRegularFileSync } from "../workflow/safe-read-file.ts";
 import { replaceFileAtomic } from "./atomic-file.ts";
 import { withStateLock } from "./lock.ts";
@@ -163,6 +164,11 @@ function namedTeamDir(root: string, teamName: string): string | undefined {
 /** Project-level shared tmp directory path (`.pi/steward/tmp`). */
 export function projectTmpDir(root: string): string {
 	return join(projectStewardRoot(root), "tmp");
+}
+
+/** Project-level sandbox toolchain cache root (`.pi/steward/sandbox-cache`). */
+export function projectSandboxCacheDir(root: string): string {
+	return join(projectStewardRoot(root), "sandbox-cache");
 }
 
 /** Directory holding the per-team roster version stamps, at the project level (`.pi/steward/roster-version/`). */
@@ -478,7 +484,7 @@ export function worktreeArtifacts(root: string, teamName?: string): string[] {
 export function wipeStewardState(root: string, teamName?: string): { removed: string[] } {
 	const resolved = resolveTeamName(root, teamName);
 	const paths = stewardPaths(root, resolved);
-	return withStateLock(paths, () => {
+	const result = withStateLock(paths, () => {
 		// Capture the version watermark before the roster disappears: the stamp must dominate every revision any live
 		// session may still be holding in memory, otherwise its `saveTeam()` would resurrect the wiped roster.
 		const previousRevision = Math.max(rosterStampRevision(root, resolved), rosterRevisionOnDisk(root, resolved));
@@ -508,6 +514,9 @@ export function wipeStewardState(root: string, teamName?: string): { removed: st
 		// `loadTeam()` continues the empty roster from a revision newer than anything a pre-wipe session holds.
 		return { removed };
 	});
+	// Reclaim the wiped team's per-member sandbox caches outside the SQLite state lock (atomic rename + async rm).
+	reclaimTeamSandboxCache(root, resolved);
+	return result;
 }
 
 /** Delete a named team directory entirely (refuses `default`; blocked while pending-acceptance worktrees exist). */
@@ -543,6 +552,7 @@ export function deleteTeamState(root: string, teamName: string): { removed: stri
 	// The lock directory (`paths.locks`) is kept as a whole and neither read nor deleted here: the lifecycle of the
 	// residency registry and per-tree/bypass locks belongs to `withWorktreeLockRegistry` and the worktree cleanup
 	// entry; touching the lock directory when deleting a team would delete in-use locks and swap inodes into double-holding.
+	reclaimTeamSandboxCache(root, resolved);
 	return { removed };
 }
 

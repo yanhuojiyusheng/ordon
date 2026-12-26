@@ -854,6 +854,7 @@ export function firstBlockedNonBossRunCommand(
 		},
 		cwd: baseCwd,
 		repoRoot: host.cwd,
+		teamName: host.paths.teamName,
 		hasWorktreeLock: true,
 		boundWorktreeId: wfId,
 		workflowRunGate: true,
