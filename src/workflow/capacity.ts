@@ -197,16 +197,20 @@ export interface ReceiptPayloadContext {
 	coveredTaskIds?: readonly string[];
 	/** Live workflow IDs already featured as primary `[WF DONE]`/`[WF BLOCKED]` cards inside the receipt body. */
 	coveredWorkflowIds?: readonly string[];
+	/** Live workflow IDs featured as primary `[WF DONE]` cards inside the receipt body. */
+	coveredDoneWorkflowIds?: readonly string[];
+	/** Live workflow IDs featured as primary `[WF BLOCKED]` cards inside the receipt body. */
+	coveredBlockedWorkflowIds?: readonly string[];
 	/** True when the receipt body already includes an inline `[next]` or `Available actions:` recommendation. */
 	hasInlineNext?: boolean;
 }
 
 const ACCEPT_CARD_TASK_RE = /^\[ACCEPT(?: BLOCKED)?\]\s+([A-Za-z0-9._-]+)/gm;
 const RECEIPT_HEADER_TASK_RE = /^\[(?:deliver|reply|report|STALLED)[^\n]*?\(task\s+([A-Za-z0-9._-]+)/gm;
-const WF_CARD_ID_RE = /^\[WF (?:DONE|BLOCKED)\]\s+(wf-[A-Za-z0-9._-]+)/gm;
+const WF_CARD_ID_RE = /^\[WF (DONE|BLOCKED)\]\s+(wf-[A-Za-z0-9._-]+)/gm;
 const INLINE_NEXT_RE = /^(?:\[next\]\s+|Available actions:)/m;
 
-/** Extract primary covered `taskId`s, `wfId`s, and inline `[next]` presence from an outbound receipt payload for self-echo suppression. */
+/** Extract primary covered `taskId`s, `wfId`s (split by DONE vs BLOCKED card status), and inline `[next]` presence from an outbound receipt payload for self-echo suppression. */
 export function extractReceiptPayloadContext(payload: string): ReceiptPayloadContext {
 	const ids = new Set<string>();
 	for (const re of [ACCEPT_CARD_TASK_RE, RECEIPT_HEADER_TASK_RE]) {
@@ -216,14 +220,23 @@ export function extractReceiptPayloadContext(payload: string): ReceiptPayloadCon
 		}
 	}
 	const wfIds = new Set<string>();
+	const doneWfIds = new Set<string>();
+	const blockedWfIds = new Set<string>();
 	WF_CARD_ID_RE.lastIndex = 0;
 	for (let match = WF_CARD_ID_RE.exec(payload); match; match = WF_CARD_ID_RE.exec(payload)) {
-		if (match[1]) wfIds.add(match[1]);
+		const kind = match[1];
+		const id = match[2];
+		if (!id) continue;
+		wfIds.add(id);
+		if (kind === "DONE") doneWfIds.add(id);
+		else if (kind === "BLOCKED") blockedWfIds.add(id);
 	}
 	const hasInlineNext = INLINE_NEXT_RE.test(payload);
 	return {
 		...(ids.size > 0 ? { coveredTaskIds: [...ids] } : {}),
 		...(wfIds.size > 0 ? { coveredWorkflowIds: [...wfIds] } : {}),
+		...(doneWfIds.size > 0 ? { coveredDoneWorkflowIds: [...doneWfIds] } : {}),
+		...(blockedWfIds.size > 0 ? { coveredBlockedWorkflowIds: [...blockedWfIds] } : {}),
 		...(hasInlineNext ? { hasInlineNext: true } : {}),
 	};
 }
@@ -254,8 +267,12 @@ export interface CapacityInput {
 	runningWorkflows?: number;
 	/** Optional count of owner-level workflows awaiting settlement (surfaced on `[ORG]` root header & `[Capacity]`). */
 	awaitingWorkflows?: number;
+	/** Optional IDs of owner-level workflows awaiting settlement (for exact per-ID/status `[WF DONE]` coverage checks). */
+	awaitingWorkflowIds?: readonly string[];
 	/** Optional count of owner-level blocked workflows (surfaced on `[ORG]` root header & `[Capacity]`). */
 	blockedWorkflows?: number;
+	/** Optional IDs of owner-level blocked workflows (for exact per-ID/status `[WF BLOCKED]` coverage checks). */
+	blockedWorkflowIds?: readonly string[];
 	/** Optional count of live workflows directly owned by this actor (surfaced on `[ORG]` root header). */
 	ownedWorkflows?: number;
 	/** Optional count of owned live workflows currently in rework (`round > 1` / `reworkCount > 0` / loop back-edge run). */
@@ -2593,16 +2610,34 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		readyRows.blocked.length > 0 ||
 		unreviewedAcceptCount > 0 ||
 		Boolean(alertLine);
-	const awaitingWfsCount = Math.max(0, input.awaitingWorkflows ?? 0);
-	const blockedWfsCount = Math.max(0, input.blockedWorkflows ?? 0);
+	const awaitingWfsCount = Math.max(0, input.awaitingWorkflows ?? 0, input.awaitingWorkflowIds?.length ?? 0);
+	const blockedWfsCount = Math.max(0, input.blockedWorkflows ?? 0, input.blockedWorkflowIds?.length ?? 0);
 	const runningWfsCount = Math.max(
 		0,
 		input.runningWorkflows ?? Math.max(0, (input.ownedWorkflows ?? 0) - awaitingWfsCount - blockedWfsCount),
 	);
-	const coveredWfCount = input.payloadContext?.coveredWorkflowIds?.length ?? 0;
+	const hasTypedCoveredWfs =
+		input.payloadContext?.coveredDoneWorkflowIds !== undefined ||
+		input.payloadContext?.coveredBlockedWorkflowIds !== undefined;
+	const coveredDoneSet = new Set(
+		input.payloadContext?.coveredDoneWorkflowIds ??
+			(hasTypedCoveredWfs ? [] : (input.payloadContext?.coveredWorkflowIds ?? [])),
+	);
+	const coveredBlockedSet = new Set(
+		input.payloadContext?.coveredBlockedWorkflowIds ??
+			(hasTypedCoveredWfs ? [] : (input.payloadContext?.coveredWorkflowIds ?? [])),
+	);
+	const uncoveredBlockedWfs =
+		input.blockedWorkflowIds !== undefined
+			? input.blockedWorkflowIds.filter((id) => !coveredBlockedSet.has(id)).length
+			: Math.max(0, blockedWfsCount - coveredBlockedSet.size);
+	const uncoveredAwaitingWfs =
+		input.awaitingWorkflowIds !== undefined
+			? input.awaitingWorkflowIds.filter((id) => !coveredDoneSet.has(id)).length
+			: Math.max(0, awaitingWfsCount - coveredDoneSet.size);
 	const hasUncoveredPendingWorkflows =
-		runningWfsCount > 0 || blockedWfsCount + awaitingWfsCount > coveredWfCount;
-	const hasUncoveredBlockedWorkflow = blockedWfsCount > coveredWfCount;
+		runningWfsCount > 0 || uncoveredBlockedWfs > 0 || uncoveredAwaitingWfs > 0;
+	const hasUncoveredBlockedWorkflow = uncoveredBlockedWfs > 0;
 	// Outbound receipt decorations (`payloadContext` supplied) omit `[Capacity]` when there is no active scheduling
 	// context (e.g. a solo finished delivery with zero other open tasks or unhandled workflows). Standalone snapshot
 	// callers without `payloadContext` keep emitting `[Capacity]` on every change or `forceFull`.

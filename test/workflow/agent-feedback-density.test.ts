@@ -203,9 +203,49 @@ it("surfaces live owned workflow counts (running/blocked/ready) in [Capacity] fo
 	});
 	expect(soloWfPlan.footer).toBe("");
 
-	// 3) Unhandled sibling blocked/ready workflow surfaces `[Capacity] ... | WF 1 blocked · 1 ready` on another event!
+	// 3) Unhandled sibling blocked/ready workflow surfaces `[Capacity] ... | WF 1 blocked · 1 ready` even when delta baseline is unchanged!
 	const delta = new FooterDeltaTracker();
 	const siblingBlocked = planCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		ownedWorkflows: 2,
+		runningWorkflows: 0,
+		blockedWorkflows: 1,
+		blockedWorkflowIds: ["wf-blk"],
+		awaitingWorkflows: 1,
+		awaitingWorkflowIds: ["wf-1"],
+		payloadContext: soloCtx,
+		deltaTracker: delta,
+		now,
+	});
+	expect(siblingBlocked.footer).toContain("[Capacity]");
+	expect(siblingBlocked.footer).toContain("WF 1 blocked · 1 ready");
+	siblingBlocked.commit();
+
+	// 3b) Regression: with delta baseline already committed at identical counts (`capacityChanged === false`),
+	//     receiving `[WF DONE] wf-1` MUST NOT suppress `[Capacity]` for the uncovered blocked workflow `wf-blk`!
+	expect(soloCtx.coveredDoneWorkflowIds).toEqual(["wf-1"]);
+	expect(soloCtx.coveredBlockedWorkflowIds).toBeUndefined();
+	const doneWhileBlockedSameDelta = planCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		ownedWorkflows: 2,
+		runningWorkflows: 0,
+		blockedWorkflows: 1,
+		blockedWorkflowIds: ["wf-blk"],
+		awaitingWorkflows: 1,
+		awaitingWorkflowIds: ["wf-1"],
+		payloadContext: soloCtx,
+		deltaTracker: delta,
+		now: now + 1_000,
+	});
+	expect(doneWhileBlockedSameDelta.footer).toContain("[Capacity]");
+	expect(doneWhileBlockedSameDelta.footer).toContain("WF 1 blocked · 1 ready");
+
+	// Even count-only callers (without explicit `blockedWorkflowIds`) must NOT let a `[WF DONE]` card satisfy `blockedWorkflows`!
+	const countOnlyDoneWhileBlocked = planCapacityFooter({
 		owner: "boss",
 		team,
 		tasks: [],
@@ -215,11 +255,63 @@ it("surfaces live owned workflow counts (running/blocked/ready) in [Capacity] fo
 		awaitingWorkflows: 1,
 		payloadContext: soloCtx,
 		deltaTracker: delta,
-		now,
+		now: now + 2_000,
 	});
-	expect(siblingBlocked.footer).toContain("[Capacity]");
-	expect(siblingBlocked.footer).toContain("WF 1 blocked · 1 ready");
-	siblingBlocked.commit();
+	expect(countOnlyDoneWhileBlocked.footer).toContain("[Capacity]");
+	expect(countOnlyDoneWhileBlocked.footer).toContain("WF 1 blocked · 1 ready");
+
+	// 3c) Per-ID `[WF BLOCKED]` matching: solo covered blocked workflow stays suppressed, whereas a different or second blocked workflow stays surfaced!
+	const blockedOneCtx = extractReceiptPayloadContext('[WF BLOCKED] wf-blk-1\nBlocked\n[next] update_wf({ wfId: "wf-blk-1" })');
+	expect(blockedOneCtx.coveredBlockedWorkflowIds).toEqual(["wf-blk-1"]);
+	expect(blockedOneCtx.coveredDoneWorkflowIds).toBeUndefined();
+	const soloBlockedCovered = planCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		ownedWorkflows: 1,
+		runningWorkflows: 0,
+		blockedWorkflows: 1,
+		blockedWorkflowIds: ["wf-blk-1"],
+		awaitingWorkflows: 0,
+		awaitingWorkflowIds: [],
+		payloadContext: blockedOneCtx,
+		now: now + 3_000,
+	});
+	expect(soloBlockedCovered.footer).toBe("");
+
+	const secondBlockedUncovered = planCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		ownedWorkflows: 2,
+		runningWorkflows: 0,
+		blockedWorkflows: 2,
+		blockedWorkflowIds: ["wf-blk-1", "wf-blk-2"],
+		awaitingWorkflows: 0,
+		awaitingWorkflowIds: [],
+		payloadContext: blockedOneCtx,
+		deltaTracker: delta,
+		now: now + 4_000,
+	});
+	expect(secondBlockedUncovered.footer).toContain("[Capacity]");
+	expect(secondBlockedUncovered.footer).toContain("WF 2 blocked");
+
+	const mismatchedBlockedId = planCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		ownedWorkflows: 1,
+		runningWorkflows: 0,
+		blockedWorkflows: 1,
+		blockedWorkflowIds: ["wf-blk-other"],
+		awaitingWorkflows: 0,
+		awaitingWorkflowIds: [],
+		payloadContext: blockedOneCtx,
+		deltaTracker: delta,
+		now: now + 5_000,
+	});
+	expect(mismatchedBlockedId.footer).toContain("[Capacity]");
+	expect(mismatchedBlockedId.footer).toContain("WF 1 blocked");
 
 	// 4) Runtime delivery `buildCapacityInput()` automatically wires owned running/blocked/ready workflows from workflows.json!
 	const dir = freshTemplateRepo("steward-cap-wf-live-");

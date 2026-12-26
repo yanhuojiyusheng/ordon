@@ -705,6 +705,12 @@ export class DeliveryController {
 		const directlyOwnedWfs = liveWorkflows.filter((wf) => actorScope.isDirectlyOwnedWorkflow(wf));
 		const wfLoad = computeOwnedWorkflowLoad(directlyOwnedWfs);
 		const runningWorkflows = Math.max(0, wfLoad.ownedWorkflows - wfLoad.readyWorkflows - wfLoad.blockedWorkflows);
+		const awaitingWorkflowIds = directlyOwnedWfs
+			.filter((wf) => wf.status === "awaiting_settlement")
+			.map((wf) => wf.id);
+		const blockedWorkflowIds = directlyOwnedWfs
+			.filter((wf) => wf.status === "blocked")
+			.map((wf) => wf.id);
 		const activeWfOwners = collectActiveWorkflowOwners(liveWorkflows);
 		return {
 			owner,
@@ -717,7 +723,9 @@ export class DeliveryController {
 			ownedWorkflows: wfLoad.ownedWorkflows,
 			runningWorkflows,
 			awaitingWorkflows: wfLoad.readyWorkflows,
+			awaitingWorkflowIds,
 			blockedWorkflows: wfLoad.blockedWorkflows,
+			blockedWorkflowIds,
 			reworkingWorkflows: wfLoad.reworkingWorkflows,
 			ownedWorktrees: wfLoad.ownedWorktrees,
 			activeWorkflowOwners: activeWfOwners.owners,
