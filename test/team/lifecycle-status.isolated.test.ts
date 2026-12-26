@@ -143,6 +143,7 @@ it("H4: the host maps timeout / error / no text into three distinct outcomes (th
 	pool.nextPromptId = () => "p1";
 	pool.waiterRack = new Map();
 	pool.promptWaiters = new Map();
+	pool.memberRole = new Map();
 // (1) timeout
 	pool.waitPrompt = async () => ({ timedOut: true });
 	let out = await pool.runTask("w1", "x");

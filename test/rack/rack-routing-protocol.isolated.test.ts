@@ -741,6 +741,121 @@ it("rack-routing: an ordinary prompt still gets the whole turn result after 90 v
 	}
 });
 
+it("rack-routing: an explorer prompt queued behind distillation survives the 60s ack cap (virtual clock)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-explorer-prompt-ack-"));
+	trackTempDir(dir);
+	const { RackPool } = hostModule;
+	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions") });
+	pool.bindRole("e1", "explorer", undefined, { codename: "Echo" });
+	pool.bindRole("w1", "worker", undefined, { codename: "Ada" });
+	const rackFor = (member: string) =>
+		(pool as unknown as { rackFor(m: string): InstanceType<typeof hostModule.RackProcess> }).rackFor(member);
+	const explorerRack = rackFor("e1");
+	const workerRack = rackFor("w1");
+	const framesOf = (rack: InstanceType<typeof hostModule.RackProcess>): Array<Record<string, unknown>> => {
+		const frames: Array<Record<string, unknown>> = [];
+		rackState(rack).child = {
+			exitCode: null,
+			signalCode: null,
+			kill: () => true,
+			stdin: {
+				write: (chunk: string) => {
+					for (const line of String(chunk).split("\n").filter(Boolean)) {
+						try {
+							frames.push(JSON.parse(line) as Record<string, unknown>);
+						} catch {
+							// Only complete JSON frames matter for this case.
+						}
+					}
+					return true;
+				},
+			},
+		};
+		return frames;
+	};
+	const explorerFrames = framesOf(explorerRack);
+	const workerFrames = framesOf(workerRack);
+	pool.ensureMember = (async (name: string) => (name === "e1" ? explorerRack : workerRack)) as unknown as typeof pool.ensureMember;
+
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	const timers: FakeTimer[] = [];
+	try {
+		// Controllable clock: only RPC/wait timers are recorded and never advance with real time.
+		timerHost.setTimeout = ((fn: (...args: unknown[]) => void, ms: number, ...args: unknown[]): FakeTimer => {
+			const timer: FakeTimer = { fn, ms, args, cleared: false, unref: () => timer, hasRef: () => false, _idleTimeout: ms };
+			timers.push(timer);
+			return timer;
+		}) as unknown;
+		timerHost.clearTimeout = ((timer?: unknown): void => {
+			if (timer && typeof timer === "object") (timer as FakeTimer).cleared = true;
+			else realClearTimeout(timer as NodeJS.Timeout);
+		}) as unknown;
+
+		const runExplorer = pool.runTask("e1", "queued behind distillation", 300_000);
+		runExplorer.catch(() => undefined);
+		for (let tick = 0; tick < 20 && rackState(explorerRack).pending.size === 0; tick += 1) {
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		const promptEntry = [...rackState(explorerRack).pending.entries()][0];
+		expect(promptEntry, "the explorer prompt RPC must be attached").toBeTruthy();
+		const [promptRpcId, promptPending] = promptEntry!;
+		const promptBudget = promptPending.timer?.ms ?? promptPending.timer?._idleTimeout ?? 0;
+		// Explorer distillation may hold the prompt ack for its extended 120s budget; the old 60s cap must not apply.
+		expect(promptBudget, `an explorer prompt ack must cover the extended distillation budget: ${promptBudget}`).toBeGreaterThan(120_000);
+
+		// Drive 90 virtual seconds: the old 60s cap would time out and fail the queued prompt while the rack still executes it.
+		for (const timer of timers) {
+			if (timer.cleared || (timer.ms ?? 0) > 90_000) continue;
+			timer.fn?.(...(timer.args ?? []));
+		}
+		expect(rackState(explorerRack).pending.has(promptRpcId), "after 90 virtual seconds the queued explorer prompt must still be pending").toBe(true);
+		const promptFrame = explorerFrames.find((frame) => frame.type === "prompt");
+		expect(promptFrame?.promptId, "the explorer prompt frame must carry a promptId").toBeTruthy();
+		rackState(explorerRack).handleLine(JSON.stringify({ type: "reply", id: promptRpcId, ok: true, data: { queued: true } }));
+		rackState(explorerRack).handleLine(
+			JSON.stringify({
+				type: "event",
+				name: "e1",
+				event: { kind: "settled", id: promptFrame!.promptId, generation: 1, text: "done-after-distill" },
+			}),
+		);
+		const explorerOutcome = await runExplorer;
+		expect(explorerOutcome.status, `the queued explorer prompt must settle normally: ${JSON.stringify(explorerOutcome)}`).toBe("done");
+		expect(explorerOutcome.text).toBe("done-after-distill");
+
+		// Non-explorer tracked prompts keep the original 60s delivery cap (no unrelated timeout changed).
+		timers.length = 0;
+		const runWorker = pool.runTask("w1", "ordinary worker task", 300_000);
+		runWorker.catch(() => undefined);
+		for (let tick = 0; tick < 20 && rackState(workerRack).pending.size === 0; tick += 1) {
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		const workerEntry = [...rackState(workerRack).pending.entries()][0];
+		expect(workerEntry, "the worker prompt RPC must be attached").toBeTruthy();
+		const workerBudget = workerEntry![1].timer?.ms ?? workerEntry![1].timer?._idleTimeout ?? 0;
+		expect(workerBudget, `a non-explorer prompt ack must stay at 60s: ${workerBudget}`).toBe(60_000);
+		const workerFrame = workerFrames.find((frame) => frame.type === "prompt");
+		rackState(workerRack).handleLine(JSON.stringify({ type: "reply", id: workerEntry![0], ok: true, data: { queued: true } }));
+		rackState(workerRack).handleLine(
+			JSON.stringify({
+				type: "event",
+				name: "w1",
+				event: { kind: "settled", id: workerFrame!.promptId, generation: 1, text: "worker-done" },
+			}),
+		);
+		const workerOutcome = await runWorker;
+		expect(workerOutcome.status).toBe("done");
+	} finally {
+		timerHost.setTimeout = realSetTimeout;
+		timerHost.clearTimeout = realClearTimeout;
+		rackState(explorerRack).child = undefined;
+		rackState(workerRack).child = undefined;
+		await pool.shutdownAndWait().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("rack-routing: the RPC timeout timer is unref'd so it no longer keeps the process alive for a dispatch", async () => {
 	const { rack, dir } = await silentRack("timer-unref");
 	try {

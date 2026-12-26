@@ -11,6 +11,7 @@ import type { WriteScopeEntry } from "../workflow/brief.js";
 import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
 import type { ThinkingLevel } from "./model-spec.js";
 import {
+	EXPLORER_DISTILL_EXTENDED_TIMEOUT_MS,
 	isRackEvent,
 	MAX_PROTOCOL_FRAME_CHARS,
 	memberLanguageOf,
@@ -1888,6 +1889,13 @@ const PROMPT_DELIVERY_TIMEOUT_MS = 60_000;
  * the 15-minute default wait of `insertAndWait`; a busy turn exceeding that limit is already clamped by the 900s elsewhere.
  */
 const HANDOVER_TIMEOUT_MS = 900_000;
+/**
+ * Ack budget for a tracked prompt sent to an explorer. While an explorer's post-task distillation turn is in flight,
+ * the rack parks a tracked prompt behind `awaitDistill` and only acks after the clean root branch is in place; the
+ * extended distillation budget (120s) exceeds the ordinary 60s delivery cap, so a 60s ack would misjudge a valid
+ * queued prompt as a delivery timeout while the rack still executes it after the reset.
+ */
+const EXPLORER_PROMPT_ACK_TIMEOUT_MS = EXPLORER_DISTILL_EXTENDED_TIMEOUT_MS + 15_000;
 
 /** Event that the member is still making progress: each receipt refreshes the inactivity timeout timer. */
 const ACTIVITY_EVENTS = new Set([
@@ -3109,7 +3117,8 @@ export class RackPool implements Host {
 				signal.addEventListener("abort", onAbort, { once: true });
 			}
 		}
-		const ackTimeoutMs = timeoutMs > 0 ? Math.min(Math.max(timeoutMs, 10_000), 60_000) : 60_000;
+		const ackCapMs = this.memberRole.get(name)?.role === "explorer" ? EXPLORER_PROMPT_ACK_TIMEOUT_MS : 60_000;
+		const ackTimeoutMs = timeoutMs > 0 ? Math.min(Math.max(timeoutMs, 10_000), ackCapMs) : ackCapMs;
 		if (!aborted) {
 			try {
 				await rack.send({ type: "prompt", name, text, streaming, promptId }, ackTimeoutMs);
