@@ -3401,6 +3401,57 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
 
+	it("keeps waiting agent/run execution fields on a join-only update_wf node patch while still creating new pure join nodes", async () => {
+		const h = makeHarness("steward-graph-join-only-node-patch-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+		]);
+
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				draft: { target: "w1", goal: "Write draft", writeScope: ["a.ts"] },
+				revA: { target: "r1", goal: "Review A" },
+				revB: { target: "r2", goal: "Review B" },
+				check: { run: ["echo ok"] },
+			},
+			edges: ["draft -> {revA, revB, check}"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const before = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(before.nodes.revA?.state).toBe("waiting");
+		expect(before.nodes.check?.state).toBe("waiting");
+
+		// Join-only patches on existing waiting agent/run nodes must merge (like partial-patch rework),
+		// never replace the node definition with a pure 0-token join.
+		const patched = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: {
+				revA: { join: "all", cancelRest: true },
+				check: { join: "all" },
+				barrier: { join: "all" },
+			},
+			addEdges: ["draft -> barrier"],
+		});
+		expect(patched.ok, patched.message).toBe(true);
+		const after = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(after.nodes.revA?.kind).toBe("agent");
+		expect(after.nodes.revA?.target).toBe("r1");
+		expect(after.nodes.revA?.goal).toBe("Review A");
+		expect(after.nodes.revA?.join).toBe("all");
+		expect(after.nodes.revA?.cancelRest).toBe(true);
+		expect(after.nodes.check?.kind).toBe("run");
+		expect(after.nodes.check?.run).toEqual(["echo ok"]);
+		expect(after.nodes.check?.join).toBe("all");
+		// A brand-new join-only node still compiles as a pure 0-token join barrier.
+		expect(after.nodes.barrier?.kind).toBe("join");
+		expect(after.nodes.barrier?.join).toBe("all");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
 	it("supports incremental update_wf({ addEdges, removeEdges }) and lossless definition/fromWfId round-trip for join & loopGroup", async () => {
 		const h = makeHarness("steward-graph-incremental-edges-", [
 			{ name: "w1", codename: "Ada", role: "worker" },

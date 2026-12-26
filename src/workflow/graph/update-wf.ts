@@ -1080,12 +1080,13 @@ export async function applyInFlightGraphPatchForHost(
 						message: `Refused: cannot modify node "${id}" in graph edit because its state is "${existing.state}" (completed/blocked nodes are immutable; use single-node update_wf({ wfId: "${cleanId}", nodeId: "${id}", ... }) for running nodes).`,
 					};
 				}
-				const patchIsPureJoin =
-					patch.run === undefined && patch.target === undefined && patch.join !== undefined;
+				// Only a kind switch replaces the whole node definition: run↔agent cannot be partially merged.
+				// A join-only patch (`{ join, cancelRest?, onFail? }`) on an existing waiting agent/run node is a
+				// partial update that must keep its target/goal/run (a brand-new join-only node still compiles as a
+				// pure 0-token join in the add branch below, matching partial-patch rework via mergePartialWorkflowNodes).
 				const switchesKind =
 					(patch.run !== undefined && existing.kind !== "run") ||
-					(patch.target !== undefined && existing.kind !== "agent") ||
-					(patchIsPureJoin && existing.kind !== "join");
+					(patch.target !== undefined && existing.kind !== "agent");
 				if (switchesKind) {
 					mergedNodeInputs[id] = { ...(patch as GraphNodeInput) };
 				} else {
