@@ -71,6 +71,7 @@ import {
 	handleClearCommand,
 	handleDeliveryCommand,
 	handleDeptCommand,
+	handleDoctorCommand,
 	handleRecallCommand,
 	handleSettingsCommand,
 	handleSwitchCommand,
@@ -194,6 +195,8 @@ const SUBCOMMANDS = new Set([
 	"plan",
 	"profile",
 	"worktree",
+	"doctor",
+	"reconcile",
 	"view",
 	"logs",
 	"bg",
@@ -466,6 +469,8 @@ export interface StewardCommandDeps {
 		blockedByDraft(): string | undefined;
 		hireBlock(): string | undefined;
 		getTaskText?(options?: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string; lang?: "en" | "zh" }): string;
+		inspectState?(): import("../workflow/state-reconcile.js").StateReconcileReport;
+		reconcileState?(options?: { apply?: boolean }): Promise<import("../workflow/state-reconcile.js").StateReconcileResult>;
 		getMemberProfilesText?(options?: { member?: string; module?: string; lang?: "en" | "zh"; includeAll?: boolean }): string;
 		resetMemberProfiles?(target: "all" | string): { ok: boolean; target: string; clearedCount: number; message: string };
 		setTask(task: string | undefined): void;
@@ -852,6 +857,10 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		case "worktree":
 			await handleWorktreeCommand(rest, deps);
+			return;
+		case "doctor":
+		case "reconcile":
+			await handleDoctorCommand(rest, deps);
 			return;
 		case "plan": {
 			const wantPlain = restText === "--plain" || restText === "plain";

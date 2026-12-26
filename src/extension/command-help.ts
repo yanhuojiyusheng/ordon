@@ -639,6 +639,48 @@ const HELP_ENTRIES = {
 		details: [h("Short alias of `/steward settings` with identical behavior.", "`/steward settings` 的便捷别名，行为完全一致。")],
 		aliasOf: "settings",
 	},
+	doctor: {
+		group: "insights",
+		summary: h(
+			"Inspect cross-ledger state consistency and preview/apply safe idempotent repairs",
+			"检查跨账本状态一致性，并支持预览与安全幂等修复",
+		),
+		usage: [
+			h("/steward doctor [--preview]", "/steward doctor [--preview]"),
+			h("/steward doctor --fix", "/steward doctor --fix"),
+			h("/steward reconcile [--apply]", "/steward reconcile [--apply]"),
+		],
+		details: [
+			h(
+				"Read-only by default (preview mode): checks `tasks.json`, `workflows.json`, `workflow-history.jsonl`, `task-history.jsonl`, and worktrees for orphaned archived-workflow step tasks, superseded steps, terminal-unarchived or quiescent-running workflows, ghost nodes, dead `worktreeClaim` locks, and missing worktree directories, listing exact planned state changes without modifying disk.",
+				"默认只读预览：检查 `tasks.json`、`workflows.json`、`workflow-history.jsonl`、`task-history.jsonl` 与工作树中的孤立残留步骤任务、已被覆盖步骤、未归档终态或静默卡死工作流、幽灵运行节点、失效 `worktreeClaim` 与缺失工作树目录，展示精确预计变更且不修改磁盘。",
+			),
+			h(
+				"Pass `--fix` (or `/steward reconcile --apply`) to apply safe deterministic repairs idempotently; manual items such as missing worktree directories are reported without destructive deletion.",
+				"传入 `--fix`（或 `/steward reconcile --apply`）按预览幂等执行安全修复；涉及缺失工作树目录等不可自动删枝项仅作提示，绝不静默丢弃改动。",
+			),
+		],
+		examples: [
+			h("/steward doctor", "/steward doctor"),
+			h("/steward doctor --fix", "/steward doctor --fix"),
+			h("/steward reconcile --apply", "/steward reconcile --apply"),
+		],
+	},
+	reconcile: {
+		group: "insights",
+		summary: h("Alias of /steward doctor (preview by default; --apply to fix)", "同 /steward doctor（默认预览，加 --apply 执行修复）"),
+		usage: [
+			h("/steward reconcile [--preview]", "/steward reconcile [--preview]"),
+			h("/steward reconcile --apply", "/steward reconcile --apply"),
+		],
+		details: [
+			h(
+				"Alias of `/steward doctor`: previews planned cross-ledger state repairs by default, and executes safe idempotent repairs with `--apply` (or `--fix`).",
+				"`/steward doctor` 的别名：默认预览预计状态变更，加 `--apply`（或 `--fix`）幂等执行安全修复。",
+			),
+		],
+		aliasOf: "doctor",
+	},
 	help: {
 		group: "modes",
 		summary: h("Show the full /steward command overview or the help of a given subcommand", "查看全部 /steward 命令总览或指定子命令帮助"),

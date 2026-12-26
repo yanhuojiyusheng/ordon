@@ -1,0 +1,329 @@
+/**
+ * Cross-ledger state reconciliation, terminal propagation, Catch-22 deadlock prevention,
+ * startup consistency checks, and `/steward doctor` / `/steward reconcile` CLI preview/apply tests.
+ */
+
+import { describe, expect, it } from "vitest";
+import { handleDoctorCommand } from "../../src/extension/commands.ts";
+import type { StewardCommandDeps } from "../../src/extension/steward.ts";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import { archiveWorkflowRecord, mutateWorkflowLedger, readWorkflowHistoryMap, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { readTaskHistory } from "../../src/workflow/task-history.ts";
+import { readTaskLedger } from "../../src/workflow/task-store.ts";
+import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
+
+function initRepo(tag: string): string {
+	return freshTemplateRepo(tag, {
+		branch: "master",
+		files: { "src.ts": "export const v = 1;\n" },
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
+}
+
+function makeRuntime(tag: string): { dir: string; paths: ReturnType<typeof stewardPaths>; rt: StewardRuntime; warnings: string[] } {
+	const dir = initRepo(tag);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Min", role: "worker", department: "" },
+		{ name: "r1", codename: "Eva", role: "reviewer", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const warnings: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => true,
+		onWarning: (msg) => warnings.push(msg),
+		idleCoalesceMs: 0,
+		useConfigNotifyCoalesce: false,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setContext = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.abort = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+	rt.pool.runTask = async () => await new Promise(() => {});
+	return { dir, paths, rt, warnings };
+}
+
+function seedBossRootAndOrphanStep(rt: StewardRuntime, paths: ReturnType<typeof stewardPaths>, opts: { wfId: string; stepTaskId: string; wfStatus: "completed" | "cancelled" }): string {
+	const rootTaskId = "t-boss-root";
+	const now = Date.now();
+	// 1) Archive `wfId` directly into workflow-history.jsonl (simulating a workflow that already completed & archived).
+	archiveWorkflowRecord(paths, {
+		version: 3,
+		id: opts.wfId,
+		name: "archived-check",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		status: opts.wfStatus,
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: now - 60_000,
+		finishedAt: now - 10_000,
+		nodeSummary: [
+			{
+				id: "step",
+				kind: "agent",
+				state: opts.wfStatus === "completed" ? "passed" : "cancelled",
+				assignedMember: "r1",
+				taskId: opts.stepTaskId,
+				activations: 1,
+			},
+		],
+	});
+	// 2) Seed Boss root task AND the orphaned `pending_review` workflow step task in `tasks.json`.
+	(
+		rt as unknown as {
+			tasks: {
+				mutateAssignedTasks: (
+					fn: (tasks: Map<string, Record<string, unknown>>, markDirty: () => void) => void,
+				) => void;
+			};
+		}
+	).tasks.mutateAssignedTasks((tasks, markDirty) => {
+		tasks.set(rootTaskId, {
+			taskId: rootTaskId,
+			target: "boss",
+			assigner: "boss",
+			assignerLabel: "you",
+			text: "Boss root mission",
+			state: "active",
+			stateRevision: 1,
+			reportPath: `${paths.root}/root.md`,
+			createdAt: now - 120_000,
+			generation: 1,
+		});
+		tasks.set(opts.stepTaskId, {
+			taskId: opts.stepTaskId,
+			target: "r1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			parentTaskId: rootTaskId,
+			rootTaskId,
+			workflowId: opts.wfId,
+			workflowNodeId: "step",
+			workflowNodeKind: "eval",
+			readOnly: true,
+			text: "Review deliverable",
+			state: "pending_review",
+			reportedDone: true,
+			lastReportText: "Looks good",
+			stateRevision: 2,
+			reportPath: `${paths.root}/step.md`,
+			createdAt: now - 60_000,
+			deliveredAt: now - 12_000,
+			generation: 1,
+		});
+		markDirty();
+	});
+	rt.reload();
+	return rootTaskId;
+}
+
+describe("state reconciliation, doctor preview/apply, and terminal propagation", () => {
+	it("breaks the Catch-22 deadlock: closing Boss root automatically reconciles orphaned pending_review steps from already-archived workflows", async () => {
+		const { paths, rt } = makeRuntime("reconcile-root-unblock");
+		const rootId = seedBossRootAndOrphanStep(rt, paths, {
+			wfId: "wf-archived-1",
+			stepTaskId: "t-orphan-step-1",
+			wfStatus: "completed",
+		});
+
+		// Preview detects BOTH the orphaned step task and the blocked Boss root, without mutating disk!
+		const preview = await rt.reconcileState({ apply: false });
+		expect(preview.applied).toBe(false);
+		expect(preview.before.counts.autoFixable).toBeGreaterThanOrEqual(2);
+		expect(preview.before.findings.map((f) => f.code)).toContain("ORPHAN_ARCHIVED_WF_TASK");
+		expect(preview.before.findings.map((f) => f.code)).toContain("ROOT_BLOCKED_BY_ORPHANS");
+		// Preview MUST be strictly read-only.
+		expect(readTaskLedger(paths).has("t-orphan-step-1")).toBe(true);
+
+		// Calling `finish_wf` on Boss root self-heals the orphaned archived-workflow step and succeeds!
+		const finRoot = await rt.finishWf("boss", { wfId: rootId, outcome: "done", summary: "All done" });
+		expect(finRoot.ok, finRoot.message).toBe(true);
+		expect(readTaskLedger(paths).has(rootId)).toBe(false);
+		expect(readTaskLedger(paths).has("t-orphan-step-1")).toBe(false);
+
+		// Archived task history contains `t-orphan-step-1` exactly once (idempotent).
+		const histEntries = readTaskHistory(paths).filter((h) => h.taskId === "t-orphan-step-1");
+		expect(histEntries).toHaveLength(1);
+		expect(histEntries[0]!.outcome).toBe("done");
+	});
+
+	it("breaks the Catch-22 when finish_wf is invoked directly on the archived wfId or orphaned step taskId (idempotent)", async () => {
+		const { paths, rt } = makeRuntime("reconcile-finish-wf-direct");
+		seedBossRootAndOrphanStep(rt, paths, {
+			wfId: "wf-arch-a",
+			stepTaskId: "t-step-a",
+			wfStatus: "completed",
+		});
+
+		// 1) Calling `finish_wf` on the already-archived workflow reconciles its orphaned step row cleanly.
+		const resWf = await rt.finishWf("boss", { wfId: "wf-arch-a" });
+		expect(resWf.ok, resWf.message).toBe(true);
+		expect(resWf.message).toContain("t-step-a");
+		expect(readTaskLedger(paths).has("t-step-a")).toBe(false);
+
+		// Second call (now truly clean) reports already archived without duplicating task history.
+		const resWfAgain = await rt.finishWf("boss", { wfId: "wf-arch-a" });
+		expect(resWfAgain.ok).toBe(false);
+		expect(resWfAgain.message).toContain("already completed and archived");
+		expect(readTaskHistory(paths).filter((h) => h.taskId === "t-step-a")).toHaveLength(1);
+
+		// 2) Calling `finish_wf` directly on an orphaned step taskId whose workflow is already archived also succeeds!
+		seedBossRootAndOrphanStep(rt, paths, {
+			wfId: "wf-arch-b",
+			stepTaskId: "t-step-b",
+			wfStatus: "completed",
+		});
+		const resStep = await rt.finishWf("boss", { wfId: "t-step-b" });
+		expect(resStep.ok, resStep.message).toBe(true);
+		expect(resStep.message).toContain("Reconciled orphaned step task");
+		expect(readTaskLedger(paths).has("t-step-b")).toBe(false);
+	});
+
+	it("auto-reconciles orphaned archived-workflow step tasks on runtime.start() restart", async () => {
+		const { paths, rt, warnings } = makeRuntime("reconcile-startup");
+		seedBossRootAndOrphanStep(rt, paths, {
+			wfId: "wf-restart-1",
+			stepTaskId: "t-restart-orphan",
+			wfStatus: "completed",
+		});
+		expect(readTaskLedger(paths).has("t-restart-orphan")).toBe(true);
+
+		rt.start();
+
+		expect(readTaskLedger(paths).has("t-restart-orphan")).toBe(false);
+		expect(warnings.some((w) => w.includes("t-restart-orphan"))).toBe(true);
+		expect(readTaskHistory(paths).filter((h) => h.taskId === "t-restart-orphan")).toHaveLength(1);
+	});
+
+	it("supports /steward doctor preview and --fix / reconcile --apply across orphaned steps, superseded steps, quiescent workflows, and manual missing worktrees", async () => {
+		const { dir, paths, rt } = makeRuntime("reconcile-doctor-cli");
+		seedBossRootAndOrphanStep(rt, paths, {
+			wfId: "wf-doc-arch",
+			stepTaskId: "t-doc-orphan",
+			wfStatus: "completed",
+		});
+		// Also seed a quiescent running workflow (100% terminal nodes, stuck in `running`) AND a live workflow
+		// referencing a superseded step task in `tasks.json`.
+		const now = Date.now();
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-quiescent"] = {
+				version: 3,
+				id: "wf-quiescent",
+				name: "stuck-running",
+				owner: "boss",
+				ownerDepartment: "",
+				round: 1,
+				reworkCount: 0,
+				contributors: [],
+				entryNodes: ["check"],
+				outputNodes: ["check"],
+				status: "running",
+				nodes: {
+					check: {
+						id: "check",
+						kind: "agent",
+						state: "passed",
+						pipe: "summary",
+						target: "r1",
+						readOnly: true,
+						taskId: "t-superseded-check",
+						verdict: "pass",
+						activations: 1,
+						updatedAt: now - 5_000,
+					},
+				},
+				nodeOrder: ["check"],
+				edges: [],
+				edgeStates: {},
+				edgeSeq: 0,
+				activitySeq: 1,
+				createdAt: now - 30_000,
+				roundStartedAt: now - 30_000,
+				updatedAt: now - 5_000,
+			};
+			markDirty();
+		});
+		(
+			rt as unknown as {
+				tasks: {
+					mutateAssignedTasks: (
+						fn: (tasks: Map<string, Record<string, unknown>>, markDirty: () => void) => void,
+					) => void;
+				};
+			}
+		).tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-superseded-check", {
+				taskId: "t-superseded-check",
+				target: "r1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				workflowId: "wf-quiescent",
+				workflowNodeId: "check",
+				workflowNodeKind: "eval",
+				readOnly: true,
+				text: "Check done",
+				state: "pending_review",
+				reportedDone: true,
+				stateRevision: 2,
+				reportPath: `${paths.root}/check.md`,
+				createdAt: now - 30_000,
+				generation: 1,
+			});
+			markDirty();
+		});
+
+		const notifications: Array<{ text: string; level: string }> = [];
+		const deps = {
+			ctx: {
+				cwd: dir,
+				ui: {
+					notify: (text: string, level = "info") => notifications.push({ text, level }),
+				},
+			},
+			runtime: rt,
+			ui: { refresh: () => {} },
+		} as unknown as StewardCommandDeps;
+
+		// 1) `/steward doctor` (preview mode): reports exact planned state changes without mutating anything!
+		await handleDoctorCommand([], deps);
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0]!.text).toContain("preview only");
+		expect(notifications[0]!.text).toContain("ORPHAN_ARCHIVED_WF_TASK");
+		expect(notifications[0]!.text).toContain("SUPERSEDED_WF_STEP_TASK");
+		expect(notifications[0]!.text).toContain("QUIESCENT_RUNNING_WF");
+		expect(readTaskLedger(paths).has("t-doc-orphan")).toBe(true);
+		expect(readTaskLedger(paths).has("t-superseded-check")).toBe(true);
+		expect(readWorkflowLedger(paths).workflows["wf-quiescent"]?.status).toBe("running");
+
+		// 2) `/steward reconcile --apply`: applies all safe repairs idempotently!
+		await handleDoctorCommand(["--apply"], deps);
+		expect(notifications).toHaveLength(2);
+		expect(notifications[1]!.text).toContain("reconcile complete");
+		expect(readTaskLedger(paths).has("t-doc-orphan")).toBe(false);
+		expect(readTaskLedger(paths).has("t-superseded-check")).toBe(false);
+		expect(readWorkflowLedger(paths).workflows["wf-quiescent"]).toBeUndefined();
+		expect(readWorkflowHistoryMap(paths).get("wf-quiescent")?.status).toBe("completed");
+
+		// 3) Re-running `/steward doctor` after apply reports 0 issues (100% idempotent)!
+		await handleDoctorCommand([], deps);
+		expect(notifications).toHaveLength(3);
+		expect(notifications[2]!.text).toContain("all clear");
+	});
+});

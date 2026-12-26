@@ -61,6 +61,7 @@ function notify(ctx: StewardCommandDeps["ctx"], text: string, level: "info" | "w
 	ctx.ui.notify(sanitizeNotifyText(text), level);
 }
 import type { StewardRuntime } from "../workflow/runtime.js";
+import { formatStateReconcileReport } from "../workflow/state-reconcile.js";
 import { workflowWorktreeOwnershipBlockReason } from "../workflow/graph-store.js";
 import { readTasks } from "../workflow/task-journal.js";
 import {
@@ -2534,4 +2535,65 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 			),
 		"info",
 	);
+}
+
+/**
+ * `/steward doctor [--fix]` and `/steward reconcile [--apply]`:
+ * - Default (no flags or `--preview` / `--dry-run`): read-only consistency inspection & exact preview of planned state changes.
+ * - `--fix` / `--apply` (or `fix` / `apply`): idempotently execute safe deterministic repairs and print before -> after summary.
+ */
+export async function handleDoctorCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
+	const { ctx, runtime } = deps;
+	const lang = langOf(deps);
+	let apply = false;
+	const extra: string[] = [];
+	for (const raw of rest) {
+		const token = raw.trim().toLowerCase();
+		if (!token) continue;
+		if (token === "--fix" || token === "fix" || token === "--apply" || token === "apply") {
+			apply = true;
+		} else if (token === "--preview" || token === "preview" || token === "--dry-run" || token === "dry-run") {
+			// Explicit preview flag (default).
+		} else {
+			extra.push(raw);
+		}
+	}
+	if (extra.length > 0) {
+		notify(
+			ctx,
+			tr(
+				lang,
+				`Unknown option(s) for /steward doctor: ${extra.join(", ")}. Usage: /steward doctor [--preview | --fix] (or /steward reconcile [--apply])`,
+				`/steward doctor 未知参数：${extra.join("、")}。用法：/steward doctor [--preview | --fix]（或 /steward reconcile [--apply]）`,
+			),
+			"warning",
+		);
+		return;
+	}
+	if (typeof runtime.reconcileState !== "function") {
+		notify(
+			ctx,
+			tr(
+				lang,
+				"State doctor is unavailable on the current runtime.",
+				"当前运行时不支持状态诊断与协调。",
+			),
+			"warning",
+		);
+		return;
+	}
+	const result = await runtime.reconcileState({ apply });
+	if (result.appliedCount > 0) {
+		deps.onExternalStateChange?.();
+	}
+	const text = formatStateReconcileReport(result, lang);
+	const level =
+		result.after.counts.total > 0
+			? result.after.counts.manual > 0 && result.applied
+				? "warning"
+				: !result.applied
+					? "warning"
+					: "info"
+			: "info";
+	notify(ctx, text, level);
 }
