@@ -178,19 +178,289 @@ function killProcessGroup(pid: number | undefined): void {
 	timer.unref();
 }
 
-function extractErrorSnippet(rawOutput: string, exitCode: number | null, timedOut: boolean): string {
-	if (timedOut) return "check timed out";
-	const clean = rawOutput.replace(ANSI_ESCAPE_RE, "");
-	const lines = clean
+const STDERR_TAIL_MAX_LINES = 12;
+const STDERR_TAIL_MAX_CHARS = 800;
+
+const STATEFUL_SHELL_HEADS = new Set([
+	"cd",
+	"pushd",
+	"popd",
+	"export",
+	"unset",
+	"set",
+	"shopt",
+	"source",
+	".",
+	"eval",
+	"exec",
+	"alias",
+	"unalias",
+	"umask",
+	"local",
+	"declare",
+	"typeset",
+	"readonly",
+	"trap",
+	"ulimit",
+	"shift",
+	"return",
+	"exit",
+	"read",
+	"wait",
+	"builtin",
+]);
+
+const SHELL_CONTROL_WORDS = new Set([
+	"if",
+	"then",
+	"elif",
+	"else",
+	"fi",
+	"for",
+	"while",
+	"until",
+	"do",
+	"done",
+	"case",
+	"esac",
+	"function",
+	"select",
+	"time",
+]);
+
+/**
+ * Safely split a single top-level stateless `cmd1 && cmd2 && ...` chain into individual step commands
+ * so each step gets exact `stepIndex`, `durationMs`, `exitCode`, `stderrTail`, and `logPath` attribution.
+ *
+ * Strictly conservative (never breaks bash semantics): returns `[raw]` unchanged whenever the command contains
+ * `;`, `||`, newlines, background `&`, heredocs (`<<`), control-flow keywords, subshell/brace groups, or any
+ * step that mutates shell session state (`cd`, `export`, `set`, `source`, bare variable assignments, etc.).
+ */
+export function splitStatelessAndChain(raw: string): string[] {
+	const trimmed = raw.trim();
+	if (!trimmed || !trimmed.includes("&&")) return [trimmed || raw];
+	if (trimmed.includes("\n") || trimmed.includes("\r")) return [trimmed];
+
+	const segments: string[] = [];
+	let segStart = 0;
+	let inSingle = false;
+	let inDouble = false;
+	let inBacktick = false;
+	let parenDepth = 0;
+	let braceDepth = 0;
+	let bracketDepth = 0;
+
+	for (let i = 0; i < trimmed.length; i += 1) {
+		const ch = trimmed[i]!;
+		const next = trimmed[i + 1];
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+			continue;
+		}
+		if (inDouble) {
+			if (ch === "\\" && next !== undefined) {
+				i += 1;
+				continue;
+			}
+			if (ch === '"') inDouble = false;
+			continue;
+		}
+		if (inBacktick) {
+			if (ch === "\\" && next !== undefined) {
+				i += 1;
+				continue;
+			}
+			if (ch === "`") inBacktick = false;
+			continue;
+		}
+		if (ch === "\\" && next !== undefined) {
+			i += 1;
+			continue;
+		}
+		if (ch === "'") {
+			inSingle = true;
+			continue;
+		}
+		if (ch === '"') {
+			inDouble = true;
+			continue;
+		}
+		if (ch === "`") {
+			inBacktick = true;
+			continue;
+		}
+		if (ch === "(") {
+			parenDepth += 1;
+			continue;
+		}
+		if (ch === ")") {
+			if (parenDepth === 0) return [trimmed];
+			parenDepth -= 1;
+			continue;
+		}
+		if (ch === "{") {
+			braceDepth += 1;
+			continue;
+		}
+		if (ch === "}") {
+			if (braceDepth === 0) return [trimmed];
+			braceDepth -= 1;
+			continue;
+		}
+		if (ch === "[" && next === "[") {
+			bracketDepth += 1;
+			i += 1;
+			continue;
+		}
+		if (ch === "]" && next === "]") {
+			if (bracketDepth > 0) bracketDepth -= 1;
+			i += 1;
+			continue;
+		}
+		if (parenDepth > 0 || braceDepth > 0 || bracketDepth > 0) continue;
+
+		// Top-level comment ends the command cleanly; keep unsplit to preserve exact syntax.
+		if (ch === "#" && (i === 0 || /\s/.test(trimmed[i - 1]!))) return [trimmed];
+		// Reject top-level `;`, `||`, heredoc `<<`, or background `&` (not `&&`, not `2>&1`, not `>&`, not `&>`).
+		if (ch === ";") return [trimmed];
+		if (ch === "|" && next === "|") return [trimmed];
+		if (ch === "<" && next === "<") return [trimmed];
+		if (ch === "&" && next === "&") {
+			const part = trimmed.slice(segStart, i).trim();
+			if (!part) return [trimmed];
+			segments.push(part);
+			i += 1;
+			segStart = i + 1;
+			continue;
+		}
+		if (ch === "&") {
+			const prev = i > 0 ? trimmed[i - 1] : "";
+			const isRedir = prev === ">" || prev === "<" || next === ">" || prev === "|";
+			if (!isRedir) return [trimmed];
+		}
+	}
+	if (inSingle || inDouble || inBacktick || parenDepth !== 0 || braceDepth !== 0 || bracketDepth !== 0) {
+		return [trimmed];
+	}
+	const tail = trimmed.slice(segStart).trim();
+	if (!tail) return [trimmed];
+	segments.push(tail);
+	if (segments.length < 2) return [trimmed];
+
+	for (const seg of segments) {
+		if (seg.startsWith("(") || seg.startsWith("{") || seg.startsWith("!")) return [trimmed];
+		// Strip leading inline env assignments (`FOO=1 BAR="a b" cmd ...`); if nothing remains, it is a
+		// bare stateful variable assignment (e.g. `FOO="hello world" && echo "$FOO"`) and must not split.
+		let rest = seg;
+		while (rest.length > 0) {
+			const assignPrefix = /^[A-Za-z_][A-Za-z0-9_]*=/.exec(rest);
+			if (!assignPrefix) break;
+			let pos = assignPrefix[0].length;
+			let qSingle = false;
+			let qDouble = false;
+			while (pos < rest.length) {
+				const c = rest[pos]!;
+				if (qSingle) {
+					if (c === "'") qSingle = false;
+					pos += 1;
+					continue;
+				}
+				if (qDouble) {
+					if (c === "\\" && pos + 1 < rest.length) {
+						pos += 2;
+						continue;
+					}
+					if (c === '"') qDouble = false;
+					pos += 1;
+					continue;
+				}
+				if (c === "\\" && pos + 1 < rest.length) {
+					pos += 2;
+					continue;
+				}
+				if (c === "'") {
+					qSingle = true;
+					pos += 1;
+					continue;
+				}
+				if (c === '"') {
+					qDouble = true;
+					pos += 1;
+					continue;
+				}
+				if (/\s/.test(c)) break;
+				pos += 1;
+			}
+			rest = rest.slice(pos).trimStart();
+		}
+		if (!rest) return [trimmed];
+		const headMatch = /^([^\s|<>]+)/.exec(rest);
+		const head = headMatch?.[1] ?? "";
+		if (!head || STATEFUL_SHELL_HEADS.has(head) || SHELL_CONTROL_WORDS.has(head)) {
+			return [trimmed];
+		}
+	}
+	return segments;
+}
+
+/** Expand an array of gate commands, splitting pure stateless top-level `&&` chains into individually tracked steps. */
+export function expandRunCheckSteps(checks: readonly string[]): string[] {
+	const expanded: string[] = [];
+	for (const cmd of checks) {
+		const parts = splitStatelessAndChain(cmd);
+		for (const p of parts) {
+			if (p.trim()) expanded.push(p.trim());
+		}
+	}
+	return expanded;
+}
+
+const SALIENT_ERROR_LINE_RE =
+	/\bFAIL\b|\bAssertionError\b|TS\d+:|SyntaxError|TypeError|ReferenceError|\bERR_[A-Z0-9_]+\b|\berror:|ERROR\b|\bpanic:|Traceback\b|Exception:|Command failed|\bexited with\b|ELIFECYCLE|\bFailed\b/i;
+
+const PASSING_TEST_LINE_RE = /^(?:✓|✔|PASS\b|ok\s+\d)/;
+
+function cleanNonEmptyLines(raw: string): string[] {
+	return raw
+		.replace(ANSI_ESCAPE_RE, "")
 		.split(/\r?\n/)
-		.map((l) => l.trim())
-		.filter(Boolean);
-	if (lines.length === 0) {
+		.map((l) => l.trimEnd())
+		.filter((l) => l.trim().length > 0);
+}
+
+function extractStderrTail(stderrRaw: string, combinedRaw: string, timedOut: boolean): string | undefined {
+	const stderrLines = cleanNonEmptyLines(stderrRaw);
+	const sourceLines = stderrLines.length > 0 ? stderrLines : cleanNonEmptyLines(combinedRaw);
+	if (sourceLines.length === 0) return timedOut ? "[timed out] (no output captured)" : undefined;
+	const tailLines = sourceLines.slice(-STDERR_TAIL_MAX_LINES).map((line) => redactCommandSecrets(line));
+	let joined = tailLines.join("\n");
+	if (timedOut) joined = `[timed out]\n${joined}`;
+	if (joined.length > STDERR_TAIL_MAX_CHARS) {
+		joined = `…${joined.slice(-(STDERR_TAIL_MAX_CHARS - 1))}`;
+	}
+	return joined;
+}
+
+function extractErrorSnippet(stderrRaw: string, combinedRaw: string, exitCode: number | null, timedOut: boolean): string {
+	if (timedOut) return "check timed out";
+	const stderrLines = cleanNonEmptyLines(stderrRaw).map((l) => l.trim());
+	const combinedLines = cleanNonEmptyLines(combinedRaw).map((l) => l.trim());
+	if (stderrLines.length === 0 && combinedLines.length === 0) {
 		return `exited with code ${exitCode ?? "?"}`;
 	}
+	const findBottomSalient = (lines: readonly string[]): string | undefined => {
+		for (let i = lines.length - 1; i >= 0; i -= 1) {
+			const line = lines[i]!;
+			if (PASSING_TEST_LINE_RE.test(line)) continue;
+			if (SALIENT_ERROR_LINE_RE.test(line)) return line;
+		}
+		return undefined;
+	};
 	const salient =
-		lines.find((l) => /\berror\b|\bFAIL\b|\bAssertionError\b|TS\d+:|SyntaxError|TypeError|ReferenceError/i.test(l)) ??
-		lines[lines.length - 1]!;
+		findBottomSalient(stderrLines) ??
+		findBottomSalient(combinedLines) ??
+		stderrLines[stderrLines.length - 1] ??
+		combinedLines[combinedLines.length - 1]!;
 	return clipText(redactCommandSecrets(salient), ERROR_SNIPPET_MAX_CHARS);
 }
 
@@ -308,7 +578,9 @@ export class AcceptanceRunner {
 		const results: AcceptanceCheckResult[] = [];
 		const timeoutMs = Math.max(1_000, options.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS);
 		const logDir = join(options.paths.logs, "acceptance");
-		const needsExecution = options.checks.some(
+		const steps = expandRunCheckSteps(options.checks);
+		const totalSteps = steps.length;
+		const needsExecution = steps.some(
 			(command) => !findReusableVerificationPass(options.reusableEntries, command, options.liveFingerprint, "."),
 		);
 		let permit: GatePermit | null = null;
@@ -325,7 +597,8 @@ export class AcceptanceRunner {
 			} catch {
 				// Best effort; individual check still runs even if log dir cannot be created.
 			}
-			for (const [idx, command] of options.checks.entries()) {
+			for (const [idx, command] of steps.entries()) {
+				const stepIndex = idx + 1;
 				if (controller.signal.aborted) {
 					return { aborted: true, ok: false, results };
 				}
@@ -336,6 +609,8 @@ export class AcceptanceRunner {
 						ok: true,
 						exitCode: 0,
 						durationMs: 0,
+						stepIndex,
+						totalSteps,
 						...(reusable.summary?.length ? { summary: reusable.summary } : {}),
 						cached: true,
 						cachedFrom: reusable.source,
@@ -344,7 +619,7 @@ export class AcceptanceRunner {
 					continue;
 				}
 				const tagPart = options.logTag ? `-${safeFileSegment(options.logTag)}` : "";
-				const logFileName = `${safeFileSegment(options.taskId)}-v${options.version}${tagPart}-check${idx + 1}.log`;
+				const logFileName = `${safeFileSegment(options.taskId)}-v${options.version}${tagPart}-check${stepIndex}.log`;
 				const logAbsPath = join(logDir, logFileName);
 				const logRelPath = relative(options.paths.projectRoot, logAbsPath).replace(/\\/g, "/");
 				const result = await this.runSingleCheck(
@@ -356,6 +631,8 @@ export class AcceptanceRunner {
 					logRelPath,
 					timeoutMs,
 					options.sandboxWrap,
+					stepIndex,
+					totalSteps,
 				);
 				if (controller.signal.aborted) {
 					return { aborted: true, ok: false, results };
@@ -384,6 +661,8 @@ export class AcceptanceRunner {
 		logRelPath: string,
 		timeoutMs: number,
 		sandboxWrap?: (command: string, cwd: string) => string[] | undefined,
+		stepIndex?: number,
+		totalSteps?: number,
 	): Promise<AcceptanceCheckResult> {
 		const startedAt = Date.now();
 		return new Promise((resolveResult) => {
@@ -412,6 +691,7 @@ export class AcceptanceRunner {
 			};
 
 			let outputBuffer = "";
+			let stderrBuffer = "";
 			let timedOut = false;
 			let settled = false;
 			let exitCode: number | null = null;
@@ -452,12 +732,18 @@ export class AcceptanceRunner {
 			});
 			run.activePid = child.pid;
 
-			const appendChunk = (chunk: Buffer | string): void => {
+			const appendChunk = (chunk: Buffer | string, isStderr = false): void => {
 				const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
 				const redacted = redactCommandSecrets(text);
 				outputBuffer += redacted;
 				if (outputBuffer.length > MAX_SUMMARY_BUFFER_CHARS) {
 					outputBuffer = outputBuffer.slice(-MAX_SUMMARY_BUFFER_CHARS);
+				}
+				if (isStderr) {
+					stderrBuffer += redacted;
+					if (stderrBuffer.length > MAX_SUMMARY_BUFFER_CHARS) {
+						stderrBuffer = stderrBuffer.slice(-MAX_SUMMARY_BUFFER_CHARS);
+					}
 				}
 				if (logFd !== undefined && !logTruncated) {
 					const buf = Buffer.from(redacted, "utf8");
@@ -483,8 +769,8 @@ export class AcceptanceRunner {
 				}
 			};
 
-			child.stdout?.on("data", appendChunk);
-			child.stderr?.on("data", appendChunk);
+			child.stdout?.on("data", (chunk) => appendChunk(chunk, false));
+			child.stderr?.on("data", (chunk) => appendChunk(chunk, true));
 
 			const destroyChildStreams = (): void => {
 				for (const stream of [child.stdout, child.stderr]) {
@@ -521,13 +807,17 @@ export class AcceptanceRunner {
 				const durationMs = Math.max(0, Date.now() - startedAt);
 				const ok = !timedOut && !spawnErr && !run.controller.signal.aborted && code === 0;
 				const summary = extractBgCheckSummary(`${command}\n${outputBuffer}`, code);
+				const stderrTail = !ok ? extractStderrTail(stderrBuffer, outputBuffer, timedOut) : undefined;
 				resolveResult({
 					command: redactCommandSecrets(command),
 					ok,
 					exitCode: code,
 					durationMs,
+					...(stepIndex !== undefined ? { stepIndex } : {}),
+					...(totalSteps !== undefined ? { totalSteps } : {}),
 					...(summary.length > 0 ? { summary } : {}),
-					...(!ok ? { errorSnippet: extractErrorSnippet(outputBuffer, code, timedOut) } : {}),
+					...(!ok ? { errorSnippet: extractErrorSnippet(stderrBuffer, outputBuffer, code, timedOut) } : {}),
+					...(stderrTail ? { stderrTail } : {}),
 					...(existsSync(logAbsPath) ? { logPath: logRelPath } : {}),
 				});
 			};

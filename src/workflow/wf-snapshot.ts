@@ -119,6 +119,17 @@ export interface GetWfJsonNodeAttempt {
 	handoffNote?: string;
 }
 
+export interface GetWfJsonGateFailure {
+	exitCode: number | null;
+	failedStep: number;
+	totalSteps: number;
+	command: string;
+	durationMs: number;
+	errorSnippet?: string;
+	stderrTail?: string;
+	logRef?: string;
+}
+
 export interface GetWfJsonNode {
 	id: string;
 	kind: "agent" | "run";
@@ -132,6 +143,8 @@ export interface GetWfJsonNode {
 	verdict?: "pass" | "fail";
 	taskId?: string;
 	blockReason?: string;
+	/** Structured failure payload for a failed `{ run }` gate step (exit code, step index, exact failing command, duration, stderr tail, and log path). */
+	failedCheck?: GetWfJsonGateFailure;
 	outputSummary?: string;
 	outputPath?: string;
 	risksCount?: number;
@@ -1201,6 +1214,7 @@ export function toCompactJsonWorkflow(wf: GetWfJsonWorkflow, options?: { keepSli
 				...(n.artifactRev ? { artifactRev: n.artifactRev } : {}),
 				...(n.freshness ? { freshness: n.freshness } : {}),
 				...(n.blockReason ? { blockReason: n.blockReason } : {}),
+				...(n.failedCheck ? { failedCheck: n.failedCheck } : {}),
 				...(n.risksCount ? { risksCount: n.risksCount } : {}),
 				activations: n.activations,
 				updatedAt: n.updatedAt,
@@ -1325,6 +1339,21 @@ export function serializeLiveWorkflowForJson(
 					};
 				})
 			: undefined;
+		const failedGateIdx = n.kind === "run" && n.gateResults?.length ? n.gateResults.findIndex((r) => !r.ok) : -1;
+		const failedGate = failedGateIdx >= 0 ? n.gateResults![failedGateIdx]! : undefined;
+		const failedLogRef = failedGate?.logPath ? relOutputPath(failedGate.logPath, options.projectRoot) : undefined;
+		const failedCheck: GetWfJsonGateFailure | undefined = failedGate
+			? {
+					exitCode: failedGate.exitCode ?? null,
+					failedStep: failedGate.stepIndex ?? failedGateIdx + 1,
+					totalSteps: failedGate.totalSteps ?? n.gateResults!.length,
+					command: redactCommandSecrets(failedGate.command),
+					durationMs: failedGate.durationMs,
+					...(failedGate.errorSnippet ? { errorSnippet: redactCommandSecrets(failedGate.errorSnippet) } : {}),
+					...(failedGate.stderrTail ? { stderrTail: redactCommandSecrets(failedGate.stderrTail) } : {}),
+					...(failedLogRef ? { logRef: failedLogRef } : {}),
+				}
+			: undefined;
 		nodes.push({
 			id: n.id,
 			kind: n.kind,
@@ -1338,6 +1367,7 @@ export function serializeLiveWorkflowForJson(
 			...(n.verdict ? { verdict: n.verdict } : {}),
 			...(n.taskId ? { taskId: n.taskId } : {}),
 			...(blockReason ? { blockReason } : {}),
+			...(failedCheck ? { failedCheck } : {}),
 			...(effectiveOutSummary ? { outputSummary: effectiveOutSummary } : {}),
 			...(outPath ? { outputPath: outPath } : {}),
 			...(typeof n.risksCount === "number" && n.risksCount > 0 ? { risksCount: n.risksCount } : {}),

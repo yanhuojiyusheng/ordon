@@ -79,7 +79,10 @@ const runCommandsSchema = Type.Union(
 		Type.String({ minLength: 1 }),
 		Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: MAX_RUN_COMMANDS }),
 	],
-	{ description: "0-token shell command(s) in pipeline worktree (pass/fail; no git push)" },
+	{
+		description:
+			"0-token shell command(s) in pipeline worktree (pass/fail; prefer one command per array item for per-step failure attribution; no git push)",
+	},
 );
 
 export const wfNodeInputSchema = Type.Object(

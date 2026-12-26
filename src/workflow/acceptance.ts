@@ -19,8 +19,14 @@ export interface AcceptanceCheckResult {
 	ok: boolean;
 	exitCode?: number | null;
 	durationMs: number;
+	/** 1-based step index within the gate run (populated for explicit multi-step arrays and expanded stateless `&&` chains). */
+	stepIndex?: number;
+	/** Total number of steps in the gate run. */
+	totalSteps?: number;
 	summary?: AcceptanceCheckSummaryEntry[];
 	errorSnippet?: string;
+	/** ANSI-stripped, M13-redacted tail of `stderr` (falling back to `stdout` when `stderr` is empty) on failure. */
+	stderrTail?: string;
 	logPath?: string;
 	/** `true` when this check was satisfied by reusing a verified pass with the exact same live worktree content fingerprint. */
 	cached?: boolean;

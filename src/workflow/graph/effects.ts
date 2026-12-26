@@ -63,6 +63,7 @@ import {
 	formatBlockedCard,
 	formatCancelledCard,
 	formatCompletedOrSettlementCard,
+	formatGateFailureDetail,
 	formatGateSummary,
 	hasPendingExternal,
 	nodeIsNonReadOnlyManager,
@@ -758,7 +759,7 @@ export function launchRun(
 		let ok = run.ok;
 		let results = run.results;
 		let failReason = run.firstFailure
-			? `Run command failed: ${redactCommandSecrets(run.firstFailure.command)}${run.firstFailure.errorSnippet ? `\n${redactCommandSecrets(run.firstFailure.errorSnippet)}` : ""}`
+			? formatGateFailureDetail(run.firstFailure, "Run command failed")
 			: "";
 		if (ok && target.isolated && node.integration && node.integration !== "never") {
 			const drift = computeIntegrationDrift({
@@ -791,7 +792,7 @@ export function launchRun(
 						integ.status === "conflict"
 							? `Integration trial-merge conflict on ${integ.conflictFiles?.join(", ") || "base branch"}`
 							: integ.firstFailure
-								? `Integration check failed: ${redactCommandSecrets(integ.firstFailure.command)}${integ.firstFailure.errorSnippet ? `\n${redactCommandSecrets(integ.firstFailure.errorSnippet)}` : ""}`
+								? formatGateFailureDetail(integ.firstFailure, "Integration check failed")
 								: integ.errorMessage || "Integration candidate check failed";
 				}
 			}

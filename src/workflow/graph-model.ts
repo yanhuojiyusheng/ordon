@@ -125,7 +125,7 @@ export type GraphWorkflowStatus = (typeof GRAPH_WORKFLOW_STATUSES)[number];
 export const GRAPH_NODE_ID_RE = /^[A-Za-z0-9._-]{1,48}$/;
 export const MAX_GRAPH_NODES = 128;
 export const MAX_GRAPH_EDGES = 512;
-export const MAX_RUN_COMMANDS = 8;
+export const MAX_RUN_COMMANDS = 16;
 export const MAX_LOOP_BOUND = 5;
 /** Hard cumulative per-edge loop run ceiling within a single round (static `edge.max` + all `update_wf({ extendCycles })` additions). */
 export const MAX_TOTAL_LOOP_RUNS = 20;
@@ -1855,6 +1855,12 @@ function sanitizeStoredGateResults(raw: unknown): AcceptanceCheckResult[] | unde
 		if (item.exitCode === null || (typeof item.exitCode === "number" && Number.isFinite(item.exitCode))) {
 			result.exitCode = item.exitCode;
 		}
+		if (typeof item.stepIndex === "number" && Number.isFinite(item.stepIndex) && item.stepIndex >= 1) {
+			result.stepIndex = Math.floor(item.stepIndex);
+		}
+		if (typeof item.totalSteps === "number" && Number.isFinite(item.totalSteps) && item.totalSteps >= 1) {
+			result.totalSteps = Math.floor(item.totalSteps);
+		}
 		if (Array.isArray(item.summary)) {
 			const summary = item.summary
 				.filter((entry): entry is { name: string; status: string } =>
@@ -1864,6 +1870,7 @@ function sanitizeStoredGateResults(raw: unknown): AcceptanceCheckResult[] | unde
 			if (summary.length > 0) result.summary = summary;
 		}
 		if (typeof item.errorSnippet === "string") result.errorSnippet = item.errorSnippet;
+		if (typeof item.stderrTail === "string") result.stderrTail = item.stderrTail;
 		if (typeof item.logPath === "string") result.logPath = item.logPath;
 		if (typeof item.cached === "boolean") result.cached = item.cached;
 		if (item.cachedFrom === "worker" || item.cachedFrom === "reviewer" || item.cachedFrom === "host" || item.cachedFrom === "bg") {

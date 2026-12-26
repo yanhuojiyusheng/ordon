@@ -1311,9 +1311,43 @@ export function renderGraph(host: RuntimeHost, wf: GraphWorkflowRecord, compactS
 }
 
 export function formatGateSummary(results: readonly AcceptanceCheckResult[]): string {
+	const failedIdx = results.findIndex((r) => !r.ok);
+	if (failedIdx >= 0) {
+		const failed = results[failedIdx]!;
+		const stepNum = failed.stepIndex ?? failedIdx + 1;
+		const total = failed.totalSteps ?? results.length;
+		const stepTag = total > 1 ? `[step ${stepNum}/${total}] ` : "";
+		const exitTag = failed.exitCode !== undefined && failed.exitCode !== null ? `exit ${failed.exitCode}, ` : "";
+		const passedCount = results.filter((r) => r.ok).length;
+		const priorTag = passedCount > 0 ? ` · ${passedCount} prior passed` : "";
+		return `✗ ${stepTag}${clipText(redactCommandSecrets(failed.command), 120, "…")} (${exitTag}${(failed.durationMs / 1000).toFixed(1)}s)${priorTag}`;
+	}
 	return results
-		.map((r) => `${r.ok ? "✓" : "✗"} ${clipText(redactCommandSecrets(r.command), 56, "…")} (${(r.durationMs / 1000).toFixed(1)}s)`)
+		.map((r) => `✓ ${clipText(redactCommandSecrets(r.command), 80, "…")} (${(r.durationMs / 1000).toFixed(1)}s)`)
 		.join(" · ");
+}
+
+/** Structured, M13-redacted failure report for a failing `{ run }` check (used in loop feedback & blocked cards). */
+export function formatGateFailureDetail(
+	failure: AcceptanceCheckResult,
+	prefix = "Run command failed",
+): string {
+	const total = failure.totalSteps ?? 1;
+	const stepPart =
+		failure.stepIndex !== undefined && total > 1
+			? `step ${failure.stepIndex}/${total}, `
+			: "";
+	const exitPart = `exit ${failure.exitCode ?? "?"}`;
+	const durPart = `${(failure.durationMs / 1000).toFixed(1)}s`;
+	const lines = [
+		`${prefix} (${stepPart}${exitPart}, ${durPart}): ${redactCommandSecrets(failure.command)}`,
+	];
+	if (failure.logPath) lines.push(`Log: ${failure.logPath}`);
+	if (failure.errorSnippet) lines.push(`Error: ${redactCommandSecrets(failure.errorSnippet)}`);
+	if (failure.stderrTail && failure.stderrTail !== failure.errorSnippet) {
+		lines.push(`Tail:\n${redactCommandSecrets(failure.stderrTail)}`);
+	}
+	return lines.join("\n");
 }
 
 export function formatWorktreeSummaryLine(host: RuntimeHost, wf: GraphWorkflowRecord): string | undefined {
@@ -1436,11 +1470,19 @@ export function formatBlockedCard(
 	}
 	const wtLine = formatWorktreeSummaryLine(host, wf);
 	if (wtLine) lines.push(wtLine);
-	lines.push(`Reason: ${clipText(redactCommandSecrets(reason), 500, "…")}`);
+	lines.push(`Reason: ${clipText(redactCommandSecrets(reason), 900, "…")}`);
 	if (node.gateResults?.length) {
 		lines.push(`Run: ${formatGateSummary(node.gateResults)}`);
 		const failed = node.gateResults.find((r) => !r.ok);
-		if (failed?.errorSnippet) lines.push(`Error: ${clipText(redactCommandSecrets(failed.errorSnippet), 320, "…")}`);
+		if (failed?.logPath && !reason.includes(failed.logPath)) {
+			lines.push(`Log: ${failed.logPath}`);
+		}
+		if (failed?.errorSnippet && !reason.includes(failed.errorSnippet)) {
+			lines.push(`Error: ${clipText(redactCommandSecrets(failed.errorSnippet), 320, "…")}`);
+		}
+		if (failed?.stderrTail && failed.stderrTail !== failed.errorSnippet && !reason.includes(failed.stderrTail)) {
+			lines.push(`Tail:\n${clipText(redactCommandSecrets(failed.stderrTail), 600, "…")}`);
+		}
 	}
 	const isLoopBlocked = Boolean(node.blockedLoopEdges?.length) || /^loop limit reached on\b/i.test(reason);
 	lines.push(
