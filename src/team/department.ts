@@ -171,6 +171,38 @@ export function isDescendantDepartment(team: Team, candidate: string, ancestor: 
 	return false;
 }
 
+/** Whether a department's manager seat is filled by a current on-duty manager member. */
+export function departmentHasActiveManager(team: Team, dept: Department): boolean {
+	const manager = dept.manager ? team.members[dept.manager] : undefined;
+	return Boolean(manager && manager.role === "manager" && departmentOf(manager) === dept.name);
+}
+
+/** Whether any strict descendant department of `deptName` currently has an active manager of its own. */
+export function departmentSubtreeHasActiveDescendantManager(team: Team, deptName: string): boolean {
+	const queue = childDepartments(team, deptName);
+	const seen = new Set<string>();
+	while (queue.length > 0) {
+		const dept = queue.shift()!;
+		if (seen.has(dept.name)) continue;
+		seen.add(dept.name);
+		if (departmentHasActiveManager(team, dept)) return true;
+		queue.push(...childDepartments(team, dept.name));
+	}
+	return false;
+}
+
+/**
+ * Whether a managerless temporary department is shielded from release because its own subtree still contains an
+ * active descendant manager (e.g. its manager moved into one of its own sub-departments).
+ */
+export function isTemporaryDepartmentShieldedByActiveDescendant(team: Team, dept: Department): boolean {
+	return (
+		dept.temporary === true &&
+		!departmentHasActiveManager(team, dept) &&
+		departmentSubtreeHasActiveDescendantManager(team, dept.name)
+	);
+}
+
 /** Whether `candidate` equals `deptName` or is one of its direct sub-departments (the two-level management scope). */
 export function isSameOrDirectChildDepartment(team: Team, candidate: string, deptName: string): boolean {
 	if (!candidate || !deptName) return false;

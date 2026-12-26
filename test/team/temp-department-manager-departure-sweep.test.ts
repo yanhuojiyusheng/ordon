@@ -44,6 +44,30 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000, label = "con
 	}
 }
 
+function internalRoster(rt: StewardRuntime): {
+	sweepDeferredTemporaryReleases(options?: { actor?: string }): Promise<string[]>;
+	releaseTemporaryAfterTask(
+		target: string,
+		options?: { actor?: string },
+	): Promise<{ released: boolean; deferred?: boolean; note?: string }>;
+} {
+	return (
+		rt as unknown as {
+			roster: {
+				sweepDeferredTemporaryReleases(options?: { actor?: string }): Promise<string[]>;
+				releaseTemporaryAfterTask(
+					target: string,
+					options?: { actor?: string },
+				): Promise<{ released: boolean; deferred?: boolean; note?: string }>;
+			};
+		}
+	).roster;
+}
+
+async function sweepDeferred(rt: StewardRuntime): Promise<string[]> {
+	return internalRoster(rt).sweepDeferredTemporaryReleases({ actor: "boss" });
+}
+
 describe("temporary department manager departure resolves in the live session", () => {
 	it("firing the sole manager dissolves the orphan temporary department without a restart or extra sweep", async () => {
 		const dir = freshGitRepo("fire-sole");
@@ -208,5 +232,87 @@ describe("temporary department manager departure resolves in the live session", 
 		expect(departmentBy(after, "lother")?.manager, "the target department has the new manager").toBe("ltm");
 		expect(after.members.lt2?.role, "the replaced manager is demoted to worker").toBe("worker");
 		expect(after.members.lts, "the idle temporary staff member is released").toBeUndefined();
+	});
+
+	it("dept create moving a temporary department manager into its own temporary sub-department keeps both departments alive", async () => {
+		const dir = freshGitRepo("create-temp-child");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "pc", codename: "ParentLead", role: "manager", department: "parent-tf", temporary: true, departmentTemporary: true },
+			{ name: "pcs", codename: "ParentStaff", role: "worker", department: "parent-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+
+		const created = await rt.createDepartment("sub-tf", "pc", { parent: "parent-tf", temporary: true });
+		expect(created.ok, created.message).toBe(true);
+
+		// Yield past the scheduled sweep turn: the fresh child department and its manager must not be dissolved/fired.
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		const after = rt.reload();
+		expect(departmentBy(after, "sub-tf"), "the newly created temporary sub-department stays").toBeDefined();
+		expect(departmentBy(after, "sub-tf")?.manager, "the moved manager leads the new sub-department").toBe("pc");
+		expect(departmentBy(after, "parent-tf"), "the parent temporary department is not released while its manager stays in its subtree").toBeDefined();
+		expect(after.members.pc, "the moved manager is not fired").toBeDefined();
+		expect(after.members.pc?.department).toBe("sub-tf");
+		expect(after.members.pcs, "the parent's idle temporary staff is not fired by an erroneous release").toBeDefined();
+
+		// A normal deferred-release sweep/retry must keep the parent, child and manager alive while the child manager is active.
+		await sweepDeferred(rt);
+		const swept = rt.reload();
+		expect(departmentBy(swept, "sub-tf"), "sub-department survives a deferred-release sweep").toBeDefined();
+		expect(departmentBy(swept, "parent-tf"), "parent temporary department survives a deferred-release sweep").toBeDefined();
+		expect(swept.members.pc, "moved manager survives a deferred-release sweep").toBeDefined();
+		expect(swept.members.pcs, "parent staff survives a deferred-release sweep").toBeDefined();
+
+		// Once the sub-department manager's task completes, the original temporary-release semantics release the subtree.
+		await internalRoster(rt).releaseTemporaryAfterTask("pc", { actor: "boss" });
+		const released = rt.reload();
+		expect(departmentBy(released, "sub-tf"), "sub-department releases after its manager's task completes").toBeUndefined();
+		expect(departmentBy(released, "parent-tf"), "original temporary parent releases once the manager's task completes").toBeUndefined();
+		expect(released.members.pc, "manager is released after task completion").toBeUndefined();
+		expect(released.members.pcs, "parent staff is released after task completion").toBeUndefined();
+	});
+
+	it("dept lead appointing a temporary department manager into its own temporary sub-department keeps both departments alive", async () => {
+		const dir = freshGitRepo("lead-temp-child");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "lp", codename: "LeadParent", role: "manager", department: "lparent-tf", temporary: true, departmentTemporary: true },
+			{ name: "lps", codename: "StaffParent", role: "worker", department: "lparent-tf", temporary: true, departmentTemporary: true },
+			{ name: "lps2", codename: "StaffParent2", role: "worker", department: "lparent-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+		const child = await rt.createDepartment("lsub-tf", "lps", { parent: "lparent-tf", temporary: true });
+		expect(child.ok, child.message).toBe(true);
+
+		const lead = await rt.appointManager("lsub-tf", "lp");
+		expect(lead.ok, lead.message).toBe(true);
+
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		const after = rt.reload();
+		expect(departmentBy(after, "lsub-tf"), "the appointed temporary sub-department stays").toBeDefined();
+		expect(departmentBy(after, "lsub-tf")?.manager, "the appointed manager keeps leading the sub-department").toBe("lp");
+		expect(departmentBy(after, "lparent-tf"), "the parent temporary department is not released while its manager stays in its subtree").toBeDefined();
+		expect(after.members.lp, "the appointed manager is not fired").toBeDefined();
+		expect(after.members.lp?.department).toBe("lsub-tf");
+		expect(after.members.lps, "the replaced child manager is demoted, not fired").toBeDefined();
+		expect(after.members.lps2, "the parent's remaining temporary staff is not fired").toBeDefined();
+
+		// A normal deferred-release sweep/retry must not dissolve the parent/child while the child manager is active.
+		await sweepDeferred(rt);
+		const swept = rt.reload();
+		expect(departmentBy(swept, "lsub-tf"), "sub-department survives a deferred-release sweep").toBeDefined();
+		expect(departmentBy(swept, "lparent-tf"), "parent temporary department survives a deferred-release sweep").toBeDefined();
+		expect(swept.members.lp, "appointed manager survives a deferred-release sweep").toBeDefined();
+		expect(swept.members.lps2, "parent staff survives a deferred-release sweep").toBeDefined();
+
+		// Once the sub-department manager's task completes, the subtree releases per original semantics.
+		await internalRoster(rt).releaseTemporaryAfterTask("lp", { actor: "boss" });
+		const released = rt.reload();
+		expect(departmentBy(released, "lsub-tf"), "appointed sub-department releases after manager task completion").toBeUndefined();
+		expect(departmentBy(released, "lparent-tf"), "original temporary parent releases after manager task completion").toBeUndefined();
+		expect(released.members.lp, "appointed manager is released after task completion").toBeUndefined();
+		expect(released.members.lps, "child staff is released after task completion").toBeUndefined();
+		expect(released.members.lps2, "parent staff is released after task completion").toBeUndefined();
 	});
 });

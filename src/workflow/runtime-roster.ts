@@ -20,7 +20,9 @@ import {
 	departmentDepth,
 	departmentLabel,
 	departmentOf,
+	isDescendantDepartment,
 	isSameOrDirectChildDepartment,
+	isTemporaryDepartmentShieldedByActiveDescendant,
 	membersOf,
 	moveInto,
 	moveMemberToDirect,
@@ -371,9 +373,10 @@ export class RosterController {
 					}
 					const managerFrom = departmentOf(resolvedManager);
 					const managerOldDept = managerFrom ? departmentBy(disk, managerFrom) : undefined;
-					if (managerOldDept && managerOldDept.manager === resolvedManager.name) {
-						vacatedDepartments.push({ department: managerOldDept.name, manager: resolvedManager.name });
-						if (managerOldDept.temporary === true) vacatedTempDepartments.add(managerOldDept.name);
+					const managerVacatedOldDept =
+						managerOldDept && managerOldDept.manager === resolvedManager.name ? managerOldDept : undefined;
+					if (managerVacatedOldDept) {
+						vacatedDepartments.push({ department: managerVacatedOldDept.name, manager: resolvedManager.name });
 					}
 					revivedDissolvedDepartment = Boolean(disk.dissolvedDep && Object.hasOwn(disk.dissolvedDep, name.trim()));
 					const dept = createDepartmentEntry(disk, paths, {
@@ -383,12 +386,27 @@ export class RosterController {
 						maxDepth,
 						...(options.temporary !== undefined ? { temporary: options.temporary } : {}),
 					});
+					// Moving a temporary department's manager into one of its own (new) sub-departments keeps the manager inside
+					// the original temporary subtree; releasing the vacated parent would dissolve that fresh child and fire it.
+					if (
+						managerVacatedOldDept &&
+						managerVacatedOldDept.temporary === true &&
+						!isDescendantDepartment(disk, dept.name, managerVacatedOldDept.name)
+					) {
+						vacatedTempDepartments.add(managerVacatedOldDept.name);
+					}
 					for (const m of extraMembers) {
 						const extraFrom = departmentOf(m);
 						const extraOldDept = extraFrom ? departmentBy(disk, extraFrom) : undefined;
-						if (extraOldDept && extraOldDept.manager === m.name) {
-							vacatedDepartments.push({ department: extraOldDept.name, manager: m.name });
-							if (extraOldDept.temporary === true) vacatedTempDepartments.add(extraOldDept.name);
+						const extraVacatedOldDept = extraOldDept && extraOldDept.manager === m.name ? extraOldDept : undefined;
+						if (extraVacatedOldDept) {
+							vacatedDepartments.push({ department: extraVacatedOldDept.name, manager: m.name });
+							if (
+								extraVacatedOldDept.temporary === true &&
+								!isDescendantDepartment(disk, dept.name, extraVacatedOldDept.name)
+							) {
+								vacatedTempDepartments.add(extraVacatedOldDept.name);
+							}
 						}
 						moveInto(disk, dept, m, m.role === "manager" ? "worker" : undefined);
 						movedNames.push(m.name);
@@ -1298,12 +1316,20 @@ export class RosterController {
 						}
 					}
 					const resolvedManager = locate(disk, manager)?.name ?? manager;
+					const targetDeptName = departmentBy(disk, department)?.name ?? department;
 					const sourceMember = disk.members[resolvedManager];
 					const sourceDept = sourceMember ? departmentOf(sourceMember) : "";
 					const sourceOldDept = sourceDept ? departmentBy(disk, sourceDept) : undefined;
-					if (sourceOldDept && sourceOldDept.manager === resolvedManager && sourceOldDept.name !== department) {
+					if (sourceOldDept && sourceOldDept.manager === resolvedManager && sourceOldDept.name !== targetDeptName) {
 						vacatedDepartments.push({ department: sourceOldDept.name, manager: resolvedManager });
-						if (sourceOldDept.temporary === true) vacatedTempDepartments.add(sourceOldDept.name);
+						// Appointing the temporary parent's manager into its own sub-department keeps the manager inside the
+						// original temporary subtree; releasing the vacated parent would dissolve that child and fire it.
+						if (
+							sourceOldDept.temporary === true &&
+							!isDescendantDepartment(disk, targetDeptName, sourceOldDept.name)
+						) {
+							vacatedTempDepartments.add(sourceOldDept.name);
+						}
 					}
 					const result = appointManager(disk, paths, department, resolvedManager);
 					deptName = result.dept.name;
@@ -2106,6 +2132,11 @@ export class RosterController {
 		deptName: string,
 		options: { actor?: string; triggeredByTaskId?: string } = {},
 	): Promise<{ released: boolean; deferred?: boolean; note?: string }> {
+		this.host.reload();
+		const dept = departmentBy(this.host.team, deptName);
+		if (dept && isTemporaryDepartmentShieldedByActiveDescendant(this.host.team, dept)) {
+			return Promise.resolve({ released: false });
+		}
 		return autoDissolveTemporaryDepartmentForHost(this.host, this.temporaryReleaseHooks(), deptName, options);
 	}
 
@@ -2113,12 +2144,41 @@ export class RosterController {
 		target: string,
 		options: { actor?: string; triggeredByTaskId?: string } = {},
 	): Promise<{ released: boolean; deferred?: boolean; note?: string }> {
+		this.host.reload();
+		const team = this.host.team;
+		const member = team.members[target];
+		if (member) {
+			const deptName = departmentOf(member);
+			const dept = deptName ? departmentBy(team, deptName) : undefined;
+			const managerFinished = Boolean(dept && member.role === "manager" && dept.manager === member.name);
+			if (dept?.temporary && !managerFinished) {
+				// A non-manager staff settlement must not release an ancestor temporary subtree whose active manager
+				// lives in a descendant department (e.g. parent's manager moved into its own sub-department).
+				const lineage = [dept, ...departmentAncestors(team, dept.name)];
+				if (lineage.some((d) => isTemporaryDepartmentShieldedByActiveDescendant(team, d))) {
+					return Promise.resolve({ released: false });
+				}
+			}
+		}
 		return releaseTemporaryAfterTaskForHost(this.host, this.temporaryReleaseHooks(), target, options);
 	}
 
 	sweepDeferredTemporaryReleases(
 		options: { actor?: string; members?: readonly string[]; departments?: readonly string[] } = {},
 	): Promise<string[]> {
-		return sweepDeferredTemporaryReleasesForHost(this.host, this.temporaryReleaseHooks(), options);
+		this.host.reload();
+		const team = this.host.team;
+		const shielded = new Set(
+			team.departments
+				.filter((dept) => isTemporaryDepartmentShieldedByActiveDescendant(team, dept))
+				.map((dept) => dept.name),
+		);
+		if (shielded.size === 0) {
+			return sweepDeferredTemporaryReleasesForHost(this.host, this.temporaryReleaseHooks(), options);
+		}
+		const departments = options.departments
+			? options.departments.filter((name) => !shielded.has(name))
+			: team.departments.map((dept) => dept.name).filter((name) => !shielded.has(name));
+		return sweepDeferredTemporaryReleasesForHost(this.host, this.temporaryReleaseHooks(), { ...options, departments });
 	}
 }
