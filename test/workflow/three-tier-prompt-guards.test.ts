@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { BOSS_PROMPT } from "../../src/prompts/boss.ts";
 import { ROLE_PROMPTS } from "../../src/prompts/roles.ts";
-import { bossCreateWfParametersSchema, memberCreateWfParametersSchema, wfNodeInputSchema } from "../../src/tools/wf-schema.ts";
+import { bossCreateWfParametersSchema, createWfToolDocs, memberCreateWfParametersSchema, wfNodeInputSchema } from "../../src/tools/wf-schema.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { departmentBy, moveInto, moveMemberToDirect } from "../../src/team/department.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -222,6 +222,14 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 	// while top-level shortcut parameters lead with `nodes`/`edges` and keep non-target shortcut fields bare.
 	const nodeProps = wfNodeInputSchema.properties as Record<string, { description?: string }>;
 	expect(nodeProps.target?.description).toBeTruthy();
+	expect(nodeProps.target?.description).toContain("composite node");
+	expect(nodeProps.target?.description).toContain("internal sub-workflows");
+	for (const scope of ["boss", "member"] as const) {
+		const docs = createWfToolDocs(scope);
+		expect(docs.description).toContain('target: "department-a"');
+		expect(docs.description).toContain('target: "evaluation-pool"');
+		expect(docs.description).toContain("evaluate -> produce (fail, max=2)");
+	}
 	expect(nodeProps.goal?.description).toBeTruthy();
 	expect(nodeProps.writeScope?.description).toBeTruthy();
 	expect(nodeProps.refs?.description).toBeTruthy();

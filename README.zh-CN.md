@@ -118,7 +118,29 @@ boss 与所有成员均维护各自的 `[STEWARD ACTIVE …]` 动态状态块，
 
 任务派发、修订、返工、结单、纯沟通与向上汇报拆为正交原语（详见 [`docs/DESIGN.md`](docs/DESIGN.md)）；同时成员侧所有管理、看板与工作树工具均通过 `rack ↔ host` 同步请求-响应 RPC（`member_rpc`）在当轮 `tool_result` 直接拿到真实执行结果，无需额外异步消息唤醒：
 
-- **`create_wf`（统一派发与返工轮）**：boss 默认只向直属人员（无部门直属成员 + 一级在任 `manager`）派活——部门有在任部长时工具层默认硬拦越级直派（仅部长空缺自动放行，或紧急止损显式传 `overrideManager: true`）；部长可派本部门直属成员、直属子部门部长或同父级兄弟部长（直属与普通成员无此工具）。新工作流写入对方状态块 `[TASKS]`，并在对话流发送极简触发消息 `[from <发送者>]\nNew task <taskId> (details in the latest [TASKS] state block below)`。两种互斥扁平形态：单节点快捷 `{ target, goal, ... }`（`target: "boss"` 立根目标）或图编排 `{ nodes, edges?, output? }`（非连通节点/子图各自裂变为独立并行工作流，相连 Agent 节点 + 0-Token `run` 检查节点共享同一 `wt/<wfId>` 工作树）。对 `awaiting_settlement` 或 `blocked` 工作流传 `wfId` 可在原工作树启动第 `N+1` 轮返工（新 goal/context 承载返工要求）。非写角色（部长 / 审查）支持多条工作流并行激活，消除跨部门 AB-BA 死锁。
+- **`create_wf`（统一派发与返工轮）**：boss 默认只向直属人员（无部门直属成员 + 一级在任 `manager`）派活——部门有在任部长时工具层默认硬拦越级直派（仅部长空缺自动放行，或紧急止损显式传 `overrideManager: true`）；部长可派本部门直属成员、直属子部门部长或同父级兄弟部长（直属与普通成员无此工具）。新工作流写入对方状态块 `[TASKS]`，并在对话流发送极简触发消息 `[from <发送者>]\nNew task <taskId> (details in the latest [TASKS] state block below)`。两种互斥扁平形态：单节点快捷 `{ target, goal, ... }`（`target: "boss"` 立根目标）或图编排 `{ nodes, edges?, output? }`（非连通节点/子图各自裂变为独立并行工作流，相连 Agent 节点 + 0-Token `run` 检查节点共享同一 `wt/<wfId>` 工作树）。整个部门也是工作流的一等复合节点：单跳 1-node 委派走部门常驻 `dept-*` 分支；放入多节点图时则自动运行在共享 `wt/<wfId>` 中，部长可在内部继续并行派发子工作流并集成回该工作树，直接衔接下游门禁或独立评估池（若需多个写部门并行开发，将其声明为非连通节点以各自隔离分支，再汇合验证）：
+
+  ```ts
+  create_wf({
+    nodes: {
+      produce: {
+        target: "department-a",
+        goal: "Produce and integrate the requested result.",
+      },
+      evaluate: {
+        target: "evaluation-pool",
+        goal: "Independently evaluate the result.",
+        independent: true,
+      },
+    },
+    edges: [
+      "produce -> evaluate",
+      "evaluate -> produce (fail, max=2)",
+    ],
+  });
+  ```
+
+  对 `awaiting_settlement` 或 `blocked` 工作流传 `wfId` 可在原工作树启动第 `N+1` 轮返工（新 goal/context 承载返工要求）。非写角色（部长 / 审查）支持多条工作流并行激活，消除跨部门 AB-BA 死锁。
 - **`update_wf`（在途契约修订、拓扑热改与执行者热切换交接）**：boss 与部长可就地修订未返回工作流的根契约或运行中节点目标（`update_wf({ wfId, nodeId?, title?, goal?, files?, writeScope?, context?, overrideManager? })`）、在途热改拓扑（`nodes`/`edges`/`output`）、追加循环额度（`extendCycles`），或直接更换节点执行者（`target`、`effective?: "handoff" | "next_attempt" | "now"`、`handoffNote?`）而无需重建工作流——原 `wt/<wfId>` 改动与不可变尝试履历（`bindingVersion`、`attempts[]`）完整保留。默认 `"handoff"` 通知原执行者交接并原地拦截其 `deliver()` 完成无缝移交；`"now"` 立刻快照现存改动并切换；`"next_attempt"` 不打断当前回合、下次激活/回环生效；若将已有 `wt/<wfId>` 的写节点移交给某个部门（Manager），该部长及其派发的子工作流会自动继承 `wt/<wfId>` 切出并 `--no-ff` 合回，不污染常驻 `dept-*` 分支（且默认开启 `config.deptAutoCheckpoint` 在切出前自动快照部门/父流水线工作树的未提交改动，单次可用 `create_wf({ includeDeptChanges: false })` 关闭，绝不触碰用户根主仓）。修改 `writeScope` 会实时同步至运行中的成员会话。仍在等待依赖或排队在池等待队列中的任务尚无归属成员会话：修订只改写账本契约（不会向 `pool:<名称>` 伪目标做实时同步、唤醒或可视化消息），待任务被激活或认领时自动生效。已返回工作流拒绝原地修订，会引导改用 `create_wf({ wfId, ... })` 启动第 `N+1` 轮返工。
 - **`finish_wf`（验收结算、合入、取消与根收口）**：已返回工作流由归属人或 boss 调用 `finish_wf({ wfId, outcome?, summary?, merge?, strategy?, message? })`（或用 `items` 批量）结算：归档工作流、从成员 `[TASKS]` 移除已结单任务并重锚最新状态块；`merge: true` 原子合入 `wt/<wfId>`（根主分支默认 `squash`、部门主分支默认 `no-ff`），批量按单条冲突安全回滚隔离；`outcome: "cancelled"` 停止运行步骤并丢弃工作树。先结清全部子工作流再结 boss 根工作流（纯只读工作流自动归档，免调 `finish_wf`）。
 - **`talk`（纯沟通纠偏与阻断澄清，不动工单状态）**：全员可用但标为 `model-only`（`talk({ target, text, wfId?, overrideManager? })`，正文限 400 字内），仅限在途纠偏、验收前单点事实核实或阻断澄清——**绝不改动工单状态、不重激活 `pending_review` 也不重挂 `worktree`**（若目标持有 `pending_review` 工单，回执会自动提示改用 `create_wf({ wfId, ... })` 启动返工轮；查进度用 `get_wf`，共享背景用 `board`/`note`，禁贴代码/日志与「收到/好的」等礼貌回执）。空团队首建期、团队暂停或越权调用统一拦截并返回 `blocked`；boss 侧同样受直属指挥门禁保护；部门普通成员只可 talk 本部门同事与本部门部长，严禁 talk boss。
@@ -330,7 +352,7 @@ fire({ names: ["w1", "w2"] })
 | `pool({ action, name?, role?, members?, temporary?, releaseMembers? })` | boss, manager | `model-only` | `action`: `create` \| `add` \| `remove` \| `dissolve` \| `list`; `role`: `worker` \| `reviewer` \| `explorer` | Manage seated homogeneous pools (create/add/remove/dissolve/list; use hire({ pools }) to hire). |
 | `note({ target, text, wfId?, mode? })` | boss, manager | `model-only` | `mode`: `prepend` \| `replace` | [model-only] Leave a silent handover tip in a member's [NOTES] block without waking them (workflow-scoped with wfId, persistent otherwise; 4,000-char cap). |
 | `board({ content?, prepend?, oldText?, newText?, wfId?, department? })` | boss, manager | `model-only` | — | Read/write the root board or a workflow-scoped board via wfId (<= 2000 chars), or read a direct department board. |
-| `create_wf({ nodes?, edges?, output?, wfId?, fromWfId?, name?, parentWfId?, includeDeptChanges?, preview?, target?, goal?, title?, files?, writeScope?, readOnly?, context?, refs?, isolate?, contextMode?, independent?, overrideManager? })` | boss, manager | `model-only` | `contextMode`: `continue` \| `fresh` \| `distilled` | Launch/rework workflows: { nodes, edges } graph (parallel subgraphs, joins, branches, { run } gates & bounded loops) or { target, goal } shortcut (target='boss' for root). |
+| `create_wf({ nodes?, edges?, output?, wfId?, fromWfId?, name?, parentWfId?, includeDeptChanges?, preview?, target?, goal?, title?, files?, writeScope?, readOnly?, context?, refs?, isolate?, contextMode?, independent?, overrideManager? })` | boss, manager | `model-only` | `contextMode`: `continue` \| `fresh` \| `distilled` | Launch/rework workflows: { nodes, edges } graph (parallel subgraphs, composite dept nodes, joins, branches, { run } gates & bounded loops) or { target, goal } shortcut (target='boss' for root). |
 | `update_wf({ wfId, nodeId?, target?, effective?, handoffNote?, title?, goal?, files?, writeScope?, context?, refs?, extendCycles?, nodes?, edges?, addEdges?, removeEdges?, output?, preview?, overrideManager? })` | boss, manager | `model-only` | `effective`: `handoff` \| `next_attempt` \| `now` | Amend running node(s)/Boss root, rebind a node target (handoff/next_attempt/now), edit future topology, or extend loop cycles. |
 | `get_wf({ wfId?, wfIds?, section?, member?, module?, format?, detail?, maxChars?, include? })` | 全员 | `model + codemode` | `section`: `all` \| `assigned` \| `changes` \| `plan` \| `ready` \| `decisions` \| `profiles` \| `capabilities`; `format`: `text` \| `json` \| `definition`; `detail`: `compact` \| `standard` \| `full`; `include`: `deliverables` \| `diff` \| `integration` | Inspect workflows, queues, plans, capabilities, or member profiles. |
 | `finish_wf({ wfId?, items?, outcome?, summary?, merge?, strategy?, message? })` | boss, manager | `model-only` | `outcome`: `done` \| `cancelled`; `strategy`: `squash` \| `no-ff` | Settle/merge, cancel workflows, or close Boss root. |

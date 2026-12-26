@@ -101,7 +101,10 @@ const joinPolicySchema = Type.Union(
 
 export const wfNodeInputSchema = Type.Object(
 	{
-		...makeAgentStepProps(true, 'Member, department (routes to its manager), or in-scope pool (no "owner"/"boss")'),
+		...makeAgentStepProps(
+			true,
+			'Member, in-scope pool, or department (first-class composite node: its manager can plan, run internal sub-workflows, and integrate inside shared wt/<wfId>; no "owner"/"boss")',
+		),
 		run: Type.Optional(runCommandsSchema),
 		integration: Type.Optional(
 			Type.Enum(["on-overlap", "always", "never"], {
@@ -567,8 +570,8 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 	const snippetPrefix = scope === "boss" ? "Launch/rework workflows" : "Launch/rework department workflows";
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {
-		description: `[model-only] Launch ${noun} or rework/reshape a returned wfId (round N+1 on its wt/<wfId>). Two exclusive forms: (1) graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes) — disconnected subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>), while connected graphs (serial stages, multi-input joins, pass/fail branches, 0-token { run } gates, and max=1..5 bounded cycles) run end-to-end with 0 superior wake-ups; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}.`,
-		promptSnippet: `${snippetPrefix}: { nodes, edges } graph (parallel subgraphs, joins, branches, { run } gates & bounded loops) or { target, goal } shortcut${snippetTail}.`,
+		description: `[model-only] Launch ${noun} or rework/reshape a returned wfId (round N+1 on its wt/<wfId>). Two exclusive forms: (1) graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes) — disconnected subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>; use disconnected nodes for parallel write departments), while connected graphs (serial stages, multi-input joins, pass/fail branches, 0-token { run } gates, and max=1..5 bounded cycles) share one wt/<wfId> with 0 superior wake-ups. Any node target may be a member, pool, or whole department whose manager sub-orchestrates inside wt/<wfId>, e.g. { nodes: { produce: { target: "department-a", goal: "Produce and integrate the requested result." }, evaluate: { target: "evaluation-pool", goal: "Independently evaluate the result.", independent: true } }, edges: ["produce -> evaluate", "evaluate -> produce (fail, max=2)"] }; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}.`,
+		promptSnippet: `${snippetPrefix}: { nodes, edges } graph (parallel subgraphs, composite dept nodes, joins, branches, { run } gates & bounded loops) or { target, goal } shortcut${snippetTail}.`,
 	};
 }
 
