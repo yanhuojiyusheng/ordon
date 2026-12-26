@@ -19,6 +19,7 @@ import {
 	type ViewHostBridge,
 } from "../../src/tui/view/index.js";
 import { fill, TXT } from "../../src/tui/view/text.js";
+import { buildWorkflowCodeLines } from "../../src/tui/view/wf-code.js";
 import type { WfPaneGeometry, WfPaneState } from "../../src/tui/view/wf-pane.js";
 import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.js";
 import { archivedTopologyOf } from "../../src/workflow/graph-model.js";
@@ -1455,5 +1456,65 @@ describe("k pane [5] Workflows tab", () => {
 		comp.handleInput("t");
 		expect(plain(96)).toContain("No running workflows");
 		comp.dispose();
+	});
+
+	it("wf-code escapes long string-array items (e.g. run commands with quotes and backslashes) before wrapping so no tail chars are truncated", () => {
+		const cmdWithEscapes =
+			'node -e "const a = \\"alpha\\\\beta\\"; const b = \\"gamma\\\\delta\\"; console.log(\\"epsilon\\\\zeta\\", \\"TAIL_MARKER_999\\");"';
+		const wf = sampleWorkflow({
+			id: "wf-escaped-run",
+			name: "escaped-run",
+			definition: {
+				name: "escaped-run",
+				nodes: {
+					gate: { run: [cmdWithEscapes, "echo ok"] },
+				},
+			},
+			nodes: [
+				wfNode("gate", {
+					kind: "run",
+					label: "$ node -e ...",
+					run: [cmdWithEscapes, "echo ok"],
+					state: "waiting",
+				}),
+			],
+			edges: [],
+		});
+		const palette = createPalette(fakeTheme(), false, "en");
+		const contentWidth = 54;
+		const codeLines = buildWorkflowCodeLines(wf, contentWidth, { palette, lang: "en", now: NOW });
+		// Collect the wrapped `"run": [ ... ]` lines belonging to `cmdWithEscapes`.
+		const runStart = codeLines.findIndex((row) => row.segs.map(([t]) => t).join("").includes('"run": ['));
+		expect(runStart).toBeGreaterThan(-1);
+		const itemRows: string[] = [];
+		for (let i = runStart + 1; i < codeLines.length; i += 1) {
+			const text = codeLines[i]!.segs.map(([t]) => t).join("");
+			if (text.includes('"echo ok"')) break;
+			itemRows.push(text);
+		}
+		expect(itemRows.length, "long escaped run command should wrap onto multiple lines").toBeGreaterThan(1);
+		// Every wrapped line must fit strictly inside `contentWidth`, and reconstructing the JSON string literal
+		// across the wrapped chunks (stripping only leading indent, keeping trailing spaces before wraps) must
+		// parse back to the exact original command with zero split `\"`/`\\` or dropped characters.
+		let joinedLiteral = "";
+		for (const rowText of itemRows) {
+			expect(rowText.length).toBeLessThanOrEqual(contentWidth);
+			joinedLiteral += rowText.replace(/^\s+/, "");
+		}
+		// Strip trailing array comma and parse the reconstructed JSON string literal.
+		expect(joinedLiteral.endsWith(",")).toBe(true);
+		expect(JSON.parse(joinedLiteral.slice(0, -1))).toBe(cmdWithEscapes);
+
+		// Render onto a real Canvas of matching width (`gutterW = 6` + `contentWidth = 54` + `1` scrollbar = 61 cols)
+		// and verify zero ellipsis truncation (`…`) occurs on the wrapped command lines.
+		const canvas = new Canvas(61, 30);
+		drawWorkflowCodePane(canvas, wf, { x: 0, y: 0, w: 61, h: 30 }, { palette, lang: "en", now: NOW, scroll: 0 });
+		const rendered = canvas.toLines().map((l) => stripTerminalSequences(l));
+		const runRendered = rendered.filter((l) => l.includes("alpha") || l.includes("gamma") || l.includes("epsilon") || l.includes("TAIL_MARKER_999"));
+		expect(runRendered.length).toBeGreaterThan(0);
+		for (const line of runRendered) {
+			expect(line, `wrapped run line must not overflow into ellipsis: ${line}`).not.toContain("…");
+		}
+		expect(rendered.join("\n")).toContain("TAIL_MARKER_999");
 	});
 });

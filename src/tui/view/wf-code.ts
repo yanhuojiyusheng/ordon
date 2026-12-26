@@ -297,16 +297,21 @@ function pushStringArrayProp(
 				],
 			});
 		} else {
-			const wrapBudget = Math.max(16, contentWidth - visibleWidth(itemIndent) - 4);
-			const chunks = wrapColumns(item.replace(/\r?\n/g, " "), wrapBudget);
-			chunks.forEach((chunk, ci) => {
+			const contIndent = `${itemIndent}  `;
+			// Escape BEFORE wrapping so JSON escape expansions (`\"`, `\\`) are measured accurately, and reserve
+			// line 1's opening `"` and last line's closing `"` + optional comma so no characters overflow into `…`.
+			const flatEscaped = JSON.stringify(item.replace(/\r?\n/g, " ")).slice(1, -1);
+			const tailReserve = 1 + itemComma.length;
+			const firstBudget = Math.max(8, contentWidth - visibleWidth(itemIndent) - 1 - tailReserve);
+			const contBudget = Math.max(8, contentWidth - visibleWidth(contIndent) - tailReserve);
+			const wrapped = wrapColumns(flatEscaped, firstBudget, contBudget);
+			wrapped.forEach((escaped, ci) => {
 				const isFirst = ci === 0;
-				const isLast = ci === chunks.length - 1;
-				const escaped = JSON.stringify(chunk).slice(1, -1);
+				const isLast = ci === wrapped.length - 1;
 				lines.push({
 					...(isFirst ? { lineNo: nextLineNo() } : {}),
 					segs: [
-						[isFirst ? itemIndent : `${itemIndent}  `, punctStyle],
+						[isFirst ? itemIndent : contIndent, punctStyle],
 						[`${isFirst ? '"' : ""}${escaped}${isLast ? '"' : ""}`, strStyle],
 						...(isLast && itemComma ? [[itemComma, punctStyle] as Segment] : []),
 					],
