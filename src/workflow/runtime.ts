@@ -3142,9 +3142,9 @@ export class StewardRuntime {
 				this.waitBarriers.has(member) ||
 				deadlineAt !== undefined;
 			const memberGen = rec.generation ?? 1;
-			const pendingForMember = [...this.pending.values()].filter(
-				(task) => task.target === member && task.generation === memberGen,
-			);
+			const pendingForMember = [...this.pending.entries()]
+				.filter(([, task]) => task.target === member && task.generation === memberGen)
+				.map(([taskId, task]) => ({ taskId, task }));
 			const wasBusy =
 				cur?.state === "running" ||
 				cur?.state === "waiting" ||
@@ -3170,8 +3170,17 @@ export class StewardRuntime {
 					deadlineAt !== undefined ? Math.max(1, (deadlineAt - now) / 1000) : fallbackWaitSec;
 				const notifyHost = rec.role === "manager" || this.waitBarriers.has(member);
 				if (pendingForMember.length > 0) {
-					for (const task of pendingForMember) {
-						task.resumeWait = { seconds: remainingSeconds, notifyHost };
+					// Only the exact task the member was waiting on re-enters `resumeWait`: queued sibling tasks of the same
+					// member must stay unstamped and be delivered normally once their turn comes.
+					const waitingTaskId = cur?.state === "waiting" ? cur.taskId : undefined;
+					const waitingTask =
+						waitingTaskId !== undefined
+							? pendingForMember.find((entry) => entry.taskId === waitingTaskId)
+							: pendingForMember.length === 1
+								? pendingForMember[0]
+								: undefined;
+					if (waitingTask) {
+						waitingTask.task.resumeWait = { seconds: remainingSeconds, notifyHost, taskId: waitingTask.taskId };
 					}
 				} else {
 					bareWaitsToRestore.push({ member, generation: memberGen, seconds: remainingSeconds, notifyHost });

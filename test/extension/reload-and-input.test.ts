@@ -1786,6 +1786,104 @@ it("/reload preserves waiting members and active wait barriers without waking th
 	}
 });
 
+it("/reload preserves a multi-task waiting member: only the waiting task re-enters resumeWait while the queued sibling is delivered and settles done", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-reload-wait-multi-")));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "m1", codename: "Alan", role: "manager", department: "core" }]);
+		saveTeam(paths, team);
+
+		const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-reload-wait-multi", deliverToBoss: () => true });
+		rt1.pool.setMemberDir = async () => {};
+		rt1.pool.releaseMemberDir = async () => {};
+		rt1.pool.setContext = async () => {};
+		rt1.pool.say = async () => {};
+		rt1.pool.abort = async () => {};
+		rt1.pool.shutdownAndWait = async () => {};
+		// Busy non-write dispatch falls back to queueing the second task behind the running one.
+		rt1.pool.insert = async () => {
+			throw new Error("member is busy; queue the sibling task");
+		};
+		let taskAPrompt = "";
+		rt1.pool.runTask = async (name, prompt) => {
+			taskAPrompt = prompt;
+			// Simulate m1 entering wait() while running task A: member-level waiting state carrying A's taskId.
+			rt1.tracker.observe(name, { kind: "waiting", generation: 1, deadlineAt: Date.now() + 90_000 });
+			return await new Promise<{ status: "done"; text: string }>(() => {});
+		};
+
+		const a = await rt1.createTask("m1", "TASK A: coordinate core", "boss");
+		const waitDeadline = Date.now() + 5_000;
+		while (Date.now() < waitDeadline) {
+			const st = rt1.tracker.get("m1");
+			if (st?.state === "waiting" && st.taskId === a.taskId) break;
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		expect(rt1.tracker.get("m1")?.taskId, "task A must be the task the member is waiting on").toBe(a.taskId);
+		const b = await rt1.createTask("m1", "TASK B: queued sibling", "boss");
+		expect(taskAPrompt.includes(a.taskId), "task A prompt must carry its own id").toBe(true);
+
+		const reloadTasks = rt1.snapshotReloadTasks();
+		const reloadWaitState = rt1.snapshotReloadWaitState();
+		expect(reloadWaitState.members.map((m) => m.member)).toEqual(["m1"]);
+		expect(reloadWaitState.members[0]!.taskId, "the wait snapshot must name the waiting task").toBe(a.taskId);
+		expect(reloadTasks.map((t) => t.taskId).sort()).toEqual([a.taskId, b.taskId].sort());
+
+		await rt1.stopAndWait();
+
+		const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-reload-wait-multi", deliverToBoss: () => true });
+		const runTaskCalls: Array<{ name: string; prompt: string }> = [];
+		const resumeWaitCalls: Array<{ name: string; seconds: number; notifyHost: boolean }> = [];
+		let releaseResumeWait!: (outcome: { status: "done"; text: string }) => void;
+		rt2.pool.setMemberDir = async () => {};
+		rt2.pool.releaseMemberDir = async () => {};
+		rt2.pool.setContext = async () => {};
+		rt2.pool.say = async () => {};
+		rt2.pool.abort = async () => {};
+		rt2.pool.shutdownAndWait = async () => {};
+		rt2.pool.runTask = async (name, prompt) => {
+			runTaskCalls.push({ name, prompt });
+			return { status: "done", text: `sibling task ran after wait: ${prompt.includes(b.taskId)}` };
+		};
+		rt2.pool.resumeWait = (name, seconds, notifyHost = false) => {
+			resumeWaitCalls.push({ name, seconds, notifyHost });
+			rt2.tracker.observe(name, { kind: "waiting", generation: 1, deadlineAt: Date.now() + seconds * 1000 });
+			return new Promise((resolve) => {
+				releaseResumeWait = resolve;
+			});
+		};
+
+		rt2.resumeTasks(reloadTasks, reloadWaitState);
+		const resumedDeadline = Date.now() + 5_000;
+		while (resumeWaitCalls.length === 0 && Date.now() < resumedDeadline) await new Promise((r) => setTimeout(r, 10));
+		expect(resumeWaitCalls, "only the waiting task A may re-enter resumeWait").toHaveLength(1);
+		expect(resumeWaitCalls[0]!.name).toBe("m1");
+		expect(runTaskCalls, "the queued sibling B must not start before A's wait finishes").toEqual([]);
+
+		releaseResumeWait({ status: "done", text: "task A wait resumed and finished" });
+		await rt2.settlePending(5_000);
+
+		expect(resumeWaitCalls, "the queued sibling B must never call resumeWait").toHaveLength(1);
+		expect(runTaskCalls, "the queued sibling B must be delivered through runTask once A finishes").toHaveLength(1);
+		expect(runTaskCalls[0]!.prompt.includes(b.taskId), "B's delivery prompt must carry its own task id").toBe(true);
+		expect(runTaskCalls[0]!.prompt.includes(a.taskId), "A must not be re-woken with a [TASK ...] prompt").toBe(false);
+		const rowA = rt2.assignedTasks.get(a.taskId);
+		const rowB = rt2.assignedTasks.get(b.taskId);
+		expect(rowA?.state, "task A must settle into pending_review after its restored wait").toBe("pending_review");
+		expect(rowA?.metricStatus, "task A must be recorded as done, never unknown").toBe("done");
+		expect(rowA?.lastReportText ?? "", "task A must keep the reply from its restored wait").toContain("task A wait resumed and finished");
+		expect(rowB?.state, "queued task B must settle into pending_review after normal delivery").toBe("pending_review");
+		expect(rowB?.metricStatus, "queued task B must be recorded as done, never unknown").toBe("done");
+		expect(rowB?.lastReportText ?? "", "queued task B must keep its own delivery reply").toContain("sibling task ran after wait");
+
+		await rt2.stopAndWait();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("/reload preserves Boss foreground wait timer and barrier without waking Boss prematurely", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const { default: install } = __load4;

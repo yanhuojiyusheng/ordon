@@ -227,8 +227,8 @@ export type QueuedTask = PendingTask &
 	resuming?: boolean;
 	/** /** Not yet `reportedDone` when this resume was enqueued: if the task submits early during a queue-head turn, dequeue goes through `settleDeliveredReport` instead of re-running. */
 	resumedBeforeDelivery?: boolean;
-	/** Set on `/reload` when the target member was in `wait`: re-arm its wait timer without sending a resume prompt or waking an LLM turn. */
-	resumeWait?: { seconds: number; notifyHost: boolean };
+	/** Set on `/reload` or shared-rack crash recovery only for the exact task the member was waiting on: re-arm its wait timer without sending a resume prompt or waking an LLM turn. `taskId` binds the stamp to that one task so a queued sibling task is never held in `resumeWait`. */
+	resumeWait?: { seconds: number; notifyHost: boolean; taskId: string };
 	/** /** The superior already called finish_task(done) before the original turn ended, so wrap-up must not overwrite the report or send an extra receipt. */
 	settledByFinish?: boolean;
 	/** Deliverables registered during this run for **other** tasks (the member may deliver a task other than the job it is running); the turn-end receipt for this job must not claim that body. */
@@ -249,6 +249,8 @@ export type ReloadTask = Omit<QueuedTask, "cancellation"> & { taskId: string };
 export interface ReloadWaitingMember {
 	member: string;
 	generation: number;
+	/** The task the member is actually waiting on (tracker `taskId`), so only that task re-enters `resumeWait`. */
+	taskId?: string;
 	remainingSeconds: number;
 	notifyHost: boolean;
 }

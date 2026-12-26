@@ -1545,6 +1545,10 @@ export async function executeTaskBodyForHost(
 		return;
 	}
 
+	// A restored-wait stamp is bound to one task id: only the task the member was actually waiting on may re-enter
+	// `resumeWait`. Consume (clear) the stamp here so it can never leak into another attempt or a queued sibling.
+	let activeResumeWait = pending.resumeWait?.taskId === taskId ? pending.resumeWait : undefined;
+	delete pending.resumeWait;
 	let startedAt = pending.started?.at ?? Date.now();
 	let releaseMainWriter: (() => void) | undefined;
 	let isolation: ReturnType<RuntimeHost["isolateFor"]> = { isolation: false, reason: "" };
@@ -1718,11 +1722,11 @@ export async function executeTaskBodyForHost(
 		}
 		let crashedOnFirstTry = false;
 		const runOrHoldWait = () =>
-			pending.resumeWait && typeof host.pool.resumeWait === "function"
+			activeResumeWait && typeof host.pool.resumeWait === "function"
 				? host.pool.resumeWait(
 						target,
-						pending.resumeWait.seconds,
-						pending.resumeWait.notifyHost,
+						activeResumeWait.seconds,
+						activeResumeWait.notifyHost,
 						host.config.taskTimeoutMs,
 						cancellation.signal,
 						host.config.maxTaskDurationMs,
@@ -1753,20 +1757,29 @@ export async function executeTaskBodyForHost(
 			// calling `runTask(target, prompt)`, which would re-inject `[TASK ...]` and wake the waiting member early.
 			const statusBeforeCrash = host.tracker.get(target);
 			const waitDeadlineAt = host.tracker.waitDeadlineOf(target);
-			const wasWaitingOnCrash =
-				Boolean(pending.resumeWait) ||
-				statusBeforeCrash?.state === "waiting" ||
-				host.waitBarriers.has(target) ||
-				waitDeadlineAt !== undefined;
-			if (wasWaitingOnCrash) {
+			const statusTaskId = statusBeforeCrash?.taskId;
+			// A crash handler may have stamped this task while it was running: take it over (only when owned) and clear it.
+			const pendingStamp = pending.resumeWait?.taskId === taskId ? pending.resumeWait : undefined;
+			delete pending.resumeWait;
+			const seedResumeWait = activeResumeWait ?? pendingStamp;
+			// The waiting state is member-level, so bind it to this task: keep re-entering `resumeWait` only when this
+			// attempt already held a restored wait, or the member was waiting on this exact task (never a queued sibling).
+			const waitingForThisTask =
+				Boolean(seedResumeWait) ||
+				(statusBeforeCrash?.state === "waiting" &&
+					(statusTaskId === undefined || statusTaskId === taskId)) ||
+				(statusTaskId === undefined &&
+					(host.waitBarriers.has(target) || waitDeadlineAt !== undefined));
+			if (waitingForThisTask) {
 				const fallbackSec = resolveWaitSeconds(host.config.waitTimeoutMs);
 				const remainingSeconds =
 					waitDeadlineAt !== undefined
 						? Math.max(1, (waitDeadlineAt - Date.now()) / 1000)
-						: (pending.resumeWait?.seconds ?? fallbackSec);
-				pending.resumeWait = {
+						: (seedResumeWait?.seconds ?? fallbackSec);
+				activeResumeWait = {
 					seconds: remainingSeconds,
-					notifyHost: pending.resumeWait?.notifyHost ?? (member?.role === "manager" || host.waitBarriers.has(target)),
+					notifyHost: seedResumeWait?.notifyHost ?? (member?.role === "manager" || host.waitBarriers.has(target)),
+					taskId,
 				};
 			}
 			retries += 1;

@@ -478,13 +478,19 @@ function resumeTasksInner(
 		}
 		const alreadyReportedAtResume = host.assignedTasks.get(taskId)?.reportedDone === true;
 		const wm = waitingByMember.get(task.target);
-		const preserveWait = Boolean(wm && wm.generation === task.generation && !alreadyReportedAtResume);
+		// Only the exact task the member was waiting on re-enters `resumeWait`; queued sibling tasks of the same member
+		// must stay unstamped so they are delivered their normal [TASK ...] prompt once their turn comes.
+		const preserveWait = Boolean(
+			wm && wm.generation === task.generation && !alreadyReportedAtResume && wm.taskId === taskId,
+		);
 		const resumingPending: QueuedTask = {
 			...task,
 			cancellation: new AbortController(),
 			resuming: true,
 			...(!alreadyReportedAtResume ? { resumedBeforeDelivery: true } : {}),
-			...(preserveWait && wm ? { resumeWait: { seconds: wm.remainingSeconds, notifyHost: wm.notifyHost } } : {}),
+			...(preserveWait && wm
+				? { resumeWait: { seconds: wm.remainingSeconds, notifyHost: wm.notifyHost, taskId } }
+				: {}),
 		};
 		// Register first, then queue the turn: a failed registration (ledger / tasks.json cannot be written to disk) only loses this one restore,
 		// and neither the snapshot nor pending is left with an aborted zombie, so the next `resumeTasks` can pick it up again.

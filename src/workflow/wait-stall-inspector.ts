@@ -169,6 +169,7 @@ export class WaitStallInspector {
 			members.push({
 				member: member.name,
 				generation: member.generation ?? 1,
+				...(status.taskId ? { taskId: status.taskId } : {}),
 				remainingSeconds,
 				notifyHost: member.role === "manager" || this.host.waitBarriers.has(member.name),
 			});

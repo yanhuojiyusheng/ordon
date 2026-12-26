@@ -2243,3 +2243,92 @@ it("shared rack crash preserves waiting manager via resumeWait instead of re-sen
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("shared rack crash with multiple pending tasks: only the waiting task re-enters resumeWait, the queued sibling is delivered later and settles done", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-rack-crash-multi-wait-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "m1", codename: "Joe", role: "manager", department: "eng" }]);
+		team.departments = [{ name: "eng", manager: "m1", members: ["m1"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onChange: () => {} });
+		rt.pool.say = async () => {};
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => {};
+		rt.pool.abort = async () => {};
+		// Busy non-write dispatch falls back to queueing the sibling behind the running task.
+		rt.pool.insert = async () => {
+			throw new Error("member is busy; queue the sibling task");
+		};
+
+		const runTaskCalls: Array<{ member: string; prompt: string }> = [];
+		const resumeWaitCalls: Array<{ name: string; seconds: number; notifyHost: boolean }> = [];
+		let releaseCrash!: () => void;
+		let releaseResumeWait!: (outcome: { status: "done"; text: string }) => void;
+		rt.pool.runTask = async (member: string, prompt: string) => {
+			runTaskCalls.push({ member, prompt });
+			if (runTaskCalls.length === 1) {
+				// Simulate m1 entering wait() on task A, then dying with its shared rack.
+				rt.tracker.observe("m1", { kind: "waiting", generation: 1, deadlineAt: Date.now() + 1_200_000 });
+				rt.armWaitBarrier("m1", { tasks: ["t-sub"], mode: "all" });
+				await new Promise<void>((resolve) => {
+					releaseCrash = resolve;
+				});
+				return { status: "failed", text: "", error: "shared rack crashed", crash: true };
+			}
+			return { status: "done", text: "sibling task ran after wait" };
+		};
+		rt.pool.resumeWait = async (name: string, seconds: number, notifyHost = false) => {
+			resumeWaitCalls.push({ name, seconds, notifyHost });
+			return await new Promise<{ status: "done"; text: string }>((resolve) => {
+				releaseResumeWait = resolve;
+			});
+		};
+		rt.pool.restoreBareWait = async () => {};
+
+		try {
+			const a = await rt.createTask("m1", "TASK A: wait for subwork", "boss");
+			const crashReadyDeadline = Date.now() + 5_000;
+			while (!releaseCrash && Date.now() < crashReadyDeadline) await new Promise((r) => setTimeout(r, 10));
+			expect(releaseCrash, "task A must reach the waiting point before the crash").toBeDefined();
+
+			// Dispatch sibling B while m1 is waiting: it must queue behind A and never start early.
+			const b = await rt.createTask("m1", "TASK B: queued sibling", "boss");
+			expect(runTaskCalls.length, "sibling B must not start while A is still waiting").toBe(1);
+
+			(rt as unknown as { handleRackCrash(members: string[]): void }).handleRackCrash(["m1"]);
+			releaseCrash();
+			const resumeDeadline = Date.now() + 5_000;
+			while (resumeWaitCalls.length === 0 && Date.now() < resumeDeadline) await new Promise((r) => setTimeout(r, 10));
+			expect(resumeWaitCalls, "only the waiting task A may re-enter resumeWait").toHaveLength(1);
+			expect(resumeWaitCalls[0]!.name).toBe("m1");
+			expect(resumeWaitCalls[0]!.notifyHost).toBe(true);
+			expect(resumeWaitCalls[0]!.seconds).toBeGreaterThan(1_000);
+			expect(runTaskCalls, "A must not be re-woken by a duplicate runTask [TASK ...] prompt").toHaveLength(1);
+			expect(runTaskCalls[0]!.prompt.includes(a.taskId), "the first runTask must be task A").toBe(true);
+
+			releaseResumeWait({ status: "done", text: "A wait resumed and finished" });
+			await rt.settlePending(5_000);
+
+			expect(resumeWaitCalls, "the queued sibling B must never call resumeWait").toHaveLength(1);
+			expect(runTaskCalls, "sibling B must be delivered through runTask once A finishes").toHaveLength(2);
+			expect(runTaskCalls[1]!.prompt.includes(b.taskId), "B's delivery prompt must carry its own task id").toBe(true);
+			const rowA = rt.assignedTasks.get(a.taskId);
+			const rowB = rt.assignedTasks.get(b.taskId);
+			expect(rowA?.state, "task A must settle into pending_review after its restored wait").toBe("pending_review");
+			expect(rowA?.metricStatus, "task A must be recorded as done, never unknown").toBe("done");
+			expect(rowA?.lastReportText ?? "", "task A must keep the reply from its restored wait").toContain("A wait resumed and finished");
+			expect(rowB?.state, "queued task B must settle into pending_review after normal delivery").toBe("pending_review");
+			expect(rowB?.metricStatus, "queued task B must be recorded as done, never unknown").toBe("done");
+			expect(rowB?.lastReportText ?? "", "queued task B must keep its own delivery reply").toContain("sibling task ran after wait");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
