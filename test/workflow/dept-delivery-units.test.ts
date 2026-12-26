@@ -41,6 +41,17 @@ function git(cwd: string, args: string[]): string {
 	return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
 
+/** Run git and return its exit status instead of throwing (for merges that are expected to conflict or be no-ops). */
+function gitStatus(cwd: string, args: string[]): number {
+	try {
+		execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+		return 0;
+	} catch (error) {
+		const status = (error as { status?: number }).status;
+		return typeof status === "number" ? status : 1;
+	}
+}
+
 function initRepo(): string {
 	return freshTemplateRepo("dept-units", {
 		branch: "master",
@@ -140,6 +151,29 @@ function setupDepartmentWithThreeUnits() {
 	expect(mC.ok, mC.reason).toBe(true);
 
 	return { dir, paths, rt, deptWt };
+}
+
+function setupRuntimeDepartment() {
+	const dir = initRepo();
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m_rt", codename: "Mgr", role: "manager", department: "runtime" },
+		{ name: "w1", codename: "Ada", role: "worker", department: "runtime" },
+	]);
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => true,
+		idleCoalesceMs: 0,
+		useConfigNotifyCoalesce: false,
+	});
+	runtimes.push(rt);
+	const ensured = rt.ensureDepartmentWorktree("runtime");
+	expect(ensured.ok, ensured.message).toBe(true);
+	const deptWt = rt.departmentWorktreeOf("runtime")!;
+	return { dir, rt, deptWt, initial: git(dir, ["rev-parse", "HEAD"]) };
 }
 
 describe("department delivery units, dependency inference, and linear/selective merge", () => {
@@ -1194,5 +1228,253 @@ describe("department delivery units, dependency inference, and linear/selective 
 			rmSync(rebaseDir, { recursive: true, force: true });
 			git(dir, ["checkout", "master"]);
 		}
+	});
+
+	it("does not report already-landed units or a clean sync merge after the department branch syncs with base", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		// Department units: two with Steward-Unit trailers, one plain direct commit (recognized by patch-id instead of a trailer).
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 2;\n");
+		git(deptWt.path, ["add", "pool.ts"]);
+		git(deptWt.path, ["commit", "-m", "Pool scheduler fix\n\nSteward-Unit: wf-d1111111"]);
+		writeFileSync(join(deptWt.path, "params.ts"), "export const params = 2;\n");
+		git(deptWt.path, ["add", "params.ts"]);
+		git(deptWt.path, ["commit", "-m", "Workflow param fix\n\nSteward-Unit: wf-d2222222"]);
+		writeFileSync(join(deptWt.path, "direct.ts"), "export const direct = 2;\n");
+		git(deptWt.path, ["add", "direct.ts"]);
+		git(deptWt.path, ["commit", "-m", "Manager direct tweak"]);
+		const directUnitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+
+		// Base (master) already landed the same content as linear commits: two carry Steward-Unit trailers, the third is plain.
+		// (Landing commits use their own messages so the dept commits are distinct objects, as in real replays.)
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 2;\n");
+		git(dir, ["add", "pool.ts"]);
+		git(dir, ["commit", "-m", "Pool scheduler fix (landed on master)\n\nSteward-Unit: wf-d1111111"]);
+		writeFileSync(join(dir, "params.ts"), "export const params = 2;\n");
+		git(dir, ["add", "params.ts"]);
+		git(dir, ["commit", "-m", "Workflow param fix (landed on master)\n\nSteward-Unit: wf-d2222222"]);
+		writeFileSync(join(dir, "direct.ts"), "export const direct = 2;\n");
+		git(dir, ["add", "direct.ts"]);
+		git(dir, ["commit", "-m", "Direct tweak landed"]);
+		const baseHead = git(dir, ["rev-parse", "HEAD"]);
+
+		// Clean sync merge into the department branch: its tree equals baseHead's tree.
+		git(deptWt.path, ["merge", "--no-edit", "-m", "steward: sync dept-runtime from master", "master"]);
+		const syncSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		expect(git(deptWt.path, ["rev-parse", `${syncSha}^{tree}`])).toBe(git(dir, ["rev-parse", `${baseHead}^{tree}`]));
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([]);
+		const landedIds = report.landedUnits.map((u) => u.unitId).sort();
+		expect(landedIds).toEqual(["wf-d1111111", "wf-d2222222", directUnitSha.slice(0, 7)].sort());
+		// The clean sync commit itself surfaces neither as ready nor as landed.
+		const allIds = [...report.readyUnits, ...report.landedUnits].map((u) => u.unitId);
+		expect(allIds).not.toContain(syncSha.slice(0, 7));
+		const text = formatDepartmentDeliveryUnits(report, { compact: true });
+		expect(text).toContain("0 ready units (3 landed)");
+		expect(text).not.toContain("conflicts on master");
+	});
+
+	it("keeps a sync merge that resolves real conflicts in readyUnits instead of treating it as a clean sync", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		writeFileSync(join(deptWt.path, "params.ts"), "export const params = 'dept';\n");
+		git(deptWt.path, ["add", "params.ts"]);
+		git(deptWt.path, ["commit", "-m", "Dept param choice\n\nSteward-Unit: wf-r1111111"]);
+		// Base moves ahead with an unrelated file plus a different edit to the same line (real conflict source).
+		writeFileSync(join(dir, "base.ts"), "export const base = 1;\n");
+		git(dir, ["add", "base.ts"]);
+		git(dir, ["commit", "-m", "Root base change\n\nSteward-Unit: wf-root0001"]);
+		writeFileSync(join(dir, "params.ts"), "export const params = 'base';\n");
+		git(dir, ["add", "params.ts"]);
+		git(dir, ["commit", "-m", "Root param choice\n\nSteward-Unit: wf-root0002"]);
+
+		// Sync master into the department branch: real conflict on params.ts, resolved by the merge commit itself.
+		expect(gitStatus(deptWt.path, ["merge", "--no-edit", "-m", "steward: sync dept-runtime from master", "master"])).not.toBe(0);
+		writeFileSync(join(deptWt.path, "params.ts"), "export const params = 'dept+base resolved';\n");
+		git(deptWt.path, ["add", "params.ts"]);
+		git(deptWt.path, ["commit", "--no-edit"]);
+		const syncSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		expect(git(deptWt.path, ["rev-list", "--parents", "-n", "1", syncSha]).split(/\s+/)).toHaveLength(3);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		const syncUnit = report.readyUnits.find((u) => u.sha === syncSha);
+		expect(
+			syncUnit,
+			`a sync merge that resolved a real conflict must stay in readyUnits: ${report.readyUnits.map((u) => u.unitId).join(",")}`,
+		).toBeDefined();
+		// The pre-sync department unit is unlanded, so it stays ready too.
+		expect(report.readyUnits.map((u) => u.unitId)).toContain("wf-r1111111");
+	});
+
+	it("reports only the genuinely new unlanded unit when it coexists with a clean sync on the department branch", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 2;\n");
+		git(deptWt.path, ["add", "pool.ts"]);
+		git(deptWt.path, ["commit", "-m", "Pool scheduler fix\n\nSteward-Unit: wf-d1111111"]);
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 2;\n");
+		git(dir, ["add", "pool.ts"]);
+		git(dir, ["commit", "-m", "Pool scheduler fix (landed on master)\n\nSteward-Unit: wf-d1111111"]);
+		git(deptWt.path, ["merge", "--no-edit", "-m", "steward: sync dept-runtime from master", "master"]);
+		// A new unlanded unit arrives after the sync.
+		writeFileSync(join(deptWt.path, "direct.ts"), "export const direct = 9;\n");
+		git(deptWt.path, ["add", "direct.ts"]);
+		git(deptWt.path, ["commit", "-m", "Direct follow-up\n\nSteward-Unit: wf-d3333333"]);
+		const newUnitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual(["wf-d3333333"]);
+		expect(report.readyUnits[0]?.sha).toBe(newUnitSha);
+		expect(report.readyUnits[0]?.cleanOnBase).toBe(true);
+		expect(report.readyUnits[0]?.touchedFiles).toEqual(["direct.ts"]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual(["wf-d1111111"]);
+	});
+
+	it("treats a previously landed unit as ready again after the base branch rewinds", () => {
+		const { dir, deptWt, initial } = setupRuntimeDepartment();
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 5;\n");
+		git(deptWt.path, ["add", "pool.ts"]);
+		git(deptWt.path, ["commit", "-m", "Pool scheduler fix\n\nSteward-Unit: wf-r2222222"]);
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 5;\n");
+		git(dir, ["add", "pool.ts"]);
+		git(dir, ["commit", "-m", "Pool scheduler fix (landed on master)\n\nSteward-Unit: wf-r2222222"]);
+
+		const landedReport = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(landedReport.readyUnits).toEqual([]);
+		expect(landedReport.landedUnits.map((u) => u.unitId)).toEqual(["wf-r2222222"]);
+
+		// Rewinding base makes the landing commit unreachable: the unit must reappear as an undelivered unit.
+		git(dir, ["reset", "--hard", initial]);
+		const rewoundReport = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(rewoundReport.readyUnits.map((u) => u.unitId)).toEqual(["wf-r2222222"]);
+		expect(rewoundReport.readyUnits[0]?.cleanOnBase).toBe(true);
+		expect(rewoundReport.landedUnits).toEqual([]);
+	});
+
+	it("skips a clean sync and keeps the single unlanded department unit when base has independent progress", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		writeFileSync(join(deptWt.path, "direct.ts"), "export const direct = 'dept-a';\n");
+		git(deptWt.path, ["add", "direct.ts"]);
+		git(deptWt.path, ["commit", "-m", "Dept unit A\n\nSteward-Unit: wf-a0000001"]);
+		// Independent base progress on an unrelated file: nothing landed from the department and nothing conflicts.
+		writeFileSync(join(dir, "root.ts"), "export const root = true;\n");
+		git(dir, ["add", "root.ts"]);
+		git(dir, ["commit", "-m", "Root independent progress"]);
+		const baseHead = git(dir, ["rev-parse", "HEAD"]);
+		git(deptWt.path, ["merge", "--no-edit", "-m", "steward: sync dept-runtime from master", "master"]);
+		const syncSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// The clean sync tree still carries unit A's change, so it does not equal baseHead's tree (and must not be filtered by that).
+		expect(git(deptWt.path, ["rev-parse", `${syncSha}^{tree}`])).not.toBe(git(dir, ["rev-parse", `${baseHead}^{tree}`]));
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual(["wf-a0000001"]);
+		expect(report.readyUnits[0]?.touchedFiles).toEqual(["direct.ts"]);
+		expect(report.readyUnits[0]?.files).toBe(1);
+		expect(report.landedUnits).toEqual([]);
+		const allIds = [...report.readyUnits, ...report.landedUnits].map((u) => u.unitId);
+		expect(allIds).not.toContain(syncSha.slice(0, 7));
+	});
+
+	it("does not misread a pre-fork patch that base added and then reverted as landed evidence", () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m_rt", codename: "Mgr", role: "manager", department: "runtime" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "runtime" },
+		]);
+		saveTeam(paths, team);
+
+		// Before the fork point: base adds a patch carrying the same Steward-Unit trailer and then reverts it (history residue).
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 7;\n");
+		git(dir, ["add", "pool.ts"]);
+		git(dir, ["commit", "-m", "Pool bump (later reverted)\n\nSteward-Unit: wf-b0000001"]);
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 1;\n");
+		git(dir, ["add", "pool.ts"]);
+		git(dir, ["commit", "-m", "Revert pool bump"]);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+		expect(rt.ensureDepartmentWorktree("runtime").ok).toBe(true);
+		const deptWt = rt.departmentWorktreeOf("runtime")!;
+		// After the fork point the department produces the same patch (same trailer and patch-id as the reverted base commit).
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 7;\n");
+		git(deptWt.path, ["add", "pool.ts"]);
+		git(deptWt.path, ["commit", "-m", "Pool bump again\n\nSteward-Unit: wf-b0000001"]);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual(["wf-b0000001"]);
+		expect(report.landedUnits).toEqual([]);
+	});
+
+	it("recognizes a --no-ff merged parent-branch Steward-Unit trailer as landed evidence", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		// Base merges a parent branch (--no-ff) whose commit carries the Steward-Unit trailer; its patch differs from the department unit.
+		git(dir, ["checkout", "-b", "parent-branch"]);
+		writeFileSync(join(dir, "parent-only.ts"), "export const parentOnly = true;\n");
+		git(dir, ["add", "parent-only.ts"]);
+		git(dir, ["commit", "-m", "Parent branch unit\n\nSteward-Unit: wf-dddddd1"]);
+		git(dir, ["checkout", "master"]);
+		writeFileSync(join(dir, "root-gap.ts"), "export const rootGap = 1;\n");
+		git(dir, ["add", "root-gap.ts"]);
+		git(dir, ["commit", "-m", "Master gap commit"]);
+		git(dir, ["merge", "--no-ff", "-m", "Merge parent-branch", "parent-branch"]);
+		expect(git(dir, ["rev-list", "--parents", "-n", "1", "HEAD"]).split(/\s+/)).toHaveLength(3);
+		// Department branch carries a different patch with the same unit id (no landings recorded).
+		writeFileSync(join(deptWt.path, "direct.ts"), "export const direct = 'different patch';\n");
+		git(deptWt.path, ["add", "direct.ts"]);
+		git(deptWt.path, ["commit", "-m", "Dept unit with same id\n\nSteward-Unit: wf-dddddd1"]);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toEqual([]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual(["wf-dddddd1"]);
+	});
+
+	it("does not treat a post-fork base patch that was later removed as landed patch-id evidence", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		// Department unit adds foo.ts with fixed content (no trailer -> patch-id is the only possible evidence).
+		writeFileSync(join(deptWt.path, "foo.ts"), "export const foo = 'shared';\n");
+		git(deptWt.path, ["add", "foo.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add foo helper"]);
+		// After the fork point base adds the identical file and then removes it again (no trailers anywhere).
+		writeFileSync(join(dir, "foo.ts"), "export const foo = 'shared';\n");
+		git(dir, ["add", "foo.ts"]);
+		git(dir, ["commit", "-m", "Add foo helper on base"]);
+		git(dir, ["rm", "--quiet", "foo.ts"]);
+		git(dir, ["commit", "-m", "Remove foo helper again"]);
+		expect(existsSync(join(dir, "foo.ts"))).toBe(false);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toHaveLength(1);
+		expect(report.readyUnits[0]?.touchedFiles).toEqual(["foo.ts"]);
+		expect(report.landedUnits).toEqual([]);
+	});
+
+	it("keeps an explicit trailer-landed unit landed even after base reverts the landed change", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		writeFileSync(join(deptWt.path, "landed-file.ts"), "export const landedFile = 'landed-then-reverted';\n");
+		git(deptWt.path, ["add", "landed-file.ts"]);
+		git(deptWt.path, ["commit", "-m", "Direct unit landed later reverted\n\nSteward-Unit: wf-e0000001"]);
+		writeFileSync(join(dir, "landed-file.ts"), "export const landedFile = 'landed-then-reverted';\n");
+		git(dir, ["add", "landed-file.ts"]);
+		git(dir, ["commit", "-m", "Direct unit landed\n\nSteward-Unit: wf-e0000001"]);
+		git(dir, ["revert", "--no-edit", "HEAD"]);
+		expect(existsSync(join(dir, "landed-file.ts"))).toBe(false);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toEqual([]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual(["wf-e0000001"]);
 	});
 });

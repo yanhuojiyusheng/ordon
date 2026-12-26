@@ -17,6 +17,8 @@ import { simulateGitMergeTree, type IntegrationCheckVerdict } from "./worktree-i
 
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 30_000;
+/** Upper bound for the base-side landed-evidence scans (fork point..baseHead; never an unbounded full-history walk). */
+const BASE_LANDED_SCAN_LIMIT = 200;
 export const STEWARD_UNIT_TRAILER = "Steward-Unit";
 const STEWARD_UNIT_LINE_RE = /^Steward-Unit:\s*(\S+)\s*$/gim;
 const WF_ID_RE = /\b(wf-[0-9a-f]{6,})\b/i;
@@ -81,17 +83,17 @@ function computePatchId(cwd: string, diffText: string): string | undefined {
 	return firstToken || undefined;
 }
 
-function collectBaseLandedPatchIds(cwd: string, mergeBase: string, baseHead: string): Set<string> {
+function collectBaseLandedPatchIds(cwd: string, scanFrom: string, baseHead: string): Set<string> {
 	const out = new Set<string>();
-	if (mergeBase === baseHead) return out;
+	if (scanFrom === baseHead) return out;
 	const logRes = runGit(cwd, [
 		"log",
 		"--patch",
 		"--first-parent",
 		"--format=commit %H",
 		"-n",
-		"200",
-		`${mergeBase}..${baseHead}`,
+		String(BASE_LANDED_SCAN_LIMIT),
+		`${scanFrom}..${baseHead}`,
 		"--",
 		...PROJECT_PATHS,
 	]);
@@ -232,7 +234,6 @@ export function inspectDepartmentDeliveryUnits(options: {
 		};
 	}
 
-	const mergeBase = gitTrim(targetDir, ["merge-base", baseHead, deptHead]);
 	const landedUnitIds = new Set<string>();
 	const verifiedLandedSourceCommits = new Set<string>();
 	const verifiedBranchLandingCommits: string[] = [];
@@ -255,15 +256,40 @@ export function inspectDepartmentDeliveryUnits(options: {
 			}
 		}
 	}
-	if (mergeBase && mergeBase !== baseHead) {
-		const baseBodies = runGit(targetDir, ["log", "--format=%B", "-n", "200", `${mergeBase}..${baseHead}`]);
+	// Landed-evidence scan range: from the department first-parent fork point (the first candidate commit's parent1 on
+	// `baseHead..deptHead`) up to baseHead, bounded to the most recent 200 base commits in that range. Using the fork point
+	// instead of `mergeBase(baseHead, deptHead)` keeps already-landed recognition working after a department sync (where
+	// that merge base collapses to baseHead and the range would be empty), while staying narrow enough that patches
+	// added and then reverted on base before the fork point are never mistaken for landed department units.
+	// Trailer evidence scans all reachable commits in the range (no `--first-parent`), so a unit landed via a
+	// `--no-ff` merged parent branch is still recognized; the patch-id scan keeps its `--first-parent` baseline.
+	// With no department first-parent commit in range, fall back to the existing merge-base logic.
+	let baseScanFrom: string | undefined;
+	const deptFirstParent = runGit(targetDir, ["rev-list", "--first-parent", `${baseHead}..${deptHead}`]);
+	if (deptFirstParent.status === 0 && deptFirstParent.stdout.trim()) {
+		const ordered = deptFirstParent.stdout.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+		const earliest = ordered[ordered.length - 1];
+		if (earliest) baseScanFrom = gitTrim(targetDir, ["rev-parse", "--verify", `${earliest}^1`]);
+	} else {
+		const mergeBase = gitTrim(targetDir, ["merge-base", baseHead, deptHead]);
+		if (mergeBase && mergeBase !== baseHead) baseScanFrom = mergeBase;
+	}
+	if (baseScanFrom && baseScanFrom !== baseHead) {
+		const baseBodies = runGit(targetDir, [
+			"log",
+			"--format=%B",
+			"-n",
+			String(BASE_LANDED_SCAN_LIMIT),
+			`${baseScanFrom}..${baseHead}`,
+		]);
 		if (baseBodies.status === 0) {
 			for (const id of extractUnitTrailers(baseBodies.stdout)) {
 				landedUnitIds.add(id);
 			}
 		}
 	}
-	const landedPatchIds = mergeBase ? collectBaseLandedPatchIds(targetDir, mergeBase, baseHead) : new Set<string>();
+	const landedPatchIds = baseScanFrom ? collectBaseLandedPatchIds(targetDir, baseScanFrom, baseHead) : new Set<string>();
+	const baseHeadTree = gitTrim(targetDir, ["rev-parse", "--verify", `${baseHead}^{tree}`]);
 
 	const logRes = runGit(targetDir, [
 		"log",
@@ -304,6 +330,35 @@ export function inspectDepartmentDeliveryUnits(options: {
 		const parent1 = parents[0]!;
 		const shortSha = sha.slice(0, 7);
 		const isMergeCommit = parents.length >= 2;
+		// Clean sync merge: only a sync-style merge (at least one non-first parent is an ancestor of the current baseHead)
+		// can be a base sync. When the merge commit captured exactly the parents' automatic merge result
+		// (`git merge-tree --write-tree <p1> <p2>`) or the base-side parent's tree verbatim, it resolved no conflicts and
+		// delivered no department content of its own — drop it entirely (neither ready nor landed, never a false CONFLICT).
+		// A failed probe conservatively keeps the commit, and a conflict-resolving sync (tree != automatic merge tree) stays.
+		if (isMergeCommit) {
+			const baseSideParents = parents
+				.slice(1)
+				.filter((p) => runGit(targetDir, ["merge-base", "--is-ancestor", p, baseHead]).status === 0);
+			if (baseSideParents.length > 0) {
+				const syncTree = gitTrim(targetDir, ["rev-parse", "--verify", `${sha}^{tree}`]);
+				let cleanSync = false;
+				if (syncTree) {
+					for (const baseParent of baseSideParents) {
+						const baseParentTree = gitTrim(targetDir, ["rev-parse", "--verify", `${baseParent}^{tree}`]);
+						if (baseParentTree && syncTree === baseParentTree) {
+							cleanSync = true;
+							break;
+						}
+						const autoMerge = simulateGitMergeTree(targetDir, parent1, baseParent);
+						if (autoMerge.verdict === "clean" && autoMerge.treeSha === syncTree) {
+							cleanSync = true;
+							break;
+						}
+					}
+				}
+				if (cleanSync) continue;
+			}
+		}
 
 		const trailers = extractUnitTrailers(body);
 		const subjectWf = WF_ID_RE.exec(subject)?.[1];
@@ -337,7 +392,17 @@ export function inspectDepartmentDeliveryUnits(options: {
 			const diffRes = runGit(targetDir, ["diff", parent1, sha, "--", ...PROJECT_PATHS]);
 			if (diffRes.status === 0) {
 				const pid = computePatchId(targetDir, diffRes.stdout);
-				if (pid && landedPatchIds.has(pid)) landed = true;
+				if (pid && landedPatchIds.has(pid)) {
+					// Patch-ID is content evidence only (no trailer/landing identity): an identical patch may have been added and
+					// then reverted on base, so confirm its effect still exists on the current baseHead by replaying the unit with
+					// its parent1 three-way base. Clean replay that would change baseHead's tree means the patch is currently
+					// absent -> not landed (stays a ready unit). Clean-and-identical, conflict or unknown keeps the conservative
+					// patch-id landed verdict.
+					const replay = simulateGitMergeTree(targetDir, baseHead, sha, parent1);
+					const patchCurrentlyAbsent =
+						replay.verdict === "clean" && Boolean(baseHeadTree) && replay.treeSha !== baseHeadTree;
+					if (!patchCurrentlyAbsent) landed = true;
+				}
 			}
 		}
 
