@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -70,12 +70,16 @@ const makeRuntime = (tag: string, members: Hires = MEMBERS) => {
 	hireMembers(team, paths, members);
 	saveTeam(paths, team);
 	const bossMsgs: { text: string; delivery?: string }[] = [];
+	const warnings: string[] = [];
 	const inserts: { name: string; text: string }[] = [];
 	const gates = new Map<string, Gate>();
 	const runtime = new StewardRuntime({
 		cwd: dir,
 		deliverToBoss: (text, delivery) => {
 			bossMsgs.push({ text, delivery });
+		},
+		onWarning: (message) => {
+			warnings.push(message);
 		},
 	});
 	trackRuntime(runtime);
@@ -127,12 +131,28 @@ const makeRuntime = (tag: string, members: Hires = MEMBERS) => {
 		paths,
 		runtime,
 		bossMsgs,
+		warnings,
 		inserts,
 		emit,
 		openGate,
 		barrier,
 		shutdown,
 	};
+};
+
+/** Force archive writes to fail with EACCES (POSIX-only; root ignores directory permissions). Returns false when the platform cannot reproduce it. */
+const lockArchiveDir = (ctx: { skip: (note?: string) => void }, archiveDir: string): boolean => {
+	if (process.platform === "win32") {
+		ctx.skip("win32 has no POSIX directory permission semantics, so an archive write cannot be forced to fail");
+		return false;
+	}
+	if (process.getuid?.() === 0) {
+		ctx.skip("as root a 0555 archive directory is still writable, so an archive write cannot be forced to fail");
+		return false;
+	}
+	mkdirSync(archiveDir, { recursive: true });
+	chmodSync(archiveDir, 0o555);
+	return true;
 };
 
 const done = (taskId: string, text: string): RackEvent => ({
@@ -1173,6 +1193,205 @@ it("temporary release teardown settles a boss mode=all wait barrier with one agg
 		expect(msg.text, `the receipt must carry the cancelled task: ${msg.text}`).toContain(a.taskId);
 		expect(msg.text, `the receipt must carry the cancelled closeout: ${msg.text}`).toContain("stopped/cancelled");
 		expect(msg.text, `no WAIT OVER double wake may be emitted: ${msg.text}`).not.toContain("WAIT OVER");
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("fire with a post-commit archive write failure still removes the member, settles the wait barrier, and warns the caller", async (ctx) => {
+	// Red/green: archive writes happen after the roster commit + ledger cleanup; their failure used to throw out of the
+	// finish callback, skipping notifyStoppedTasks and leaving the boss's mode=all barrier armed while the member was gone.
+	const f = makeRuntime("fire-archive-fail");
+	try {
+		f.openGate("w1");
+		const a = await f.runtime.talk("w1", "subtask A");
+		f.runtime.armWaitBarrier("boss", { tasks: [a.taskId], mode: "all" });
+		f.runtime.setBossState("waiting");
+		f.bossMsgs.length = 0;
+		if (!lockArchiveDir(ctx, f.paths.archive)) return;
+
+		const fired = await f.runtime.fire(["w1"]).finally(() => chmodSync(f.paths.archive, 0o755));
+		// The roster commit succeeded, so the caller still sees the post-commit wrap-up failure as a visible warning.
+		expect(fired.ok, `the committed fire must still report success with a warning: ${JSON.stringify(fired)}`).toBe(true);
+		expect(fired.message, `the archive write failure must not be swallowed: ${fired.message}`).toContain("failed to write member archive");
+		expect(fired.message, `no archived path may be claimed after a failed write: ${fired.message}`).not.toContain("Archived:");
+		expect(loadTeam(f.paths).members.w1, "the member must be committed as removed").toBeUndefined();
+		expect(f.barrier("boss"), "the wait barrier must be settled and released").toBeFalsy();
+		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+		const msg = f.bossMsgs[0]!;
+		expect(msg.delivery, `the aggregate receipt keeps the queue delivery: ${JSON.stringify(msg)}`).toBe("queue");
+		expect(msg.text, `the receipt must carry the cancelled closeout: ${msg.text}`).toContain("stopped/cancelled");
+		expect(msg.text, `no WAIT OVER double wake may be emitted: ${msg.text}`).not.toContain("WAIT OVER");
+		await f.shutdown();
+	} finally {
+		try {
+			chmodSync(f.paths.archive, 0o755);
+		} catch {
+			// The archive directory may never have been created/locked.
+		}
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("suspendDepartment with a post-commit archive write failure still dissolves the department, settles the wait barrier, and warns the caller", async (ctx) => {
+	const f = makeRuntime("suspend-archive-fail", [
+		{ name: "sm", codename: "Lead", role: "manager", department: "ops" },
+		{ name: "sw", codename: "Cy", role: "worker", department: "ops" },
+	]);
+	try {
+		f.openGate("sw");
+		const a = await f.runtime.talk("sw", "subtask A");
+		f.runtime.armWaitBarrier("boss", { tasks: [a.taskId], mode: "all" });
+		f.runtime.setBossState("waiting");
+		f.bossMsgs.length = 0;
+		if (!lockArchiveDir(ctx, f.paths.archive)) return;
+
+		const suspended = await f.runtime.suspendDepartment("ops").finally(() => chmodSync(f.paths.archive, 0o755));
+		expect(suspended.ok, `the committed suspend must still report success with a warning: ${JSON.stringify(suspended)}`).toBe(true);
+		expect(suspended.message, `the archive write failure must not be swallowed: ${suspended.message}`).toContain("failed to write department archive");
+		expect(suspended.message, `no archived path may be claimed after a failed write: ${suspended.message}`).not.toContain("Archived:");
+		expect(suspended.messageZh?.split("\n")[1], "the recall instructions must follow the summary without an empty archive line").toContain("/steward recall --dept ops");
+		expect(suspended.archive, "no archive path may be reported after a failed write").toBeUndefined();
+		expect(loadTeam(f.paths).members.sw, "the suspended member must be committed as removed").toBeUndefined();
+		expect(f.barrier("boss"), "the wait barrier must be settled and released").toBeFalsy();
+		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+		const msg = f.bossMsgs[0]!;
+		expect(msg.delivery, `the aggregate receipt keeps the queue delivery: ${JSON.stringify(msg)}`).toBe("queue");
+		expect(msg.text, `the receipt must carry the cancelled closeout: ${msg.text}`).toContain("stopped/cancelled");
+		expect(msg.text, `no WAIT OVER double wake may be emitted: ${msg.text}`).not.toContain("WAIT OVER");
+		await f.shutdown();
+	} finally {
+		try {
+			chmodSync(f.paths.archive, 0o755);
+		} catch {
+			// The archive directory may never have been created/locked.
+		}
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("temporary release teardown with a post-commit archive write failure still archives the member, settles the wait barrier, and warns the caller", async (ctx) => {
+	const f = makeRuntime("temp-release-archive-fail", [
+		{ name: "tw1", codename: "Tw", role: "worker", department: "", temporary: true },
+	]);
+	try {
+		f.openGate("tw1");
+		const a = await f.runtime.talk("tw1", "subtask A");
+		f.runtime.armWaitBarrier("boss", { tasks: [a.taskId], mode: "all" });
+		f.runtime.setBossState("waiting");
+		f.bossMsgs.length = 0;
+		if (!lockArchiveDir(ctx, f.paths.archive)) return;
+
+		const released = await f.runtime.fire(["tw1"], "boss", { archive: true }).finally(() => chmodSync(f.paths.archive, 0o755));
+		expect(released.ok, `the committed temporary release must still report success with a warning: ${JSON.stringify(released)}`).toBe(true);
+		expect(released.message, `the archive write failure must not be swallowed: ${released.message}`).toContain("failed to write member archive");
+		const after = loadTeam(f.paths);
+		expect(after.members.tw1, "the temporary member must be committed as removed").toBeUndefined();
+		expect(after.archived?.tw1, "the temporary member must still be marked archived").toBeGreaterThan(0);
+		expect(f.barrier("boss"), "the wait barrier must be settled and released").toBeFalsy();
+		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+		const msg = f.bossMsgs[0]!;
+		expect(msg.delivery, `the aggregate receipt keeps the queue delivery: ${JSON.stringify(msg)}`).toBe("queue");
+		expect(msg.text, `the receipt must carry the cancelled closeout: ${msg.text}`).toContain("stopped/cancelled");
+		expect(msg.text, `no WAIT OVER double wake may be emitted: ${msg.text}`).not.toContain("WAIT OVER");
+		await f.shutdown();
+	} finally {
+		try {
+			chmodSync(f.paths.archive, 0o755);
+		} catch {
+			// The archive directory may never have been created/locked.
+		}
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("temporary member auto-release archive failure surfaces a warning through onWarning and the release note", async (ctx) => {
+	const f = makeRuntime("temp-autorelease-archive-fail", [
+		{ name: "tw2", codename: "Tw2", role: "worker", department: "", temporary: true },
+	]);
+	try {
+		if (!lockArchiveDir(ctx, f.paths.archive)) return;
+		const roster = (f.runtime as unknown as {
+			roster: { autoReleaseTemporaryMember(name: string): Promise<{ released: boolean; note?: string }> };
+		}).roster;
+		const res = await roster.autoReleaseTemporaryMember("tw2").finally(() => chmodSync(f.paths.archive, 0o755));
+		expect(res.released, `the committed auto-release must still report released: ${JSON.stringify(res)}`).toBe(true);
+		expect(res.note, `the release note must carry the archive warning: ${res.note}`).toContain("failed to write member archive");
+		expect(
+			f.warnings.some((message) => message.includes("Temporary release of tw2") && message.includes("failed to write member archive")),
+			`the archive failure must also surface through onWarning: ${JSON.stringify(f.warnings)}`,
+		).toBe(true);
+		expect(loadTeam(f.paths).members.tw2, "the temporary member must be committed as removed").toBeUndefined();
+		await f.shutdown();
+	} finally {
+		try {
+			chmodSync(f.paths.archive, 0o755);
+		} catch {
+			// The archive directory may never have been created/locked.
+		}
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("post-commit teardown failure after the roster commit still notifies waiters and surfaces the error", async () => {
+	// The commit boundary is the roster commit + ledger cleanup, not the end of the finish callback: any post-commit
+	// teardown failure (here: scratch-worktree cleanup) must still settle the wait barrier and keep the error visible.
+	const f = makeRuntime("post-commit-teardown-fail");
+	try {
+		f.openGate("w1");
+		const a = await f.runtime.talk("w1", "subtask A");
+		f.runtime.armWaitBarrier("boss", { tasks: [a.taskId], mode: "all" });
+		f.runtime.setBossState("waiting");
+		f.bossMsgs.length = 0;
+		const worktrees = (f.runtime as unknown as {
+			worktrees: { cleanupScratchWorktrees(predicate: (entry: unknown) => boolean): void };
+		}).worktrees;
+		const realCleanup = worktrees.cleanupScratchWorktrees.bind(worktrees);
+		let failedOnce = false;
+		worktrees.cleanupScratchWorktrees = (predicate) => {
+			if (!failedOnce) {
+				failedOnce = true;
+				throw new Error("teardown boom");
+			}
+			return realCleanup(predicate);
+		};
+
+		const fired = await f.runtime.fire(["w1"]);
+		expect(fired.ok, `the post-commit failure must stay visible to the caller: ${JSON.stringify(fired)}`).toBe(false);
+		expect(fired.message, `the original teardown error must not be swallowed: ${fired.message}`).toContain("teardown boom");
+		expect(loadTeam(f.paths).members.w1, "the member must already be committed as removed").toBeUndefined();
+		expect(f.barrier("boss"), "the wait barrier must still be settled and released").toBeFalsy();
+		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
+		const msg = f.bossMsgs[0]!;
+		expect(msg.delivery, `the aggregate receipt keeps the queue delivery: ${JSON.stringify(msg)}`).toBe("queue");
+		expect(msg.text, `the receipt must carry the cancelled closeout: ${msg.text}`).toContain("stopped/cancelled");
+		expect(msg.text, `no WAIT OVER double wake may be emitted: ${msg.text}`).not.toContain("WAIT OVER");
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("a throwing waiter notification after a committed stop is attempted only once (no duplicate delivery in the catch path)", async () => {
+	const f = makeRuntime("notify-throw-once");
+	try {
+		f.openGate("w1");
+		const a = await f.runtime.talk("w1", "subtask A");
+		f.runtime.armWaitBarrier("boss", { tasks: [a.taskId], mode: "all" });
+		f.runtime.setBossState("waiting");
+		const tasks = (f.runtime as unknown as { tasks: { notifyStoppedTasks(items: unknown): void } }).tasks;
+		let attempts = 0;
+		tasks.notifyStoppedTasks = () => {
+			attempts += 1;
+			throw new Error("notify boom");
+		};
+
+		const fired = await f.runtime.fire(["w1"]);
+		expect(attempts, `the notification must be attempted exactly once: ${attempts}`).toBe(1);
+		expect(fired.ok, `the notification error must stay visible to the caller: ${JSON.stringify(fired)}`).toBe(false);
+		expect(fired.message, `the notification error must not be swallowed: ${fired.message}`).toContain("notify boom");
+		expect(loadTeam(f.paths).members.w1, "the member must already be committed as removed").toBeUndefined();
 		await f.shutdown();
 	} finally {
 		rmSync(f.dir, { recursive: true, force: true });

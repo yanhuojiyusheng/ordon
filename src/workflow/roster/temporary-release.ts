@@ -60,6 +60,7 @@ export interface TemporaryReleaseHooks {
 			stopped: ReadonlySet<string>,
 			assigned: readonly StoppedAssigned[],
 			targets: readonly StoppedTargetIdentity[],
+			markCommitted: () => void,
 		) => T,
 	): Promise<T>;
 	clearStoppedLedger(stopped: ReadonlySet<string>, assigned: readonly StoppedAssigned[]): UnifiedTaskRecord[];
@@ -157,7 +158,7 @@ export async function fireArchivedMembersForHost(
 			`Temporary pool released ${member.codename}(${member.name}); archived without recall.`,
 		);
 	});
-	return hooks.stopMemberWork(unique, (stopped, assigned, targets) => {
+	return hooks.stopMemberWork(unique, (stopped, assigned, targets, markCommitted) => {
 		let fired: Member[] = [];
 		let removedStopped: UnifiedTaskRecord[] = [];
 		const cleanup = hooks.commitRosterChange((disk) => {
@@ -172,8 +173,16 @@ export async function fireArchivedMembersForHost(
 		}, () => {
 			removedStopped = hooks.clearStoppedLedger(stopped, assigned);
 		});
+		markCommitted();
 		hooks.flushStoppedTaskHistory(removedStopped, "member released with temporary pool; task stopped");
-		const archived = hooks.flushArchives(archives);
+		const postCommitWarnings: string[] = [];
+		let archived: Array<{ file: ArchiveFile; path: string }> = [];
+		try {
+			archived = hooks.flushArchives(archives);
+		} catch (error) {
+			// Post-commit archive write failure is a wrap-up warning: the roster is already final, so teardown and waiter notification must still run.
+			postCommitWarnings.push(`failed to write member archive: ${(error as Error).message}`);
+		}
 		const actorLabel = actor === "system" ? "⚙ steward" : actor === "boss" ? "boss" : host.codenameOf(actor);
 		finalizeArchivedMemberTeardown(host, fired, {
 			actor,
@@ -187,8 +196,9 @@ export async function fireArchivedMembersForHost(
 			targets,
 			message: [
 				`Released ${list} (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
-				`Archived: ${archived.map((entry) => entry.path).join(", ")}`,
+				...(archived.length > 0 ? [`Archived: ${archived.map((entry) => entry.path).join(", ")}`] : []),
 				...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
+				...postCommitWarnings.map((w) => `⚠ ${w}`),
 			].join("\n"),
 		};
 	}).catch((error: Error) => ({ ok: false as const, message: error.message }));
@@ -545,7 +555,7 @@ export async function autoReleaseTemporaryMemberForHost(
 			`Temporary member ${member.codename} completed assigned work and was released automatically.`,
 		);
 		const triggerActor = options.actor ?? "boss";
-		const out = await hooks.stopMemberWork([name], (stopped, assigned) => {
+		const out = await hooks.stopMemberWork([name], (stopped, assigned, _targets, markCommitted) => {
 			let fired: Member[] = [];
 			let removedStopped: UnifiedTaskRecord[] = [];
 			hooks.commitRosterChange((disk) => {
@@ -580,8 +590,16 @@ export async function autoReleaseTemporaryMemberForHost(
 			}, () => {
 				removedStopped = hooks.clearStoppedLedger(stopped, assigned);
 			});
+			markCommitted();
 			hooks.flushStoppedTaskHistory(removedStopped, "temporary member auto-released");
-			hooks.flushArchives([archive]);
+			const postCommitWarnings: string[] = [];
+			try {
+				hooks.flushArchives([archive]);
+			} catch (error) {
+				const message = `failed to write member archive: ${(error as Error).message}`;
+				postCommitWarnings.push(message);
+				host.onWarning(`Temporary release of ${member.name}: ${message}`);
+			}
 			finalizeArchivedMemberTeardown(host, fired, {
 				actor: "system",
 				actorLabel: "⚙ steward",
@@ -590,7 +608,10 @@ export async function autoReleaseTemporaryMemberForHost(
 			});
 			return {
 				released: true,
-				note: `[temp released] Auto-released temporary member ${member.codename}(${member.name}) (deliverables and history preserved).`,
+				note: [
+					`[temp released] Auto-released temporary member ${member.codename}(${member.name}) (deliverables and history preserved).`,
+					...postCommitWarnings.map((w) => `⚠ ${w}`),
+				].join("\n"),
 			};
 		}).catch(() => ({ released: false as const }));
 		return out;
@@ -855,7 +876,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 			),
 		);
 
-		const out = await hooks.stopMemberWork(memberNames, (stopped, assigned) => {
+		const out = await hooks.stopMemberWork(memberNames, (stopped, assigned, _targets, markCommitted) => {
 			let fired: Member[] = [];
 			let removedStopped: UnifiedTaskRecord[] = [];
 			hooks.commitRosterChange((disk) => {
@@ -919,8 +940,17 @@ export async function autoDissolveTemporaryDepartmentForHost(
 			}, () => {
 				removedStopped = hooks.clearStoppedLedger(stopped, assigned);
 			});
+			markCommitted();
 			hooks.flushStoppedTaskHistory(removedStopped, `temporary department "${deptName}" auto-dissolved`);
-			const flushedArchives = hooks.flushArchives(archives);
+			const postCommitWarnings: string[] = [];
+			let flushedArchives: Array<{ file: ArchiveFile; path: string }> = [];
+			try {
+				flushedArchives = hooks.flushArchives(archives);
+			} catch (error) {
+				const message = `failed to write member archive: ${(error as Error).message}`;
+				postCommitWarnings.push(message);
+				host.onWarning(`Temporary department dissolve of "${deptName}": ${message}`);
+			}
 			const flushedByDept = new Map<string, Array<{ file: ArchiveFile; path: string }>>();
 			for (const item of flushedArchives) {
 				const dName = item.file.department || deptName;
@@ -940,7 +970,10 @@ export async function autoDissolveTemporaryDepartmentForHost(
 			const subNote = subDepts.length > 0 ? ` (including sub-department(s): ${subDepts.join(", ")})` : "";
 			return {
 				released: true,
-				note: `[temp released] Temporary department "${deptName}"${subNote} auto-dissolved (${who}; deliverables, archives, and history preserved).`,
+				note: [
+					`[temp released] Temporary department "${deptName}"${subNote} auto-dissolved (${who}; deliverables, archives, and history preserved).`,
+					...postCommitWarnings.map((w) => `⚠ ${w}`),
+				].join("\n"),
 			};
 		}).catch(() => ({ released: false as const }));
 		return out;

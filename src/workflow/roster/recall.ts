@@ -380,7 +380,9 @@ export function flushStoppedTaskHistoryForHost(
 	}
 }
 
-/** `finish`'s third argument is the member identity actually resolved by this stop (`name` + that generation): who is stopped is judged by this snapshot. */
+/** `finish`'s third argument is the member identity actually resolved by this stop (`name` + that generation): who is stopped is judged by this snapshot.
+ * The fourth argument marks the irreversible commit boundary (roster commit + ledger cleanup): failures before it restore the tasks and send no waiter
+ * notification; failures after it still notify/settle waiters (the stop is final) and surface the original error unchanged. */
 export async function stopMemberWorkForHost<T>(
 	host: RuntimeHost,
 	names: string[],
@@ -388,6 +390,7 @@ export async function stopMemberWorkForHost<T>(
 		stopped: ReadonlySet<string>,
 		assigned: readonly StoppedAssigned[],
 		targets: readonly StoppedTargetIdentity[],
+		markCommitted: () => void,
 	) => T,
 ): Promise<T> {
 	const snapshots = names.map((name) => {
@@ -434,6 +437,24 @@ export async function stopMemberWorkForHost<T>(
 				target: task.target,
 				...(task.assigner !== undefined ? { assigner: task.assigner } : {}),
 			}));
+		// Commit boundary: the finish callback marks it once the roster commit (and ledger cleanup) is final. Only then may waiters be
+		// notified; a pre-commit failure restores the tasks and must not wake anyone, while a post-commit wrap-up failure must still notify.
+		let committed = false;
+		let notified = false;
+		const markCommitted = () => {
+			committed = true;
+		};
+		const notifyStopped = () => {
+			// Single attempt only: if the notification itself throws (e.g. mid-way through settling several owners), the catch path
+			// must not run it a second time and duplicate deliveries to owners that were already notified.
+			if (notified) return;
+			notified = true;
+			host.notifyStoppedTasks(interrupted);
+			// `notifyWaitersTaskEnded` already runs `checkWaitStalls(wokenOwners)` for non-empty items (so those owners are settled
+			// and marked as woken, never re-woken as orphans); only when nothing was interrupted (e.g. firing an idle member) does
+			// that sweep never run, so trigger it here for other waiters. While paused/stopped `checkWaitStalls` is a no-op anyway.
+			if (interrupted.length === 0) host.checkWaitStalls();
+		};
 		// `release()`'s try/finally wraps "stop + re-validation + in-lock commit + ledger cleanup" as a whole: the abort itself counts as the stop,
 		// and releasing early would let others' pause/recall slip through the lock in the meantime.
 		try {
@@ -474,15 +495,22 @@ export async function stopMemberWorkForHost<T>(
 				stopped,
 				assignedSnapshot,
 				snapshots.map((snapshot) => ({ name: snapshot.name, generation: snapshot.generation ?? 1 })),
+				markCommitted,
 			);
 			// The stop is final (roster re-validated and committed, ledger cleared): only now settle wait barriers and wake assigners.
-			host.notifyStoppedTasks(interrupted);
-			// `notifyWaitersTaskEnded` already runs `checkWaitStalls(wokenOwners)` for non-empty items (so those owners are settled
-			// and marked as woken, never re-woken as orphans); only when nothing was interrupted (e.g. firing an idle member) does
-			// that sweep never run, so trigger it here for other waiters. While paused/stopped `checkWaitStalls` is a no-op anyway.
-			if (interrupted.length === 0) host.checkWaitStalls();
+			notifyStopped();
 			return result;
 		} catch (error) {
+			if (committed) {
+				// Post-commit wrap-up failure (e.g. archive write): the stop is already final, so waiters must still be notified/settled
+				// (never leave a wait barrier hanging), and the original error is surfaced unchanged (never swallowed, never rolled back).
+				try {
+					notifyStopped();
+				} catch (notifyError) {
+					host.onWarning(`Waiter notification after a committed stop failed: ${(notifyError as Error).message}`);
+				}
+				throw error;
+			}
 			// Stop/re-validation failure: the member is still on duty and not a byte of disk ledger changed, so same-generation tasks must be able to continue in this process;
 			// a new generation never takes over. The generation is **read from disk right now**: in the stop window a member may have been re-hired as a new generation / paused / moved department,
 			// and restoring from the pre-stop snapshot would resurrect work others have already invalidated. If the disk read fails, fall back to the in-memory team.
@@ -528,9 +556,10 @@ export async function stopWorkForHost(host: RuntimeHost, target: string): Promis
 	if (!names.length) return { ok: true, message: "no member tasks to stop", messageZh: "没有成员任务可停止" };
 	const who = selected ? selected.member.codename : "all members";
 	const whoZh = selected ? selected.member.codename : "全体成员";
-	return stopMemberWorkForHost(host, names, (stopped, assigned, targets) => {
+	return stopMemberWorkForHost(host, names, (stopped, assigned, targets, markCommitted) => {
 		// Existing semantics of `/steward stop`: a real shutdown with the member still on the roster, so nothing more must be committed after the ledger cleanup.
 		const removed = clearStoppedLedgerForHost(host, stopped, assigned);
+		markCommitted();
 		flushStoppedTaskHistoryForHost(host, removed, "task stopped manually");
 		return {
 			ok: true,
@@ -664,7 +693,7 @@ export async function fireForHost(
 	// Temporary departments that lose their manager by this firing: their staff carry the departure marker, but no
 	// event fires until some task/bg_task/worktree settles, so schedule the release sweep for the live session.
 	const temporaryVacated: string[] = [];
-	const out = await stopMemberWorkForHost(host, unique, (stopped, assigned, targets) => {
+	const out = await stopMemberWorkForHost(host, unique, (stopped, assigned, targets, markCommitted) => {
 		let fired: Member[] = [];
 		let vacated: Array<{ name: string; manager: string }> = [];
 		let removedStopped: UnifiedTaskRecord[] = [];
@@ -701,9 +730,17 @@ export async function fireForHost(
 			// In-lock, after `saveTeamNow`: the ledger is only touched once the roster is final. Ledger deletion is irreversible and one step early may delete others' work.
 			removedStopped = clearStoppedLedgerForHost(host, stopped, assigned);
 		});
+		markCommitted();
 		flushStoppedTaskHistoryForHost(host, removedStopped, "member on temporary leave; task stopped");
-		const archived = flushArchivesForHost(host, archives);
 		const postCommitWarnings: string[] = [];
+		let archived: Array<{ file: ArchiveFile; path: string }> = [];
+		try {
+			archived = flushArchivesForHost(host, archives);
+		} catch (error) {
+			// Post-commit archive write failure is a wrap-up warning: the roster is already final, so the remaining teardown
+			// (handover barrier, tracker drop, context broadcast) and the waiter notification must still run.
+			postCommitWarnings.push(`failed to write member archive: ${(error as Error).message}`);
+		}
 		for (const dept of vacated) {
 			try {
 				vacateDepartment(host.paths, dept.name, dept.manager);
@@ -747,7 +784,7 @@ export async function fireForHost(
 			targets,
 			message: [
 				`Put ${list} on temporary leave (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
-				`Archived: ${archived.map((entry) => entry.path).join(", ")}`,
+				...(archived.length > 0 ? [`Archived: ${archived.map((entry) => entry.path).join(", ")}`] : []),
 				`Can be recalled within ${Math.round(RECALL_WINDOW_MS / 60000)} min: ${fired.map((member) => `/steward recall ${member.name}`).join(", ")}; otherwise they leave automatically.`,
 				// Roster persisted but ledger cleanup or handover registration failed: boss must see "members paused but the wrap-up has warnings"; never report failure falsely or skip the memory cleanup.
 				...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
@@ -1046,7 +1083,7 @@ export async function suspendDepartmentForHost(
 	});
 	let beforeBindings = new Map<string, string>();
 	let promotedChildDepartments: string[] = [];
-	const out = await stopMemberWorkForHost(host, names, (stopped, assigned, targets) => {
+	const out = await stopMemberWorkForHost(host, names, (stopped, assigned, targets, markCommitted) => {
 		let fired: Member[] = [];
 		let manager: string | undefined;
 		let removedStopped: UnifiedTaskRecord[] = [];
@@ -1083,22 +1120,34 @@ export async function suspendDepartmentForHost(
 		}, () => {
 			removedStopped = clearStoppedLedgerForHost(host, stopped, assigned);
 		});
+		markCommitted();
 		flushStoppedTaskHistoryForHost(host, removedStopped, "department dissolved; task stopped");
+		const postCommitWarnings: string[] = [];
 		const boardRead = readDepartmentBoardResult(host.paths, department);
 		const boardContent = boardRead.warning ? "" : boardRead.text;
-		const archive = writeDepartmentArchive(
-			host.paths,
-			department,
-			flushArchivesForHost(host, archives),
-			note || "department dissolved; all members on temporary leave",
-			{ board: boardRead.warning ?? boardContent },
-		);
-		if (boardContent.trim()) {
-			saveDepartmentBoardSnapshot(host.paths, department, boardContent, deadline);
-		} else {
-			removeDepartmentBoardSnapshot(host.paths, department);
+		let archive: string | undefined;
+		try {
+			archive = writeDepartmentArchive(
+				host.paths,
+				department,
+				flushArchivesForHost(host, archives),
+				note || "department dissolved; all members on temporary leave",
+				{ board: boardRead.warning ?? boardContent },
+			);
+		} catch (error) {
+			// Post-commit archive write failure is a wrap-up warning: the roster is already final, so the remaining teardown
+			// (handover barrier, tracker drop, context broadcast) and the waiter notification must still run.
+			postCommitWarnings.push(`failed to write department archive: ${(error as Error).message}`);
 		}
-		const postCommitWarnings: string[] = [];
+		try {
+			if (boardContent.trim()) {
+				saveDepartmentBoardSnapshot(host.paths, department, boardContent, deadline);
+			} else {
+				removeDepartmentBoardSnapshot(host.paths, department);
+			}
+		} catch (error) {
+			postCommitWarnings.push(`failed to persist department board snapshot: ${(error as Error).message}`);
+		}
 		if (boardRead.warning) {
 			// When the board is unreadable (permission denied / error placeholder), never store the warning text as the recall snapshot, and never delete the original file and lose manual recovery.
 			postCommitWarnings.push(boardRead.warning);
@@ -1145,19 +1194,19 @@ export async function suspendDepartmentForHost(
 			targets,
 			message: [
 				`Dissolved "${department}"; ${list} put on temporary leave together (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
-				`Archived: ${archive}`,
+				...(archive ? [`Archived: ${archive}`] : []),
 				`Whole department can be recalled within ${Math.round(RECALL_WINDOW_MS / 60000)} min: /steward recall --dept ${department}; otherwise members leave automatically.`,
 				...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
 				...postCommitWarnings.map((w) => `⚠ ${w}`),
 			].join("\n"),
 			messageZh: [
 				`已解散「${department}」，${list} 一起暂离（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
-				`归档：${archive}`,
+				...(archive ? [`归档：${archive}`] : []),
 				`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可整部门召回：/steward recall --dept ${department}；逾期自动离职。`,
 				...(cleanup ? [`⚠ 账本清理未完成（花名册已生效，晚到/残留的工单可能仍挂在账本里）：${cleanup.message}`] : []),
 				...postCommitWarnings.map((w) => `⚠ ${w}`),
 			].join("\n"),
-			archive,
+			...(archive ? { archive } : {}),
 		};
 	}).catch((error: Error) => ({ ok: false, message: error.message }));
 	if (out.ok) await hooks.refreshDissolvedChildDepartments(promotedChildDepartments, beforeBindings);
