@@ -61,6 +61,19 @@ export async function sendTalkForHost(
 	const explicitTaskId = taskIdRaw?.trim() || undefined;
 	const verdict = authorize(host.team, { from, action: "talk", target: targetRaw });
 	if (!verdict.ok) return { ok: false, status: "blocked", message: verdict.reason ?? "talk refused" };
+	// The team-wide pause gate comes before the boss branch: a member talking to boss must not wake the boss while the team is paused
+	// (the documented contract: on a paused team, talk is blocked with `blocked`).
+	if (host.isPaused) {
+		return { ok: false, status: "blocked", message: "The team is paused; call resume (or /steward resume) before messaging members." };
+	}
+	// A sender still held by its own pause record (retry-only, talk-only, or the pause snapshot) must not wake anyone either — boss included.
+	if (from !== "boss" && host.pausedTarget(from, [])) {
+		return {
+			ok: false,
+			status: "blocked",
+			message: `${host.codenameOf(from)}(${from}) is paused; call resume (or /steward resume) before messaging.`,
+		};
+	}
 
 	const fromLabel = from === "boss" ? "boss" : host.codenameOf(from);
 	if (targetRaw.trim() === "boss") {
@@ -91,9 +104,6 @@ export async function sendTalkForHost(
 	const target = locate(host.team, targetRaw);
 	if (!target) return { ok: false, status: "error", message: `Member not found: "${targetRaw}"` };
 	host.assertOpen(target.name);
-	if (host.isPaused) {
-		return { ok: false, status: "blocked", message: "The team is paused; call resume (or /steward resume) before messaging members." };
-	}
 	// Same delivery gate as every other insert path (deliverMemberDirect/deliverSuperiorFollowUp/member-rpc): a per-target pause
 	// (retry-only, talk-only, or the pause snapshot) must never be woken by pool.insert, even while the team-wide switch is off.
 	// The journal fallback is skipped (`tasks = []`): a task that another foreground is running right now is live work, not a pause

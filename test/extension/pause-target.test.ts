@@ -443,6 +443,119 @@ it("talk to a per-target paused member is blocked (no pool.insert wake), and del
 	}
 });
 
+// ---------------------------------------------------------------- talk to boss must obey the pause gate too
+it("talk to boss from a paused member is blocked without waking boss (talk-only, retry, pause snapshot), and works after resume", async () => {
+	const bossWakes: string[] = [];
+	const f = makeRuntime(
+		"talk-boss-gate",
+		[
+			{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+		],
+		{
+			runtime: {
+				deliverToBoss: (text: string) => {
+					bossWakes.push(text);
+				},
+			},
+		},
+	);
+	try {
+		const { runtime, team } = f;
+		// Baseline: unpaused manager talk to boss succeeds and wakes boss; boss as sender is unaffected by the member gate.
+		const before = await runtime.sendTalk("m1", "boss", "a question before the pause");
+		expect(before.ok, `unpaused talk to boss must succeed, actual: ${JSON.stringify(before)}`).toBe(true);
+		expect(
+			bossWakes.some((text) => text.includes("a question before the pause")),
+			`unpaused talk to boss must reach boss, actual: ${JSON.stringify(bossWakes.map((text) => text.slice(0, 40)))}`,
+		).toBe(true);
+		const bossTalk = await runtime.sendTalk("boss", "w1", "boss to worker while running");
+		expect(bossTalk.ok, `boss as sender must not be blocked, actual: ${JSON.stringify(bossTalk)}`).toBe(true);
+
+		// (1) talk-only pause: pauseWork leaves m1 in pausedTalkMembers under the team-wide switch, and talk to boss must be blocked.
+		runtime.tracker.begin("m1");
+		const paused = await runtime.pauseWork("talk-boss gate");
+		expect(paused.ok && runtime.isPaused, `setup: team paused, actual: ${JSON.stringify(paused)}`).toBe(true);
+		expect(view(runtime).pausedTalkMembers.includes("m1"), "setup: m1 is a talk-only paused member").toBe(true);
+		bossWakes.length = 0;
+		const talkOnlyBlocked = await runtime.sendTalk("m1", "boss", "talk boss while talk-only paused");
+		expect(
+			!talkOnlyBlocked.ok && talkOnlyBlocked.status === "blocked",
+			`talk to boss must be blocked while the team is paused, actual: ${JSON.stringify(talkOnlyBlocked)}`,
+		).toBe(true);
+		await tick(30);
+		expect(
+			bossWakes.length,
+			`a blocked talk must not deliver to boss, actual: ${JSON.stringify(bossWakes)}`,
+		).toBe(0);
+
+		// Resume reopens talk to boss.
+		const resumed = await runtime.resumeWork();
+		expect(
+			resumed.ok && resumed.resumedMembers.includes("m1"),
+			`setup: resume wakes m1, actual: ${JSON.stringify(resumed)}`,
+		).toBe(true);
+		bossWakes.length = 0;
+		const afterResume = await runtime.sendTalk("m1", "boss", "a question after the resume");
+		expect(afterResume.ok, `talk to boss must work after resume, actual: ${JSON.stringify(afterResume)}`).toBe(true);
+		expect(
+			bossWakes.some((text) => text.includes("a question after the resume")),
+			`talk after resume must reach boss, actual: ${JSON.stringify(bossWakes.map((text) => text.slice(0, 40)))}`,
+		).toBe(true);
+
+		// (2) Retry-only pause record with the team-wide switch off: the paused member must not wake boss either.
+		runtime.tracker.markPaused("m1");
+		view(runtime).retryMembers.set("m1", team.members.m1!.generation ?? 1);
+		expect(runtime.isPaused, "setup: the team-wide switch is off in the retry-only state").toBe(false);
+		expect(runtime.pausedTarget("m1"), "setup: m1 is a paused target").toBe(true);
+		bossWakes.length = 0;
+		const retryBlocked = await runtime.sendTalk("m1", "boss", "talk boss while retry-only paused");
+		expect(
+			!retryBlocked.ok && retryBlocked.status === "blocked",
+			`a retry-only paused member must not talk to boss, actual: ${JSON.stringify(retryBlocked)}`,
+		).toBe(true);
+		await tick(30);
+		expect(
+			bossWakes.length,
+			`a retry-only paused member must not deliver to boss, actual: ${JSON.stringify(bossWakes)}`,
+		).toBe(0);
+		runtime.tracker.finish("m1", undefined, true);
+		view(runtime).retryMembers.clear();
+
+		// (3) Pause snapshot: a member holding an in-flight task in the pause snapshot is blocked the same way.
+		await runtime.talk("m1", "work paused in the snapshot");
+		await runtime.pauseWork("snapshot gate");
+		expect(
+			view(runtime).pausedTasks.some((entry) => entry.target === "m1"),
+			`setup: m1's task is in the pause snapshot, actual: ${JSON.stringify(view(runtime).pausedTasks.map((entry) => entry.target))}`,
+		).toBe(true);
+		bossWakes.length = 0;
+		const snapshotBlocked = await runtime.sendTalk("m1", "boss", "talk boss while in the pause snapshot");
+		expect(
+			!snapshotBlocked.ok && snapshotBlocked.status === "blocked",
+			`a snapshot-paused member must not talk to boss, actual: ${JSON.stringify(snapshotBlocked)}`,
+		).toBe(true);
+		await tick(30);
+		expect(
+			bossWakes.length,
+			`a snapshot-paused member must not deliver to boss, actual: ${JSON.stringify(bossWakes)}`,
+		).toBe(0);
+		await runtime.resumeWork();
+		bossWakes.length = 0;
+		const resumedSnapshotTalk = await runtime.sendTalk("m1", "boss", "manager asks boss after snapshot resume");
+		expect(
+			resumedSnapshotTalk.ok,
+			`m1 talk to boss must work after the snapshot resume, actual: ${JSON.stringify(resumedSnapshotTalk)}`,
+		).toBe(true);
+		expect(
+			bossWakes.some((text) => text.includes("manager asks boss after snapshot resume")),
+			`talk after the snapshot resume must reach boss, actual: ${JSON.stringify(bossWakes.map((text) => text.slice(0, 40)))}`,
+		).toBe(true);
+	} finally {
+		dispose(f);
+	}
+});
+
 // ---------------------------------------------------------------- F9: a zero-task resume must replay the handover ledger too
 it("F9: resuming with zero tasks must replay the handover book (a paused manager back to idle flushes its backlog exactly once)", async () => {
 	const f = makeRuntime("f9", [
