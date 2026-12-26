@@ -1,8 +1,9 @@
-name: Nightly TUI E2E
+name: Release TUI E2E
 
 on:
-  schedule:
-    - cron: '23 18 * * *'
+  push:
+    tags:
+      - 'v[0-9]*'
   workflow_dispatch:
 
 permissions:
@@ -10,7 +11,7 @@ permissions:
 
 jobs:
   tui:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.ref_type == 'tag' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -38,7 +39,7 @@ jobs:
           STEWARD_E2E_ARTIFACTS: ${{ runner.temp }}/e2e-artifacts/${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           if [[ -z "$OPENAI_API_KEY" ]]; then
-            echo '::notice::Set the OPENAI_API_KEY repository secret to enable the nightly TUI test.'
+            echo '::notice::Set the OPENAI_API_KEY repository secret to enable the release TUI E2E test.'
             exit 0
           fi
           mkdir -p "$PI_CODING_AGENT_DIR"
@@ -49,7 +50,7 @@ jobs:
         if: failure() && steps.e2e.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
-          name: nightly-tui-e2e-artifacts
+          name: tui-e2e-artifacts
           # 明确列两份证据文件，别把整个目录（含会话账本）带走。
           path: |
             ${{ runner.temp }}/e2e-artifacts/${{ github.run_id }}-${{ github.run_attempt }}/screen.log
