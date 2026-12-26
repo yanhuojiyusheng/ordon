@@ -1714,11 +1714,18 @@ it("quiesce batch: each released barrier routes its own task id, not the first e
 			barriers(rt).arm("m1", [b]);
 			const internals = rt as unknown as {
 				pending: Map<string, { taskId: string; target: string; assigner: string; cancellation: AbortController }>;
-				tasks: { quiesceTasks(taskIds: ReadonlySet<string>): number };
+				tasks: {
+					quiesceTasks(taskIds: ReadonlySet<string>): number;
+					notifyStoppedTasks(items: ReadonlyArray<{ taskId: string; target: string; assigner?: string }>): void;
+				};
 			};
 			internals.pending.set(a, { taskId: a, target: "w1", assigner: "boss", cancellation: new AbortController() });
 			internals.pending.set(b, { taskId: b, target: "w2", assigner: "m1", cancellation: new AbortController() });
 			expect(internals.tasks.quiesceTasks(new Set([a, b])), "both pending tasks were quiesced").toBe(2);
+			internals.tasks.notifyStoppedTasks([
+				{ taskId: a, target: "w1", assigner: "boss" },
+				{ taskId: b, target: "w2", assigner: "m1" },
+			]);
 			const items = batchOf(rt, "m1", "queue");
 			expect(items.length, `the released barrier must deliver one aggregate: ${JSON.stringify(items)}`).toBe(1);
 			expect(items[0]!.taskId, "the barrier receipt must carry its own task id").toBe(b);

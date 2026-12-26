@@ -425,10 +425,19 @@ export async function stopMemberWorkForHost<T>(
 		// (`queueTask`'s finally), so on re-validation failure this snapshot must put them back into the map — taskIds alone cannot be restored.
 		const quiesced = new Map<string, QueuedTask>();
 		for (const [id, task] of host.pending) if (stopped.has(id)) quiesced.set(id, task);
+		// Waiter notifications are deferred until the stop is confirmed: a failed re-validation restores these tasks, and a settled
+		// wait barrier or an already-delivered "stopped/cancelled" notice cannot be rolled back. Snapshot the affected tasks first.
+		const interrupted = [...quiesced]
+			.filter(([, task]) => !task.cancellation.signal.aborted)
+			.map(([taskId, task]) => ({
+				taskId,
+				target: task.target,
+				...(task.assigner !== undefined ? { assigner: task.assigner } : {}),
+			}));
 		// `release()`'s try/finally wraps "stop + re-validation + in-lock commit + ledger cleanup" as a whole: the abort itself counts as the stop,
 		// and releasing early would let others' pause/recall slip through the lock in the meantime.
 		try {
-			// Early phase (stop): **only cut the result channel** (`cancellation.abort()` + cancellation notice), precisely by taskId,
+			// Early phase (stop): **only cut the result channel** (`cancellation.abort()`), precisely by taskId,
 			// and **do not remove pending** — task identity must live until the re-validation verdict (same-generation tasks must keep being handleable on failure).
 			// It must run before `pool.abort`: a cancelled turn still delivers a reply after `release()`,
 			// and with the signal not yet cut, a late reply could settle (write a report + send a receipt to boss).
@@ -461,11 +470,14 @@ export async function stopMemberWorkForHost<T>(
 			// are left to finish, after the in-lock commit (`clearStoppedLedger`). Here only the "taskIds that really belonged to this generation before the stop" are handed over.
 			// The handed-over `targets` trust only the pre-stop roster snapshot: the request says a codename, and even if that codename was reassigned to someone else meanwhile,
 			// this remains "the one actually stopped and which generation it was then"; the caller need not guess afterwards via `locate`.
-			return finish(
+			const result = finish(
 				stopped,
 				assignedSnapshot,
 				snapshots.map((snapshot) => ({ name: snapshot.name, generation: snapshot.generation ?? 1 })),
 			);
+			// The stop is final (roster re-validated and committed, ledger cleared): only now settle wait barriers and wake assigners.
+			host.notifyStoppedTasks(interrupted);
+			return result;
 		} catch (error) {
 			// Stop/re-validation failure: the member is still on duty and not a byte of disk ledger changed, so same-generation tasks must be able to continue in this process;
 			// a new generation never takes over. The generation is **read from disk right now**: in the stop window a member may have been re-hired as a new generation / paused / moved department,

@@ -1029,6 +1029,72 @@ it("blind spot A (policy A1): when a subordinate task is stopped by stopWork or 
 	}
 });
 
+it("stop re-validation failure after quiesce keeps the wait barrier and sends no false cancelled notice", async () => {
+	// Red/green: `quiesceTasks` settled wait barriers and sent the "stopped/cancelled" notice before the roster re-validation.
+	// When a concurrent roster change (here: another foreground moves w1 to boss-direct inside the stop window) fails that
+	// re-validation, `recoverQuiesced` restores the task, but the released barrier and the delivered notice cannot be rolled back.
+	const f = makeRuntime("stop-recheck-barrier");
+	const rt2 = new StewardRuntime({ cwd: f.dir, deliverToBoss: () => {}, onChange: () => {} });
+	trackRuntime(rt2);
+	try {
+		f.openGate("w1");
+		const a = await f.runtime.talk("w1", "subtask A");
+		f.runtime.armWaitBarrier("boss", { tasks: [a.taskId], mode: "all" });
+		f.runtime.setBossState("waiting");
+		expect(f.barrier("boss")?.remaining, "precondition: the barrier tracks the task").toBe(1);
+		f.bossMsgs.length = 0;
+		// Concurrent foreground move: same generation, different department -> re-validation throws after quiesce.
+		f.runtime.pool.abort = async () => {
+			await rt2.moveMembers("direct", ["w1"], { actor: "boss" });
+		};
+
+		const stopped = await f.runtime.stopWork("w1");
+		expect(stopped.ok, `the stop must fail on the roster change: ${JSON.stringify(stopped)}`).toBe(false);
+		expect(stopped.message, `the failure should name the roster change: ${stopped.message}`).toContain("Roster changed for w1");
+		// The restored task must still be awaited: barrier intact, no fake "stopped/cancelled" delivery.
+		expect(f.barrier("boss")?.remaining, "the barrier must still track the restored task").toBe(1);
+		expect(
+			!f.bossMsgs.some((msg) => msg.text.includes("stopped/cancelled")),
+			`no false cancelled notice may be delivered: ${JSON.stringify(f.bossMsgs)}`,
+		).toBeTruthy();
+		const pending = (f.runtime as unknown as { pending: Map<string, { cancellation: AbortController }> }).pending;
+		expect(pending.has(a.taskId), "the restored task must be pending again").toBe(true);
+		expect(!pending.get(a.taskId)!.cancellation.signal.aborted, "the restored task must carry a fresh cancel signal").toBe(true);
+		await f.shutdown();
+	} finally {
+		rt2.stop();
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+it("stop re-validation failure after quiesce does not wake a mode=any waiting assigner with a false cancelled notice", async () => {
+	const f = makeRuntime("stop-recheck-any");
+	const rt2 = new StewardRuntime({ cwd: f.dir, deliverToBoss: () => {}, onChange: () => {} });
+	trackRuntime(rt2);
+	try {
+		f.openGate("w1");
+		const a = await f.runtime.talk("w1", "subtask A");
+		f.runtime.setBossState("waiting");
+		f.bossMsgs.length = 0;
+		f.runtime.pool.abort = async () => {
+			await rt2.moveMembers("direct", ["w1"], { actor: "boss" });
+		};
+
+		const stopped = await f.runtime.stopWork("w1");
+		expect(stopped.ok, `the stop must fail on the roster change: ${JSON.stringify(stopped)}`).toBe(false);
+		expect(
+			!f.bossMsgs.some((msg) => msg.text.includes(a.taskId) && msg.text.includes("stopped/cancelled")),
+			`a waiting assigner must not receive a false cancelled notice: ${JSON.stringify(f.bossMsgs)}`,
+		).toBeTruthy();
+		const pending = (f.runtime as unknown as { pending: Map<string, { cancellation: AbortController }> }).pending;
+		expect(pending.has(a.taskId) && !pending.get(a.taskId)!.cancellation.signal.aborted, "the restored task must stay resumable").toBe(true);
+		await f.shutdown();
+	} finally {
+		rt2.stop();
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
 it("blind spot B: when task wrap-up exits early on an externally deleted row or an ownership rejection it fabricates no delivery but still releases the waiting barrier", async () => {
 	const f = makeRuntime("blindspot-b");
 	try {

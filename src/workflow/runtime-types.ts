@@ -517,8 +517,10 @@ export interface RuntimeHost {
 	blockedFromEditing(): string | undefined;
 	pendingApproval(): HireRequest | undefined;
 	cancelTasks(targets?: ReadonlySet<string>): number;
-	/** /** Cut only the result channel (abort signal + cancellation notice), keyed precisely by taskId; pending entries are left alone. */
+	/** /** Cut only the result channel (abort signal), keyed precisely by taskId; pending entries are left alone and waiters are not notified until the stop is confirmed. */
 	quiesceTasks(taskIds: ReadonlySet<string>): number;
+	/** /** Waiter wrap-up (barrier settle + assigner wake) for tasks whose stop is confirmed; must run only after roster validation/commit succeeds. */
+	notifyStoppedTasks(items: ReadonlyArray<{ taskId: string; target: string; assigner?: string }>): void;
 	/** /** After a failed review, restore same-generation tasks to a resumable state (from the entry snapshot taken before they were stopped; newer generations do not take over). */
 	recoverQuiesced(quiesced: ReadonlyMap<string, QueuedTask>, generations: ReadonlyMap<string, number>): Promise<number>;
 	/** /** Single choke point for cross-controller writes to pending/concurrentTasks: clear the in-memory tracking entry by taskId. */

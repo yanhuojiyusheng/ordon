@@ -394,7 +394,7 @@ export class TaskController {
 	}
 
 	/**
-	 * Cut only the "result channel": **drop the pending identity + abort the signal + cancellation notice**, not a single word of the ledger changes.
+	 * Cut only the "result channel": **drop the pending identity + abort the signal**, not a single word of the ledger changes.
 	 *
 	 * The difference from `cancelTasks` is the match key: here it is precise by **taskId** rather than `task.target`'s name —
 	 * a same-name new generation already registered in pending during the stop window must never be hit by name.
@@ -405,30 +405,37 @@ export class TaskController {
 	 * the queued turn that has not started yet reads the new controller after resume, `active()` becomes true, and **the old turn revives**.
 	 * So the old identity is cleaned out here (the old turn's next checkpoint necessarily exits on `pending.get(taskId) !== pending`),
 	 * and on recovery failure `recoverQuiesced` re-queues with a **new object**.
+	 *
+	 * Waiter notifications are **not** sent here: this runs before the roster re-validation/commit, and a failed re-validation
+	 * restores these tasks while a settled wait barrier or an already-delivered "stopped/cancelled" notice cannot be rolled back.
+	 * The caller sends them via `notifyStoppedTasks` only once the stop is confirmed.
 	 */
 	quiesceTasks(taskIds: ReadonlySet<string>): number {
 		let cancelled = 0;
-		const interrupted: Array<{ taskId: string; target: string; assigner?: string }> = [];
-		const stoppedTargets = new Set<string>();
 		for (const [taskId, task] of [...this.host.pending]) {
 			if (!taskIds.has(taskId)) continue;
 			this.host.pending.delete(taskId);
 			this.host.concurrentTasks.delete(taskId);
 			if (!task.cancellation.signal.aborted) {
 				task.cancellation.abort();
-				interrupted.push({ taskId, target: task.target, assigner: task.assigner });
-				stoppedTargets.add(task.target);
 				cancelled += 1;
 			}
 		}
-		if (interrupted.length > 0) {
-			this.notifyWaitersTaskEnded(interrupted, {
-				kind: "cancelled",
-				reason: "member paused",
-				skipOwners: stoppedTargets,
-			});
-		}
 		return cancelled;
+	}
+
+	/**
+	 * Waiter wrap-up for a **confirmed** stop (roster re-validation/commit succeeded): settle matching wait barriers and wake
+	 * waiting assigners. Never call this before the stop is final — a failed stop restores the tasks and cannot undo a released
+	 * barrier or a delivered "stopped/cancelled" notice.
+	 */
+	notifyStoppedTasks(items: ReadonlyArray<{ taskId: string; target: string; assigner?: string }>): void {
+		if (items.length === 0) return;
+		this.notifyWaitersTaskEnded(items, {
+			kind: "cancelled",
+			reason: "member paused",
+			skipOwners: new Set(items.map((item) => item.target)),
+		});
 	}
 
 	/**

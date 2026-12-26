@@ -764,6 +764,7 @@ export class StewardRuntime {
 			pendingApproval: () => rt.pendingApproval(),
 			cancelTasks: (targets) => rt.cancelTasks(targets),
 			quiesceTasks: (taskIds) => rt.tasks.quiesceTasks(taskIds),
+			notifyStoppedTasks: (items) => rt.tasks.notifyStoppedTasks(items),
 			recoverQuiesced: (taskIds, generations) => rt.tasks.recoverQuiesced(taskIds, generations),
 			dropTaskTracking: (taskId) => {
 				rt.pending.delete(taskId);
