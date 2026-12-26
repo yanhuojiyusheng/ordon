@@ -64,7 +64,10 @@ export function classifyOrphanWorkflowStepTask(
 		}
 		const node = rec.workflowNodeId ? ownNode(liveWf, rec.workflowNodeId) : undefined;
 		if (!node) {
-			if (isPending && !canCloseDespitePending) return undefined;
+			// While the step task is still actively executing in this process's `host.pending`,
+			// leave ledger cleanup to turn-end wrap-up or workflow cancellation so concurrent
+			// cascade-cancel never sees a vanished row for an in-flight `pending` entry.
+			if (isPending) return undefined;
 			const outcome: "done" | "cancelled" = rec.reportedDone ? "done" : "cancelled";
 			return {
 				reason: "superseded_step",
@@ -77,7 +80,7 @@ export function classifyOrphanWorkflowStepTask(
 		const movedToAnotherTask = node.taskId !== undefined && node.taskId !== rec.taskId;
 		const nodeTerminal = isTerminalNodeState(node.state);
 		if (inHistory || movedToAnotherTask || nodeTerminal) {
-			if (isPending && !canCloseDespitePending) return undefined;
+			if (isPending) return undefined;
 			const outcome: "done" | "cancelled" =
 				rec.reportedDone || node.state === "done" || node.state === "passed" || node.state === "failed"
 					? "done"
