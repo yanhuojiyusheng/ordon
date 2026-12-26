@@ -195,15 +195,18 @@ export interface CapacityBgTaskView {
 export interface ReceiptPayloadContext {
 	/** Task IDs already featured as primary cards/headers inside the receipt body. */
 	coveredTaskIds?: readonly string[];
+	/** Live workflow IDs already featured as primary `[WF DONE]`/`[WF BLOCKED]` cards inside the receipt body. */
+	coveredWorkflowIds?: readonly string[];
 	/** True when the receipt body already includes an inline `[next]` or `Available actions:` recommendation. */
 	hasInlineNext?: boolean;
 }
 
 const ACCEPT_CARD_TASK_RE = /^\[ACCEPT(?: BLOCKED)?\]\s+([A-Za-z0-9._-]+)/gm;
 const RECEIPT_HEADER_TASK_RE = /^\[(?:deliver|reply|report|STALLED)[^\n]*?\(task\s+([A-Za-z0-9._-]+)/gm;
+const WF_CARD_ID_RE = /^\[WF (?:DONE|BLOCKED)\]\s+(wf-[A-Za-z0-9._-]+)/gm;
 const INLINE_NEXT_RE = /^(?:\[next\]\s+|Available actions:)/m;
 
-/** Extract primary covered `taskId`s and inline `[next]` presence from an outbound receipt payload for self-echo suppression. */
+/** Extract primary covered `taskId`s, `wfId`s, and inline `[next]` presence from an outbound receipt payload for self-echo suppression. */
 export function extractReceiptPayloadContext(payload: string): ReceiptPayloadContext {
 	const ids = new Set<string>();
 	for (const re of [ACCEPT_CARD_TASK_RE, RECEIPT_HEADER_TASK_RE]) {
@@ -212,9 +215,15 @@ export function extractReceiptPayloadContext(payload: string): ReceiptPayloadCon
 			if (match[1]) ids.add(match[1]);
 		}
 	}
+	const wfIds = new Set<string>();
+	WF_CARD_ID_RE.lastIndex = 0;
+	for (let match = WF_CARD_ID_RE.exec(payload); match; match = WF_CARD_ID_RE.exec(payload)) {
+		if (match[1]) wfIds.add(match[1]);
+	}
 	const hasInlineNext = INLINE_NEXT_RE.test(payload);
 	return {
 		...(ids.size > 0 ? { coveredTaskIds: [...ids] } : {}),
+		...(wfIds.size > 0 ? { coveredWorkflowIds: [...wfIds] } : {}),
 		...(hasInlineNext ? { hasInlineNext: true } : {}),
 	};
 }
@@ -241,9 +250,11 @@ export interface CapacityInput {
 	payloadContext?: ReceiptPayloadContext;
 	/** Optional count of ready unlanded delivery units per direct department (surfaced on `[ORG]` rows). */
 	readyOutputsByDept?: ReadonlyMap<string, number>;
-	/** Optional count of owner-level workflows awaiting settlement (surfaced on `[ORG]` root header). */
+	/** Optional count of owner-level live workflows currently running (surfaced in `[Capacity]` WF summary). */
+	runningWorkflows?: number;
+	/** Optional count of owner-level workflows awaiting settlement (surfaced on `[ORG]` root header & `[Capacity]`). */
 	awaitingWorkflows?: number;
-	/** Optional count of owner-level blocked workflows (surfaced on `[ORG]` root header). */
+	/** Optional count of owner-level blocked workflows (surfaced on `[ORG]` root header & `[Capacity]`). */
 	blockedWorkflows?: number;
 	/** Optional count of live workflows directly owned by this actor (surfaced on `[ORG]` root header). */
 	ownedWorkflows?: number;
@@ -1458,6 +1469,7 @@ function buildCapacitySignature(
 	poolSummaries: ReadonlyArray<{ name: string; busy: number; total: number; queued: number }>,
 	childSummaries: readonly DeptSummary[],
 	runningBgTasks: ReadonlyArray<CapacityBgTaskView> | undefined,
+	wfCounts?: { running: number; blocked: number; awaiting: number },
 ): string {
 	const bucketSig = (b: RoleBucket) =>
 		`${b.busy.length}/${b.busy.length + b.idle.length}:${[...b.idle].sort().join(",")}`;
@@ -1489,7 +1501,11 @@ function buildCapacitySignature(
 				.map((bg) => `${bg.id}:${bg.tainted ? "1" : "0"}`)
 				.join(",")
 		: "";
-	return `${directPart}||${poolPart}||${deptPart}||${bgPart}`;
+	const wfPart =
+		wfCounts && (wfCounts.running > 0 || wfCounts.blocked > 0 || wfCounts.awaiting > 0)
+			? `r=${wfCounts.running},b=${wfCounts.blocked},a=${wfCounts.awaiting}`
+			: "";
+	return wfPart ? `${directPart}||${poolPart}||${deptPart}||${bgPart}||${wfPart}` : `${directPart}||${poolPart}||${deptPart}||${bgPart}`;
 }
 
 function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputation | undefined {
@@ -1618,6 +1634,18 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		bgChip = `BG ${input.runningBgTasks.length} (${bgSummary}${extra})`;
 	}
 
+	const awaitingWfs = Math.max(0, input.awaitingWorkflows ?? 0);
+	const blockedWfs = Math.max(0, input.blockedWorkflows ?? 0);
+	const runningWfs = Math.max(
+		0,
+		input.runningWorkflows ?? Math.max(0, (input.ownedWorkflows ?? 0) - awaitingWfs - blockedWfs),
+	);
+	const wfParts: string[] = [];
+	if (runningWfs > 0) wfParts.push(`${runningWfs} running`);
+	if (blockedWfs > 0) wfParts.push(`${blockedWfs} blocked`);
+	if (awaitingWfs > 0) wfParts.push(`${awaitingWfs} ready`);
+	const wfChip = wfParts.length > 0 ? `WF ${wfParts.join(" · ")}` : "";
+
 	const renderCapacityLine = (showIdleNames: boolean): string => {
 		const directText = formatDirectBuckets(directBuckets, showIdleNames);
 		const directCombined = [directText, ...poolChips].filter(Boolean).join(" · ");
@@ -1626,13 +1654,20 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 			if (directCombined) segments.push(`direct: ${directCombined}`);
 			segments.push(`depts: ${childSummaries.map((s) => formatDeptSummaryChip(s, showIdleNames)).join(" · ")}`);
 			if (bgChip) segments.push(bgChip);
+			if (wfChip) segments.push(wfChip);
 			return `[Capacity] ${segments.join(" | ")}`;
 		}
 		const flatParts = [directCombined, bgChip].filter(Boolean);
-		return flatParts.length > 0 ? `[Capacity] ${flatParts.join(" · ")}` : "";
+		if (flatParts.length > 0 && wfChip) return `[Capacity] ${flatParts.join(" · ")} | ${wfChip}`;
+		if (flatParts.length > 0) return `[Capacity] ${flatParts.join(" · ")}`;
+		return wfChip ? `[Capacity] ${wfChip}` : "";
 	};
 
-	const capacitySig = buildCapacitySignature(directBuckets, poolSummaries, childSummaries, input.runningBgTasks);
+	const capacitySig = buildCapacitySignature(directBuckets, poolSummaries, childSummaries, input.runningBgTasks, {
+		running: runningWfs,
+		blocked: blockedWfs,
+		awaiting: awaitingWfs,
+	});
 
 	return {
 		isBoss,
@@ -2558,16 +2593,31 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		readyRows.blocked.length > 0 ||
 		unreviewedAcceptCount > 0 ||
 		Boolean(alertLine);
+	const awaitingWfsCount = Math.max(0, input.awaitingWorkflows ?? 0);
+	const blockedWfsCount = Math.max(0, input.blockedWorkflows ?? 0);
+	const runningWfsCount = Math.max(
+		0,
+		input.runningWorkflows ?? Math.max(0, (input.ownedWorkflows ?? 0) - awaitingWfsCount - blockedWfsCount),
+	);
+	const coveredWfCount = input.payloadContext?.coveredWorkflowIds?.length ?? 0;
+	const hasUncoveredPendingWorkflows =
+		runningWfsCount > 0 || blockedWfsCount + awaitingWfsCount > coveredWfCount;
+	const hasUncoveredBlockedWorkflow = blockedWfsCount > coveredWfCount;
 	// Outbound receipt decorations (`payloadContext` supplied) omit `[Capacity]` when there is no active scheduling
-	// context (e.g. a solo finished delivery with zero other open tasks). Standalone snapshot callers without
-	// `payloadContext` keep emitting `[Capacity]` on every change or `forceFull`.
+	// context (e.g. a solo finished delivery with zero other open tasks or unhandled workflows). Standalone snapshot
+	// callers without `payloadContext` keep emitting `[Capacity]` on every change or `forceFull`.
 	const allowCapacityLine =
 		input.payloadContext !== undefined
 			? Boolean(
 					forceFull ||
 						alertLine ||
 						uncoveredBlockedCount > 0 ||
-						(capacityChanged && (uncoveredAcceptCount > 0 || totalBusyInScope > 0 || hasRunningBg)),
+						hasUncoveredBlockedWorkflow ||
+						(capacityChanged &&
+							(uncoveredAcceptCount > 0 ||
+								totalBusyInScope > 0 ||
+								hasRunningBg ||
+								hasUncoveredPendingWorkflows)),
 				)
 			: capacityChanged;
 	const capacityLine = allowCapacityLine ? renderCapacityLine(showIdleNames) : "";

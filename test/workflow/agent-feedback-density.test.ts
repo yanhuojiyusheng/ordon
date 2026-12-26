@@ -12,6 +12,9 @@ import {
 	planCapacityFooter,
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.ts";
+import { mutateWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 afterEach(() => {
@@ -164,4 +167,117 @@ it("unified objective dashboard: eliminates self-echo, unnecessary [Capacity], [
 	expect(v2.footer).toContain("[READY]");
 	expect(v2.footer).not.toContain("[Hint]");
 	expect(v2.footer).not.toContain("[Org Hint]");
+});
+
+it("surfaces live owned workflow counts (running/blocked/ready) in [Capacity] footers and wires them from runtime-delivery", async () => {
+	const { team } = makeTeam(true);
+	const now = 2_000_000;
+
+	// 1) Standalone [Capacity] includes `WF 1 running · 1 blocked · 2 ready`
+	const cap = planCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		ownedWorkflows: 4,
+		runningWorkflows: 1,
+		blockedWorkflows: 1,
+		awaitingWorkflows: 2,
+		now,
+	});
+	expect(cap.footer).toContain("[Capacity]");
+	expect(cap.footer).toContain("WF 1 running · 1 blocked · 2 ready");
+
+	// 2) Solo [WF DONE] card suppresses redundant [Capacity] when no other workflow is running/blocked/ready
+	const soloCtx = extractReceiptPayloadContext('[WF DONE] wf-1\nDone\n[next] finish_wf({ wfId: "wf-1" })');
+	expect(soloCtx.coveredWorkflowIds).toEqual(["wf-1"]);
+	const soloWfPlan = planCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		ownedWorkflows: 1,
+		runningWorkflows: 0,
+		blockedWorkflows: 0,
+		awaitingWorkflows: 1,
+		payloadContext: soloCtx,
+		now,
+	});
+	expect(soloWfPlan.footer).toBe("");
+
+	// 3) Unhandled sibling blocked/ready workflow surfaces `[Capacity] ... | WF 1 blocked · 1 ready` on another event!
+	const delta = new FooterDeltaTracker();
+	const siblingBlocked = planCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		ownedWorkflows: 2,
+		runningWorkflows: 0,
+		blockedWorkflows: 1,
+		awaitingWorkflows: 1,
+		payloadContext: soloCtx,
+		deltaTracker: delta,
+		now,
+	});
+	expect(siblingBlocked.footer).toContain("[Capacity]");
+	expect(siblingBlocked.footer).toContain("WF 1 blocked · 1 ready");
+	siblingBlocked.commit();
+
+	// 4) Runtime delivery `buildCapacityInput()` automatically wires owned running/blocked/ready workflows from workflows.json!
+	const dir = freshTemplateRepo("steward-cap-wf-live-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const liveTeam = loadTeam(paths);
+	hireMembers(liveTeam, paths, [
+		{ name: "w1", codename: "Ada", role: "worker", department: "" },
+		{ name: "w2", codename: "Bo", role: "worker", department: "" },
+	]);
+	saveTeam(paths, liveTeam);
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => true,
+		idleCoalesceMs: 0,
+		useConfigNotifyCoalesce: false,
+	});
+	trackRuntime(rt);
+	rt.start();
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		const mk = (id: string, status: "running" | "blocked" | "awaiting_settlement") => ({
+			version: 3 as const,
+			id,
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			entryNodes: ["step"],
+			outputNodes: ["step"],
+			status,
+			nodeOrder: ["step"],
+			nodes: {
+				step: {
+					id: "step",
+					kind: "agent" as const,
+					state: status === "running" ? ("running" as const) : status === "blocked" ? ("blocked" as const) : ("done" as const),
+					target: "w1",
+					pipe: "summary" as const,
+					activations: 1,
+					updatedAt: now,
+				},
+			},
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+			activitySeq: 1,
+			createdAt: now - 1_000,
+			roundStartedAt: now - 1_000,
+			updatedAt: now,
+		});
+		ledger.workflows["wf-run-1"] = mk("wf-run-1", "running");
+		ledger.workflows["wf-blk-1"] = mk("wf-blk-1", "blocked");
+		ledger.workflows["wf-rdy-1"] = mk("wf-rdy-1", "awaiting_settlement");
+		ledger.workflows["wf-rdy-2"] = mk("wf-rdy-2", "awaiting_settlement");
+		markDirty();
+	});
+	const footer = rt.formatCapacityFooter("boss");
+	expect(footer).toContain("[Capacity]");
+	expect(footer).toContain("WF 1 running · 1 blocked · 2 ready");
 });

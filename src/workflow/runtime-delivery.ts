@@ -29,7 +29,8 @@ import { isWorkflowQuiescent } from "./graph-model.js";
 import { readWorkflowLedger } from "./graph-store.js";
 import { incrementOpsCounters } from "./ops-counters.js";
 import { readRegularFileSync } from "./safe-read-file.js";
-import { classifyWorkflowStepRow } from "./wf-read-model.js";
+import { classifyWorkflowStepRow, computeActorReadScope } from "./wf-read-model.js";
+import { collectActiveWorkflowOwners, computeOwnedWorkflowLoad } from "./wf-snapshot.js";
 import {
 	IDLE_COALESCE_MAX_MS,
 	isNotificationStillValid,
@@ -698,6 +699,13 @@ export class DeliveryController {
 				...(job.started?.at !== undefined ? { startedAt: job.started.at } : {}),
 			});
 		}
+		const liveWorkflows = Object.values(cachedWorkflows ?? readWorkflowLedger(this.host.paths).workflows);
+		const ownerRole = owner === "boss" ? "boss" : this.host.team.members[owner]?.role;
+		const actorScope = computeActorReadScope(this.host.team, owner, ownerRole);
+		const directlyOwnedWfs = liveWorkflows.filter((wf) => actorScope.isDirectlyOwnedWorkflow(wf));
+		const wfLoad = computeOwnedWorkflowLoad(directlyOwnedWfs);
+		const runningWorkflows = Math.max(0, wfLoad.ownedWorkflows - wfLoad.readyWorkflows - wfLoad.blockedWorkflows);
+		const activeWfOwners = collectActiveWorkflowOwners(liveWorkflows);
 		return {
 			owner,
 			team: this.host.team,
@@ -706,6 +714,14 @@ export class DeliveryController {
 			runningBgTasks: this.host.runningBgTasksOf(owner),
 			isUnavailable: (name) => this.host.stoppingMembers.has(name) || this.host.pausedTarget(name, storedTasks),
 			alertTracker: this.tailAlerts,
+			ownedWorkflows: wfLoad.ownedWorkflows,
+			runningWorkflows,
+			awaitingWorkflows: wfLoad.readyWorkflows,
+			blockedWorkflows: wfLoad.blockedWorkflows,
+			reworkingWorkflows: wfLoad.reworkingWorkflows,
+			ownedWorktrees: wfLoad.ownedWorktrees,
+			activeWorkflowOwners: activeWfOwners.owners,
+			activeWorkflowDepartments: activeWfOwners.departments,
 			...(options.includeDeltaTracker !== false ? { deltaTracker: this.footerDelta } : {}),
 			...(options.forceFull ? { forceFull: true } : {}),
 			...(options.mergedCount !== undefined ? { mergedCount: options.mergedCount } : {}),
