@@ -565,6 +565,22 @@ export function moveInto(team: Team, department: Department, member: Member, rol
 	member.department = department.name;
 	if (role) member.role = role;
 	if (!department.members.includes(member.name)) department.members.push(member.name);
+	// Seating a manager in a temporary department is fresh work: clear any deferred-release hold and stale
+	// manager-departure markers on the department and every seated member (same invariant as `hire` seating), so a
+	// replacement manager does not inherit the previous manager's hold and get released by the next sweep.
+	if (department.temporary === true && effectiveRole === "manager") {
+		clearTemporaryDepartmentReleaseHolds(team, department);
+	}
+}
+
+/** Drop a temporary department's deferred-release hold and stale member departure markers (manager seating). */
+function clearTemporaryDepartmentReleaseHolds(team: Team, dept: Department): void {
+	delete dept.autoReleasePending;
+	for (const memberName of dept.members) {
+		const seated = team.members[memberName];
+		// Explicit `false` mirrors hire seating: a merge save must not resurrect a stale `true` from disk.
+		if (seated?.temporary && seated.autoReleasePending) seated.autoReleasePending = false;
+	}
 }
 
 /**

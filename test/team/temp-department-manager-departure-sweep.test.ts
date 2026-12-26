@@ -9,6 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 import { departmentBy } from "../../src/team/department.ts";
+import { loadTeam } from "../../src/team/team.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
@@ -579,5 +580,68 @@ describe("temporary department manager departure resolves in the live session", 
 		const after = rt.reload();
 		expect(after.members.fm, "fired manager left the roster").toBeUndefined();
 		expect(after.members.fs, "departure-marked parent staff is released").toBeUndefined();
+	});
+	it("clears stale parent-departure markers and department hold when appointing a marked staff member as temporary manager", async () => {
+		const dir = freshGitRepo("stale-marker-replacement");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "fpm", codename: "FreshLeadP", role: "manager", department: "fpar-tf", temporary: true, departmentTemporary: true },
+			{ name: "fpn", codename: "MarkedStaffP", role: "worker", department: "fpar-tf", temporary: true, departmentTemporary: true },
+			{ name: "fom", codename: "OldChildLead", role: "worker", department: "fpar-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+		// Sibling temp child fc (manager fom) and own temp child fd (manager fpm): fpm leaving fpar marks remaining staff fpn.
+		expect((await rt.createDepartment("fc-tf", "fom", { parent: "fpar-tf", temporary: true })).ok).toBe(true);
+		expect((await rt.createDepartment("fd-tf", "fpm", { parent: "fpar-tf", temporary: true })).ok).toBe(true);
+		const marked = loadTeam(rt.paths);
+		expect(marked.members.fpn?.autoReleasePending, "parent staff carries a stale manager-departure marker").toBe(true);
+		const childHire = await rt.hire([
+			{ name: "fcw", codename: "ChildSubordinate", role: "worker", department: "fc-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(childHire.ok, childHire.message).toBe(true);
+
+		const gates = installGatedRunner(rt, new Set(["fcw"]));
+		const childTask = await rt.createTask("fcw", "Child subordinate work", "boss");
+		expect(childTask.taskId).toBeTruthy();
+		await waitFor(() => gates.has("fcw"));
+
+		// Old manager fom's task finishes while fcw is open: fc enters deferred-hold state.
+		const deferred = await internalRoster(rt).releaseTemporaryAfterTask("fom", { actor: "boss" });
+		expect(deferred.released).toBe(false);
+		expect(deferred.deferred).toBe(true);
+		const held = loadTeam(rt.paths);
+		expect(departmentBy(held, "fc-tf")?.autoReleasePending, "fc holds the old manager's deferred release").toBe(true);
+
+		// Appoint marked parent staff fpn as fc's replacement manager (dept lead).
+		const lead = await rt.appointManager("fc-tf", "fpn");
+		expect(lead.ok, lead.message).toBe(true);
+		const appointed = loadTeam(rt.paths);
+		expect(departmentBy(appointed, "fc-tf")?.manager).toBe("fpn");
+
+		// A normal sweep and the subordinate's done-settlement must not release the newly staffed department.
+		await sweepDeferred(rt);
+		gates.get("fcw")?.();
+		await rt.settlePending(5_000);
+		const settled = await rt.finishTask("boss", childTask.taskId, { outcome: "done" });
+		expect(settled.ok, settled.message).toBe(true);
+		await sweepDeferred(rt);
+		const mid = rt.reload();
+		expect(departmentBy(mid, "fc-tf"), "newly staffed temporary department survives sweep and subordinate settlement").toBeDefined();
+		expect(departmentBy(mid, "fc-tf")?.manager, "replacement manager keeps the seat").toBe("fpn");
+		expect(mid.members.fpn?.department).toBe("fc-tf");
+		expect(mid.members.fom).toBeDefined();
+		expect(mid.members.fcw).toBeDefined();
+		expect(departmentBy(appointed, "fc-tf")?.autoReleasePending, "stale department hold cleared on manager seating").toBeUndefined();
+		expect(appointed.members.fpn?.autoReleasePending, "new manager's stale marker cleared on seating").not.toBe(true);
+		expect(appointed.members.fom?.autoReleasePending, "demoted old manager's stale marker cleared on seating").not.toBe(true);
+
+		// Only the new manager's own task completion releases fc (and its members) per original semantics.
+		await internalRoster(rt).releaseTemporaryAfterTask("fpn", { actor: "boss" });
+		const after = rt.reload();
+		expect(departmentBy(after, "fc-tf"), "fc releases after the replacement manager's own task completes").toBeUndefined();
+		expect(after.members.fpn).toBeUndefined();
+		expect(after.members.fom).toBeUndefined();
+		expect(after.members.fcw).toBeUndefined();
+		expect(departmentBy(after, "fd-tf")?.manager, "sibling child and its active manager stay intact").toBe("fpm");
 	});
 });
