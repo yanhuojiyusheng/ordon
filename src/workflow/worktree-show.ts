@@ -1157,12 +1157,30 @@ export function listChangedFiles(dir: string, baseRef?: string): string[] {
 }
 
 /**
+ * Compute the clean auto-merge tree of the in-progress sync merge (`HEAD` + `MERGE_HEAD`) using the read-only
+ * `git merge-tree --write-tree` porcelain (never mutates the working tree or index). Returns `undefined` when the
+ * probe cannot produce a tree OID so callers fail closed to a conservative diff.
+ */
+function autoMergeTreeOid(dir: string): string | undefined {
+	// `merge-tree --write-tree` exits 0 for a clean merge and 1 for a conflicted merge; in both cases the auto-merged
+	// tree OID is the first stdout line (conflict stage and message lines follow it). Any other exit is a probe failure.
+	// No `--no-renames` flag exists on `merge-tree` (`-X no-renames` would diverge from the real `git merge` index), so
+	// rely on the default strategy matching the merge that produced the pending state.
+	const probe = git(dir, ["merge-tree", "--write-tree", "HEAD", "MERGE_HEAD"]);
+	if (!probe.ok && probe.status !== 1) return undefined;
+	const firstLine = probe.stdout.split("\n", 1)[0]?.trim() ?? "";
+	return /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(firstLine) ? firstLine : undefined;
+}
+
+/**
  * Fail-closed probe of files modified by the current workflow step for `writeScope` validation.
  *
  * - Normal state: combines `git diff <baseRef|HEAD>` + untracked files; fails closed (`ok: false`) if any git probe errors.
  * - In-progress sync merge (`MERGE_HEAD`): includes unmerged conflicts, unstaged working-tree edits, untracked files,
- *   prior step commits (`baseRef..HEAD`), AND staged (`git add`) edits that differ from BOTH `HEAD` and `MERGE_HEAD`
- *   (catching out-of-scope staged edits while excluding cleanly auto-merged upstream-only files).
+ *   prior step commits (`baseRef..HEAD`), AND staged (`git add`) content that differs from the auto-merged tree of
+ *   `HEAD` + `MERGE_HEAD` (catching conflict resolutions and out-of-scope staged edits while excluding files that git
+ *   cleanly auto-merged, even when both sides changed non-adjacent lines before `baseRef`). If the auto-merge probe
+ *   fails it falls back to the conservative staged-vs-both-sides intersection so staged edits are never missed.
  */
 export function inspectStepChangedFilesForWriteScope(
 	dir: string,
@@ -1208,24 +1226,49 @@ export function inspectStepChangedFilesForWriteScope(
 	if (wtDiff.stdout) {
 		for (const file of splitNul(wtDiff.stdout)) found.add(file);
 	}
-	const stagedVsHead = git(dir, ["diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", "--", ...PROJECT_PATHS]);
-	if (!stagedVsHead.ok) {
-		return {
-			ok: false,
-			reason: `git diff --cached HEAD failed: ${stagedVsHead.stderr || stagedVsHead.errorCode || "unknown error"}`,
-		};
-	}
-	const stagedVsMerge = git(dir, ["diff", "--cached", "--name-only", "--no-renames", "-z", "MERGE_HEAD", "--", ...PROJECT_PATHS]);
-	if (!stagedVsMerge.ok) {
-		return {
-			ok: false,
-			reason: `git diff --cached MERGE_HEAD failed: ${stagedVsMerge.stderr || stagedVsMerge.errorCode || "unknown error"}`,
-		};
-	}
-	if (stagedVsHead.stdout && stagedVsMerge.stdout) {
-		const headSet = new Set(splitNul(stagedVsHead.stdout));
-		for (const file of splitNul(stagedVsMerge.stdout)) {
-			if (headSet.has(file)) found.add(file);
+	const autoMergeTree = autoMergeTreeOid(dir);
+	if (autoMergeTree) {
+		const stagedVsAutoMerge = git(dir, [
+			"diff",
+			"--cached",
+			"--name-only",
+			"--no-renames",
+			"-z",
+			autoMergeTree,
+			"--",
+			...PROJECT_PATHS,
+		]);
+		if (!stagedVsAutoMerge.ok) {
+			return {
+				ok: false,
+				reason: `git diff --cached ${autoMergeTree} failed: ${stagedVsAutoMerge.stderr || stagedVsAutoMerge.errorCode || "unknown error"}`,
+			};
+		}
+		if (stagedVsAutoMerge.stdout) {
+			for (const file of splitNul(stagedVsAutoMerge.stdout)) found.add(file);
+		}
+	} else {
+		// Fail-closed fallback when the auto-merge tree probe fails: keep the conservative staged-vs-both-sides
+		// intersection so a real staged edit is never missed (may over-attribute clean auto-merges).
+		const stagedVsHead = git(dir, ["diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", "--", ...PROJECT_PATHS]);
+		if (!stagedVsHead.ok) {
+			return {
+				ok: false,
+				reason: `git diff --cached HEAD failed: ${stagedVsHead.stderr || stagedVsHead.errorCode || "unknown error"}`,
+			};
+		}
+		const stagedVsMerge = git(dir, ["diff", "--cached", "--name-only", "--no-renames", "-z", "MERGE_HEAD", "--", ...PROJECT_PATHS]);
+		if (!stagedVsMerge.ok) {
+			return {
+				ok: false,
+				reason: `git diff --cached MERGE_HEAD failed: ${stagedVsMerge.stderr || stagedVsMerge.errorCode || "unknown error"}`,
+			};
+		}
+		if (stagedVsHead.stdout && stagedVsMerge.stdout) {
+			const headSet = new Set(splitNul(stagedVsHead.stdout));
+			for (const file of splitNul(stagedVsMerge.stdout)) {
+				if (headSet.has(file)) found.add(file);
+			}
 		}
 	}
 	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...PROJECT_PATHS]);

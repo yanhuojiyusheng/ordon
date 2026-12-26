@@ -575,6 +575,68 @@ describe("write-scope", () => {
 		const broken = inspectStepChangedFilesForWriteScope(dir, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
 		expect(broken.ok, "invalid baseRef must fail closed instead of returning empty changed files").toBe(false);
 	});
+
+	it("inspectStepChangedFilesForWriteScope ignores cleanly auto-merged both-sides files during MERGE_HEAD but still attributes manual resolutions and staged edits", () => {
+		const dir = freshGitRepo("wt-merge-head-clean-auto");
+		const sharedLines = Array.from({ length: 30 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n");
+		const withShared = (edits: Record<string, string>) => {
+			let text = `${sharedLines}\n`;
+			for (const [from, to] of Object.entries(edits)) text = text.replace(from, to);
+			return text;
+		};
+		const sharedBeforeStep = withShared({ "export const line2 = 2;": "export const line2 = 200;" });
+		writeFileSync(join(dir, "shared.ts"), `${sharedLines}\n`, "utf8");
+		gitIn(dir, "add", "-A");
+		gitIn(dir, "commit", "-m", "seed shared.ts");
+
+		// Upstream forks before the branch's earlier commit: it edits a non-adjacent shared.ts line and conflicts on other.ts.
+		gitIn(dir, "checkout", "-b", "upstream");
+		writeFileSync(join(dir, "shared.ts"), withShared({ "export const line25 = 25;": "export const line25 = 2500;" }), "utf8");
+		writeFileSync(join(dir, "other.ts"), "export const other = 'upstream';\n", "utf8");
+		gitIn(dir, "add", "-A");
+		gitIn(dir, "commit", "-m", "upstream changes");
+
+		// Back on the branch: an earlier commit (at/before this step's baseRef) also edited shared.ts on a non-adjacent line and other.ts conflictingly.
+		gitIn(dir, "checkout", "master");
+		writeFileSync(join(dir, "shared.ts"), sharedBeforeStep, "utf8");
+		writeFileSync(join(dir, "other.ts"), "export const other = 'branch';\n", "utf8");
+		gitIn(dir, "add", "-A");
+		gitIn(dir, "commit", "-m", "earlier shared edit before step base");
+		const stepBase = gitIn(dir, "rev-parse", "HEAD");
+
+		// Sync merge pauses on other.ts while shared.ts auto-merges cleanly across both non-adjacent edits.
+		try {
+			gitIn(dir, "merge", "--no-commit", "upstream");
+		} catch {
+			// Expected merge conflict on other.ts.
+		}
+
+		const autoMerged = inspectStepChangedFilesForWriteScope(dir, stepBase);
+		expect(autoMerged.ok).toBe(true);
+		if (autoMerged.ok) {
+			expect(autoMerged.files, "conflicting file must be attributed").toContain("other.ts");
+			expect(autoMerged.files, "cleanly auto-merged both-sides file from before baseRef must not be blamed").not.toContain("shared.ts");
+		}
+
+		// Manually resolving the conflicting file (`git add`) must still be attributed.
+		writeFileSync(join(dir, "other.ts"), "export const other = 'resolved';\n", "utf8");
+		gitIn(dir, "add", "other.ts");
+		const resolved = inspectStepChangedFilesForWriteScope(dir, stepBase);
+		expect(resolved.ok).toBe(true);
+		if (resolved.ok) {
+			expect(resolved.files, "manually resolved conflict must still be attributed").toContain("other.ts");
+			expect(resolved.files, "cleanly auto-merged file must stay unblamed after conflict resolution").not.toContain("shared.ts");
+		}
+
+		// Manually editing a cleanly auto-merged file and staging it must still be attributed.
+		writeFileSync(join(dir, "shared.ts"), sharedBeforeStep, "utf8");
+		gitIn(dir, "add", "shared.ts");
+		const manualStaged = inspectStepChangedFilesForWriteScope(dir, stepBase);
+		expect(manualStaged.ok).toBe(true);
+		if (manualStaged.ok) {
+			expect(manualStaged.files, "manual staged edit to a cleanly auto-merged file must be attributed").toContain("shared.ts");
+		}
+	});
 });
 
 describe("write-scope-overlap", () => {
