@@ -805,3 +805,171 @@ it("propagates ancestor pass/fail exclusivity across multi-hop branches and incl
 	// `record` (always) and `failure` (fail) CAN run concurrently when `gate` fails, so level 2 (record, failure) stays concurrent!
 	expect(alwaysAndFailText).toContain("Concurrent nodes: level 2 (record, failure)");
 });
+
+it("accurately previews omitted-join concurrency, explicit join:all failure remediation concurrency, join-deferred failures, and loop-priority failure destinations", async () => {
+	const dir = freshGitRepo("wf-preview-join-loop-parity");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "lin", codename: "Lin", role: "worker", department: "" },
+		{ name: "r1", codename: "Mira", role: "reviewer", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const { rt } = makeRuntime(dir);
+	const bossTool = createCreateWfTool(() => rt);
+	const textOf = (res: { content: Array<{ type: string; text?: string }> }) =>
+		res.content[0]?.type === "text" ? (res.content[0].text ?? "") : "";
+
+	// 1) Omitted `join` multi-input node (`a --pass--> merged`, `b --pass--> merged`, `a --fail--> fallback`):
+	//    Runtime activates `merged` whenever at least 1 input fires, so `merged` and `fallback` run concurrently!
+	const omittedJoin = await bossTool.execute(
+		"tc-preview-omitted-join-conc",
+		{
+			preview: true,
+			nodes: {
+				a: { run: "false" },
+				b: { run: "true" },
+				merged: { run: "true" },
+				fallback: { run: "true" },
+			},
+			edges: ["a -> merged (pass)", "b -> merged (pass)", "a -> fallback (fail)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(omittedJoin.isError).toBeFalsy();
+	const omittedJoinText = textOf(omittedJoin);
+	expect(omittedJoinText).toContain("Concurrent nodes: level 1 (a, b); level 2 (merged, fallback)");
+
+	// 2a) Explicit `join: "all"` failing into a remediation branch (minimal cross-level case):
+	//     When `a` fails, `fallback` (level 2) and `remediate` (level 3, via 0-ms join fail) run concurrently!
+	const joinFailCross = await bossTool.execute(
+		"tc-preview-join-fail-cross",
+		{
+			preview: true,
+			nodes: {
+				a: { run: "false" },
+				b: { run: "true" },
+				j: { join: "all" },
+				fallback: { run: "true" },
+				remediate: { run: "true" },
+			},
+			edges: ["a -> j (pass)", "b -> j (pass)", "a -> fallback (fail)", "j -> remediate (fail)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(joinFailCross.isError).toBeFalsy();
+	const joinFailCrossText = textOf(joinFailCross);
+	expect(joinFailCrossText).toContain("level 1 (a, b)");
+	expect(joinFailCrossText).toContain("levels 2-3 (fallback, remediate)");
+
+	// 2b) Explicit `join: "all"` failing into a remediation branch (same-level case):
+	//     `remediate` does NOT inherit `j`'s pass-required `{a, b}` conditions, so `fallback` and `remediate` at level 3 are concurrent!
+	const joinFailSame = await bossTool.execute(
+		"tc-preview-join-fail-same",
+		{
+			preview: true,
+			nodes: {
+				a: { run: "false" },
+				b: { run: "true" },
+				j: { join: "all" },
+				diag: { run: "true" },
+				fallback: { run: "true" },
+				remediate: { run: "true" },
+			},
+			edges: ["a -> j (pass)", "b -> j (pass)", "a -> diag (fail)", "diag -> fallback", "j -> remediate (fail)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(joinFailSame.isError).toBeFalsy();
+	const joinFailSameText = textOf(joinFailSame);
+	expect(joinFailSameText).toContain("level 3 (fallback, remediate)");
+
+	// 2c) Explicit `join: "all"` completely inside an untaken ancestor subtree (`gate -> ok1, ok2 -> j -> remediate` vs `gate -> bad -> fallback`):
+	//     When `gate` fails, `j` is skipped by the untaken-branch cascade, so `remediate` and `fallback` stay mutually exclusive!
+	const joinGuarded = await bossTool.execute(
+		"tc-preview-join-guarded",
+		{
+			preview: true,
+			nodes: {
+				gate: { run: "true" },
+				ok1: { run: "true" },
+				ok2: { run: "true" },
+				bad: { run: "true" },
+				j: { join: "all" },
+				diag: { run: "true" },
+				remediate: { run: "true" },
+				fallback: { run: "true" },
+			},
+			edges: [
+				"gate -> ok1 (pass)",
+				"gate -> ok2 (pass)",
+				"gate -> bad (fail)",
+				"{ok1, ok2} -> j (pass)",
+				"j -> remediate (fail)",
+				"bad -> diag",
+				"diag -> fallback",
+			],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(joinGuarded.isError).toBeFalsy();
+	const joinGuardedText = textOf(joinGuarded);
+	expect(joinGuardedText).toContain("Concurrent nodes: level 2 (ok1, ok2)\n");
+
+	// 3) Failure destinations: two checks feeding `join: "any"` defer failure judgment to the join gate (NOT `BLOCK workflow` on `a`/`b`)!
+	const joinAnyFail = await bossTool.execute(
+		"tc-preview-join-any-fail",
+		{
+			preview: true,
+			nodes: {
+				a: { run: "false" },
+				b: { run: "true" },
+				j: { join: "any" },
+			},
+			edges: ["{a, b} -> j (pass)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(joinAnyFail.isError).toBeFalsy();
+	const joinAnyFailText = textOf(joinAnyFail);
+	expect(joinAnyFailText).toContain(
+		"Failure destinations: a -> deferred to j (join: any); b -> deferred to j (join: any); j -> BLOCK workflow",
+	);
+	expect(joinAnyFailText).not.toContain("a -> BLOCK workflow");
+	expect(joinAnyFailText).not.toContain("b -> BLOCK workflow");
+
+	// 4) Failure destinations: `fail` back-edge coexisting with a forward `always` edge prioritizes the back-edge
+	//    and blocks on budget exhaustion without launching the forward `always` node!
+	const loopVsAlways = await bossTool.execute(
+		"tc-preview-loop-vs-always",
+		{
+			preview: true,
+			nodes: {
+				fix: { target: "lin", goal: "Apply fix", writeScope: ["a.ts"] },
+				gate: { run: "false" },
+				record: { run: "true" },
+			},
+			edges: ["fix -> gate", "gate -> fix (fail, max=2)", "gate -> record (always)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(loopVsAlways.isError).toBeFalsy();
+	const loopVsAlwaysText = textOf(loopVsAlways);
+	expect(loopVsAlwaysText).toContain(
+		"Failure destinations: gate -> fix [loop] (loop priority; blocks on budget exhaustion — forward always -> record not run on fail); record -> BLOCK workflow",
+	);
+});

@@ -1978,29 +1978,52 @@ export function computePreviewTopologicalLevels(graph: PreviewTopologyGraph): st
 	return levels.filter((level) => level.length > 0);
 }
 
+export interface ConcurrentPreviewGroup {
+	level: number;
+	maxLevel?: number;
+	nodes: string[];
+}
+
 /**
- * Identify genuinely concurrent node groups within each topological level, propagating mandatory
- * ancestor `pass`/`fail` branch conditions across forward DAG levels so indirectly mutually exclusive
- * subtrees (e.g. `gate -> ok (pass) -> a` vs `gate -> bad (fail) -> b`) are not misreported as concurrent.
+ * Identify genuinely concurrent node groups within each topological level (plus cross-level overlap when an
+ * explicit `join` fails or resolves instantaneously in 0 ms into a downstream branch), propagating mandatory
+ * ancestor `pass`/`fail` branch conditions across forward DAG levels so indirectly mutually exclusive subtrees
+ * (e.g. `gate -> ok (pass) -> a` vs `gate -> bad (fail) -> b`) are not misreported as concurrent.
  *
- * Uses exact Pigeonhole quorum propagation across `join: "all"`, `join: "any"`, and `K`-of-`N` joins:
- * an ancestor condition `c` is mandatory for a node with `N` forward inputs and threshold `K` whenever at
- * least `N - K + 1` forward parent branches require `c`.
+ * Matches exact runtime semantics (`advanceInLock` / `evaluateExplicitJoinNode`):
+ * - Omitted `join` (`node.join === undefined && node.kind !== "join"`) waits for all inputs and activates when
+ *   at least one (`requiredCount = 1`) fires.
+ * - Explicit `join` (`node.join !== undefined || node.kind === "join"`) uses `"all"` (`N`), `"any"` (`1`), or
+ *   integer quorum `K` for `pass` outgoing edges, while `fail`/`always` outgoing edges fire even when the join
+ *   threshold was not met (requiring only that the join was not skipped by an untaken ancestor branch).
  */
 export function computeConcurrentPreviewGroups(
 	graph: PreviewTopologyGraph,
 	levels: readonly (readonly string[])[],
-): Array<{ level: number; nodes: string[] }> {
-	const reqPass = new Map<string, Set<string>>();
-	const reqFail = new Map<string, Set<string>>();
+): ConcurrentPreviewGroup[] {
+	const execPass = new Map<string, Set<string>>();
+	const execFail = new Map<string, Set<string>>();
+	const reachPass = new Map<string, Set<string>>();
+	const reachFail = new Map<string, Set<string>>();
+	const nodeLevel = new Map<string, number>();
+	const fwdAncestors = new Map<string, Set<string>>();
+	const isExplicitJoinNode = (id: string): boolean => {
+		const n = graph.nodes[id];
+		return Boolean(n && (n.join !== undefined || n.kind === "join"));
+	};
 
-	for (const lvl of levels) {
+	for (let idx = 0; idx < levels.length; idx += 1) {
+		const lvl = levels[idx]!;
 		for (const id of lvl) {
+			nodeLevel.set(id, idx + 1);
 			const node = graph.nodes[id];
 			const forwardIn = graph.edges.filter((e) => !e.back && e.to === id && Boolean(graph.nodes[e.from]));
 			const externalCount = graph.edges.filter((e) => !e.back && e.to === id && !graph.nodes[e.from]).length;
+			const ancs = new Set<string>();
 			const byFrom = new Map<string, Set<string>>();
 			for (const e of forwardIn) {
+				ancs.add(e.from);
+				for (const a of fwdAncestors.get(e.from) ?? []) ancs.add(a);
 				let set = byFrom.get(e.from);
 				if (!set) {
 					set = new Set<string>();
@@ -2008,26 +2031,50 @@ export function computeConcurrentPreviewGroups(
 				}
 				set.add(e.when);
 			}
+			fwdAncestors.set(id, ancs);
+
 			const pSet = new Set<string>();
 			const fSet = new Set<string>();
+			const rPSet = new Set<string>();
+			const rFSet = new Set<string>();
 			const totalInputs = byFrom.size + externalCount;
+			const explicitJoin = isExplicitJoinNode(id);
+
 			if (totalInputs > 0 && byFrom.size > 0) {
-				const requiredCount =
-					node?.join === undefined || node.join === "all"
+				const requiredCount = !explicitJoin
+					? 1
+					: node?.join === undefined || node.join === "all"
 						? totalInputs
 						: node.join === "any"
 							? 1
-							: Math.min(totalInputs, Math.max(1, node.join));
+							: Math.min(totalInputs, Math.max(1, Math.floor(node.join)));
 				const threshold = totalInputs - requiredCount + 1;
 				const passCounts = new Map<string, number>();
 				const failCounts = new Map<string, number>();
+				const reachPassCounts = new Map<string, number>();
+				const reachFailCounts = new Map<string, number>();
 				for (const [src, whens] of byFrom.entries()) {
-					const branchPass = new Set<string>(reqPass.get(src));
-					const branchFail = new Set<string>(reqFail.get(src));
-					if (whens.size === 1 && whens.has("pass")) branchPass.add(src);
-					else if (whens.size === 1 && whens.has("fail")) branchFail.add(src);
+					const srcExplicitJoin = isExplicitJoinNode(src);
+					const onlyPass = whens.size === 1 && whens.has("pass");
+					const onlyFail = whens.size === 1 && whens.has("fail");
+					// For an explicit join `src`, only `pass` edges require `src`'s join threshold (`execPass`/`execFail`);
+					// `fail` and `always` edges fire even when the join threshold failed (only requiring `src` to be reached).
+					const useExecConds = !srcExplicitJoin || onlyPass;
+					const branchPass = new Set<string>(useExecConds ? execPass.get(src) : reachPass.get(src));
+					const branchFail = new Set<string>(useExecConds ? execFail.get(src) : reachFail.get(src));
+					if (onlyPass) branchPass.add(src);
+					else if (onlyFail) branchFail.add(src);
 					for (const anc of branchPass) passCounts.set(anc, (passCounts.get(anc) ?? 0) + 1);
 					for (const anc of branchFail) failCounts.set(anc, (failCounts.get(anc) ?? 0) + 1);
+
+					if (explicitJoin) {
+						for (const anc of reachPass.get(src) ?? []) {
+							reachPassCounts.set(anc, (reachPassCounts.get(anc) ?? 0) + 1);
+						}
+						for (const anc of reachFail.get(src) ?? []) {
+							reachFailCounts.set(anc, (reachFailCounts.get(anc) ?? 0) + 1);
+						}
+					}
 				}
 				for (const [anc, count] of passCounts.entries()) {
 					if (count >= threshold) pSet.add(anc);
@@ -2035,17 +2082,27 @@ export function computeConcurrentPreviewGroups(
 				for (const [anc, count] of failCounts.entries()) {
 					if (count >= threshold) fSet.add(anc);
 				}
+				if (explicitJoin && externalCount === 0) {
+					for (const [anc, count] of reachPassCounts.entries()) {
+						if (count >= totalInputs) rPSet.add(anc);
+					}
+					for (const [anc, count] of reachFailCounts.entries()) {
+						if (count >= totalInputs) rFSet.add(anc);
+					}
+				}
 			}
-			reqPass.set(id, pSet);
-			reqFail.set(id, fSet);
+			execPass.set(id, pSet);
+			execFail.set(id, fSet);
+			reachPass.set(id, explicitJoin ? rPSet : pSet);
+			reachFail.set(id, explicitJoin ? rFSet : fSet);
 		}
 	}
 
 	const mutuallyExclusive = (u: string, v: string): boolean => {
-		const up = reqPass.get(u);
-		const uf = reqFail.get(u);
-		const vp = reqPass.get(v);
-		const vf = reqFail.get(v);
+		const up = execPass.get(u);
+		const uf = execFail.get(u);
+		const vp = execPass.get(v);
+		const vf = execFail.get(v);
 		if (up && vf) {
 			for (const src of up) if (vf.has(src)) return true;
 		}
@@ -2054,8 +2111,10 @@ export function computeConcurrentPreviewGroups(
 		}
 		return false;
 	};
+	const isOrdered = (u: string, v: string): boolean =>
+		Boolean(fwdAncestors.get(u)?.has(v) || fwdAncestors.get(v)?.has(u));
 
-	const groups: Array<{ level: number; nodes: string[] }> = [];
+	const groups: ConcurrentPreviewGroup[] = [];
 	for (let idx = 0; idx < levels.length; idx += 1) {
 		const lvl = levels[idx]!;
 		if (lvl.length < 2) continue;
@@ -2075,6 +2134,75 @@ export function computeConcurrentPreviewGroups(
 			if (bucket.length >= 2) groups.push({ level: idx + 1, nodes: bucket });
 		}
 	}
+
+	// Cross-level overlap for instant 0-ms join transitions: when an explicit `join` fails its threshold (or a pure
+	// `kind: "join"` resolves immediately), its downstream branch starts in the same wave as sibling branches at the
+	// join's level rather than waiting a full extra step.
+	const minStartLevel = new Map<string, number>();
+	for (const lvl of levels) {
+		for (const id of lvl) {
+			let earliest = nodeLevel.get(id) ?? 1;
+			for (const e of graph.edges) {
+				if (e.back || e.to !== id || !graph.nodes[e.from]) continue;
+				const srcNode = graph.nodes[e.from];
+				const isInstantJoinHop =
+					srcNode?.kind === "join" ||
+					(isExplicitJoinNode(e.from) && (e.when === "fail" || e.when === "always"));
+				if (!isInstantJoinHop) continue;
+				const srcStart = minStartLevel.get(e.from) ?? nodeLevel.get(e.from) ?? earliest;
+				if (srcStart < earliest) earliest = srcStart;
+			}
+			minStartLevel.set(id, earliest);
+		}
+	}
+
+	const crossCandidatesByStart = new Map<number, string[]>();
+	for (const id of graph.nodeOrder) {
+		if (graph.nodes[id]?.kind === "join") continue;
+		const lvl = nodeLevel.get(id) ?? 1;
+		const start = minStartLevel.get(id) ?? lvl;
+		if (start >= lvl) continue;
+		let list = crossCandidatesByStart.get(start);
+		if (!list) {
+			list = [];
+			crossCandidatesByStart.set(start, list);
+		}
+		list.push(id);
+	}
+
+	for (const [startLvl, delayedNodes] of [...crossCandidatesByStart.entries()].sort((a, b) => a[0] - b[0])) {
+		const baseNodes = (levels[startLvl - 1] ?? []).filter((id) => graph.nodes[id]?.kind !== "join");
+		if (baseNodes.length === 0) continue;
+		const buckets: string[][] = [];
+		for (const base of baseNodes) {
+			const compatibleDelayed = delayedNodes.filter((u) => !isOrdered(base, u) && !mutuallyExclusive(base, u));
+			if (compatibleDelayed.length === 0) continue;
+			for (const u of compatibleDelayed) {
+				let placed = false;
+				for (const bucket of buckets) {
+					if (bucket.includes(u) && bucket.includes(base)) {
+						placed = true;
+						break;
+					}
+					const toAdd = [base, u].filter((x) => !bucket.includes(x));
+					if (toAdd.every((x) => bucket.every((other) => !isOrdered(x, other) && !mutuallyExclusive(x, other)))) {
+						bucket.push(...toAdd);
+						placed = true;
+						break;
+					}
+				}
+				if (!placed) buckets.push([base, u]);
+			}
+		}
+		for (const bucket of buckets) {
+			const bucketLevels = bucket.map((id) => nodeLevel.get(id) ?? startLvl);
+			const minL = Math.min(...bucketLevels);
+			const maxL = Math.max(...bucketLevels);
+			if (minL === maxL || bucket.length < 2) continue;
+			groups.push({ level: minL, maxLevel: maxL, nodes: bucket });
+		}
+	}
+
 	return groups;
 }
 
@@ -2098,7 +2226,13 @@ export function buildPreviewPredictabilitySummary(graph: PreviewTopologyGraph): 
 	const entryNodes = graph.entryNodes.length > 0 ? graph.entryNodes.join(", ") : "(none)";
 	const concurrentNodes =
 		concurrent.length > 0
-			? concurrent.map((g) => `level ${g.level} (${g.nodes.join(", ")})`).join("; ")
+			? concurrent
+					.map((g) =>
+						g.maxLevel !== undefined && g.maxLevel > g.level
+							? `levels ${g.level}-${g.maxLevel} (${g.nodes.join(", ")})`
+							: `level ${g.level} (${g.nodes.join(", ")})`,
+					)
+					.join("; ")
 			: "(none)";
 
 	const backEdgesList = graph.edges.filter((e) => e.back);
@@ -2155,7 +2289,6 @@ export function buildPreviewPredictabilitySummary(graph: PreviewTopologyGraph): 
 		if (!node) continue;
 		const outs = graph.edges.filter((e) => e.from === nid);
 		const failOuts = outs.filter((e) => e.when === "fail");
-		const alwaysOuts = outs.filter((e) => e.when === "always");
 		const tracksVerdict =
 			failOuts.length > 0 ||
 			node.kind === "run" ||
@@ -2170,21 +2303,61 @@ export function buildPreviewPredictabilitySummary(graph: PreviewTopologyGraph): 
 					node,
 				));
 		if (!tracksVerdict) continue;
-		const failTriggeredOuts = outs.filter((e) => e.when === "fail" || e.when === "always");
-		if (failTriggeredOuts.length > 0) {
-			const hasBothKinds = failOuts.length > 0 && alwaysOuts.length > 0;
-			const dests = failTriggeredOuts.map((e) => {
-				const tags: string[] = [];
-				if (e.when === "always") tags.push("always");
-				else if (hasBothKinds) tags.push("fail");
-				if (e.back) tags.push("loop");
-				if (e.failFast) tags.push("failFast");
-				else if (e.drain) tags.push("drain");
-				return tags.length > 0 ? `${e.to} [${tags.join(", ")}]` : e.to;
-			});
+		// Mirror exact runtime precedence in `routeCompletion` (`src/workflow/graph/transitions.ts`):
+		// 1) Back-edges matching `fail`/`always` win first (taking the loop or blocking on budget exhaustion —
+		//    forward `always`/`fail` edges are never fired when a back-edge matches).
+		// 2) Otherwise forward `fail`/`always` edges fire.
+		// 3) Otherwise if a forward `pass` edge feeds an explicit `join` node, failure is deferred to that join gate.
+		// 4) Otherwise the verdict node blocks the workflow directly.
+		const formatEdgeDest = (e: GraphEdge, showFailTag: boolean): string => {
+			const tags: string[] = [];
+			if (e.when === "always") tags.push("always");
+			else if (showFailTag) tags.push("fail");
+			if (e.back) tags.push("loop");
+			if (e.failFast) tags.push("failFast");
+			else if (e.drain) tags.push("drain");
+			return tags.length > 0 ? `${e.to} [${tags.join(", ")}]` : e.to;
+		};
+		const backFailOuts = outs.filter((e) => e.back && (e.when === "fail" || e.when === "always"));
+		const fwdFailOuts = outs.filter((e) => !e.back && (e.when === "fail" || e.when === "always"));
+		if (backFailOuts.length > 0) {
+			const backHasBoth =
+				backFailOuts.some((e) => e.when === "fail") && backFailOuts.some((e) => e.when === "always");
+			const primary = backFailOuts.map((e) => formatEdgeDest(e, backHasBoth)).join(", ");
+			if (fwdFailOuts.length > 0) {
+				const shadowed = fwdFailOuts.map((e) => `${e.when} -> ${e.to}`).join(", ");
+				failEntries.push(
+					`${nid} -> ${primary} (loop priority; blocks on budget exhaustion — forward ${shadowed} not run on fail)`,
+				);
+			} else {
+				failEntries.push(`${nid} -> ${primary}`);
+			}
+		} else if (fwdFailOuts.length > 0) {
+			const fwdHasBoth =
+				fwdFailOuts.some((e) => e.when === "fail") && fwdFailOuts.some((e) => e.when === "always");
+			const dests = fwdFailOuts.map((e) => formatEdgeDest(e, fwdHasBoth));
 			failEntries.push(`${nid} -> ${dests.join(", ")}`);
 		} else {
-			failEntries.push(`${nid} -> BLOCK workflow`);
+			const explicitJoinDests = outs.filter((e) => {
+				if (e.back || e.when !== "pass") return false;
+				const dest = graph.nodes[e.to];
+				return Boolean(dest && dest.join !== undefined);
+			});
+			if (explicitJoinDests.length > 0) {
+				const joinSummary = explicitJoinDests.map((e) => {
+					const dest = graph.nodes[e.to]!;
+					const policy =
+						dest.join === "all"
+							? "join: all"
+							: dest.join === "any"
+								? "join: any"
+								: `join: ${dest.join}`;
+					return `${e.to} (${policy})`;
+				});
+				failEntries.push(`${nid} -> deferred to ${joinSummary.join(", ")}`);
+			} else {
+				failEntries.push(`${nid} -> BLOCK workflow`);
+			}
 		}
 	}
 	const failureDestinations = failEntries.length > 0 ? failEntries.join("; ") : "(none — no verdict gates)";
