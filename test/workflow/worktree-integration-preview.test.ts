@@ -421,3 +421,160 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 		}
 	});
 });
+
+describe("worktree integration preview/snapshot nested department targets", () => {
+	it("resolves sibling sub-department batch previews/snapshots against the shared parent department worktree (no-ff), refuses mixed targets, and keeps explicit targetDir first", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		// Files shared by the parent department branch and its sub-departments.
+		writeFileSync(join(dir, "x.ts"), "export const x = 1;\n");
+		writeFileSync(join(dir, "y.ts"), "export const y = 1;\n");
+		writeFileSync(join(dir, "z.ts"), "export const z = 1;\n");
+		git(dir, ["add", "x.ts", "y.ts", "z.ts"]);
+		git(dir, ["commit", "-m", "add nested fixture files"]);
+
+		const parent = createWorktree({
+			root: dir,
+			taskId: "dept-parent",
+			kind: "department",
+			department: "parent",
+			owner: "mp",
+			assigner: "boss",
+		});
+		const deptA = createWorktree({
+			root: dir,
+			baseDir: parent.path,
+			parentTaskId: parent.taskId,
+			taskId: "dept-a",
+			kind: "department",
+			department: "a",
+			owner: "ma",
+			assigner: "mp",
+		});
+		const deptB = createWorktree({
+			root: dir,
+			baseDir: parent.path,
+			parentTaskId: parent.taskId,
+			taskId: "dept-b",
+			kind: "department",
+			department: "b",
+			owner: "mb",
+			assigner: "mp",
+		});
+		const deptC = createWorktree({
+			root: dir,
+			baseDir: parent.path,
+			parentTaskId: parent.taskId,
+			taskId: "dept-c",
+			kind: "department",
+			department: "c",
+			owner: "mc",
+			assigner: "mp",
+		});
+
+		// Parent department main branch advances x.ts; dept-a conflicts with it, dept-b/dept-c stay clean.
+		writeFileSync(join(parent.path, "x.ts"), "export const x = 2; // parent\n");
+		git(parent.path, ["add", "x.ts"]);
+		git(parent.path, ["commit", "-m", "parent edits x.ts"]);
+		const parentBranch = git(parent.path, ["rev-parse", "--abbrev-ref", "HEAD"]);
+		const parentHead = git(parent.path, ["rev-parse", "HEAD"]);
+
+		writeFileSync(join(deptA.path, "x.ts"), "export const x = 3; // dept-a\n");
+		git(deptA.path, ["add", "x.ts"]);
+		git(deptA.path, ["commit", "-m", "dept-a edits x.ts"]);
+		writeFileSync(join(deptB.path, "y.ts"), "export const y = 2; // dept-b\n");
+		git(deptB.path, ["add", "y.ts"]);
+		git(deptB.path, ["commit", "-m", "dept-b edits y.ts"]);
+		writeFileSync(join(deptC.path, "z.ts"), "export const z = 2; // dept-c\n");
+		git(deptC.path, ["add", "z.ts"]);
+		git(deptC.path, ["commit", "-m", "dept-c edits z.ts"]);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+
+		// 1) Single-id preview targets the parent department worktree with the nested no-ff strategy.
+		const single = rt.previewWorktreeIntegration(["dept-a"]);
+		expect(single.verdict).toBe("conflict");
+		expect(single.mode).toBe("no-ff");
+		expect(single.baseBranch).toBe(parentBranch);
+		expect(single.baseHead).toBe(parentHead);
+
+		// 2) The batch preview of two sibling sub-departments uses the SAME target/strategy (not the root repo).
+		const batch = rt.previewWorktreeIntegration(["dept-a", "dept-b"]);
+		expect(batch.verdict).toBe("conflict");
+		expect(batch.mode).toBe("no-ff");
+		expect(batch.baseBranch).toBe(parentBranch);
+		expect(batch.baseHead).toBe(parentHead);
+		expect(batch.individual.find((item) => item.id === "dept-a")).toMatchObject({ status: "conflict" });
+		expect(batch.individual.find((item) => item.id === "dept-b")).toMatchObject({ status: "clean" });
+		expect(batch.heldBack).toEqual(["dept-a"]);
+
+		// 3) The Boss tool path (no explicit targetDir) reaches the same nested target/strategy.
+		const bossTool = createWorktreeTool(() => rt);
+		const shown = await bossTool.execute(
+			"tc-nested-1",
+			{ action: "show", ids: ["dept-a", "dept-b"], integration: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(shown.isError).toBe(false);
+		expect(shown.details).toMatchObject({ verdict: "conflict", mode: "no-ff", baseBranch: parentBranch });
+
+		// 4) Snapshots of two clean siblings materialize against the parent department branch (same target).
+		const cleanSnap = rt.createIntegrationSnapshot(["dept-b", "dept-c"], { owner: "boss" });
+		expect(cleanSnap.ok, cleanSnap.message).toBe(true);
+		expect(cleanSnap.preview.baseBranch).toBe(parentBranch);
+		expect(cleanSnap.preview.mode).toBe("no-ff");
+		expect(cleanSnap.record?.parentPath).toBe(parent.path);
+		expect(cleanSnap.record?.base).toBe(parentBranch);
+		const snapPath = cleanSnap.record?.path ?? "";
+		expect(readFileSync(join(snapPath, "y.ts"), "utf8")).toContain("dept-b");
+		expect(readFileSync(join(snapPath, "z.ts"), "utf8")).toContain("dept-c");
+
+		// A conflicting sibling pair is refused as CONFLICT against the parent branch, not misreported as CLEAN on master.
+		const conflictSnap = rt.createIntegrationSnapshot(["dept-a", "dept-b"], { owner: "boss" });
+		expect(conflictSnap.ok).toBe(false);
+		expect(conflictSnap.preview.verdict).toBe("conflict");
+		expect(conflictSnap.preview.baseBranch).toBe(parentBranch);
+
+		// 5) Mixed targets (nested sub-department + root worktree) are refused fail-closed instead of comparing against root.
+		createWorktree({ root: dir, taskId: "wf-root", owner: "w1" });
+		const mixed = rt.previewWorktreeIntegration(["dept-b", "wf-root"]);
+		expect(mixed.ok).toBe(false);
+		expect(mixed.verdict).toBe("unknown");
+		expect(mixed.error ?? "").toContain("Refused:");
+		expect(mixed.error ?? "").toContain("separate batches");
+		expect(mixed.error ?? "").toContain("dept-b → ");
+		expect(mixed.error ?? "").toContain("wf-root → ");
+		// The refusal must not suggest the internal-only `targetDir` option (no public worktree tool exposes it).
+		expect(mixed.error ?? "").not.toContain("targetDir");
+		expect(mixed.text).toContain("Result: UNKNOWN");
+		const mixedSnap = rt.createIntegrationSnapshot(["dept-b", "wf-root"], { owner: "boss" });
+		expect(mixedSnap.ok).toBe(false);
+		expect(mixedSnap.preview.verdict).toBe("unknown");
+		expect(mixedSnap.message).toContain("separate batches");
+		expect(mixedSnap.message).not.toContain("targetDir");
+
+		// 6) An explicit targetDir still wins over the resolved parent target (both the parent and the root repo).
+		const explicitParent = rt.previewWorktreeIntegration(["dept-a", "dept-b"], { targetDir: parent.path });
+		expect(explicitParent.verdict).toBe("conflict");
+		expect(explicitParent.mode).toBe("no-ff");
+		expect(explicitParent.baseBranch).toBe(parentBranch);
+		const explicitRoot = rt.previewWorktreeIntegration(["dept-a", "dept-b"], { targetDir: dir });
+		expect(explicitRoot.verdict).toBe("clean");
+		expect(explicitRoot.mode).toBe("squash");
+		expect(explicitRoot.baseBranch).toBe("master");
+		// Nested target + explicit squash is still refused (same judgement as the real merge and single-id previews).
+		const nestedSquash = rt.previewWorktreeIntegration(["dept-a", "dept-b"], { targetDir: parent.path, strategy: "squash" });
+		expect(nestedSquash.ok).toBe(false);
+		expect(nestedSquash.verdict).toBe("unknown");
+		expect(nestedSquash.error ?? "").toContain("squash");
+	});
+});
