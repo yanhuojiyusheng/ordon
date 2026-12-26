@@ -212,6 +212,38 @@ export interface DepartmentDeliveryReport {
 	error?: string;
 }
 
+/**
+ * Whether `sha` (with its `parents`) is a clean base-sync merge commit: a sync-style merge (at least one non-first
+ * parent is an ancestor of the target baseline `baseHead`) whose tree equals that base-side parent's tree verbatim or
+ * the parents' automatic `git merge-tree --write-tree` result. Such a merge resolved no conflicts and delivered no
+ * department content of its own, so it is never a delivery unit (neither ready nor an uncovered unmerged commit).
+ * A conflict-resolving sync (tree != automatic merge tree) stays a real unit, and any failed probe conservatively
+ * returns `false` so the commit is kept. Shared by department unit inspection and worktree delivery-state coverage
+ * (`src/workflow/worktree/inspect.ts`) so both judge sync merges identically.
+ */
+export function isCleanSyncMergeCommit(
+	targetDir: string,
+	sha: string,
+	parents: readonly string[],
+	baseHead: string,
+): boolean {
+	if (parents.length < 2) return false;
+	const baseSideParents = parents
+		.slice(1)
+		.filter((p) => runGit(targetDir, ["merge-base", "--is-ancestor", p, baseHead]).status === 0);
+	if (baseSideParents.length === 0) return false;
+	const syncTree = gitTrim(targetDir, ["rev-parse", "--verify", `${sha}^{tree}`]);
+	if (!syncTree) return false;
+	const parent1 = parents[0]!;
+	for (const baseParent of baseSideParents) {
+		const baseParentTree = gitTrim(targetDir, ["rev-parse", "--verify", `${baseParent}^{tree}`]);
+		if (baseParentTree && syncTree === baseParentTree) return true;
+		const autoMerge = simulateGitMergeTree(targetDir, parent1, baseParent);
+		if (autoMerge.verdict === "clean" && autoMerge.treeSha === syncTree) return true;
+	}
+	return false;
+}
+
 export function inspectDepartmentDeliveryUnits(options: {
 	targetDir: string;
 	deptRecord: Pick<WorktreeRecord, "taskId" | "path" | "branch" | "landings">;
@@ -339,35 +371,9 @@ export function inspectDepartmentDeliveryUnits(options: {
 		const parent1 = parents[0]!;
 		const shortSha = sha.slice(0, 7);
 		const isMergeCommit = parents.length >= 2;
-		// Clean sync merge: only a sync-style merge (at least one non-first parent is an ancestor of the current baseHead)
-		// can be a base sync. When the merge commit captured exactly the parents' automatic merge result
-		// (`git merge-tree --write-tree <p1> <p2>`) or the base-side parent's tree verbatim, it resolved no conflicts and
-		// delivered no department content of its own — drop it entirely (neither ready nor landed, never a false CONFLICT).
-		// A failed probe conservatively keeps the commit, and a conflict-resolving sync (tree != automatic merge tree) stays.
-		if (isMergeCommit) {
-			const baseSideParents = parents
-				.slice(1)
-				.filter((p) => runGit(targetDir, ["merge-base", "--is-ancestor", p, baseHead]).status === 0);
-			if (baseSideParents.length > 0) {
-				const syncTree = gitTrim(targetDir, ["rev-parse", "--verify", `${sha}^{tree}`]);
-				let cleanSync = false;
-				if (syncTree) {
-					for (const baseParent of baseSideParents) {
-						const baseParentTree = gitTrim(targetDir, ["rev-parse", "--verify", `${baseParent}^{tree}`]);
-						if (baseParentTree && syncTree === baseParentTree) {
-							cleanSync = true;
-							break;
-						}
-						const autoMerge = simulateGitMergeTree(targetDir, parent1, baseParent);
-						if (autoMerge.verdict === "clean" && autoMerge.treeSha === syncTree) {
-							cleanSync = true;
-							break;
-						}
-					}
-				}
-				if (cleanSync) continue;
-			}
-		}
+		// Clean sync merge: drop it entirely (neither ready nor landed, never a false CONFLICT). A failed probe
+		// conservatively keeps the commit, and a conflict-resolving sync (tree != automatic merge tree) stays.
+		if (isCleanSyncMergeCommit(targetDir, sha, parents, baseHead)) continue;
 
 		const trailers = extractUnitTrailers(body);
 		const subjectWf = WF_ID_RE.exec(subject)?.[1];

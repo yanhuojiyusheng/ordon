@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { isCleanSyncMergeCommit } from "../dept-unit-inspect.js";
 import {
 	dirtyProjectFiles,
 	git,
@@ -664,15 +665,27 @@ export function inspectWorktreeDeliveryState(record: WorktreeRecord): WorktreeDe
 			}
 		}
 
-		const fpRes = git(record.root, ["log", "--first-parent", "--format=%H", `${targetHead}..${branchHead}`]);
-		const firstParentShas = fpRes.ok
+		// First-parent delivery units on targetHead..branchHead. Clean base-sync merges (`worktree sync` merging the
+		// baseline into the branch without conflict resolution) deliver no unit of their own, so they are excluded
+		// from the coverage count instead of inflating the unmerged unit count (same judgement as dept-unit-inspect
+		// via `isCleanSyncMergeCommit`, keyed on the live target baseline head). Only clean sync merges are excluded:
+		// parentless (orphan) commits stay counted (`isCleanSyncMergeCommit` is false for fewer than two parents).
+		const fpRes = git(record.root, ["log", "--first-parent", "--format=%H%x1f%P", `${targetHead}..${branchHead}`]);
+		const unitShas = fpRes.ok
 			? fpRes.stdout
 					.split(/\r?\n/)
-					.map((s) => s.trim())
+					.map((line) => line.trim())
 					.filter(Boolean)
+					.map((line) => {
+						const [sha = "", parentsRaw = ""] = line.split("\x1f");
+						return { sha: sha.trim(), parents: parentsRaw.trim().split(/\s+/).filter(Boolean) };
+					})
+					.filter(({ sha }) => sha.length > 0)
+					.filter(({ sha, parents }) => !isCleanSyncMergeCommit(record.root, sha, parents, targetHead))
+					.map(({ sha }) => sha)
 			: [];
 		let coveredCount = 0;
-		for (const sha of firstParentShas) {
+		for (const sha of unitShas) {
 			if (validSourceCommits.has(sha)) {
 				coveredCount += 1;
 				continue;
@@ -681,10 +694,10 @@ export function inspectWorktreeDeliveryState(record: WorktreeRecord): WorktreeDe
 				coveredCount += 1;
 			}
 		}
-		const uncoveredCount = Math.max(0, firstParentShas.length - coveredCount);
+		const uncoveredCount = Math.max(0, unitShas.length - coveredCount);
 		const allLanded =
 			branchLandingCoversHead ||
-			(firstParentShas.length > 0 && uncoveredCount === 0) ||
+			(unitShas.length > 0 && uncoveredCount === 0) ||
 			treeEquiv === "equivalent";
 
 		if (allLanded) {

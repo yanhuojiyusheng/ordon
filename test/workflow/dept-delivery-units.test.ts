@@ -53,6 +53,15 @@ function gitStatus(cwd: string, args: string[]): number {
 	}
 }
 
+/** Run git with fixed author/committer dates so department unit commits keep distinct SHAs from their later cherry-picked landings. */
+function gitDated(cwd: string, date: string, args: string[]): string {
+	return execFileSync("git", args, {
+		cwd,
+		encoding: "utf8",
+		env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+	}).trim();
+}
+
 function initRepo(): string {
 	return freshTemplateRepo("dept-units", {
 		branch: "master",
@@ -1625,6 +1634,176 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(report.landedUnits).toEqual([]);
 	});
 
+	it("excludes a clean base-sync merge from the unmerged unit count of a partially landed department branch", async () => {
+		const { dir, rt, deptWt } = setupRuntimeDepartment();
+		// Unit A (pool.ts) and unit B (params.ts), both carrying Steward-Unit trailers (dated so landings get distinct SHAs).
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 2;\n");
+		git(deptWt.path, ["add", "pool.ts"]);
+		gitDated(deptWt.path, "2026-01-01T00:00:01Z", ["commit", "-m", "Pool scheduler fix\n\nSteward-Unit: wf-a0000001"]);
+		const unitASha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		writeFileSync(join(deptWt.path, "params.ts"), "export const params = 2;\n");
+		git(deptWt.path, ["add", "params.ts"]);
+		gitDated(deptWt.path, "2026-01-01T00:00:02Z", ["commit", "-m", "Workflow param fix\n\nSteward-Unit: wf-b0000002"]);
+		const unitBSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const bossTool = createWorktreeTool(() => rt);
+
+		// Land unit A only (selective linear merge): a landing receipt is recorded while unit B stays unlanded.
+		const merged = await bossTool.execute(
+			"tc-land-a",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", units: ["wf-a0000001"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(merged.isError).toBe(false);
+
+		// Base advances independently, then the department branch syncs cleanly with base (a real sync merge commit).
+		writeFileSync(join(dir, "base.ts"), "export const base = 1;\n");
+		git(dir, ["add", "base.ts"]);
+		git(dir, ["commit", "-m", "Root base change"]);
+		const recBeforeSync = loadWorktreesDetailed(dir).records.find((r) => r.taskId === deptWt.taskId)!;
+		expect(recBeforeSync.landings?.length).toBe(1);
+		expect(recBeforeSync.landings?.[0]?.sourceCommit, "dept unit commit stays distinct from its landed commit").toBe(unitASha);
+		expect(recBeforeSync.landings?.[0]?.targetCommit).not.toBe(unitASha);
+		const synced = syncWorktree(recBeforeSync);
+		expect(synced.ok, synced.reason ?? "").toBe(true);
+		const deptHead = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const parents = git(deptWt.path, ["rev-list", "--parents", "-n", "1", deptHead]).split(/\s+/);
+		expect(parents, "sync must be a real two-parent merge commit").toHaveLength(3);
+		const autoMerge = simulateGitMergeTree(deptWt.path, parents[1]!, parents[2]!);
+		expect(autoMerge.verdict).toBe("clean");
+		const autoMergeTree = autoMerge.verdict === "clean" ? autoMerge.treeSha : "";
+		expect(git(deptWt.path, ["rev-parse", `${deptHead}^{tree}`]), "clean sync tree equals the automatic merge tree").toBe(
+			autoMergeTree,
+		);
+
+		const recAfterSync = loadWorktreesDetailed(dir).records.find((r) => r.taskId === deptWt.taskId)!;
+		const delivery = inspectWorktreeDeliveryState(recAfterSync);
+		expect(delivery.state).toBe("partial");
+		expect(delivery.unmergedUnitCount, `clean sync must not inflate unmerged units: ${delivery.badge}`).toBe(1);
+		expect(delivery.badge).toContain("partial: 1 landed, 1 unmerged");
+		expect(delivery.safeToDrop).toBe(false);
+		expect(delivery.safeToPrune).toBe(false);
+		// dept-unit-inspect agrees: only the genuinely unlanded unit B is ready.
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: recAfterSync, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual(["wf-b0000002"]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual(["wf-a0000001"]);
+		expect(git(deptWt.path, ["rev-parse", "--verify", `${unitBSha}^{commit}`])).toBe(unitBSha);
+		// Real unlanded content keeps the non-forced drop guard.
+		const drop = await rt.settleWorktree(deptWt.taskId, "drop");
+		expect(drop.ok).toBe(false);
+		expect(drop.message).toContain("partially landed");
+	});
+
+	it("keeps a fully landed department branch landed and safe to drop after a clean base sync", async () => {
+		const { dir, rt, deptWt } = setupRuntimeDepartment();
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 2;\n");
+		git(deptWt.path, ["add", "pool.ts"]);
+		gitDated(deptWt.path, "2026-01-01T00:00:01Z", ["commit", "-m", "Pool scheduler fix\n\nSteward-Unit: wf-a0000001"]);
+		writeFileSync(join(deptWt.path, "params.ts"), "export const params = 2;\n");
+		git(deptWt.path, ["add", "params.ts"]);
+		gitDated(deptWt.path, "2026-01-01T00:00:02Z", ["commit", "-m", "Workflow param fix\n\nSteward-Unit: wf-b0000002"]);
+		// Keep an open child worktree so the full linear merge with keepWorktree records landings without realigning the dept branch.
+		const wtChild = createWorktree({
+			root: dir,
+			taskId: "wf-open-child",
+			owner: "w1",
+			department: "runtime",
+			baseDir: deptWt.path,
+			parentTaskId: deptWt.taskId,
+		});
+		const bossTool = createWorktreeTool(() => rt);
+		const merged = await bossTool.execute(
+			"tc-land-all",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(merged.isError).toBe(false);
+		const recAfterLand = loadWorktreesDetailed(dir).records.find((r) => r.taskId === deptWt.taskId)!;
+		expect(recAfterLand.landings?.length).toBe(2);
+
+		// Master advances independently; the still-diverged dept branch syncs cleanly (merge commit absorbing the new base commits).
+		writeFileSync(join(dir, "base.ts"), "export const base = 1;\n");
+		git(dir, ["add", "base.ts"]);
+		git(dir, ["commit", "-m", "Root base change"]);
+		const synced = syncWorktree(recAfterLand);
+		expect(synced.ok, synced.reason ?? "").toBe(true);
+		const deptHead = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const parents = git(deptWt.path, ["rev-list", "--parents", "-n", "1", deptHead]).split(/\s+/);
+		expect(parents, "sync must be a real two-parent merge commit").toHaveLength(3);
+		const autoMerge = simulateGitMergeTree(deptWt.path, parents[1]!, parents[2]!);
+		expect(autoMerge.verdict).toBe("clean");
+		const autoMergeTree = autoMerge.verdict === "clean" ? autoMerge.treeSha : "";
+		expect(git(deptWt.path, ["rev-parse", `${deptHead}^{tree}`])).toBe(autoMergeTree);
+
+		const recAfterSync = loadWorktreesDetailed(dir).records.find((r) => r.taskId === deptWt.taskId)!;
+		const delivery = inspectWorktreeDeliveryState(recAfterSync);
+		expect(delivery.state, `clean sync must not flip landed to partial: ${delivery.badge}`).toBe("landed");
+		expect(delivery.safeToDrop).toBe(true);
+		expect(delivery.safeToPrune).toBe(true);
+		expect(delivery.badge).toContain("landed");
+		expect(delivery.badge).toContain("safe to drop");
+
+		// Non-forced drop succeeds once the child worktree is gone (no false "unmerged commits" refusal).
+		expect(removeWorktree(wtChild, { force: true }).ok).toBe(true);
+		const drop = await rt.settleWorktree(deptWt.taskId, "drop");
+		expect(drop.ok, drop.message).toBe(true);
+		expect(rt.worktreeOf(deptWt.taskId)).toBeUndefined();
+	});
+
+	it("still counts a conflict-resolving sync merge as an unmerged unit and keeps drop protection", async () => {
+		const { dir, rt, deptWt } = setupRuntimeDepartment();
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 2;\n");
+		git(deptWt.path, ["add", "pool.ts"]);
+		gitDated(deptWt.path, "2026-01-01T00:00:01Z", ["commit", "-m", "Pool scheduler fix\n\nSteward-Unit: wf-a0000001"]);
+		writeFileSync(join(deptWt.path, "params.ts"), "export const params = 'dept';\n");
+		git(deptWt.path, ["add", "params.ts"]);
+		gitDated(deptWt.path, "2026-01-01T00:00:02Z", ["commit", "-m", "Dept param choice\n\nSteward-Unit: wf-b0000002"]);
+		const bossTool = createWorktreeTool(() => rt);
+		const merged = await bossTool.execute(
+			"tc-land-a2",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", units: ["wf-a0000001"] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(merged.isError).toBe(false);
+
+		// Base edits the same params.ts line differently: syncing master into the dept branch conflicts.
+		writeFileSync(join(dir, "params.ts"), "export const params = 'base';\n");
+		git(dir, ["add", "params.ts"]);
+		git(dir, ["commit", "-m", "Root param choice"]);
+		const recBeforeSync = loadWorktreesDetailed(dir).records.find((r) => r.taskId === deptWt.taskId)!;
+		expect(recBeforeSync.landings?.length).toBe(1);
+		const synced = syncWorktree(recBeforeSync);
+		expect(synced.ok).toBe(false);
+		expect(synced.conflicting ?? []).toContain("params.ts");
+		// Resolve the kept conflict and commit the merge: its tree differs from the automatic merge tree.
+		writeFileSync(join(deptWt.path, "params.ts"), "export const params = 'dept+base resolved';\n");
+		git(deptWt.path, ["add", "params.ts"]);
+		git(deptWt.path, ["commit", "--no-edit"]);
+		const deptHead = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const parents = git(deptWt.path, ["rev-list", "--parents", "-n", "1", deptHead]).split(/\s+/);
+		expect(parents).toHaveLength(3);
+		const autoMerge = simulateGitMergeTree(deptWt.path, parents[1]!, parents[2]!);
+		expect(autoMerge.verdict).not.toBe("unknown");
+		const autoMergeTree = autoMerge.verdict === "unknown" ? "" : autoMerge.treeSha;
+		expect(git(deptWt.path, ["rev-parse", `${deptHead}^{tree}`])).not.toBe(autoMergeTree);
+
+		const recAfterSync = loadWorktreesDetailed(dir).records.find((r) => r.taskId === deptWt.taskId)!;
+		const delivery = inspectWorktreeDeliveryState(recAfterSync);
+		expect(delivery.state).toBe("partial");
+		expect(delivery.unmergedUnitCount, `conflict-resolving sync must stay counted: ${delivery.badge}`).toBe(2);
+		expect(delivery.badge).toContain("partial: 1 landed, 2 unmerged");
+		expect(delivery.safeToDrop).toBe(false);
+		const drop = await rt.settleWorktree(deptWt.taskId, "drop");
+		expect(drop.ok).toBe(false);
+		expect(drop.message).toContain("partially landed");
+	});
+
 	it("keeps a patch-id-only unit landed when base re-added the identical patch after a removal and then renamed it", async () => {
 		const { dir, rt, deptWt } = setupRuntimeDepartment();
 		const bossTool = createWorktreeTool(() => rt);
@@ -1706,5 +1885,43 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(report.ok, report.error).toBe(true);
 		expect(report.readyUnits).toEqual([]);
 		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+	});
+
+	it("counts a parentless (orphan) first-parent commit as an unmerged delivery unit", () => {
+		const dir = initRepo();
+		const baseCommit = git(dir, ["rev-parse", "HEAD"]);
+		const wt = createWorktree({ root: dir, taskId: "t-orphan", owner: "w1" });
+		// Build a parentless commit on an orphan branch checked out in the record's worktree.
+		git(wt.path, ["checkout", "--orphan", "steward/orphan"]);
+		writeFileSync(join(wt.path, "orphan.ts"), "export const orphan = true;\n");
+		git(wt.path, ["add", "orphan.ts"]);
+		git(wt.path, ["commit", "-m", "Orphan root commit"]);
+		const orphanSha = git(wt.path, ["rev-parse", "HEAD"]);
+		expect(git(wt.path, ["rev-list", "--parents", "-n", "1", orphanSha]).split(/\s+/)).toHaveLength(1);
+
+		const delivery = inspectWorktreeDeliveryState({
+			taskId: "t-orphan",
+			root: dir,
+			path: wt.path,
+			branch: "steward/orphan",
+			base: "master",
+			baseCommit,
+			createdAt: Date.now(),
+			landings: [
+				{
+					unitId: "t-orphan",
+					sourceCommit: orphanSha,
+					targetBranch: "master",
+					targetCommit: baseCommit,
+					strategy: "linear",
+					scope: "unit",
+					at: Date.now(),
+				},
+			],
+		});
+		expect(delivery.validLandings).toHaveLength(1);
+		// The parentless commit is counted as a delivery unit (and covered by its verified landing receipt), so the branch is landed.
+		expect(delivery.state, delivery.badge).toBe("landed");
+		expect(delivery.safeToDrop).toBe(true);
 	});
 });
