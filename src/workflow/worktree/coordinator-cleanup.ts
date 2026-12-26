@@ -423,6 +423,8 @@ export function pruneWorktrees(
 		dryRun?: boolean;
 		busySnapshotIds?: ReadonlySet<string>;
 		workflowSnapshotIds?: ReadonlySet<string>;
+		/** Running workflow ids read from the same ledger snapshot as `busySnapshotIds`; skips a second ledger read when provided. */
+		runningWorkflowIds?: ReadonlySet<string>;
 	} = {},
 ): {
 	ok: boolean;
@@ -455,17 +457,21 @@ export function pruneWorktrees(
 			inFlightIds.add(row.worktreeId);
 		}
 	}
-	try {
-		const wfLedger = readWorkflowLedger(state.paths);
-		for (const wf of Object.values(wfLedger.workflows)) {
-			if (wf.status !== "completed" && wf.status !== "cancelled") {
-				if (Object.values(wf.nodes).some((n) => n.state === "running")) {
-					inFlightIds.add(wf.id);
+	if (options.runningWorkflowIds) {
+		for (const id of options.runningWorkflowIds) inFlightIds.add(id);
+	} else {
+		try {
+			const wfLedger = readWorkflowLedger(state.paths);
+			for (const wf of Object.values(wfLedger.workflows)) {
+				if (wf.status !== "completed" && wf.status !== "cancelled") {
+					if (Object.values(wf.nodes).some((n) => n.state === "running")) {
+						inFlightIds.add(wf.id);
+					}
 				}
 			}
+		} catch {
+			// Best-effort workflow liveness check.
 		}
-	} catch {
-		// Best-effort workflow liveness check.
 	}
 	const isActiveScratchParent = (ownerTaskId: string | undefined): boolean => {
 		if (!ownerTaskId) return false;

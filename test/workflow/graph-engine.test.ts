@@ -3862,4 +3862,103 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		await waitFor(() => !h.rt.worktreeOf(snapId), 10_000, "pinned snapshot released after drain finishes");
 		expect(existsSync(snapPath)).toBe(false);
 	});
+
+	it("fails closed on a corrupt workflow ledger: prune and drop keep pinned snapshots, and reclaim resumes once the ledger is readable", async () => {
+		const h = makeHarness("steward-graph-snapshot-failclosed-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				repair: { target: "w1", goal: "Fix code", writeScope: ["a.ts"] },
+				reviewA: { target: "r1", goal: "Audit a.ts" },
+				reviewB: { target: "r2", goal: "Audit a.ts deep" },
+				revGate: { join: "all", onFail: "drain" },
+			},
+			edges: ["repair -> {reviewA, reviewB} -> revGate", "revGate -> repair (fail, max=2)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		await h.waitForMemberRunning("w1");
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		expect(
+			h.deliverAs("w1", wf().nodes.repair!.taskId!, "v1", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 'v1';\n", "utf8"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		const snapId = wf().nodes.reviewA!.snapshotWorktreeId!;
+		const snapPath = h.rt.worktreeOf(snapId)!.path;
+
+		// Corrupt the workflow ledger: the liveness read fails, so every snapshot must be protected conservatively.
+		const ledgerBytes = readFileSync(h.paths.workflows, "utf8");
+		writeFileSync(h.paths.workflows, "{ not valid json", "utf8");
+		try {
+			expect(h.rt.pruneWorktrees().prunedIds, "prune must keep snapshots while the ledger is unreadable").not.toContain(snapId);
+			expect(h.rt.worktreeOf(snapId)).toBeDefined();
+			const drop = await h.rt.settleWorktree(snapId, "drop", { force: false });
+			expect(drop.ok, `drop must refuse while the ledger is unreadable: ${drop.message}`).toBe(false);
+			expect(drop.message).not.toMatch(/bg_task/i);
+			expect(h.rt.worktreeOf(snapId)).toBeDefined();
+			const forced = await h.rt.settleWorktree(snapId, "drop", { force: true });
+			expect(forced.ok, `even a forced drop must refuse while the ledger is unreadable: ${forced.message}`).toBe(false);
+			expect(existsSync(snapPath), "the snapshot directory must stay intact while the ledger is unreadable").toBe(true);
+		} finally {
+			writeFileSync(h.paths.workflows, ledgerBytes, "utf8");
+		}
+
+		// Once readable again, the running reviewers still protect it; after the last drainer finishes it is reclaimed.
+		expect(h.rt.pruneWorktrees().prunedIds).not.toContain(snapId);
+		expect((await h.rt.settleWorktree(snapId, "drop", { force: false })).ok).toBe(false);
+		const r2DrainTask = wf().nodes.reviewB!.taskId!;
+		expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "fail", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("w1");
+		expect(h.deliverAs("r2", r2DrainTask, "late fail", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => !h.rt.worktreeOf(snapId), 10_000, "pinned snapshot released after drain finishes");
+		expect(existsSync(snapPath)).toBe(false);
+	});
+
+	it("fails closed on a corrupt workflow ledger: snapshot cap eviction refuses instead of deleting snapshots, and evicts again once readable", async () => {
+		const h = makeHarness("steward-graph-snapshot-evict-failclosed-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+		]);
+		const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		writeFileSync(join(wtPath, "a.ts"), "export const a = 2;\n", "utf8");
+		git(wtPath, ["add", "a.ts"]);
+		git(wtPath, ["commit", "-m", "edit"]);
+
+		const snapshots: string[] = [];
+		for (let i = 0; i < 3; i += 1) {
+			const res = h.rt.createIntegrationSnapshot([wfId], { owner: "boss" });
+			expect(res.ok, `snapshot ${i + 1} should be created: ${res.message}`).toBe(true);
+			snapshots.push(res.record!.taskId);
+			await new Promise((resolve) => setTimeout(resolve, 15));
+		}
+
+		const ledgerBytes = readFileSync(h.paths.workflows, "utf8");
+		writeFileSync(h.paths.workflows, "{ corrupt ledger", "utf8");
+		try {
+			const capped = h.rt.createIntegrationSnapshot([wfId], { owner: "boss" });
+			expect(capped.ok, `eviction must refuse while the ledger is unreadable: ${capped.message}`).toBe(false);
+			expect(capped.evictedSnapshotId).toBeUndefined();
+			for (const id of snapshots) {
+				expect(h.rt.worktreeOf(id), `snapshot ${id} must survive the refused eviction`).toBeDefined();
+			}
+			expect(h.rt.pruneWorktrees().prunedIds, "prune must not delete any snapshot while the ledger is unreadable").toEqual([]);
+		} finally {
+			writeFileSync(h.paths.workflows, ledgerBytes, "utf8");
+		}
+
+		const evicted = h.rt.createIntegrationSnapshot([wfId], { owner: "boss" });
+		expect(evicted.ok, `eviction should work again once the ledger is readable: ${evicted.message}`).toBe(true);
+		expect(evicted.evictedSnapshotId).toBe(snapshots[0]);
+	});
 });

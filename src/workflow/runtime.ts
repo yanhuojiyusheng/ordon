@@ -3525,6 +3525,7 @@ export class StewardRuntime {
 		const commit = action === "merge" ? options.commit?.trim() || undefined : undefined;
 		const force = action === "drop" && options.force === true;
 		const isMemberActive = (member: string): boolean => this.isMemberActiveForSettlement(member);
+		const snapshotLiveness = action === "drop" ? this.snapshotLiveness() : undefined;
 		const out = await this.worktrees.settleWorktree(
 			taskId,
 			action,
@@ -3548,8 +3549,8 @@ export class StewardRuntime {
 				...(commit ? { commit } : {}),
 				...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
 				...(options.requester ? { requester: options.requester } : {}),
-				...(action === "drop"
-					? { busySnapshotIds: this.runningSnapshotIds(), workflowSnapshotIds: this.workflowSnapshotIds() }
+				...(snapshotLiveness
+					? { busySnapshotIds: snapshotLiveness.busy, workflowSnapshotIds: snapshotLiveness.workflow }
 					: {}),
 				isMemberActive,
 				shouldRebind: (member, record) => {
@@ -3615,34 +3616,49 @@ export class StewardRuntime {
 		return this.worktrees.previewIntegration(ids, options);
 	}
 
-	private runningSnapshotIds(): Set<string> {
-		const busy = new Set<string>();
+	/**
+	 * Snapshot worktree liveness derived from ONE workflow-ledger read: `busy` protects snapshots from prune/drop/eviction
+	 * (running `bg_task`, running workflow node, or detached draining task), `workflow` is the workflow-held subset used for
+	 * workflow-specific refusal wording, and `runningWorkflowIds` are non-terminal workflows with a running node.
+	 *
+	 * Fail-closed: when the ledger cannot be read (corrupt/unreadable), every snapshot worktree is treated as busy so
+	 * prune/drop/eviction keep them until the ledger is readable again.
+	 */
+	private snapshotLiveness(): { busy: Set<string>; workflow: Set<string>; runningWorkflowIds: Set<string> } {
+		const workflow = new Set<string>();
+		const runningWorkflowIds = new Set<string>();
+		try {
+			for (const wf of Object.values(readWorkflowLedger(this.paths, { strict: true }).workflows)) {
+				if (wf.status === "completed" || wf.status === "cancelled") continue;
+				let runningNode = false;
+				for (const node of Object.values(wf.nodes)) {
+					if (node.state !== "running") continue;
+					runningNode = true;
+					if (node.snapshotWorktreeId) workflow.add(node.snapshotWorktreeId);
+				}
+				if (runningNode) runningWorkflowIds.add(wf.id);
+				for (const drain of wf.drainingTasks ?? []) {
+					if (drain.snapshotWorktreeId) workflow.add(drain.snapshotWorktreeId);
+				}
+			}
+		} catch {
+			// Fail-closed: an unreadable workflow ledger must never let prune/drop/eviction delete a pinned snapshot;
+			// conservatively protect every snapshot worktree until the ledger can be read again.
+			try {
+				for (const wt of this.worktreeList()) {
+					if (isSnapshotWorktree(wt)) workflow.add(wt.taskId);
+				}
+			} catch {
+				// Even the worktree index is unreadable: callers fail on their own index reads/locks rather than deleting blind.
+			}
+		}
+		const busy = new Set<string>(workflow);
 		for (const task of this.bgTasks.allTasks()) {
 			if (task.status !== "running" || !task.taskId) continue;
 			const wt = this.worktreeOf(task.taskId);
 			if (wt && isSnapshotWorktree(wt)) busy.add(wt.taskId);
 		}
-		for (const id of this.workflowSnapshotIds()) busy.add(id);
-		return busy;
-	}
-
-	/** Pinned `@cN` snapshots still referenced by a running workflow node or a detached draining task (whose node already returned to `waiting`). */
-	private workflowSnapshotIds(): Set<string> {
-		const busy = new Set<string>();
-		try {
-			for (const wf of Object.values(readWorkflowLedger(this.paths).workflows)) {
-				if (wf.status === "completed" || wf.status === "cancelled") continue;
-				for (const node of Object.values(wf.nodes)) {
-					if (node.state === "running" && node.snapshotWorktreeId) busy.add(node.snapshotWorktreeId);
-				}
-				for (const drain of wf.drainingTasks ?? []) {
-					if (drain.snapshotWorktreeId) busy.add(drain.snapshotWorktreeId);
-				}
-			}
-		} catch {
-			// Best-effort workflow liveness check; worktree locks still guard the actual drop.
-		}
-		return busy;
+		return { busy, workflow, runningWorkflowIds };
 	}
 
 	createIntegrationSnapshot(
@@ -3656,10 +3672,11 @@ export class StewardRuntime {
 			errors?: ReadonlyMap<string, string>;
 		},
 	): ReturnType<WorktreeCoordinator["createIntegrationSnapshot"]> {
+		const snapshotLiveness = this.snapshotLiveness();
 		const res = this.worktrees.createIntegrationSnapshot(ids, {
 			...options,
-			busySnapshotIds: this.runningSnapshotIds(),
-			workflowSnapshotIds: this.workflowSnapshotIds(),
+			busySnapshotIds: snapshotLiveness.busy,
+			workflowSnapshotIds: snapshotLiveness.workflow,
 		});
 		if (res.ok) {
 			incrementOpsCounters(this.paths, {
@@ -3972,10 +3989,14 @@ export class StewardRuntime {
 
 	pruneWorktrees(options?: Parameters<WorktreeCoordinator["pruneWorktrees"]>[0]): ReturnType<WorktreeCoordinator["pruneWorktrees"]> {
 		const hasCustomBusy = options?.busySnapshotIds !== undefined;
+		const snapshotLiveness = hasCustomBusy ? undefined : this.snapshotLiveness();
 		const result = this.worktrees.pruneWorktrees({
 			...options,
-			busySnapshotIds: options?.busySnapshotIds ?? this.runningSnapshotIds(),
-			workflowSnapshotIds: options?.workflowSnapshotIds ?? (hasCustomBusy ? new Set<string>() : this.workflowSnapshotIds()),
+			busySnapshotIds: options?.busySnapshotIds ?? snapshotLiveness!.busy,
+			workflowSnapshotIds: options?.workflowSnapshotIds ?? (hasCustomBusy ? new Set<string>() : snapshotLiveness!.workflow),
+			...(options?.runningWorkflowIds === undefined && snapshotLiveness
+				? { runningWorkflowIds: snapshotLiveness.runningWorkflowIds }
+				: {}),
 		});
 		if (!result.dryRun) {
 			let prunedSnapshots = 0;
