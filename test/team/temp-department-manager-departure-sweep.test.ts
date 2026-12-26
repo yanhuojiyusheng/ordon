@@ -1,10 +1,10 @@
 /**
- * Regression for wave4 finding Y2: when a temporary department loses its manager through `fire` or `moveMembers`,
- * `markTemporaryDepartmentManagerDeparture` only marked the remaining staff (or left an empty vacancy) but nothing
- * triggered the deferred release sweep — so a live session kept the orphan temporary department (and stranded
- * `autoReleasePending` staff) until restart or some unrelated sweep. Both paths now schedule the release sweep for
- * the affected temporary departments on the next turn, so the vacancy/staff hold resolves in the live session while
- * a replacement manager can still be appointed or hired in the vacancy window.
+ * Regression for wave4 finding Y2: when a temporary department loses its manager through `fire`, `moveMembers`,
+ * `dept create` or `dept lead`, `markTemporaryDepartmentManagerDeparture` only marked the remaining staff (or left an
+ * empty vacancy) but nothing triggered the deferred release sweep — so a live session kept the orphan temporary
+ * department (and stranded `autoReleasePending` staff) until restart or some unrelated sweep. All of those paths now
+ * schedule the release sweep for the affected temporary departments on the next turn, so the vacancy/staff hold
+ * resolves in the live session while a replacement manager can still be appointed or hired in the vacancy window.
  */
 
 import { describe, expect, it } from "vitest";
@@ -152,5 +152,61 @@ describe("temporary department manager departure resolves in the live session", 
 		expect(departmentBy(after, "perm-dept"), "a standing department stays awaiting a replacement manager").toBeDefined();
 		expect(departmentBy(after, "perm-dept")?.manager).toBe("");
 		expect(after.members.pw, "standing-department staff are untouched").toBeDefined();
+	});
+
+	it("dept create moving a temporary department manager into a new department dissolves the vacated temp department in the live session", async () => {
+		const dir = freshGitRepo("create-temp-vacated");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "ctm", codename: "Lead3", role: "manager", department: "csquad", temporary: true, departmentTemporary: true },
+			{ name: "cts", codename: "Staff3", role: "worker", department: "csquad", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+
+		const created = await rt.createDepartment("cnew", "ctm", { temporary: true });
+		expect(created.ok, created.message).toBe(true);
+
+		await waitFor(
+			() => {
+				const team = rt.reload();
+				return departmentBy(team, "csquad") === undefined && team.members.cts === undefined;
+			},
+			3_000,
+			"vacated temporary department dissolved after dept create moved its manager out",
+		);
+		const after = rt.reload();
+		expect(departmentBy(after, "csquad"), "the vacated temporary department is dissolved").toBeUndefined();
+		expect(after.members.ctm?.department, "the moved manager leads the new department").toBe("cnew");
+		expect(departmentBy(after, "cnew")?.manager, "the new department keeps its manager").toBe("ctm");
+		expect(after.members.cts, "the idle temporary staff member is released, not stranded with autoReleasePending").toBeUndefined();
+	});
+
+	it("dept lead appointing a temporary department manager elsewhere dissolves the vacated temp department in the live session", async () => {
+		const dir = freshGitRepo("lead-temp-vacated");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "ltm", codename: "Lead4", role: "manager", department: "lsquad", temporary: true, departmentTemporary: true },
+			{ name: "lts", codename: "Staff4", role: "worker", department: "lsquad", temporary: true, departmentTemporary: true },
+			{ name: "lt2", codename: "Lead5", role: "manager", department: "lother", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+
+		const lead = await rt.appointManager("lother", "ltm");
+		expect(lead.ok, lead.message).toBe(true);
+
+		await waitFor(
+			() => {
+				const team = rt.reload();
+				return departmentBy(team, "lsquad") === undefined && team.members.lts === undefined;
+			},
+			3_000,
+			"vacated temporary department dissolved after dept lead moved its manager out",
+		);
+		const after = rt.reload();
+		expect(departmentBy(after, "lsquad"), "the vacated temporary department is dissolved").toBeUndefined();
+		expect(after.members.ltm?.department, "the appointed manager moved to the target department").toBe("lother");
+		expect(departmentBy(after, "lother")?.manager, "the target department has the new manager").toBe("ltm");
+		expect(after.members.lt2?.role, "the replaced manager is demoted to worker").toBe("worker");
+		expect(after.members.lts, "the idle temporary staff member is released").toBeUndefined();
 	});
 });

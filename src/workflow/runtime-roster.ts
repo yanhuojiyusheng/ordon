@@ -305,6 +305,9 @@ export class RosterController {
 			const movedNames: string[] = [];
 			let revivedDissolvedDepartment = false;
 			const vacatedDepartments: Array<{ department: string; manager: string }> = [];
+			// Temporary departments that lose their manager by this creation: their staff carry the departure marker, but no
+			// event fires until some task/bg_task/worktree settles, so schedule the release sweep for the live session.
+			const vacatedTempDepartments = new Set<string>();
 			const transferredToNew: Array<{
 				taskId: string;
 				target: string;
@@ -370,6 +373,7 @@ export class RosterController {
 					const managerOldDept = managerFrom ? departmentBy(disk, managerFrom) : undefined;
 					if (managerOldDept && managerOldDept.manager === resolvedManager.name) {
 						vacatedDepartments.push({ department: managerOldDept.name, manager: resolvedManager.name });
+						if (managerOldDept.temporary === true) vacatedTempDepartments.add(managerOldDept.name);
 					}
 					revivedDissolvedDepartment = Boolean(disk.dissolvedDep && Object.hasOwn(disk.dissolvedDep, name.trim()));
 					const dept = createDepartmentEntry(disk, paths, {
@@ -384,6 +388,7 @@ export class RosterController {
 						const extraOldDept = extraFrom ? departmentBy(disk, extraFrom) : undefined;
 						if (extraOldDept && extraOldDept.manager === m.name) {
 							vacatedDepartments.push({ department: extraOldDept.name, manager: m.name });
+							if (extraOldDept.temporary === true) vacatedTempDepartments.add(extraOldDept.name);
 						}
 						moveInto(disk, dept, m, m.role === "manager" ? "worker" : undefined);
 						movedNames.push(m.name);
@@ -462,6 +467,9 @@ export class RosterController {
 			}
 			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
+			if (vacatedTempDepartments.size > 0) {
+				scheduleTemporaryDepartmentReleaseSweep(this.host, actor, [...vacatedTempDepartments]);
+			}
 			const parentNote = deptParent ? ` (under "${deptParent}")` : "";
 			const zhParentNote = deptParent ? `（隶属「${deptParent}」）` : "";
 			const movedNote = movedNames.length > 0
@@ -1249,6 +1257,9 @@ export class RosterController {
 			let previous: string | undefined;
 			const transferredToNew: string[] = [];
 			const vacatedDepartments: Array<{ department: string; manager: string }> = [];
+			// Temporary departments whose manager this appointment moves out: they stay vacant with departure-marked staff,
+			// so schedule the release sweep for the live session (no other event would resolve the vacancy).
+			const vacatedTempDepartments = new Set<string>();
 			const transferredToSuperior: Array<{ taskId: string; to: string }> = [];
 			let beforeBindings = new Map<string, string>();
 			let beforeRoles = new Map<string, string>();
@@ -1292,6 +1303,7 @@ export class RosterController {
 					const sourceOldDept = sourceDept ? departmentBy(disk, sourceDept) : undefined;
 					if (sourceOldDept && sourceOldDept.manager === resolvedManager && sourceOldDept.name !== department) {
 						vacatedDepartments.push({ department: sourceOldDept.name, manager: resolvedManager });
+						if (sourceOldDept.temporary === true) vacatedTempDepartments.add(sourceOldDept.name);
 					}
 					const result = appointManager(disk, paths, department, resolvedManager);
 					deptName = result.dept.name;
@@ -1355,6 +1367,9 @@ export class RosterController {
 			if (deptManager) this.host.reconcileDependentTasks();
 			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
+			if (vacatedTempDepartments.size > 0) {
+				scheduleTemporaryDepartmentReleaseSweep(this.host, actor, [...vacatedTempDepartments]);
+			}
 			return {
 				ok: true,
 				message: `Manager of "${deptName}" is now ${this.host.codenameOf(deptManager)}(${deptManager}).${transferParts.join("")}${warnings.join("")}${summary}`,
