@@ -94,6 +94,17 @@ export async function sendTalkForHost(
 	if (host.isPaused) {
 		return { ok: false, status: "blocked", message: "The team is paused; call resume (or /steward resume) before messaging members." };
 	}
+	// Same delivery gate as every other insert path (deliverMemberDirect/deliverSuperiorFollowUp/member-rpc): a per-target pause
+	// (retry-only, talk-only, or the pause snapshot) must never be woken by pool.insert, even while the team-wide switch is off.
+	// The journal fallback is skipped (`tasks = []`): a task that another foreground is running right now is live work, not a pause
+	// (cross-foreground pauses are already visible through the shared pause snapshot).
+	if (host.pausedTarget(target.name, [])) {
+		return {
+			ok: false,
+			status: "blocked",
+			message: `${target.codename}(${target.name}) is paused; call resume (or /steward resume) before messaging this member.`,
+		};
+	}
 
 	hooks.reloadAssignedTasks();
 	if (explicitTaskId) {

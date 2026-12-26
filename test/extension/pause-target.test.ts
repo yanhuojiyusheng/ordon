@@ -360,6 +360,89 @@ it("F6: paused members reject deliveries, and the same member receives receipts 
 	}
 });
 
+// ---------------------------------------------------------------- talk must honor the same per-target pause gate
+it("talk to a per-target paused member is blocked (no pool.insert wake), and delivers normally after resume", async () => {
+	let failWake = true;
+	const f = makeRuntime(
+		"talk-gate",
+		[
+			{ name: "m1", codename: "Mia", role: "manager", department: "core" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+			{ name: "w2", codename: "Bea", role: "worker", department: "core" },
+		],
+		{ failInsert: (name) => failWake && name === "w1" },
+	);
+	try {
+		const { runtime, team, inserts } = f;
+		// (1) A wake failure during resume leaves a retry-only pause record: the team-wide switch is off, but w1 is still a paused target.
+		runtime.tracker.begin("w1");
+		await runtime.pauseWork();
+		const firstResume = await runtime.resumeWork();
+		const generation = team.members.w1!.generation ?? 1;
+		expect(runtime.isPaused, "the team-wide switch must be off after resume").toBe(false);
+		expect(
+			view(runtime).retryMembers.get("w1"),
+			`setup: a failed wake must leave a retry record for w1, actual ${JSON.stringify([...view(runtime).retryMembers])} (resume ${JSON.stringify(firstResume.message)})`,
+		).toBe(generation);
+		expect(runtime.pausedTarget("w1"), "setup: w1 must be a paused target").toBe(true);
+
+		// The defect: sendTalk only checked the global isPaused, so it pool.insert'ed the paused target and woke it.
+		inserts.length = 0;
+		const blocked = await runtime.sendTalk("boss", "w1", "a note that must not wake the paused member");
+		expect(
+			!blocked.ok && blocked.status === "blocked",
+			`sendTalk to a per-target paused member must be blocked, actual: ${JSON.stringify(blocked)}`,
+		).toBeTruthy();
+		expect(
+			inserts.filter((item) => item.name === "w1").length,
+			`a paused target must never be woken by pool.insert, actual: ${JSON.stringify(inserts.map((item) => item.name))}`,
+		).toBe(0);
+
+		// Negative control: the gate is per target, so an unpaused peer still receives talk normally.
+		const peerTalk = await runtime.sendTalk("boss", "w2", "a note for the unpaused peer");
+		expect(peerTalk.ok, `talk to an unpaused member must still succeed, actual: ${JSON.stringify(peerTalk)}`).toBe(true);
+		expect(
+			inserts.some((item) => item.name === "w2" && item.text.includes("a note for the unpaused peer")),
+			`an unpaused member must still receive talk, actual: ${JSON.stringify(inserts.map((item) => item.name))}`,
+		).toBeTruthy();
+
+		// (2) A talk-only pause snapshot with the global switch off is blocked the same way.
+		view(runtime).retryMembers.clear();
+		view(runtime).pausedTalkMembers.push("w1");
+		inserts.length = 0;
+		const talkOnlyBlocked = await runtime.sendTalk("boss", "w1", "a note refused by the talk-only snapshot");
+		expect(
+			!talkOnlyBlocked.ok && talkOnlyBlocked.status === "blocked",
+			`sendTalk to a talk-only paused member must be blocked, actual: ${JSON.stringify(talkOnlyBlocked)}`,
+		).toBeTruthy();
+		expect(
+			inserts.filter((item) => item.name === "w1").length,
+			`a talk-only paused target must not be woken, actual: ${JSON.stringify(inserts.map((item) => item.name))}`,
+		).toBe(0);
+		view(runtime).pausedTalkMembers.length = 0;
+
+		// (3) After a successful resume the gate opens and talk is delivered again.
+		runtime.tracker.markPaused("w1");
+		view(runtime).retryMembers.set("w1", generation);
+		failWake = false;
+		const secondResume = await runtime.resumeWork();
+		expect(
+			secondResume.ok && secondResume.resumedMembers.includes("w1"),
+			`resume must wake w1 once the session is reachable: ${JSON.stringify(secondResume)}`,
+		).toBeTruthy();
+		expect(runtime.pausedTarget("w1"), "w1 must no longer be a paused target after resume").toBe(false);
+		inserts.length = 0;
+		const delivered = await runtime.sendTalk("boss", "w1", "a note after resume");
+		expect(delivered.ok, `talk after resume must succeed, actual: ${JSON.stringify(delivered)}`).toBe(true);
+		expect(
+			inserts.some((item) => item.name === "w1" && item.text.includes("a note after resume")),
+			`talk after resume must reach w1, actual: ${JSON.stringify(inserts.map((item) => item.name))}`,
+		).toBeTruthy();
+	} finally {
+		dispose(f);
+	}
+});
+
 // ---------------------------------------------------------------- F9: a zero-task resume must replay the handover ledger too
 it("F9: resuming with zero tasks must replay the handover book (a paused manager back to idle flushes its backlog exactly once)", async () => {
 	const f = makeRuntime("f9", [
