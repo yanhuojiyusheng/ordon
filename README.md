@@ -54,6 +54,7 @@ Node.js >= 22.19.0 is required. The rack sources inside the extension run throug
 | `/steward worktree` | Insights & isolation | Inspect, merge or clean up isolated worktrees of parallel writing tasks |
 | `/steward logs` | Insights & isolation | Show or clear the user-level global crash log |
 | `/steward bg` | Insights & isolation | Inspect running and recent background commands and their live output |
+| `/steward doctor` | Insights & isolation | Inspect cross-ledger state consistency and preview/apply safe idempotent repairs |
 | `/steward team` | Teams & cleanup | Manage multiple independent teams (list, create, switch, clear, delete — transparent to boss) |
 | `/steward clear` | Teams & cleanup | Clear the project temp directory .pi/steward/tmp/ (pure temp-file cleanup, no team data touched) |
 <!-- AUTO-GENERATED:COMMANDS:END -->
@@ -61,7 +62,7 @@ Node.js >= 22.19.0 is required. The rack sources inside the extension run throug
 Key CLI notes:
 - `/steward attach` re-opens the panel without touching the current task (attach no longer clears the task title above the editor; a bare `/steward` clears it).
 - `/steward delivery auto|steer|queue`: a bad argument only prints the current value and usage, never a half-written config.
-- `/steward plan` opens the view's `[3] Plans` tab (`--plain` or non-interactive prints localized text); `/steward bg` opens the half-screen background `bg_task` output viewer (`/steward bg --plain` prints plain text); `/steward dept suspend <dept>` puts a whole department on temporary leave (the CLI has no `dissolve` subcommand; memberless departments dissolve permanently without recall); `/steward wipe` / `/steward reset` remain legacy names for `/steward team clear`.
+- `/steward plan` opens the view's `[3] Plans` tab (`--plain` or non-interactive prints localized text); `/steward bg` opens the half-screen background `bg_task` output viewer (`/steward bg --plain` prints plain text); `/steward doctor` (alias `/steward reconcile`) previews cross-ledger consistency repairs read-only by default and runs safe idempotent repairs with `--fix` / `--apply`; `/steward dept suspend <dept>` puts a whole department on temporary leave (the CLI has no `dissolve` subcommand; memberless departments dissolve permanently without recall); `/steward wipe` / `/steward reset` remain legacy names for `/steward team clear`.
 
 Once the mode is on, every input goes straight to the boss. After exiting, the boss stays online, background work keeps running to completion, and reports are still written.
 

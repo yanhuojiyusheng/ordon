@@ -54,6 +54,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 | `/steward worktree` | 观测与隔离 | 查看、验收合并或清理并行写任务的隔离 worktree |
 | `/steward logs` | 观测与隔离 | 查看或清空用户级全局崩溃日志 |
 | `/steward bg` | 观测与隔离 | 查看运行中及近期的后台任务与实时命令输出 |
+| `/steward doctor` | 观测与隔离 | 检查跨账本状态一致性，并支持预览与安全幂等修复 |
 | `/steward team` | 多团队与清理 | 管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明） |
 | `/steward clear` | 多团队与清理 | 清空项目临时目录 .pi/steward/tmp/（纯粹临时文件清理，不动任何团队数据） |
 <!-- AUTO-GENERATED:COMMANDS:END -->
@@ -61,7 +62,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 常用 CLI 说明：
 - `/steward attach` 重新挂上面板且保留当前任务标题（不清空任务；空 `/steward` 才清空）。
 - `/steward delivery auto|steer|queue`：参数写错只提示当前值与用法，不会把半截词写进配置。
-- `/steward plan` 打开视图 `[3] 计划` 页签（加 `--plain` 或非交互终端输出本地化纯文本）；`/steward bg` 打开半屏分栏后台任务输出查看器（`/steward bg --plain` 输出纯文本）；`/steward dept suspend <部门>` 整部门暂离（CLI 无 `dissolve` 子命令，无成员部门直接永久解散且不可召回）；`/steward wipe` / `/steward reset` 为 `/steward team clear` 兼容别名。
+- `/steward plan` 打开视图 `[3] 计划` 页签（加 `--plain` 或非交互终端输出本地化纯文本）；`/steward bg` 打开半屏分栏后台任务输出查看器（`/steward bg --plain` 输出纯文本）；`/steward doctor`（别名 `/steward reconcile`）默认只读预览跨账本一致性修复计划，传入 `--fix` / `--apply` 幂等执行安全修复；`/steward dept suspend <部门>` 整部门暂离（CLI 无 `dissolve` 子命令，无成员部门直接永久解散且不可召回）；`/steward wipe` / `/steward reset` 为 `/steward team clear` 兼容别名。
 
 进入模式后所有输入都直接给 boss。退出后 boss 仍然在线、后台活继续跑完，报告照写。
 
