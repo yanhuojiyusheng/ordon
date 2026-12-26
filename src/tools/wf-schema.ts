@@ -157,14 +157,15 @@ export const wfPresetSchema = Type.Object(
 		),
 		files: Type.Optional(
 			Type.Array(Type.String(), {
-				description: "Shared read-only reference paths merged and deduplicated before node.files",
+				description:
+					"Shared read-only reference paths prepended and deduplicated before the node's effective files (in clones/rework, a non-empty node.files replaces template files before preset prepend; omit node.files to keep template files; pass [] to clear all)",
 			}),
 		),
 		refs: Type.Optional(
 			Type.Array(Type.String({ minLength: 1 }), {
 				maxItems: MAX_WORKFLOW_REFS,
 				description:
-					'Shared cross-workflow deliverable refs merged and deduplicated before node.refs (forbidden if preset or referencing node has independent: true)',
+					"Shared cross-workflow deliverable refs prepended and deduplicated before the node's effective refs (in clones/rework, a non-empty node.refs replaces template refs before preset prepend; omit node.refs to keep template refs; pass [] to clear all; forbidden if preset or referencing node has independent: true)",
 			}),
 		),
 		readOnly: Type.Optional(Type.Boolean({ description: "Default readOnly flag" })),
@@ -189,7 +190,7 @@ export const wfCreateNodeInputSchema = Type.Object(
 			Type.String({
 				minLength: 1,
 				description:
-					'Preset name from top-level presets to inherit Agent defaults, shared instructions, and files from (Agent steps only; node fields override scalars, instructions prepend to context, files/refs merge and deduplicate; pass files:[]/refs:[] or context:"" to clear)',
+					'Preset name from top-level presets to inherit Agent defaults, shared instructions, and files from (Agent steps only; scalars follow node > preset > cloned base; instructions prepend to node\'s effective context; preset files/refs prepend before node.files/refs — or cloned base when omitted — while non-empty node patches replace cloned base and files:[]/refs:[]/context:"" clear)',
 			}),
 		),
 		...wfNodeInputProps,
@@ -776,6 +777,13 @@ function dedupeTrimmedStrings(items: readonly string[]): string[] {
 	return out;
 }
 
+/**
+ * Resolve a preset-layered string list (`files` or `refs`) with the same node-patch replacement contract as
+ * plain `fromWfId` / `wfId` partial patching:
+ * - `patchList` omitted (`undefined`) -> keep `baseList` and prepend `presetList` (deduplicated);
+ * - `patchList` non-empty -> replace `baseList` with `patchList` and prepend `presetList` (deduplicated);
+ * - `patchList` explicit empty `[]` -> clear both `baseList` and `presetList`.
+ */
 function mergePresetStringList(
 	presetList: readonly string[] | undefined,
 	patchList: readonly string[] | undefined,
@@ -945,8 +953,12 @@ function validateAndNormalizePresets(rawPresets: unknown): Record<string, Normal
 
 /**
  * Compile-time expansion of a named Agent preset into a node input, optionally layered over an inherited
- * template/rework `base` node with precedence `patch > preset > base` for scalars and clean additive merging
- * for `instructions`/`context` and `files`/`refs`.
+ * template/rework `base` node:
+ * - Scalars follow `patch > preset > base`.
+ * - Node-own `context` / `files` / `refs` follow standard partial-patch replacement (`patch ?? base`), with
+ *   `preset.instructions` / `preset.context` / `preset.files` / `preset.refs` prepended on top (deduplicated
+ *   for lists). Explicit `context: ""` clears `base.context` while keeping `preset.instructions`; explicit
+ *   `files: []` / `refs: []` clears both `base` and `preset` entries.
  */
 export function applyPresetToNode(
 	nodeId: string,

@@ -6,6 +6,7 @@
 import { Value } from "typebox/value";
 import { describe, expect, it } from "vitest";
 import {
+	applyPresetToNode,
 	assertNoForbiddenCreateWfParams,
 	bossCreateWfParametersSchema,
 	memberCreateWfParametersSchema,
@@ -1487,5 +1488,60 @@ describe("v3 edge parser & connected component compiler", () => {
 				{ allowBossRoot: true },
 			),
 		).toThrow(/requires nodes/);
+	});
+
+	it("applies the documented 3-way files/refs merge matrix cleanly (patch replaces cloned base before preset prepend; omitted inherits base; [] clears all; duplicates collapse)", () => {
+		const baseNode: GraphNodeInput = {
+			target: "r1",
+			goal: "Audit module A",
+			files: ["src/a.ts"],
+			refs: ["wf-base:brief"],
+		};
+		const preset = {
+			files: ["docs/rubric.md"],
+			refs: ["wf-preset:brief"],
+		};
+
+		// 1) base + preset + non-empty patch -> patch replaces base, preset prepends (cloning Module A -> Module B without leaking src/a.ts)
+		const replaced = applyPresetToNode(
+			"scan",
+			{ goal: "Audit module B", files: ["src/b.ts"], refs: ["wf-patch:brief"] },
+			"r2",
+			preset,
+			baseNode,
+		);
+		expect(replaced.files).toEqual(["docs/rubric.md", "src/b.ts"]);
+		expect(replaced.refs).toEqual(["wf-preset:brief", "wf-patch:brief"]);
+
+		// 2) base + preset + omitted patch -> inherits base, preset prepends
+		const inherited = applyPresetToNode("scan", {}, "r2", preset, baseNode);
+		expect(inherited.files).toEqual(["docs/rubric.md", "src/a.ts"]);
+		expect(inherited.refs).toEqual(["wf-preset:brief", "wf-base:brief"]);
+
+		// 3) base + preset + explicit [] -> clears both base and preset
+		const cleared = applyPresetToNode("scan", { files: [], refs: [] }, "r2", preset, baseNode);
+		expect(cleared.files).toEqual([]);
+		expect(cleared.refs).toEqual([]);
+
+		// 4) duplicate entries across base / preset / patch collapse preserving first-seen order
+		const dedupedPatch = applyPresetToNode(
+			"scan",
+			{ files: ["src/a.ts", "docs/rubric.md"], refs: ["wf-base:brief", "wf-base:brief"] },
+			"r2",
+			{ files: ["src/a.ts"], refs: ["wf-base:brief"] },
+			baseNode,
+		);
+		expect(dedupedPatch.files).toEqual(["src/a.ts", "docs/rubric.md"]);
+		expect(dedupedPatch.refs).toEqual(["wf-base:brief"]);
+
+		const dedupedInherit = applyPresetToNode(
+			"scan",
+			{},
+			"r2",
+			{ files: ["src/a.ts"], refs: ["wf-base:brief"] },
+			baseNode,
+		);
+		expect(dedupedInherit.files).toEqual(["src/a.ts"]);
+		expect(dedupedInherit.refs).toEqual(["wf-base:brief"]);
 	});
 });
