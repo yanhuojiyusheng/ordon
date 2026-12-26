@@ -712,3 +712,96 @@ it("highlights entry nodes, genuine concurrency, back edges, shared loop budgets
 		for (const fn of holdGates) fn();
 	}
 });
+
+it("propagates ancestor pass/fail exclusivity across multi-hop branches and includes always edges alongside fail edges in Failure destinations", async () => {
+	const dir = freshGitRepo("wf-preview-indirect-exclusivity");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "r1", codename: "Mira", role: "reviewer", department: "" }]);
+	saveTeam(paths, team);
+
+	const { rt } = makeRuntime(dir);
+	const bossTool = createCreateWfTool(() => rt);
+	const textOf = (res: { content: Array<{ type: string; text?: string }> }) =>
+		res.content[0]?.type === "text" ? (res.content[0].text ?? "") : "";
+
+	// 1) Indirectly mutually exclusive subtrees (`gate -> ok (pass) -> a` vs `gate -> bad (fail) -> b`) must NOT report `level 3 (a, b)` as concurrent!
+	const indirect = await bossTool.execute(
+		"tc-preview-indirect-excl",
+		{
+			preview: true,
+			nodes: {
+				gate: { run: "true" },
+				ok: { run: "true" },
+				bad: { run: "true" },
+				a: { run: "true" },
+				b: { run: "true" },
+			},
+			edges: ["gate -> ok (pass)", "gate -> bad (fail)", "ok -> a", "bad -> b"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(indirect.isError).toBeFalsy();
+	const indirectText = textOf(indirect);
+	expect(indirectText).toContain("3: a, b");
+	expect(indirectText).toContain("Concurrent nodes: (none)");
+
+	// 2) Parallel nodes inside the SAME pass subtree (`gate -> ok (pass) -> {a1, a2}`) remain concurrent while opposing `bad -> b` stays excluded;
+	//    and once branches converge through `join: "any"`, downstream parallel fan-out is concurrent again!
+	const mixedExcl = await bossTool.execute(
+		"tc-preview-mixed-excl",
+		{
+			preview: true,
+			nodes: {
+				gate: { run: "true" },
+				ok: { run: "true" },
+				bad: { run: "true" },
+				a1: { run: "true" },
+				a2: { run: "true" },
+				b: { run: "true" },
+				merge: { join: "any" },
+				post1: { run: "true" },
+				post2: { run: "true" },
+			},
+			edges: [
+				"gate -> ok (pass)",
+				"gate -> bad (fail)",
+				"ok -> {a1, a2}",
+				"bad -> b",
+				"{a1, a2, b} -> merge (always)",
+				"merge -> {post1, post2}",
+			],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(mixedExcl.isError).toBeFalsy();
+	const mixedExclText = textOf(mixedExcl);
+	expect(mixedExclText).toContain("Concurrent nodes: level 3 (a1, a2); level 5 (post1, post2)");
+
+	// 3) Failure destinations include BOTH `always` and `fail` edges with explicit condition labels when both exist on one verdict node.
+	const alwaysAndFail = await bossTool.execute(
+		"tc-preview-always-and-fail",
+		{
+			preview: true,
+			nodes: {
+				gate: { run: "false" },
+				record: { run: "true" },
+				failure: { run: "true" },
+			},
+			edges: ["gate -> record (always)", "gate -> failure (fail)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(alwaysAndFail.isError).toBeFalsy();
+	const alwaysAndFailText = textOf(alwaysAndFail);
+	expect(alwaysAndFailText).toContain("Failure destinations: gate -> record [always], failure [fail]; record -> BLOCK workflow; failure -> BLOCK workflow");
+	// `record` (always) and `failure` (fail) CAN run concurrently when `gate` fails, so level 2 (record, failure) stays concurrent!
+	expect(alwaysAndFailText).toContain("Concurrent nodes: level 2 (record, failure)");
+});

@@ -1979,8 +1979,13 @@ export function computePreviewTopologicalLevels(graph: PreviewTopologyGraph): st
 }
 
 /**
- * Identify genuinely concurrent node groups within each topological level, excluding mutually exclusive
- * opposite `pass`/`fail` conditional branches from the same upstream verdict node.
+ * Identify genuinely concurrent node groups within each topological level, propagating mandatory
+ * ancestor `pass`/`fail` branch conditions across forward DAG levels so indirectly mutually exclusive
+ * subtrees (e.g. `gate -> ok (pass) -> a` vs `gate -> bad (fail) -> b`) are not misreported as concurrent.
+ *
+ * Uses exact Pigeonhole quorum propagation across `join: "all"`, `join: "any"`, and `K`-of-`N` joins:
+ * an ancestor condition `c` is mandatory for a node with `N` forward inputs and threshold `K` whenever at
+ * least `N - K + 1` forward parent branches require `c`.
  */
 export function computeConcurrentPreviewGroups(
 	graph: PreviewTopologyGraph,
@@ -1988,35 +1993,52 @@ export function computeConcurrentPreviewGroups(
 ): Array<{ level: number; nodes: string[] }> {
 	const reqPass = new Map<string, Set<string>>();
 	const reqFail = new Map<string, Set<string>>();
-	for (const id of graph.nodeOrder) {
-		const node = graph.nodes[id];
-		const forwardIn = graph.edges.filter((e) => !e.back && e.to === id && Boolean(graph.nodes[e.from]));
-		const byFrom = new Map<string, Set<string>>();
-		for (const e of forwardIn) {
-			let set = byFrom.get(e.from);
-			if (!set) {
-				set = new Set<string>();
-				byFrom.set(e.from, set);
+
+	for (const lvl of levels) {
+		for (const id of lvl) {
+			const node = graph.nodes[id];
+			const forwardIn = graph.edges.filter((e) => !e.back && e.to === id && Boolean(graph.nodes[e.from]));
+			const externalCount = graph.edges.filter((e) => !e.back && e.to === id && !graph.nodes[e.from]).length;
+			const byFrom = new Map<string, Set<string>>();
+			for (const e of forwardIn) {
+				let set = byFrom.get(e.from);
+				if (!set) {
+					set = new Set<string>();
+					byFrom.set(e.from, set);
+				}
+				set.add(e.when);
 			}
-			set.add(e.when);
-		}
-		// For `join: "any"` or partial quorum with multiple distinct parents, no single parent guard is mandatory;
-		// for default/all joins or single-parent branches, every parent's sole pass/fail guard is required.
-		const allParentsRequired =
-			byFrom.size <= 1 ||
-			node?.join === undefined ||
-			node.join === "all" ||
-			(typeof node.join === "number" && node.join >= byFrom.size);
-		const pSet = new Set<string>();
-		const fSet = new Set<string>();
-		if (allParentsRequired) {
-			for (const [src, whens] of byFrom.entries()) {
-				if (whens.size === 1 && whens.has("pass")) pSet.add(src);
-				else if (whens.size === 1 && whens.has("fail")) fSet.add(src);
+			const pSet = new Set<string>();
+			const fSet = new Set<string>();
+			const totalInputs = byFrom.size + externalCount;
+			if (totalInputs > 0 && byFrom.size > 0) {
+				const requiredCount =
+					node?.join === undefined || node.join === "all"
+						? totalInputs
+						: node.join === "any"
+							? 1
+							: Math.min(totalInputs, Math.max(1, node.join));
+				const threshold = totalInputs - requiredCount + 1;
+				const passCounts = new Map<string, number>();
+				const failCounts = new Map<string, number>();
+				for (const [src, whens] of byFrom.entries()) {
+					const branchPass = new Set<string>(reqPass.get(src));
+					const branchFail = new Set<string>(reqFail.get(src));
+					if (whens.size === 1 && whens.has("pass")) branchPass.add(src);
+					else if (whens.size === 1 && whens.has("fail")) branchFail.add(src);
+					for (const anc of branchPass) passCounts.set(anc, (passCounts.get(anc) ?? 0) + 1);
+					for (const anc of branchFail) failCounts.set(anc, (failCounts.get(anc) ?? 0) + 1);
+				}
+				for (const [anc, count] of passCounts.entries()) {
+					if (count >= threshold) pSet.add(anc);
+				}
+				for (const [anc, count] of failCounts.entries()) {
+					if (count >= threshold) fSet.add(anc);
+				}
 			}
+			reqPass.set(id, pSet);
+			reqFail.set(id, fSet);
 		}
-		reqPass.set(id, pSet);
-		reqFail.set(id, fSet);
 	}
 
 	const mutuallyExclusive = (u: string, v: string): boolean => {
@@ -2148,17 +2170,19 @@ export function buildPreviewPredictabilitySummary(graph: PreviewTopologyGraph): 
 					node,
 				));
 		if (!tracksVerdict) continue;
-		if (failOuts.length > 0) {
-			const dests = failOuts.map((e) => {
+		const failTriggeredOuts = outs.filter((e) => e.when === "fail" || e.when === "always");
+		if (failTriggeredOuts.length > 0) {
+			const hasBothKinds = failOuts.length > 0 && alwaysOuts.length > 0;
+			const dests = failTriggeredOuts.map((e) => {
 				const tags: string[] = [];
+				if (e.when === "always") tags.push("always");
+				else if (hasBothKinds) tags.push("fail");
 				if (e.back) tags.push("loop");
 				if (e.failFast) tags.push("failFast");
 				else if (e.drain) tags.push("drain");
 				return tags.length > 0 ? `${e.to} [${tags.join(", ")}]` : e.to;
 			});
 			failEntries.push(`${nid} -> ${dests.join(", ")}`);
-		} else if (alwaysOuts.length > 0) {
-			failEntries.push(`${nid} -> ${alwaysOuts.map((e) => e.to).join(", ")} [always]`);
 		} else {
 			failEntries.push(`${nid} -> BLOCK workflow`);
 		}
