@@ -866,3 +866,93 @@ it("empty legacy baseline refuses with an explicit missing-baseline message inst
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("department auto-checkpoint inherits uncommitted dept-* changes cleanly into parallel subordinate branches without merge conflicts, honors includeDeptChanges: false opt-out, and never touches the root repo", async () => {
+	const { ensureDirs, hireMembers, loadTeam, saveTeam } = __load2;
+	const dir = freshRepo("wt-dept-auto-cp");
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "Lin", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Yan", role: "worker", department: "eng" },
+			{ name: "w2", codename: "Kai", role: "worker", department: "eng" },
+		]);
+		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1", "w2"] }];
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		try {
+			const ensured = okOf(rt.ensureDepartmentWorktree("eng", { owner: "m1" }));
+			expect(ensured.ok, ensured.message).toBeTruthy();
+			const deptPath = ensured.record.path;
+
+			// 1) Manager leaves uncommitted scaffolding in `dept-eng`: default `autoCheckpointBase` commits an internal
+			//    checkpoint on `dept-eng` so both parallel worker branches inherit it cleanly without merge/writeScope conflicts.
+			writeFileSync(join(deptPath, "shared-scaffold.ts"), "export const scaffold = 1;\n", "utf8");
+			const wf1 = rt.ensureWorkflowWorktree("wf-sub-1", {
+				owner: "m1",
+				ownerDepartment: "eng",
+				assigner: "m1",
+				autoCheckpointBase: true,
+			});
+			const wf2 = rt.ensureWorkflowWorktree("wf-sub-2", {
+				owner: "m1",
+				ownerDepartment: "eng",
+				assigner: "m1",
+				autoCheckpointBase: true,
+			});
+			expect(wf1.ok && wf2.ok).toBe(true);
+			if (!wf1.ok || !wf2.ok) return;
+			expect(wf1.warning, `auto-checkpointed dept should not emit dirty-base warning: ${wf1.warning}`).toBeUndefined();
+			expect(readFileSync(join(wf1.record.path, "shared-scaffold.ts"), "utf8")).toBe("export const scaffold = 1;\n");
+			expect(readFileSync(join(wf2.record.path, "shared-scaffold.ts"), "utf8")).toBe("export const scaffold = 1;\n");
+
+			// Each parallel worker edits its own file and merges cleanly back into `dept-eng` with ZERO conflict!
+			writeFileSync(join(wf1.record.path, "w1.ts"), "export const w1 = 1;\n", "utf8");
+			writeFileSync(join(wf2.record.path, "w2.ts"), "export const w2 = 2;\n", "utf8");
+			const m1 = rt.mergeWorktree("wf-sub-1");
+			const m2 = rt.mergeWorktree("wf-sub-2");
+			expect(m1.ok, m1.message).toBe(true);
+			expect(m2.ok, m2.message).toBe(true);
+			expect(readFileSync(join(deptPath, "shared-scaffold.ts"), "utf8")).toBe("export const scaffold = 1;\n");
+			expect(readFileSync(join(deptPath, "w1.ts"), "utf8")).toBe("export const w1 = 1;\n");
+			expect(readFileSync(join(deptPath, "w2.ts"), "utf8")).toBe("export const w2 = 2;\n");
+
+			// 2) Opt-out (`autoCheckpointBase: false`): leaves dirty file uncommitted on `dept-eng`, omits it from branch, and warns.
+			writeFileSync(join(deptPath, "wip-untracked.ts"), "export const wip = true;\n", "utf8");
+			const wfOptOut = rt.ensureWorkflowWorktree("wf-sub-optout", {
+				owner: "m1",
+				ownerDepartment: "eng",
+				assigner: "m1",
+				autoCheckpointBase: false,
+			});
+			expect(wfOptOut.ok).toBe(true);
+			if (!wfOptOut.ok) return;
+			expect(existsSync(join(wfOptOut.record.path, "wip-untracked.ts"))).toBe(false);
+			expect(wfOptOut.warning).toContain("wip-untracked.ts");
+			expect(wt.dirtyProjectFiles(deptPath).files).toContain("wip-untracked.ts");
+
+			// 3) Root main directory is NEVER auto-checkpointed even when `autoCheckpointBase: true`.
+			writeFileSync(join(dir, "root-wip.txt"), "do not commit\n", "utf8");
+			const bossWf = rt.ensureWorkflowWorktree("wf-boss-root", {
+				owner: "boss",
+				ownerDepartment: "",
+				assigner: "boss",
+				autoCheckpointBase: true,
+			});
+			expect(bossWf.ok).toBe(true);
+			if (!bossWf.ok) return;
+			expect(existsSync(join(bossWf.record.path, "root-wip.txt"))).toBe(false);
+			expect(bossWf.warning).toContain("root-wip.txt");
+			expect(wt.dirtyProjectFiles(dir).files).toContain("root-wip.txt");
+		} finally {
+			await rt.stopAndWait();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

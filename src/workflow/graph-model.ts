@@ -604,6 +604,8 @@ export interface GraphWorkflowRecord {
 	topologyHistory?: GraphTopologyRevision[];
 	/** Shared pipeline worktree id (`wf.id`) once any write node allocates a worktree. */
 	worktreeId?: string;
+	/** Optional explicit override for auto-checkpointing a dirty department/parent base worktree before branching (unset inherits `config.deptAutoCheckpoint`). */
+	includeDeptChanges?: boolean;
 	/** Monotonic content revision counter (`1 -> "c1"`, `2 -> "c2"`, ...). */
 	contentSeq?: number;
 	/** Bounded content digest -> revision mapping (newest last, capped at `MAX_CONTENT_REVISIONS`). */
@@ -2305,6 +2307,7 @@ export function sanitizeStoredWorkflow(
 			...(topologyVersion ? { topologyVersion } : {}),
 			...(topologyHistory ? { topologyHistory } : {}),
 			...(typeof rec.worktreeId === "string" && rec.worktreeId.trim() ? { worktreeId: rec.worktreeId.trim() } : {}),
+			...(typeof rec.includeDeptChanges === "boolean" ? { includeDeptChanges: rec.includeDeptChanges } : {}),
 			...(contentSeq ? { contentSeq } : {}),
 			...(contentRevisions ? { contentRevisions } : {}),
 			...(baseSync ? { baseSync } : {}),

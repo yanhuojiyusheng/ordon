@@ -953,10 +953,12 @@ export function ensureWorkflowPipelineWorktree(host: RuntimeHost, wf: GraphWorkf
 	if (existing && !isDepartmentWorktree(existing) && existsSync(existing.path)) {
 		return { ok: true, wf };
 	}
+	const autoCheckpointBase = wf.includeDeptChanges ?? host.config.deptAutoCheckpoint;
 	const ensured = host.ensureWorkflowWorktree(wf.id, {
 		owner: wf.owner,
 		ownerDepartment: wf.ownerDepartment,
 		assigner: wf.owner,
+		autoCheckpointBase,
 	});
 	if (!ensured.ok) {
 		if (ensured.message.includes("not inside a git repository")) {

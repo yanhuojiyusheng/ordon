@@ -3250,7 +3250,9 @@ export class StewardRuntime {
 		existing?: WorktreeRecord,
 		assigner?: string,
 	) {
-		return this.worktrees.isolateFor(taskId, target, this.team, verdict, existing, assigner);
+		return this.worktrees.isolateFor(taskId, target, this.team, verdict, existing, assigner, {
+			autoCheckpointBase: this.config.deptAutoCheckpoint,
+		});
 	}
 
 	private isWriteTask(target: string): boolean {
@@ -3287,7 +3289,7 @@ export class StewardRuntime {
 
 	ensureWorkflowWorktree(
 		wfId: string,
-		options: { owner: string; ownerDepartment?: string; assigner?: string },
+		options: { owner: string; ownerDepartment?: string; assigner?: string; autoCheckpointBase?: boolean },
 	): ReturnType<WorktreeCoordinator["ensureWorkflowWorktree"]> {
 		return this.worktrees.ensureWorkflowWorktree(wfId, { ...options, team: this.team });
 	}

@@ -162,6 +162,12 @@ const commonCreateWfProps = {
 	parentWfId: Type.Optional(
 		Type.String({ minLength: 1, description: "Explicit parent wfId (required if multiple active parents)" }),
 	),
+	includeDeptChanges: Type.Optional(
+		Type.Boolean({
+			description:
+				"For department-owned write workflows: auto-checkpoint uncommitted changes on the department/parent worktree before branching so subordinate branches inherit them cleanly without merge conflicts (defaults to config.deptAutoCheckpoint, true; set false to branch from committed HEAD only)",
+		}),
+	),
 	preview: Type.Optional(
 		Type.Boolean({
 			description: "Dry-run compile & validate without creating workflows, worktrees, or dispatching tasks",
@@ -635,6 +641,7 @@ export type NormalizedCreateWfRequest =
 			edges?: GraphEdgeInput[];
 			output?: string[];
 			overrideManager?: boolean;
+			includeDeptChanges?: boolean;
 			preview?: boolean;
 			/** True when normalized from the 1-node shortcut (controls crisp receipt formatting). */
 			isSingleShortcut?: boolean;
@@ -652,6 +659,7 @@ export type NormalizedCreateWfRequest =
 			context?: string;
 			refs?: string[];
 			overrideManager?: boolean;
+			includeDeptChanges?: boolean;
 			preview?: boolean;
 	  }
 	| {
@@ -670,6 +678,7 @@ export type NormalizedCreateWfRequest =
 			context?: string;
 			refs?: string[];
 			overrideManager?: boolean;
+			includeDeptChanges?: boolean;
 			preview?: boolean;
 	  };
 
@@ -796,6 +805,7 @@ export function normalizeCreateWfRequest(
 			...(raw.context !== undefined ? { context: raw.context } : {}),
 			...(raw.refs !== undefined ? { refs: raw.refs } : {}),
 			...(topOverride ? { overrideManager: true } : {}),
+			...(raw.includeDeptChanges !== undefined ? { includeDeptChanges: raw.includeDeptChanges } : {}),
 			...(raw.preview === true ? { preview: true } : {}),
 		};
 	}
@@ -865,6 +875,7 @@ export function normalizeCreateWfRequest(
 			...(raw.edges !== undefined ? { hasExplicitEdges: true } : {}),
 			...(output?.length ? { output } : {}),
 			...(topOverride ? { overrideManager: true } : {}),
+			...(raw.includeDeptChanges !== undefined ? { includeDeptChanges: raw.includeDeptChanges } : {}),
 			...(raw.preview === true ? { preview: true } : {}),
 		};
 	}
@@ -899,6 +910,7 @@ export function normalizeCreateWfRequest(
 				...(raw.context !== undefined ? { context: raw.context } : {}),
 				...(raw.refs !== undefined ? { refs: raw.refs } : {}),
 				...(topOverride ? { overrideManager: true } : {}),
+				...(raw.includeDeptChanges !== undefined ? { includeDeptChanges: raw.includeDeptChanges } : {}),
 				...(raw.preview === true ? { preview: true } : {}),
 			};
 		}
@@ -978,6 +990,7 @@ export function normalizeCreateWfRequest(
 		...(parentWfId ? { parentWfId } : {}),
 		nodes: { step: stepNode },
 		...(topOverride ? { overrideManager: true } : {}),
+		...(raw.includeDeptChanges !== undefined ? { includeDeptChanges: raw.includeDeptChanges } : {}),
 		...(raw.preview === true ? { preview: true } : {}),
 		isSingleShortcut: true,
 	};

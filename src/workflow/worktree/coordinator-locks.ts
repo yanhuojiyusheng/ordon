@@ -18,6 +18,7 @@ import {
 	type BilingualMessage,
 	type WorktreeRecord,
 } from "../worktree.js";
+import { checkpointWorktreeCommit } from "./git-ops.js";
 import { ensureDepartmentWorktree, homeWorktreeOf } from "./coordinator-department.js";
 import {
 	dependentsRefusal,
@@ -65,6 +66,7 @@ export function isolateFor(
 	verdict: ReturnType<typeof needsIsolation>,
 	existing?: WorktreeRecord,
 	assigner?: string,
+	options?: { autoCheckpointBase?: boolean },
 ): { isolation: false; reason: string } | { isolation: true; record: WorktreeRecord; lockFile: string; reason: string; reasonZh: string; warning?: string } {
 	// The binding may have to be replaced while the previous checkout's reset is still unconfirmed (a member must keep working, so a
 	// new task cannot wait for a confirmation that this host may never grant). Its lock closure must not be dropped: it moves to
@@ -106,16 +108,32 @@ export function isolateFor(
 		const warnings: string[] = [];
 		if (!existing) {
 			// Uncommitted changes must be queried on "the directory the task worktree was actually cut from": with a department main branch as baseline that is the department worktree
-			// (the manager's direct edits there are equally uncommitted and equally absent from the new task); otherwise it is the root main directory.
+			// (never auto-checkpoint the user's root main repo; on internal department worktrees, optionally auto-checkpoint so subordinates inherit WIP cleanly with zero merge/writeScope conflicts).
 			const baseDir = useDeptBase && deptBase ? deptBase.path : repo;
 			const where = useDeptBase && deptBase ? `department main-branch worktree (${deptBase.branch})` : "main directory";
 			const dirty = dirtyProjectFiles(baseDir, 5);
 			if (dirty.ok && dirty.files.length > 0) {
-				const total = dirty.files.length + dirty.more;
-				const preview = dirty.files.join(", ") + (dirty.more > 0 ? ` and ${total} files in total` : "");
-				warnings.push(
-					`Note: ${where} has uncommitted changes (${preview}); the isolated worktree of task ${taskId} is cut from its HEAD and does not include them — commit them first if the work should build on them.`,
-				);
+				let checkpointed = false;
+				if (useDeptBase && deptBase && options?.autoCheckpointBase === true) {
+					const cp = checkpointWorktreeCommit(
+						deptBase.path,
+						`steward(${deptBase.taskId}/pre-branch): auto-checkpoint before branching ${taskId}`,
+					);
+					if (cp.ok) {
+						checkpointed = true;
+					} else {
+						warnings.push(
+							`Note: failed to auto-checkpoint ${where} (${cp.reason}); task ${taskId}'s worktree is cut from committed HEAD without uncommitted changes.`,
+						);
+					}
+				}
+				if (!checkpointed && !(useDeptBase && deptBase && options?.autoCheckpointBase === true)) {
+					const total = dirty.files.length + dirty.more;
+					const preview = dirty.files.join(", ") + (dirty.more > 0 ? ` and ${total} files in total` : "");
+					warnings.push(
+						`Note: ${where} has uncommitted changes (${preview}); the isolated worktree of task ${taskId} is cut from its HEAD and does not include them — commit them first if the work should build on them.`,
+					);
+				}
 			}
 		}
 		const brokenPnpm = findBrokenNodeModulesSymlinks(`${repo}/node_modules`, 1, { includeTopLevel: false, includeBin: false });
@@ -173,7 +191,14 @@ export function isolateFor(
 export function ensureWorkflowWorktree(
 	state: CoordinatorState,
 	wfId: string,
-	options: { team: Team; owner: string; ownerDepartment?: string; assigner?: string },
+	options: {
+		team: Team;
+		owner: string;
+		ownerDepartment?: string;
+		assigner?: string;
+		/** When true (default), auto-checkpoint uncommitted project changes on an internal department/parent base worktree before branching so subordinate branches inherit WIP cleanly. Never touches the root main repository. */
+		autoCheckpointBase?: boolean;
+	},
 ): { ok: true; record: WorktreeRecord; created: boolean; warning?: string } | { ok: false; message: string; messageZh?: string } {
 	const repo = probeRepo(state.cwd);
 	if (repo.state !== "repo") {
@@ -230,11 +255,23 @@ export function ensureWorkflowWorktree(
 	const where = useDeptBase && deptBase ? `department main-branch worktree (${deptBase.branch})` : "main directory";
 	const dirty = dirtyProjectFiles(baseDir, 5);
 	if (dirty.ok && dirty.files.length > 0) {
-		const total = dirty.files.length + dirty.more;
-		const preview = dirty.files.join(", ") + (dirty.more > 0 ? ` and ${total} files in total` : "");
-		warnings.push(
-			`Note: ${where} has uncommitted changes (${preview}); workflow ${wfId}'s worktree is cut from HEAD and does not include them.`,
-		);
+		if (useDeptBase && deptBase && options.autoCheckpointBase !== false) {
+			const cp = checkpointWorktreeCommit(
+				deptBase.path,
+				`steward(${deptBase.taskId}/pre-branch): auto-checkpoint before branching ${wfId}`,
+			);
+			if (!cp.ok) {
+				warnings.push(
+					`Note: failed to auto-checkpoint ${where} (${cp.reason}); workflow ${wfId}'s worktree is cut from committed HEAD without uncommitted changes.`,
+				);
+			}
+		} else {
+			const total = dirty.files.length + dirty.more;
+			const preview = dirty.files.join(", ") + (dirty.more > 0 ? ` and ${total} files in total` : "");
+			warnings.push(
+				`Note: ${where} has uncommitted changes (${preview}); workflow ${wfId}'s worktree is cut from HEAD and does not include them.`,
+			);
+		}
 	}
 	const brokenPnpm = findBrokenNodeModulesSymlinks(`${repo.root}/node_modules`, 1, { includeTopLevel: false, includeBin: false });
 	if (brokenPnpm.total > 0) {

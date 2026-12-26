@@ -196,8 +196,9 @@ export class WorktreeCoordinator {
 		verdict: ReturnType<typeof needsIsolation>,
 		existing?: WorktreeRecord,
 		assigner?: string,
+		options?: { autoCheckpointBase?: boolean },
 	): { isolation: false; reason: string } | { isolation: true; record: WorktreeRecord; lockFile: string; reason: string; reasonZh: string; warning?: string } {
-		return isolateFor(this.state, taskId, target, team, verdict, existing, assigner);
+		return isolateFor(this.state, taskId, target, team, verdict, existing, assigner, options);
 	}
 
 	/**
@@ -206,7 +207,7 @@ export class WorktreeCoordinator {
 	 */
 	ensureWorkflowWorktree(
 		wfId: string,
-		options: { team: Team; owner: string; ownerDepartment?: string; assigner?: string },
+		options: { team: Team; owner: string; ownerDepartment?: string; assigner?: string; autoCheckpointBase?: boolean },
 	): { ok: true; record: WorktreeRecord; created: boolean; warning?: string } | { ok: false; message: string; messageZh?: string } {
 		return ensureWorkflowWorktree(this.state, wfId, options);
 	}

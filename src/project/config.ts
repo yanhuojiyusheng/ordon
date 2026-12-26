@@ -425,6 +425,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 				: base.bossDelivery,
 		codemode: typeof raw.codemode === "boolean" ? raw.codemode : base.codemode,
 		readonlySandbox: typeof raw.readonlySandbox === "boolean" ? raw.readonlySandbox : base.readonlySandbox,
+		deptAutoCheckpoint: typeof raw.deptAutoCheckpoint === "boolean" ? raw.deptAutoCheckpoint : base.deptAutoCheckpoint,
 		cloneInlineTokenLimit: pickNumber("cloneInlineTokenLimit", 1_000, true),
 		memberCompaction,
 		...(roleModels ? { roleModels } : {}),
@@ -536,6 +537,7 @@ export interface ConfigPatch {
 	bossDelivery?: BossDelivery;
 	codemode?: boolean;
 	readonlySandbox?: boolean;
+	deptAutoCheckpoint?: boolean;
 	cloneInlineTokenLimit?: number;
 	rackSize?: number;
 	maxTeamSize?: number;
@@ -687,6 +689,7 @@ function applyConfigPatch(
 		"bossDelivery",
 		"codemode",
 		"readonlySandbox",
+		"deptAutoCheckpoint",
 		"cloneInlineTokenLimit",
 		"rackSize",
 		"maxTeamSize",

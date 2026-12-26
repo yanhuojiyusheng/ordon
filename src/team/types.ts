@@ -410,6 +410,8 @@ export interface StewardConfig {
 	codemode: boolean;
 	/** Whether to run the read-only role's (reviewer) bash inside a Linux bubblewrap read-only sandbox (default true; falls back to the role convention when unavailable). */
 	readonlySandbox: boolean;
+	/** Automatically checkpoint uncommitted changes on Steward-owned department (`dept-*`) worktrees before branching subordinate worktrees so they inherit department WIP cleanly without merge-back or writeScope conflicts (default true; never touches the user's root repo). */
+	deptAutoCheckpoint: boolean;
 	/** Direct inline token cap for clone hiring (cloneFrom) and role-switch history distillation (default 50000; beyond it Pi's compaction summary is used). */
 	cloneInlineTokenLimit: number;
 	/** Context compaction config for member sessions (whether to load the user's installed billion-context extension and the Pi native compaction trigger cap). */
@@ -492,6 +494,7 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	bossDelivery: "auto",
 	codemode: true,
 	readonlySandbox: true,
+	deptAutoCheckpoint: true,
 	cloneInlineTokenLimit: 50_000,
 	memberCompaction: {
 		bili: true,

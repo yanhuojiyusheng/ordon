@@ -1091,6 +1091,7 @@ export async function createWfForHost(
 			owner: scope.owner,
 			ownerDepartment: scope.ownerDepartment,
 			...(effectiveParentWfId ? { parentWfId: effectiveParentWfId } : {}),
+			...(req.includeDeptChanges !== undefined ? { includeDeptChanges: req.includeDeptChanges } : {}),
 			isSingleShortcut: compIsSingle,
 			now,
 		});
