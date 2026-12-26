@@ -532,4 +532,148 @@ describe("update_wf execution-binding rebind (next_attempt / handoff / now)", ()
 		await h.waitForMemberRunning("w2");
 		expect(readWorkflowLedger(h.paths).workflows[queuedWf.wfId!]!.nodes.step!.assignedMember).toBe("w2");
 	});
+
+	it("hands off a pipeline worktree node from a worker to a department Manager: child workflows inherit wt/<parentWfId>, auto-checkpoint Manager WIP, merge back into wt/<parentWfId> without polluting dept-*, and Boss squashes all edits to master", async () => {
+		const h = makeHarness("rebind-dept-parent-wt", [
+			{ name: "w1", codename: "Min", role: "worker" },
+			{ name: "m1", codename: "Ada", role: "manager", department: "repair-dept" },
+			{ name: "dw1", codename: "Chen", role: "worker", department: "repair-dept" },
+			{ name: "ex1", codename: "Leo", role: "explorer", department: "repair-dept" },
+		]);
+
+		const created = await h.rt.createWf("boss", {
+			name: "dept-handoff-e2e",
+			nodes: {
+				repair: { target: "w1", goal: "Fix a.ts and b.ts" },
+				checks: {
+					run: [
+						`node -e 'const fs = require("node:fs"); if (!fs.readFileSync("a.ts","utf8").includes("min-edit") || !fs.readFileSync("mgr.ts","utf8").includes("mgr-edit") || !fs.readFileSync("b.ts","utf8").includes("fixer-edit")) process.exit(1);'`,
+					],
+				},
+			},
+			edges: ["repair -> checks"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		const parentWt = h.rt.worktreeOf(wfId);
+		expect(parentWt).toBeDefined();
+		writeFileSync(join(parentWt!.path, "a.ts"), "export const a = 'min-edit';\n", "utf8");
+
+		// Rebind running `repair` node from `w1` to department `"repair-dept"` via `effective: "now"`.
+		const rebind = await h.rt.updateWf("boss", {
+			wfId,
+			nodeId: "repair",
+			target: "repair-dept",
+			effective: "now",
+			handoffNote: "Take over a.ts and delegate b.ts inside repair-dept",
+		});
+		expect(rebind.ok, rebind.message).toBe(true);
+		await h.waitForMemberRunning("m1");
+
+		const mgrTaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.repair!.taskId!;
+		const mgrTask = h.rt.assignedTasks.get(mgrTaskId)!;
+		expect(mgrTask.worktreeId).toBe(wfId);
+		expect(mgrTask.brief?.context ?? "").toContain("[HANDOFF FROM Min (");
+		expect(mgrTask.brief?.context ?? "").toContain(`[PIPELINE WORKTREE] Executing inside shared workflow worktree ${wfId}`);
+		expect(readFileSync(join(parentWt!.path, "a.ts"), "utf8")).toContain("min-edit");
+
+		// Standing department worktree was NOT created, and calling `worktree init` stays inside `wt/<wfId>`.
+		expect(h.rt.departmentWorktreeOf("repair-dept")).toBeUndefined();
+		const initRpc = await (
+			h.rt as unknown as {
+				delivery: {
+					executeMemberWorktree: (
+						actor: { name: string; generation: number },
+						ev: { kind: "worktree"; generation: number; action: "init" },
+						opts?: { fromRpc?: boolean },
+					) => Promise<{ ok: boolean; text: string }>;
+				};
+			}
+		).delivery.executeMemberWorktree({ name: "m1", generation: 1 }, { kind: "worktree", generation: 1, action: "init" }, { fromRpc: true });
+		expect(initRpc.ok).toBe(true);
+		expect(initRpc.text).toContain(wfId);
+		expect(h.rt.departmentWorktreeOf("repair-dept")).toBeUndefined();
+
+		// Manager makes an uncommitted edit directly in `wt/<wfId>`, then spawns a read-only explorer child workflow
+		// and a write child workflow for `dw1`.
+		writeFileSync(join(parentWt!.path, "mgr.ts"), "export const mgr = 'mgr-edit';\n", "utf8");
+
+		const roChild = await h.rt.createWf("m1", { target: "ex1", goal: "Inspect inherited worktree" });
+		expect(roChild.ok, roChild.message).toBe(true);
+		await h.waitForMemberRunning("ex1");
+		const exTaskId = readWorkflowLedger(h.paths).workflows[roChild.wfId!]!.nodes.step!.taskId!;
+		expect(h.rt.assignedTasks.get(exTaskId)?.brief?.context ?? "").toContain(parentWt!.path);
+		const exDeliv = h.deliverAs("ex1", exTaskId, "Verified a.ts from Min");
+		expect(exDeliv.ok, exDeliv.text).toBe(true);
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[roChild.wfId!], 10_000, "roChild archived");
+
+		const childRes = await h.rt.createWf("m1", { target: "dw1", goal: "Implement b.ts on top of a.ts and mgr.ts" });
+		expect(childRes.ok, childRes.message).toBe(true);
+		const subWfId = childRes.wfId!;
+		await h.waitForMemberRunning("dw1");
+
+		const subWfRecord = readWorkflowLedger(h.paths).workflows[subWfId]!;
+		expect(subWfRecord.parentWorktreeId).toBe(wfId);
+		const subWt = h.rt.worktreeOf(subWfId);
+		expect(subWt).toBeDefined();
+		expect(subWt!.parentTaskId).toBe(wfId);
+		expect(subWt!.parentPath).toBe(parentWt!.path);
+		// `dw1` inherited BOTH Min's `a.ts` and Manager's auto-checkpointed `mgr.ts`!
+		expect(readFileSync(join(subWt!.path, "a.ts"), "utf8")).toContain("min-edit");
+		expect(readFileSync(join(subWt!.path, "mgr.ts"), "utf8")).toContain("mgr-edit");
+		expect(h.rt.departmentWorktreeOf("repair-dept")).toBeUndefined();
+
+		// Manager cannot deliver `repair` while its child workflow `subWfId` is still open.
+		const prematureMgrDeliver = h.deliverAs("m1", mgrTaskId, "Trying early deliver");
+		expect(prematureMgrDeliver.ok).toBe(false);
+		expect(prematureMgrDeliver.text).toContain("department workflow(s) remain open");
+
+		// `dw1` writes `b.ts` and delivers `subWfId`.
+		const dwTaskId = readWorkflowLedger(h.paths).workflows[subWfId]!.nodes.step!.taskId!;
+		const dwDeliv = h.deliverAs("dw1", dwTaskId, "Implemented b.ts", {
+			onBeforeDeliver: () => {
+				writeFileSync(join(subWt!.path, "b.ts"), "export const b = 'fixer-edit';\n", "utf8");
+			},
+		});
+		expect(dwDeliv.ok, dwDeliv.text).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[subWfId]?.status === "awaiting_settlement",
+			10_000,
+			"subWf awaiting_settlement",
+		);
+
+		// Manager settles `subWfId` with `merge: true` -> merges `--no-ff` into `wt/<wfId>`, NOT `dept-repair-dept`!
+		const mergeChild = await h.rt.finishWf("m1", { wfId: subWfId, merge: true });
+		expect(mergeChild.ok, mergeChild.message).toBe(true);
+		expect(h.rt.worktreeOf(subWfId)).toBeUndefined();
+		expect(h.rt.departmentWorktreeOf("repair-dept")).toBeUndefined();
+		expect(readFileSync(join(parentWt!.path, "b.ts"), "utf8")).toContain("fixer-edit");
+
+		// Now Manager delivers `repair`; `checks` runs on `wt/<wfId>` seeing all 3 edits and passes!
+		const mgrDeliv = h.deliverAs("m1", mgrTaskId, "Repair completed by repair-dept");
+		expect(mgrDeliv.ok, mgrDeliv.text).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+			15_000,
+			"parent wf awaiting_settlement after checks pass",
+		);
+
+		const beforeMergeWf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(beforeMergeWf.nodes.checks!.state).toBe("passed");
+		expect(beforeMergeWf.nodes.repair!.attempts?.map((a) => [a.attempt, a.executor, a.status])).toEqual([
+			[1, "w1", "handed_off"],
+			[2, "m1", "done"],
+		]);
+
+		// Boss squashes `wt/<wfId>` into `master`: all 3 edits land cleanly and `dept-repair-dept` was never touched!
+		const settleParent = await h.rt.finishWf("boss", { wfId, merge: true });
+		expect(settleParent.ok, settleParent.message).toBe(true);
+		expect(readFileSync(join(h.dir, "a.ts"), "utf8")).toContain("min-edit");
+		expect(readFileSync(join(h.dir, "mgr.ts"), "utf8")).toContain("mgr-edit");
+		expect(readFileSync(join(h.dir, "b.ts"), "utf8")).toContain("fixer-edit");
+		expect(existsSync(parentWt!.path)).toBe(false);
+		expect(h.rt.departmentWorktreeOf("repair-dept")).toBeUndefined();
+	});
 });

@@ -334,7 +334,9 @@ async function dispatchAgent(
 
 	// Allocate (or reuse) the team-level pipeline worktree when dispatching a write node in a git repo.
 	let assignedWorktreeId = wf.worktreeId;
-	const wantsPipelineWorktree = nodeUsesPipelineWorktree(host, node);
+	const wantsPipelineWorktree =
+		nodeUsesPipelineWorktree(host, node) ||
+		(Boolean(wf.parentWorktreeId) && node.kind === "agent" && !node.readOnly && node.isolate !== false);
 
 	if (wantsPipelineWorktree) {
 		const ensured = ensureWorkflowPipelineWorktree(host, wf);
@@ -404,6 +406,10 @@ async function dispatchAgent(
 			}
 			const subjectBlock = buildWorkflowWorktreeSubjectBlock(host, refreshedWf, files);
 			if (subjectBlock) parts.push(subjectBlock);
+		} else if (assignedWorktreeId && nodeIsNonReadOnlyManager(host, refreshedNode)) {
+			parts.push(
+				`[PIPELINE WORKTREE] Executing inside shared workflow worktree ${assignedWorktreeId}; child write workflows created under this task automatically branch from and merge back into ${assignedWorktreeId}.`,
+			);
 		}
 		if (node.context) parts.push(node.context);
 		const downstreamGate = buildDownstreamGateBlock(refreshedWf, node);

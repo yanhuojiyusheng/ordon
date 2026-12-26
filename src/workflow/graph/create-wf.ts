@@ -3,6 +3,7 @@
  * preview rendering, and isolation/scope validation for the unified v3 workflow engine.
  */
 
+import { existsSync } from "node:fs";
 import { departmentBy } from "../../team/department.js";
 import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../../team/pool.js";
 import { findMember } from "../../team/team.js";
@@ -1028,6 +1029,46 @@ export async function createWfForHost(
 		}
 	}
 
+	// Boundary 2B: When a non-boss actor (e.g. a department Manager handed a node inside a parent `wt/<parentWfId>`)
+	// creates child workflows, inherit the parent pipeline worktree so child write pipelines branch from and
+	// `--no-ff` merge back into `wt/<parentWfId>` instead of polluting the standing `dept-*` main branch.
+	let inheritedParentWorktreeId: string | undefined;
+	if (actor !== "boss") {
+		let candidateWtId: string | undefined;
+		if (effectiveParentWfId) {
+			const parentTask = host.assignedTasks.get(effectiveParentWfId);
+			candidateWtId =
+				parentTask?.worktreeId ??
+				ownWorkflow(readWorkflowLedger(host.paths), effectiveParentWfId)?.worktreeId;
+		} else {
+			const boundDir = host.worktrees.boundDirOf(actor);
+			if (boundDir) {
+				const matched = host
+					.worktreeList()
+					.find(
+						(w) =>
+							!isDepartmentWorktree(w) &&
+							!isScratchWorktree(w) &&
+							!isSnapshotWorktree(w) &&
+							w.path === boundDir,
+					);
+				candidateWtId = matched?.taskId;
+			}
+		}
+		if (candidateWtId) {
+			const parentWt = host.worktreeOf(candidateWtId);
+			if (
+				parentWt &&
+				!isDepartmentWorktree(parentWt) &&
+				!isScratchWorktree(parentWt) &&
+				!isSnapshotWorktree(parentWt) &&
+				existsSync(parentWt.path)
+			) {
+				inheritedParentWorktreeId = parentWt.taskId;
+			}
+		}
+	}
+
 	const componentWfIds = components.map(() => makeWorkflowId());
 	for (let i = 0; i < components.length; i += 1) {
 		const guard = validateNonBossRunNodes(
@@ -1091,6 +1132,7 @@ export async function createWfForHost(
 			owner: scope.owner,
 			ownerDepartment: scope.ownerDepartment,
 			...(effectiveParentWfId ? { parentWfId: effectiveParentWfId } : {}),
+			...(inheritedParentWorktreeId ? { parentWorktreeId: inheritedParentWorktreeId } : {}),
 			...(req.includeDeptChanges !== undefined ? { includeDeptChanges: req.includeDeptChanges } : {}),
 			isSingleShortcut: compIsSingle,
 			now,

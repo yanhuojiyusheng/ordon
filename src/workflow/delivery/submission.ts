@@ -64,6 +64,8 @@ import {
 	formatDeliverWorktreeDiffDetailed,
 	inspectStepChangedFilesForWriteScope,
 	isDepartmentWorktree,
+	isScratchWorktree,
+	isSnapshotWorktree,
 	pendingGitState,
 	type DeliverWorktreeDiffResult,
 } from "../worktree.js";
@@ -412,6 +414,13 @@ export function deliverReportForHost(
 		const hasPreIsolatedWt = Boolean(
 			preIsolatedWt && !isDepartmentWorktree(preIsolatedWt) && existsSync(preIsolatedWt.path),
 		);
+		// Inspect child worktrees hanging off an inherited parent pipeline worktree strictly outside `withStateLock`.
+		const preDependentWorktrees =
+			sender.role === "manager" && !routeTask?.readOnly && hasPreIsolatedWt && preIsolatedWt
+				? host.worktrees
+						.dependentWorktrees(preIsolatedWt.taskId)
+						.filter((w) => !isScratchWorktree(w) && !isSnapshotWorktree(w))
+				: [];
 		// Best-effort git diff + net stat computed strictly outside `withStateLock`, reused for both the receipt preview and cached ledger stat.
 		const preDeliverDiff = hasPreIsolatedWt ? formatDeliverWorktreeDiffDetailed(preIsolatedWt!) : undefined;
 		// For shared pipeline worktrees, validate `writeScope` incrementally against `worktreeStartCommit` so sequential
@@ -672,6 +681,17 @@ export function deliverReportForHost(
 								const extra = openSubWorkflows.length > 5 ? ` (+${openSubWorkflows.length - 5} more)` : "";
 								deliverableRefusal = {
 									text: `Refused: cannot deliver task ${doneTaskId} while ${openSubWorkflows.length} department workflow(s) remain open: ${preview}${extra}. Wait for running workflows and settle (finish_wf) or cancel them first.`,
+								};
+								return { registered: false };
+							}
+							if (preDependentWorktrees.length > 0) {
+								const preview = preDependentWorktrees
+									.slice(0, 5)
+									.map((w) => w.taskId)
+									.join(", ");
+								const extra = preDependentWorktrees.length > 5 ? ` (+${preDependentWorktrees.length - 5} more)` : "";
+								deliverableRefusal = {
+									text: `Refused: cannot deliver task ${doneTaskId} while ${preDependentWorktrees.length} child worktree(s) still depend on pipeline worktree ${preIsolatedWt?.taskId}: ${preview}${extra}. Merge (finish_wf({ merge: true })) or drop them first.`,
 								};
 								return { registered: false };
 							}

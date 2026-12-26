@@ -187,6 +187,7 @@ export function makeFreshWorkflowRecord(
 		owner: string;
 		ownerDepartment: string;
 		parentWfId?: string;
+		parentWorktreeId?: string;
 		isSingleShortcut?: boolean;
 		includeDeptChanges?: boolean;
 		now: number;
@@ -201,6 +202,7 @@ export function makeFreshWorkflowRecord(
 		owner: meta.owner,
 		ownerDepartment: meta.ownerDepartment,
 		...(meta.parentWfId ? { parentWfId: meta.parentWfId } : {}),
+		...(meta.parentWorktreeId ? { parentWorktreeId: meta.parentWorktreeId } : {}),
 		...(meta.includeDeptChanges !== undefined ? { includeDeptChanges: meta.includeDeptChanges } : {}),
 		round: 1,
 		reworkCount: 0,

@@ -1807,10 +1807,17 @@ export async function executeTaskBodyForHost(
 			await host.pool.setMemberWriteScope?.(target, undefined).catch(() => {});
 		}
 		host.worktrees.writers.delete(taskId);
-		if (!isolation.isolation && !host.stopped && host.worktrees.isBound(target)) {
-			const home = host.homeWorktreeOf(target);
-			if (!home || host.worktrees.boundDirOf(target) !== home.path) {
-				await host.reconcileHomeBinding(target).catch(() => {});
+		if (!host.stopped && !host.closing) {
+			if (isolation.isolation && !cleanupWarning && !host.worktrees.isBound(target)) {
+				const home = host.homeWorktreeOf(target);
+				if (home) {
+					await host.reconcileHomeBinding(target).catch(() => {});
+				}
+			} else if (!isolation.isolation && host.worktrees.isBound(target)) {
+				const home = host.homeWorktreeOf(target);
+				if (!home || host.worktrees.boundDirOf(target) !== home.path) {
+					await host.reconcileHomeBinding(target).catch(() => {});
+				}
 			}
 		}
 		releaseMainWriter?.();

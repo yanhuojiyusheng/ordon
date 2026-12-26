@@ -175,9 +175,11 @@ export function precheckSettle(
 			action === "merge" &&
 			targetRecord &&
 			targetRecord.taskId !== record.taskId &&
-			isDepartmentWorktree(targetRecord)
+			(isDepartmentWorktree(targetRecord) || (!isScratchWorktree(targetRecord) && !isSnapshotWorktree(targetRecord)))
 		) {
-			// The initiator itself is not an "other resident": a manager merging itself issues it synchronously and is waiting for the receipt, never writing the directory concurrently.
+			// The initiator itself is not an "other resident": a manager merging a subordinate workflow into its
+			// department branch or inherited parent pipeline worktree issues it synchronously and waits for the receipt,
+			// never writing the directory concurrently; every other active holder is still refused.
 			const otherHolders = activeHoldersOf(targetRecord.path).filter((member) => member !== options.requester);
 			if (otherHolders.length > 0) {
 				const note = residentHoldersNote(otherHolders, MERGE_VERB);

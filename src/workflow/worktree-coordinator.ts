@@ -207,7 +207,14 @@ export class WorktreeCoordinator {
 	 */
 	ensureWorkflowWorktree(
 		wfId: string,
-		options: { team: Team; owner: string; ownerDepartment?: string; assigner?: string; autoCheckpointBase?: boolean },
+		options: {
+			team: Team;
+			owner: string;
+			ownerDepartment?: string;
+			assigner?: string;
+			parentWorktreeId?: string;
+			autoCheckpointBase?: boolean;
+		},
 	): { ok: true; record: WorktreeRecord; created: boolean; warning?: string } | { ok: false; message: string; messageZh?: string } {
 		return ensureWorkflowWorktree(this.state, wfId, options);
 	}

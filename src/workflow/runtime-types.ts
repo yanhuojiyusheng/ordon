@@ -569,7 +569,13 @@ export interface RuntimeHost {
 	): { ok: true; record: WorktreeRecord; created: boolean; message: string } | { ok: false; message: string };
 	ensureWorkflowWorktree(
 		wfId: string,
-		options: { owner: string; ownerDepartment?: string; assigner?: string; autoCheckpointBase?: boolean },
+		options: {
+			owner: string;
+			ownerDepartment?: string;
+			assigner?: string;
+			parentWorktreeId?: string;
+			autoCheckpointBase?: boolean;
+		},
 	): ReturnType<WorktreeCoordinator["ensureWorkflowWorktree"]>;
 	bindSharedWorktree(
 		worktreeId: string,

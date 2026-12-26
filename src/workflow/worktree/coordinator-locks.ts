@@ -9,6 +9,9 @@ import {
 	createWorktree,
 	dirtyProjectFiles,
 	findBrokenNodeModulesSymlinks,
+	isDepartmentWorktree,
+	isScratchWorktree,
+	isSnapshotWorktree,
 	needsIsolation,
 	probeRepo,
 	projectWorktreeNodeModules,
@@ -196,6 +199,8 @@ export function ensureWorkflowWorktree(
 		owner: string;
 		ownerDepartment?: string;
 		assigner?: string;
+		/** Optional parent pipeline worktree id (`wt/<parentWfId>`): branch from and merge back into this worktree instead of `dept-*`. */
+		parentWorktreeId?: string;
 		/** When true (default), auto-checkpoint uncommitted project changes on an internal department/parent base worktree before branching so subordinate branches inherit WIP cleanly. Never touches the root main repository. */
 		autoCheckpointBase?: boolean;
 	},
@@ -229,9 +234,30 @@ export function ensureWorkflowWorktree(
 		return { ok: true, record: existing, created: false };
 	}
 	const ownerDept = options.ownerDepartment?.trim() ?? "";
-	let deptBase: WorktreeRecord | undefined;
-	if (ownerDept) {
-		deptBase = state.departmentWorktreeOf(ownerDept);
+	const requestedParentWtId = options.parentWorktreeId?.trim() ?? "";
+	let baseRecord: WorktreeRecord | undefined;
+	let where = "main directory";
+	if (requestedParentWtId) {
+		const parentBase = state.worktreeOf(requestedParentWtId);
+		if (
+			!parentBase ||
+			isDepartmentWorktree(parentBase) ||
+			isScratchWorktree(parentBase) ||
+			isSnapshotWorktree(parentBase) ||
+			!existsSync(parentBase.path)
+		) {
+			return {
+				ok: false,
+				...msg(
+					`parent pipeline worktree "${requestedParentWtId}" is missing or unreachable; refusing to silently fall back to the department or root branch for workflow ${wfId}.`,
+					`父流水线工作树「${requestedParentWtId}」已不存在或失联，拒绝静默回退部门分支或根主分支切出流水线 ${wfId}。`,
+				),
+			};
+		}
+		baseRecord = parentBase;
+		where = `parent pipeline worktree (${parentBase.branch})`;
+	} else if (ownerDept) {
+		let deptBase = state.departmentWorktreeOf(ownerDept);
 		const deptLead = departmentBy(options.team, ownerDept)?.manager;
 		if ((!deptBase || !existsSync(deptBase.path)) && options.owner !== "boss" && options.owner === deptLead) {
 			const ensured = ensureDepartmentWorktree(state, ownerDept, options.team, { owner: deptLead });
@@ -248,17 +274,19 @@ export function ensureWorkflowWorktree(
 				),
 			};
 		}
+		if (deptBase && existsSync(deptBase.path)) {
+			baseRecord = deptBase;
+			where = `department main-branch worktree (${deptBase.branch})`;
+		}
 	}
-	const useDeptBase = Boolean(deptBase && existsSync(deptBase.path));
 	const warnings: string[] = [];
-	const baseDir = useDeptBase && deptBase ? deptBase.path : repo.root;
-	const where = useDeptBase && deptBase ? `department main-branch worktree (${deptBase.branch})` : "main directory";
+	const baseDir = baseRecord ? baseRecord.path : repo.root;
 	const dirty = dirtyProjectFiles(baseDir, 5);
 	if (dirty.ok && dirty.files.length > 0) {
-		if (useDeptBase && deptBase && options.autoCheckpointBase !== false) {
+		if (baseRecord && options.autoCheckpointBase !== false) {
 			const cp = checkpointWorktreeCommit(
-				deptBase.path,
-				`steward(${deptBase.taskId}/pre-branch): auto-checkpoint before branching ${wfId}`,
+				baseRecord.path,
+				`steward(${baseRecord.taskId}/pre-branch): auto-checkpoint before branching ${wfId}`,
 			);
 			if (!cp.ok) {
 				warnings.push(
@@ -289,7 +317,7 @@ export function ensureWorkflowWorktree(
 			allowDirty: true,
 			department: ownerDept,
 			assigner: options.assigner ?? options.owner,
-			...(useDeptBase && deptBase ? { baseDir: deptBase.path, parentTaskId: deptBase.taskId } : {}),
+			...(baseRecord ? { baseDir: baseRecord.path, parentTaskId: baseRecord.taskId } : {}),
 		});
 		return {
 			ok: true,

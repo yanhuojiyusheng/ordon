@@ -623,6 +623,32 @@ export async function executeMemberWorktree(
 	}
 	const dept = sender.department;
 	if (event.action === "init") {
+		// If this manager is currently executing inside an inherited parent pipeline worktree (`wt/<parentWfId>`),
+		// stay inside that pipeline worktree instead of pulling the session out onto the standing `dept-*` branch.
+		const boundDir = host.worktrees.boundDirOf(actor.name);
+		if (boundDir) {
+			const activePipelineWt = host
+				.worktreeList()
+				.find(
+					(w) =>
+						!isDepartmentWorktree(w) &&
+						!isScratchWorktree(w) &&
+						!isSnapshotWorktree(w) &&
+						w.path === boundDir &&
+						existsSync(w.path),
+				);
+			if (activePipelineWt) {
+				return {
+					ok: true,
+					text: `You are currently executing inside shared pipeline worktree ${activePipelineWt.taskId} (${activePipelineWt.path}, branch ${activePipelineWt.branch}); no department worktree init is needed — work here or create child workflows (they automatically branch from and merge back into ${activePipelineWt.taskId}).`,
+					details: {
+						taskId: activePipelineWt.taskId,
+						branch: activePipelineWt.branch,
+						path: activePipelineWt.path,
+					},
+				};
+			}
+		}
 		const existingDeptWt = host.departmentWorktreeOf(dept);
 		if (existingDeptWt && !existsSync(existingDeptWt.path)) {
 			const staleWarn = await host.releaseWorktreeHolders(existingDeptWt.taskId);

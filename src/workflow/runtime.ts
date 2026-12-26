@@ -3289,7 +3289,13 @@ export class StewardRuntime {
 
 	ensureWorkflowWorktree(
 		wfId: string,
-		options: { owner: string; ownerDepartment?: string; assigner?: string; autoCheckpointBase?: boolean },
+		options: {
+			owner: string;
+			ownerDepartment?: string;
+			assigner?: string;
+			parentWorktreeId?: string;
+			autoCheckpointBase?: boolean;
+		},
 	): ReturnType<WorktreeCoordinator["ensureWorkflowWorktree"]> {
 		return this.worktrees.ensureWorkflowWorktree(wfId, { ...options, team: this.team });
 	}

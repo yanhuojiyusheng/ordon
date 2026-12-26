@@ -748,8 +748,9 @@ export function buildWorkflowWorktreeSubjectBlock(
 	wf: GraphWorkflowRecord,
 	files: string[],
 ): string | undefined {
-	if (!wf.worktreeId) return undefined;
-	const wt = host.worktreeOf(wf.worktreeId);
+	const wtId = wf.worktreeId ?? wf.parentWorktreeId;
+	if (!wtId) return undefined;
+	const wt = host.worktreeOf(wtId);
 	if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return undefined;
 	const lines = [`[WORKFLOW WORKTREE] ${wf.id}${wf.contributors.length ? ` · writers: ${wf.contributors.join(", ")}` : ""}`];
 	lines.push(`Worktree: ${wt.path} (branch: ${wt.branch}, base: ${wt.base})`);
@@ -936,7 +937,9 @@ export function workflowHasMutatingRun(host: RuntimeHost, wf: GraphWorkflowRecor
 export function workflowNeedsPipelineWorktree(host: RuntimeHost, wf: GraphWorkflowRecord): boolean {
 	const hasWriteAgent = wf.nodeOrder.some((id) => {
 		const node = ownNode(wf, id);
-		return Boolean(node && nodeUsesPipelineWorktree(host, node));
+		if (!node) return false;
+		if (nodeUsesPipelineWorktree(host, node)) return true;
+		return Boolean(wf.parentWorktreeId) && node.kind === "agent" && !node.readOnly && node.isolate !== false;
 	});
 	if (hasWriteAgent) return true;
 	if (wf.owner === "boss") return false;
@@ -958,6 +961,7 @@ export function ensureWorkflowPipelineWorktree(host: RuntimeHost, wf: GraphWorkf
 		owner: wf.owner,
 		ownerDepartment: wf.ownerDepartment,
 		assigner: wf.owner,
+		...(wf.parentWorktreeId ? { parentWorktreeId: wf.parentWorktreeId } : {}),
 		autoCheckpointBase,
 	});
 	if (!ensured.ok) {
@@ -991,13 +995,28 @@ export function resolveWorkflowRunTarget(host: RuntimeHost, wf: GraphWorkflowRec
 		const wt = host.worktreeOf(wf.worktreeId);
 		if (wt && !isDepartmentWorktree(wt) && existsSync(wt.path)) {
 			let targetDir = host.cwd;
-			const deptName = host.resolveWorktreeDepartment(wt);
-			const deptWt = deptName ? host.departmentWorktreeOf(deptName) : undefined;
-			if (deptWt && existsSync(deptWt.path)) targetDir = deptWt.path;
+			if (wt.parentPath && existsSync(wt.parentPath)) {
+				targetDir = wt.parentPath;
+			} else {
+				const deptName = host.resolveWorktreeDepartment(wt);
+				const deptWt = deptName ? host.departmentWorktreeOf(deptName) : undefined;
+				if (deptWt && existsSync(deptWt.path)) targetDir = deptWt.path;
+			}
 			return {
 				cwd: wt.path,
 				targetDir,
 				...(wt.base ? { baseBranch: wt.base } : {}),
+				isolated: true,
+			};
+		}
+	}
+	if (wf.parentWorktreeId) {
+		const parentWt = host.worktreeOf(wf.parentWorktreeId);
+		if (parentWt && !isDepartmentWorktree(parentWt) && existsSync(parentWt.path)) {
+			return {
+				cwd: parentWt.path,
+				targetDir: parentWt.path,
+				...(parentWt.base ? { baseBranch: parentWt.base } : {}),
 				isolated: true,
 			};
 		}
