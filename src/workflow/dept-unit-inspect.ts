@@ -83,12 +83,18 @@ function computePatchId(cwd: string, diffText: string): string | undefined {
 	return firstToken || undefined;
 }
 
+type Multiset = Map<string, number>;
+
+function addToMultiset(map: Multiset, key: string): void {
+	map.set(key, (map.get(key) ?? 0) + 1);
+}
+
 /**
- * Patch-id → most recent occurrence index (smaller = newer, since `git log --patch` emits newest first and
- * `git patch-id --stable` preserves that order) among the bounded `scanFrom..baseHead` first-parent commits.
+ * Patch-id -> newest forward landing commit SHA on base within the bounded `scanFrom..baseHead` first-parent scan.
+ * `git log --patch` emits newest first and `git patch-id --stable` preserves that order (`<patch-id> <commit-sha>`).
  */
-function collectBaseLandedPatchRecency(cwd: string, scanFrom: string, baseHead: string): Map<string, number> {
-	const out = new Map<string, number>();
+function collectBaseLandedPatchRecency(cwd: string, scanFrom: string, baseHead: string): Map<string, string> {
+	const out = new Map<string, string>();
 	if (scanFrom === baseHead) return out;
 	const logRes = runGit(cwd, [
 		"log",
@@ -104,20 +110,327 @@ function collectBaseLandedPatchRecency(cwd: string, scanFrom: string, baseHead: 
 	if (logRes.status !== 0 || !logRes.stdout.trim()) return out;
 	const pidRes = runGit(cwd, ["patch-id", "--stable"], logRes.stdout);
 	if (pidRes.status !== 0) return out;
-	let index = -1;
 	for (const line of pidRes.stdout.split(/\r?\n/)) {
-		const trimmed = line.trim();
-		if (!trimmed) continue;
-		index += 1;
-		const pid = trimmed.split(/\s+/)[0]?.trim();
-		// Keep only the first (newest) occurrence of each patch-id.
-		if (pid && !out.has(pid)) out.set(pid, index);
+		const [pid = "", sha = ""] = line.trim().split(/\s+/);
+		if (pid && sha && !out.has(pid)) out.set(pid, sha);
 	}
 	return out;
 }
 
+interface RawDiffEntry {
+	oldMode: string;
+	newMode: string;
+	oldOid: string;
+	newOid: string;
+	status: string;
+	path: string;
+	/** Destination path for `R`/`C` entries (old path stays in `path`). */
+	renameTo?: string;
+}
+
+/** Parse `git diff --raw -z` (`:oldmode newmode oldoid newoid status\0path[\0newpath]\0`); exact NUL paths, renames keep the old path. */
+function parseRawDiffZ(stdout: string): RawDiffEntry[] | undefined {
+	const tokens = stdout.split("\u0000");
+	const entries: RawDiffEntry[] = [];
+	for (let i = 0; i < tokens.length; ) {
+		const header = tokens[i] ?? "";
+		i += 1;
+		if (!header) continue;
+		if (!header.startsWith(":")) return undefined;
+		const fields = header.slice(1).split(" ");
+		if (fields.length < 5) return undefined;
+		const [oldMode = "", newMode = "", oldOid = "", newOid = "", status = ""] = fields;
+		const path = tokens[i] ?? "";
+		i += 1;
+		if (!path) return undefined;
+		let renameTo: string | undefined;
+		if (status.startsWith("R") || status.startsWith("C")) {
+			renameTo = tokens[i] ?? undefined;
+			i += 1;
+		}
+		entries.push({ oldMode, newMode, oldOid, newOid, status, path, ...(renameTo ? { renameTo } : {}) });
+	}
+	return entries;
+}
+
+interface DiffSection {
+	path: string;
+	renameTo?: string;
+	status: string;
+	oldMode: string;
+	newMode: string;
+	oldOid: string;
+	newOid: string;
+	added: string[];
+	removed: string[];
+	hasText: boolean;
+}
+
+/**
+ * Parse a `--full-index -U0` patch into contiguous +/- blocks and pair them by file order with `--raw -z` entries.
+ * Paths, modes and OIDs come only from the NUL-separated raw output (never parsed from `diff --git` headers, so
+ * quoted, tab or `core.noPrefix` paths stay exact). Returns undefined when the two outputs cannot be paired.
+ */
+export function parseDiffSections(patchText: string, rawText: string): DiffSection[] | undefined {
+	const raw = parseRawDiffZ(rawText);
+	if (!raw) return undefined;
+	const blocks: Array<{ added: string[]; removed: string[]; hasText: boolean }> = [];
+	let current: { added: string[]; removed: string[]; hasText: boolean } | undefined;
+	let inHunk = false;
+	let sign = "";
+	let lines: string[] = [];
+	const flush = (): void => {
+		if (current && sign && lines.length > 0) (sign === "+" ? current.added : current.removed).push(lines.join("\n"));
+		sign = "";
+		lines = [];
+	};
+	for (const line of patchText.split("\n")) {
+		if (line.startsWith("diff --git ")) {
+			flush();
+			inHunk = false;
+			current = { added: [], removed: [], hasText: false };
+			blocks.push(current);
+			continue;
+		}
+		if (!current) continue;
+		if (line.startsWith("@@")) {
+			flush();
+			inHunk = true;
+			continue;
+		}
+		if (!inHunk) continue;
+		if (line.startsWith("+") || line.startsWith("-")) {
+			const currentSign = line[0]!;
+			if (sign && sign !== currentSign) flush();
+			sign = currentSign;
+			lines.push(line.slice(1));
+			current.hasText = true;
+		}
+	}
+	flush();
+	if (blocks.length !== raw.length) return undefined;
+	return raw.map((entry, index) => {
+		const block = blocks[index]!;
+		return {
+			path: entry.path,
+			...(entry.renameTo ? { renameTo: entry.renameTo } : {}),
+			status: entry.status,
+			oldMode: entry.oldMode,
+			newMode: entry.newMode,
+			oldOid: entry.oldOid,
+			newOid: entry.newOid,
+			added: block.added,
+			removed: block.removed,
+			hasText: block.hasText,
+		};
+	});
+}
+
+function rawModeOidKey(mode: string, oid: string): string | undefined {
+	return oid && !/^0+$/.test(oid) ? `${mode}:${oid}` : undefined;
+}
+
+function blockLines(block: string): Multiset {
+	const lines: Multiset = new Map();
+	for (const line of block.split("\n")) addToMultiset(lines, line);
+	return lines;
+}
+
+function addLinesToFilePool(pools: Map<string, Multiset>, path: string, block: string): void {
+	let pool = pools.get(path);
+	if (!pool) {
+		pool = new Map();
+		pools.set(path, pool);
+	}
+	for (const line of block.split("\n")) addToMultiset(pool, line);
+}
+
+interface MoveAssessment {
+	status: "moved" | "missing" | "mixed" | "unknown";
+	error?: string;
+}
+
+/**
+ * Consume one required replay block from the best-covering base path line pool: only a pool with strictly more
+ * than half of the block's lines (>50% multiset overlap) qualifies, choosing the highest ratio, and its matched line
+ * counts are deducted (`min(needed, poolCount)`) so one moved copy cannot cover duplicate replay blocks.
+ */
+function consumeBlockFromPools(requiredBlock: string, pools: ReadonlyMap<string, Multiset>): boolean {
+	const required = blockLines(requiredBlock);
+	let total = 0;
+	for (const count of required.values()) total += count;
+	let bestPool: Multiset | undefined;
+	let bestMatched: Multiset | undefined;
+	let bestRatio = 0.5;
+	for (const pool of pools.values()) {
+		let matchedCount = 0;
+		const matched: Multiset = new Map();
+		for (const [line, count] of required) {
+			const take = Math.min(count, pool.get(line) ?? 0);
+			if (take > 0) {
+				matched.set(line, take);
+				matchedCount += take;
+			}
+		}
+		const ratio = total > 0 ? matchedCount / total : 0;
+		if (ratio > bestRatio) {
+			bestPool = pool;
+			bestMatched = matched;
+			bestRatio = ratio;
+		}
+	}
+	if (!bestPool || !bestMatched) return false;
+	for (const [line, take] of bestMatched) {
+		const remaining = (bestPool.get(line) ?? 0) - take;
+		if (remaining > 0) bestPool.set(line, remaining);
+		else bestPool.delete(line);
+	}
+	return true;
+}
+
+/** Whether a line pool covers a block with strict-majority multiset overlap (>50%). */
+function poolCoversMajority(requiredBlock: string, pool: Multiset | undefined): boolean {
+	if (!pool) return false;
+	const required = blockLines(requiredBlock);
+	let total = 0;
+	let matched = 0;
+	for (const [line, count] of required) {
+		total += count;
+		matched += Math.min(count, pool.get(line) ?? 0);
+	}
+	return total > 0 && matched / total > 0.5;
+}
+
+/**
+ * Three-state "missing vs moved" assessment for a clean `parent1` replay that would still change `baseHead`.
+ *
+ * - Renames detected by `-M` (`R`/`C` raw entries) contribute source paths only: a whole new-file replay section at
+ *   a renamed-away source path is filtered out (moved); renamed files never contribute raw mode+OID evidence, and
+ *   their edit hunks/paths are normalized to the destination path. Any other whole new file is never covered by
+ *   coincidental lines added elsewhere.
+ * - Remaining replay blocks are covered purely by content: one per-path added/removed line-count pool of
+ *   base-touched files (cross-hunk) with >50% line overlap; the best pool wins and its matched counts are consumed,
+ *   so one moved copy cannot cover duplicate replay blocks. Replay raw blob/mode entries (binary or pure mode files)
+ *   must match base-side raw mode+OID entries. Whole-file content is never read.
+ * - An uncovered block is only a confident revert (missing -> clean ready) when the same path's reverse pool covers
+ *   it with strict-majority overlap (added block vs base removed lines, removed block vs base added lines); without
+ *   that reverse evidence the block is uncertain (unknown/mixed -> ready but blocks automatic replay), because a
+ *   same-file diff anchor shift can hide a moved block's add/remove lines.
+ * - All replay changes explained (and some evidence exists) -> moved; all confidently reverted -> missing; any
+ *   uncertain block or a mix of moved/reverted -> mixed/unknown (blocks auto replay); any probe or parse failure ->
+ *   unknown (blocks auto replay).
+ */
+function assessReplayMoves(cwd: string, forwardSha: string, baseHead: string, replayTree: string): MoveAssessment {
+	const patchArgs = ["-c", "core.quotePath=false", "diff", "--full-index", "-U0"];
+	const rawArgs = ["-c", "core.quotePath=false", "diff", "--raw", "-z", "--abbrev=40"];
+	const replayPatch = runGit(cwd, [...patchArgs, "--no-renames", baseHead, replayTree, "--", ...PROJECT_PATHS]);
+	const replayRaw = runGit(cwd, [...rawArgs, "--no-renames", baseHead, replayTree, "--", ...PROJECT_PATHS]);
+	const basePatch = runGit(cwd, [...patchArgs, "-M", forwardSha, baseHead, "--", ...PROJECT_PATHS]);
+	const baseRaw = runGit(cwd, [...rawArgs, "-M", forwardSha, baseHead, "--", ...PROJECT_PATHS]);
+	if (replayPatch.status !== 0 || replayRaw.status !== 0 || basePatch.status !== 0 || baseRaw.status !== 0) {
+		return { status: "unknown", error: "move assessment probe failed" };
+	}
+	const replaySections = parseDiffSections(replayPatch.stdout, replayRaw.stdout);
+	const baseSections = parseDiffSections(basePatch.stdout, baseRaw.stdout);
+	if (!replaySections || !baseSections) {
+		return { status: "unknown", error: "move assessment parse failed: patch and raw entries do not pair" };
+	}
+
+	const renameSources = new Set<string>();
+	const renamePaths = new Map<string, string>();
+	const baseSpecialNew: Multiset = new Map();
+	const baseSpecialOld: Multiset = new Map();
+	const baseAddedLinesByPath = new Map<string, Multiset>();
+	const baseRemovedLinesByPath = new Map<string, Multiset>();
+	for (const section of baseSections) {
+		const isRename = section.status.startsWith("R") || section.status.startsWith("C");
+		if (isRename) {
+			renameSources.add(section.path);
+			if (section.renameTo) renamePaths.set(section.path, section.renameTo);
+		}
+		// Edit hunks of renamed files are normalized to the destination path; only non-renamed files contribute raw keys.
+		const poolPath = section.renameTo ?? section.path;
+		for (const block of section.added) addLinesToFilePool(baseAddedLinesByPath, poolPath, block);
+		for (const block of section.removed) addLinesToFilePool(baseRemovedLinesByPath, poolPath, block);
+		if (isRename || section.hasText) continue;
+		const newKey = rawModeOidKey(section.newMode, section.newOid);
+		const oldKey = rawModeOidKey(section.oldMode, section.oldOid);
+		if (newKey) addToMultiset(baseSpecialNew, newKey);
+		if (oldKey) addToMultiset(baseSpecialOld, oldKey);
+	}
+
+	const requiredAdded: Array<{ path: string; block: string }> = [];
+	const requiredRemoved: Array<{ path: string; block: string }> = [];
+	const requiredSpecialNew: Multiset = new Map();
+	const requiredSpecialOld: Multiset = new Map();
+	let filteredRenameCount = 0;
+	let unmatchedNewFileCount = 0;
+	for (const section of replaySections) {
+		if (section.status === "A") {
+			if (renameSources.has(section.path)) filteredRenameCount += 1;
+			else unmatchedNewFileCount += 1;
+			continue;
+		}
+		const path = renamePaths.get(section.path) ?? section.path;
+		for (const block of section.added) requiredAdded.push({ path, block });
+		for (const block of section.removed) requiredRemoved.push({ path, block });
+		if (section.hasText) continue;
+		const newKey = rawModeOidKey(section.newMode, section.newOid);
+		const oldKey = rawModeOidKey(section.oldMode, section.oldOid);
+		if (newKey) addToMultiset(requiredSpecialNew, newKey);
+		if (oldKey) addToMultiset(requiredSpecialOld, oldKey);
+	}
+
+	let movedItems = filteredRenameCount;
+	let missingItems = unmatchedNewFileCount;
+	let uncertainItems = 0;
+	for (const required of requiredAdded) {
+		if (consumeBlockFromPools(required.block, baseAddedLinesByPath)) {
+			movedItems += 1;
+		} else if (poolCoversMajority(required.block, baseRemovedLinesByPath.get(required.path))) {
+			missingItems += 1;
+		} else {
+			uncertainItems += 1;
+		}
+	}
+	for (const required of requiredRemoved) {
+		if (consumeBlockFromPools(required.block, baseRemovedLinesByPath)) {
+			movedItems += 1;
+		} else if (poolCoversMajority(required.block, baseAddedLinesByPath.get(required.path))) {
+			missingItems += 1;
+		} else {
+			uncertainItems += 1;
+		}
+	}
+	for (const [key, count] of requiredSpecialNew) {
+		const covered = Math.min(count, baseSpecialNew.get(key) ?? 0);
+		movedItems += covered;
+		missingItems += count - covered;
+	}
+	for (const [key, count] of requiredSpecialOld) {
+		const covered = Math.min(count, baseSpecialOld.get(key) ?? 0);
+		movedItems += covered;
+		missingItems += count - covered;
+	}
+	if (movedItems === 0 && missingItems === 0 && uncertainItems === 0) {
+		return { status: "unknown", error: "move assessment found no replay evidence" };
+	}
+	if (uncertainItems > 0) {
+		if (movedItems > 0 || missingItems > 0) {
+			return { status: "mixed", error: "partially moved on base; automatic replay may duplicate moved content" };
+		}
+		return {
+			status: "unknown",
+			error: "base changes could not be confirmed as a revert; automatic replay may duplicate moved content",
+		};
+	}
+	if (missingItems === 0) return { status: "moved" };
+	if (movedItems === 0) return { status: "missing" };
+	return { status: "mixed", error: "partially moved on base; automatic replay may duplicate moved content" };
+}
+
 export function parseNumstatZ(stdout: string): { files: number; added: number; deleted: number; touchedFiles: string[] } {
-	const tokens = stdout.split("\0");
+	const tokens = stdout.split("\u0000");
 	let files = 0;
 	let added = 0;
 	let deleted = 0;
@@ -329,7 +642,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 			}
 		}
 	}
-	const landedPatchIds = baseScanFrom ? collectBaseLandedPatchRecency(targetDir, baseScanFrom, baseHead) : new Map<string, number>();
+	const landedPatchIds = baseScanFrom ? collectBaseLandedPatchRecency(targetDir, baseScanFrom, baseHead) : new Map<string, string>();
 	const baseHeadTree = gitTrim(targetDir, ["rev-parse", "--verify", `${baseHead}^{tree}`]);
 
 	const logRes = runGit(targetDir, [
@@ -390,6 +703,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 		const stat = numstatRes.status === 0 ? parseNumstatZ(numstatRes.stdout) : { files: 0, added: 0, deleted: 0, touchedFiles: [] };
 		if (stat.files === 0 && !trailers.length && !wfId) continue;
 
+		let moveUnknownReason: string | undefined;
 		let landed =
 			verifiedLandedSourceCommits.has(sha) ||
 			landedUnitIds.has(unitId) ||
@@ -407,28 +721,24 @@ export function inspectDepartmentDeliveryUnits(options: {
 			const diffRes = runGit(targetDir, ["diff", parent1, sha, "--", ...PROJECT_PATHS]);
 			if (diffRes.status === 0) {
 				const pid = computePatchId(targetDir, diffRes.stdout);
-				const forwardIndex = pid ? landedPatchIds.get(pid) : undefined;
-				if (forwardIndex !== undefined) {
-					// Patch-ID is content evidence only (no trailer/landing identity): an identical patch may have been added and
-					// then reverted on base, so confirm its effect is currently absent by replaying the unit with its parent1
-					// three-way base. A missing effect (clean replay that would change baseHead's tree) is only downgraded to a
-					// ready unit when the bounded base patch-id scan also holds the unit patch's inverse NEWER than the most recent
-					// forward match (a later re-add of the same patch wins over an older revert); a rename/move of the landed
-					// content changes the tree too but leaves no inverse patch, so it stays landed. Clean-and-identical,
-					// conflict/unknown or stale/absent inverse evidence keeps the conservative landed verdict.
+				const forwardSha = pid ? landedPatchIds.get(pid) : undefined;
+				if (forwardSha) {
+					// Patch-ID is content evidence only (no trailer/landing identity): the identical patch may have landed on base and
+					// later been reverted or moved. Replay the unit with its parent1 three-way base:
+					// - clean replay identical to baseHead, or conflict/unknown -> conservative landed;
+					// - clean replay that would change baseHead -> assess missing vs moved: all moved keeps landed; all missing stays a
+					//   normal ready unit; a mixed or failed assessment keeps it ready but blocks automatic replay as unknown.
 					const replay = simulateGitMergeTree(targetDir, baseHead, sha, parent1);
-					const replayChangesBase =
-						replay.verdict === "clean" && Boolean(baseHeadTree) && replay.treeSha !== baseHeadTree;
-					let revertedOnBase = false;
-					if (replayChangesBase) {
-						// Inverse patch of the unit: `diff sha parent1` produces the canonical a/b orientation a revert commit has
-						// (`diff -R` swaps the a/b header prefixes and would never match a real base revert/removal patch-id).
-						const inverseDiff = runGit(targetDir, ["diff", sha, parent1, "--", ...PROJECT_PATHS]);
-						const inversePid = inverseDiff.status === 0 ? computePatchId(targetDir, inverseDiff.stdout) : undefined;
-						const inverseIndex = inversePid ? landedPatchIds.get(inversePid) : undefined;
-						revertedOnBase = inverseIndex !== undefined && inverseIndex < forwardIndex;
+					if (replay.verdict === "clean" && Boolean(baseHeadTree) && replay.treeSha !== baseHeadTree) {
+						const assessment = assessReplayMoves(targetDir, forwardSha, baseHead, replay.treeSha);
+						if (assessment.status === "moved") {
+							landed = true;
+						} else if (assessment.status === "mixed" || assessment.status === "unknown") {
+							moveUnknownReason = assessment.error ?? "move assessment blocks automatic replay";
+						}
+					} else {
+						landed = true;
 					}
-					if (!revertedOnBase) landed = true;
 				}
 			}
 		}
@@ -450,6 +760,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 			touchedFiles: stat.touchedFiles,
 			landed,
 			baseCheckStatus: landed ? "clean" : "unknown",
+			...(moveUnknownReason ? { baseCheckError: moveUnknownReason } : {}),
 			cleanOnBase: landed,
 			requires: [],
 			conflictsWithBase: [],
@@ -474,6 +785,8 @@ export function inspectDepartmentDeliveryUnits(options: {
 
 	for (let k = 0; k < readyUnits.length; k += 1) {
 		const u = readyUnits[k]!;
+		// Units blocked by a mixed/failed move assessment stay UNKNOWN: never downgrade them to a clean, auto-replayable unit.
+		if (u.baseCheckStatus === "unknown" && u.baseCheckError) continue;
 		const hist = u.wfId ? wfHistory?.get(u.wfId) : undefined;
 		if (hist?.topology?.edges) {
 			for (const edge of hist.topology.edges) {

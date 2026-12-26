@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
@@ -10,6 +10,7 @@ import {
 	inspectDepartmentDeliveryUnits,
 	type DepartmentDeliveryReport,
 } from "../../src/workflow/dept-delivery-units.js";
+import { parseDiffSections } from "../../src/workflow/dept-unit-inspect.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { simulateGitMergeTree } from "../../src/workflow/worktree-integration-preview.js";
 import {
@@ -1506,7 +1507,7 @@ describe("department delivery units, dependency inference, and linear/selective 
 		git(dir, ["commit", "-m", "Rename foo to bar"]);
 		expect(existsSync(join(dir, "foo.ts"))).toBe(false);
 		expect(existsSync(join(dir, "bar.ts"))).toBe(true);
-		// The replays cleanly onto baseHead and would change its tree, but there is no inverse-patch revert evidence.
+		// The replay applies cleanly onto baseHead and would change its tree, but base only renamed the landed file after the newest forward landing: the missing content is covered by that move, so the unit stays landed (direct missing-vs-moved comparison).
 		const baseHead = git(dir, ["rev-parse", "HEAD"]);
 		const replay = simulateGitMergeTree(dir, baseHead, unitSha, git(deptWt.path, ["rev-parse", "HEAD~1"]));
 		expect(replay.verdict).toBe("clean");
@@ -1547,8 +1548,8 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(afterSync.landedUnits.map((u) => u.unitId)).toEqual([unitId]);
 	});
 
-	it("keeps a patch-id-landed unit landed when base relocates the landed code within the same file", () => {
-		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+	it("keeps a patch-id-landed unit landed when base relocates the landed code within the same file", async () => {
+		const { dir, rt, deptWt } = setupRuntimeDepartment((repo) => {
 			writeFileSync(
 				join(repo, "relocate.ts"),
 				["export const one = 1;", "export const two = 2;", "export const three = 3;", "export const four = 4;"].join("\n") + "\n",
@@ -1579,10 +1580,21 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(report.ok, report.error).toBe(true);
 		expect(report.readyUnits).toEqual([]);
 		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+		const bossTool = createWorktreeTool(() => rt);
+		const preview = await bossTool.execute(
+			"tc-relocate-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(previewText).toContain("no unlanded delivery units");
+		expect(previewText).not.toContain(unitSha.slice(0, 7));
 	});
 
-	it("keeps a patch-id-landed unit landed when base moves the landed code to another file", () => {
-		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+	it("keeps a patch-id-landed unit landed when base moves the landed code to another file", async () => {
+		const { dir, rt, deptWt } = setupRuntimeDepartment((repo) => {
 			writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
 			writeFileSync(join(repo, "b.ts"), "export const b = 2;\n");
 			git(repo, ["add", "a.ts", "b.ts"]);
@@ -1611,6 +1623,17 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(report.ok, report.error).toBe(true);
 		expect(report.readyUnits).toEqual([]);
 		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+		const bossTool = createWorktreeTool(() => rt);
+		const preview = await bossTool.execute(
+			"tc-crossfile-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(previewText).toContain("no unlanded delivery units");
+		expect(previewText).not.toContain(unitSha.slice(0, 7));
 	});
 
 	it("downgrades a patch-id-landed unit to ready when base really reverted the identical edit", () => {
@@ -1620,7 +1643,7 @@ describe("department delivery units, dependency inference, and linear/selective 
 		git(deptWt.path, ["add", "pool.ts"]);
 		git(deptWt.path, ["commit", "-m", "Bump pool to 2"]);
 		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
-		// Base lands the identical edit and then reverts it with git revert (inverse patch, no trailers).
+		// Base lands the identical edit and then reverts it with a git revert commit (no trailers).
 		writeFileSync(join(dir, "pool.ts"), "export const pool = 2;\n");
 		git(dir, ["add", "pool.ts"]);
 		git(dir, ["commit", "-m", "Bump pool to 2 on base"]);
@@ -1631,6 +1654,9 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(report.ok, report.error).toBe(true);
 		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
 		expect(report.readyUnits[0]?.touchedFiles).toEqual(["pool.ts"]);
+		// A confident revert (base removed lines cover the replay block) stays a normal clean, auto-replayable unit.
+		expect(report.readyUnits[0]?.baseCheckStatus).toBe("clean");
+		expect(report.readyUnits[0]?.baseCheckError).toBeUndefined();
 		expect(report.landedUnits).toEqual([]);
 	});
 
@@ -1813,7 +1839,7 @@ describe("department delivery units, dependency inference, and linear/selective 
 		git(deptWt.path, ["commit", "-m", "Add foo helper"]);
 		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
 		const unitId = unitSha.slice(0, 7);
-		// After the fork: base adds foo.ts, removes it, adds the identical file again, then renames it (the inverse patch is OLDER than the newest forward match).
+		// After the fork: base adds foo.ts, removes it, adds the identical file again, then renames it (the newest forward add wins over the older removal, and the rename only moves the landed content).
 		writeFileSync(join(dir, "foo.ts"), "export const foo = 'shared';\n");
 		git(dir, ["add", "foo.ts"]);
 		git(dir, ["commit", "-m", "Add foo helper on base"]);
@@ -1923,5 +1949,836 @@ describe("department delivery units, dependency inference, and linear/selective 
 		// The parentless commit is counted as a delivery unit (and covered by its verified landing receipt), so the branch is landed.
 		expect(delivery.state, delivery.badge).toBe("landed");
 		expect(delivery.safeToDrop).toBe(true);
+	});
+
+	it("downgrades a patch-id-only multi-file unit to ready when base reverts only one of its files", async () => {
+		const { dir, rt, deptWt } = setupRuntimeDepartment();
+		const bossTool = createWorktreeTool(() => rt);
+		// Unit edits pool.ts and params.ts (no trailer: patch-id is the only evidence).
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 2;\n");
+		writeFileSync(join(deptWt.path, "params.ts"), "export const params = 2;\n");
+		git(deptWt.path, ["add", "pool.ts", "params.ts"]);
+		git(deptWt.path, ["commit", "-m", "Bump pool and params"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const unitId = unitSha.slice(0, 7);
+		// Base lands the identical patch, then reverts only pool.ts (params.ts stays landed).
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 2;\n");
+		writeFileSync(join(dir, "params.ts"), "export const params = 2;\n");
+		git(dir, ["add", "pool.ts", "params.ts"]);
+		git(dir, ["commit", "-m", "Bump pool and params on base"]);
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 1;\n");
+		git(dir, ["add", "pool.ts"]);
+		git(dir, ["commit", "-m", "Revert only the pool bump"]);
+		expect(readFileSync(join(dir, "pool.ts"), "utf8")).toBe("export const pool = 1;\n");
+		expect(readFileSync(join(dir, "params.ts"), "utf8")).toBe("export const params = 2;\n");
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitId]);
+		expect(report.landedUnits).toEqual([]);
+		// Linear preview lists it, selecting it is CLEAN, and the linear merge really lands it.
+		const preview = await bossTool.execute(
+			"tc-partial-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(previewText).toContain(unitId);
+		const selected = await bossTool.execute(
+			"tc-partial-selected",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: [unitId] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const selectedText = selected.content[0]?.type === "text" ? selected.content[0].text : "";
+		expect(selectedText).toContain("Result: CLEAN");
+		const merged = await bossTool.execute(
+			"tc-partial-merge",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", units: [unitId], keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const mergeText = merged.content[0]?.type === "text" ? merged.content[0].text : "";
+		expect(merged.isError, mergeText).toBe(false);
+		expect(readFileSync(join(dir, "pool.ts"), "utf8")).toBe("export const pool = 2;\n");
+		expect(readFileSync(join(dir, "params.ts"), "utf8")).toBe("export const params = 2;\n");
+	});
+
+	it("downgrades a patch-id-only unit to ready when the base revert commit also edits another file", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 2;\n");
+		git(deptWt.path, ["add", "pool.ts"]);
+		git(deptWt.path, ["commit", "-m", "Bump pool"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// Base lands the identical edit, then a single commit reverts pool.ts AND edits params.ts.
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 2;\n");
+		git(dir, ["add", "pool.ts"]);
+		git(dir, ["commit", "-m", "Bump pool on base"]);
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 1;\n");
+		writeFileSync(join(dir, "params.ts"), "export const params = 'side edit';\n");
+		git(dir, ["add", "pool.ts", "params.ts"]);
+		git(dir, ["commit", "-m", "Revert pool bump and tweak params"]);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+		expect(report.landedUnits).toEqual([]);
+	});
+
+	it("downgrades a patch-id-only new-file unit to ready when base deletes it in a commit that also edits params.ts", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		writeFileSync(join(deptWt.path, "foo.ts"), "export const foo = 'shared';\n");
+		git(deptWt.path, ["add", "foo.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add foo helper"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		writeFileSync(join(dir, "foo.ts"), "export const foo = 'shared';\n");
+		git(dir, ["add", "foo.ts"]);
+		git(dir, ["commit", "-m", "Add foo helper on base"]);
+		rmSync(join(dir, "foo.ts"), { force: true });
+		writeFileSync(join(dir, "params.ts"), "export const params = 'side edit';\n");
+		git(dir, ["add", "--", "foo.ts", "params.ts"]);
+		git(dir, ["commit", "-m", "Remove foo and tweak params"]);
+		expect(existsSync(join(dir, "foo.ts"))).toBe(false);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+		expect(report.landedUnits).toEqual([]);
+	});
+
+	it("keeps a patch-id-only unit landed when base renames the landed file with a slight edit", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		const lines = Array.from({ length: 12 }, (_, i) => `export const v${i} = ${i};`);
+		writeFileSync(join(deptWt.path, "foo.ts"), `${lines.join("\n")}\n`);
+		git(deptWt.path, ["add", "foo.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add foo module"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		writeFileSync(join(dir, "foo.ts"), `${lines.join("\n")}\n`);
+		git(dir, ["add", "foo.ts"]);
+		git(dir, ["commit", "-m", "Add foo module on base"]);
+		// Rename with a one-line edit (git -M still detects the rename).
+		git(dir, ["mv", "foo.ts", "bar.ts"]);
+		const edited = [...lines];
+		edited[5] = "export const v5 = 99;";
+		writeFileSync(join(dir, "bar.ts"), `${edited.join("\n")}\n`);
+		git(dir, ["add", "bar.ts"]);
+		git(dir, ["commit", "-m", "Rename foo to bar with a tweak"]);
+		expect(existsSync(join(dir, "foo.ts"))).toBe(false);
+		expect(existsSync(join(dir, "bar.ts"))).toBe(true);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toEqual([]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+	});
+
+	it("keeps a patch-id-only binary file unit landed when base moves it and downgrades it to ready when base deletes it", () => {
+		// 1) Binary file moved on base -> still landed.
+		const movedSetup = setupRuntimeDepartment();
+		const bytes = Buffer.from([0, 1, 2, 3, 250, 251, 252, 253]);
+		writeFileSync(join(movedSetup.deptWt.path, "data.bin"), bytes);
+		git(movedSetup.deptWt.path, ["add", "data.bin"]);
+		git(movedSetup.deptWt.path, ["commit", "-m", "Add binary data"]);
+		const movedUnitSha = git(movedSetup.deptWt.path, ["rev-parse", "HEAD"]);
+		writeFileSync(join(movedSetup.dir, "data.bin"), bytes);
+		git(movedSetup.dir, ["add", "data.bin"]);
+		git(movedSetup.dir, ["commit", "-m", "Add binary data on base"]);
+		git(movedSetup.dir, ["mv", "data.bin", "moved.bin"]);
+		git(movedSetup.dir, ["commit", "-m", "Move binary data"]);
+		expect(existsSync(join(movedSetup.dir, "data.bin"))).toBe(false);
+		const movedReport = inspectDepartmentDeliveryUnits({
+			targetDir: movedSetup.dir,
+			deptRecord: movedSetup.deptWt,
+			departmentName: "runtime",
+		});
+		expect(movedReport.ok, movedReport.error).toBe(true);
+		expect(movedReport.readyUnits).toEqual([]);
+		expect(movedReport.landedUnits.map((u) => u.unitId)).toEqual([movedUnitSha.slice(0, 7)]);
+
+		// 2) Binary file deleted (reverted) on base -> ready again.
+		const deletedSetup = setupRuntimeDepartment();
+		writeFileSync(join(deletedSetup.deptWt.path, "data.bin"), bytes);
+		git(deletedSetup.deptWt.path, ["add", "data.bin"]);
+		git(deletedSetup.deptWt.path, ["commit", "-m", "Add binary data"]);
+		const deletedUnitSha = git(deletedSetup.deptWt.path, ["rev-parse", "HEAD"]);
+		writeFileSync(join(deletedSetup.dir, "data.bin"), bytes);
+		git(deletedSetup.dir, ["add", "data.bin"]);
+		git(deletedSetup.dir, ["commit", "-m", "Add binary data on base"]);
+		git(deletedSetup.dir, ["rm", "--quiet", "data.bin"]);
+		git(deletedSetup.dir, ["commit", "-m", "Remove binary data"]);
+		expect(existsSync(join(deletedSetup.dir, "data.bin"))).toBe(false);
+		const deletedReport = inspectDepartmentDeliveryUnits({
+			targetDir: deletedSetup.dir,
+			deptRecord: deletedSetup.deptWt,
+			departmentName: "runtime",
+		});
+		expect(deletedReport.ok, deletedReport.error).toBe(true);
+		expect(deletedReport.readyUnits.map((u) => u.unitId)).toEqual([deletedUnitSha.slice(0, 7)]);
+		expect(deletedReport.landedUnits).toEqual([]);
+	});
+
+	it("keeps a landed patch-id-only pure mode change and downgrades it to ready when base reverts the mode", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		chmodSync(join(deptWt.path, "direct.ts"), 0o755);
+		git(deptWt.path, ["add", "direct.ts"]);
+		git(deptWt.path, ["commit", "-m", "Make direct executable"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const unitId = unitSha.slice(0, 7);
+		chmodSync(join(dir, "direct.ts"), 0o755);
+		git(dir, ["add", "direct.ts"]);
+		git(dir, ["commit", "-m", "Make direct executable on base"]);
+		const landedReport = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(landedReport.ok, landedReport.error).toBe(true);
+		expect(landedReport.readyUnits).toEqual([]);
+		expect(landedReport.landedUnits.map((u) => u.unitId)).toEqual([unitId]);
+
+		// Base reverts the executable bit (pure mode change back).
+		chmodSync(join(dir, "direct.ts"), 0o644);
+		git(dir, ["add", "direct.ts"]);
+		git(dir, ["commit", "-m", "Restore direct mode"]);
+		const revertedReport = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(revertedReport.ok, revertedReport.error).toBe(true);
+		expect(revertedReport.readyUnits.map((u) => u.unitId)).toEqual([unitId]);
+		expect(revertedReport.landedUnits).toEqual([]);
+	});
+
+	it("does not treat an unrelated rename containing the same helper lines as moved evidence for a reverted unit", () => {
+		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
+			writeFileSync(join(repo, "x.ts"), "export const x = 1;\nexport function helper() { return 42; }\n");
+			git(repo, ["add", "a.ts", "x.ts"]);
+			git(repo, ["commit", "-m", "Add rename false-positive fixture"]);
+		});
+		const helper = "export function helper() { return 42; }";
+		// Department unit appends helper() to a.ts (no trailer).
+		writeFileSync(join(deptWt.path, "a.ts"), `export const a = 1;\n${helper}\n`);
+		git(deptWt.path, ["add", "a.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add helper to a.ts"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// Base lands the identical edit, then reverts a.ts while renaming the unrelated x.ts (which already had the same helper line).
+		writeFileSync(join(dir, "a.ts"), `export const a = 1;\n${helper}\n`);
+		git(dir, ["add", "a.ts"]);
+		git(dir, ["commit", "-m", "Add helper to a.ts on base"]);
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+		git(dir, ["mv", "x.ts", "y.ts"]);
+		git(dir, ["add", "a.ts"]);
+		git(dir, ["commit", "-m", "Revert helper and rename unrelated x.ts"]);
+		expect(readFileSync(join(dir, "a.ts"), "utf8")).toBe("export const a = 1;\n");
+		expect(existsSync(join(dir, "x.ts"))).toBe(false);
+		expect(existsSync(join(dir, "y.ts"))).toBe(true);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+		expect(report.landedUnits).toEqual([]);
+	});
+
+	it("keeps a genuinely renamed unit landed while another unit's revert stays ready without duplicate delivery", async () => {
+		const { dir, rt, deptWt } = setupRuntimeDepartment();
+		const bossTool = createWorktreeTool(() => rt);
+		const lines = Array.from({ length: 12 }, (_, i) => `export const v${i} = ${i};`);
+		// Unit A adds foo.ts (no trailer).
+		writeFileSync(join(deptWt.path, "foo.ts"), `${lines.join("\n")}\n`);
+		git(deptWt.path, ["add", "foo.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add foo module"]);
+		const unitASha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const unitAId = unitASha.slice(0, 7);
+		// Unit B edit pool.ts (no trailer).
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 2;\n");
+		git(deptWt.path, ["add", "pool.ts"]);
+		git(deptWt.path, ["commit", "-m", "Bump pool to 2"]);
+		const unitBSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const unitBId = unitBSha.slice(0, 7);
+		// Base lands both units as separate commits, renames foo.ts -> bar.ts with a slight edit, and reverts the pool bump.
+		writeFileSync(join(dir, "foo.ts"), `${lines.join("\n")}\n`);
+		git(dir, ["add", "foo.ts"]);
+		git(dir, ["commit", "-m", "Add foo module on base"]);
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 2;\n");
+		git(dir, ["add", "pool.ts"]);
+		git(dir, ["commit", "-m", "Bump pool to 2 on base"]);
+		git(dir, ["mv", "foo.ts", "bar.ts"]);
+		const edited = [...lines];
+		edited[5] = "export const v5 = 99;";
+		writeFileSync(join(dir, "bar.ts"), `${edited.join("\n")}\n`);
+		git(dir, ["add", "bar.ts"]);
+		git(dir, ["commit", "-m", "Rename foo to bar with a tweak"]);
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 1;\n");
+		git(dir, ["add", "pool.ts"]);
+		git(dir, ["commit", "-m", "Revert the pool bump"]);
+		expect(existsSync(join(dir, "foo.ts"))).toBe(false);
+		expect(existsSync(join(dir, "bar.ts"))).toBe(true);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitBId]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitAId]);
+
+		// Linear preview lists only unit B; selecting renamed unit A is refused (no duplicate foo.ts delivery).
+		const preview = await bossTool.execute(
+			"tc-rename-partial-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(previewText).toContain(unitBId);
+		expect(previewText).not.toContain(unitAId);
+		const selectA = await bossTool.execute(
+			"tc-rename-partial-select-a",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: [unitAId] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(selectA.isError).toBe(true);
+		const selectAText = selectA.content[0]?.type === "text" ? selectA.content[0].text : "";
+		expect(selectAText).toContain("already landed");
+		const selectB = await bossTool.execute(
+			"tc-rename-partial-select-b",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: [unitBId] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const selectBText = selectB.content[0]?.type === "text" ? selectB.content[0].text : "";
+		expect(selectBText).toContain("Result: CLEAN");
+	});
+
+	it("marks a mixed renamed-plus-reverted multi-file unit unknown and blocks automatic linear replay", async () => {
+		const { dir, rt, deptWt } = setupRuntimeDepartment();
+		const bossTool = createWorktreeTool(() => rt);
+		const lines = Array.from({ length: 12 }, (_, i) => `export const m${i} = ${i};`);
+		// Single unit adds foo.ts and bumps pool.ts (no trailer).
+		writeFileSync(join(deptWt.path, "foo.ts"), `${lines.join("\n")}\n`);
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 2;\n");
+		git(deptWt.path, ["add", "foo.ts", "pool.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add foo module and bump pool"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const unitId = unitSha.slice(0, 7);
+		// Base lands the identical combined patch, renames foo.ts -> bar.ts, and reverts only the pool bump.
+		writeFileSync(join(dir, "foo.ts"), `${lines.join("\n")}\n`);
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 2;\n");
+		git(dir, ["add", "foo.ts", "pool.ts"]);
+		git(dir, ["commit", "-m", "Add foo module and bump pool on base"]);
+		git(dir, ["mv", "foo.ts", "bar.ts"]);
+		git(dir, ["commit", "-m", "Rename foo to bar"]);
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 1;\n");
+		git(dir, ["add", "pool.ts"]);
+		git(dir, ["commit", "-m", "Revert the pool bump only"]);
+		expect(existsSync(join(dir, "foo.ts"))).toBe(false);
+		expect(readFileSync(join(dir, "pool.ts"), "utf8")).toBe("export const pool = 1;\n");
+		const baseHeadBefore = git(dir, ["rev-parse", "HEAD"]);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		// Mixed (renamed foo.ts explained as moved + reverted pool.ts still missing): stays a ready unit but blocked as unknown.
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitId]);
+		expect(report.landedUnits).toEqual([]);
+		expect(report.readyUnits[0]?.baseCheckStatus).toBe("unknown");
+		expect(report.readyUnits[0]?.baseCheckError ?? "").toContain("partially moved");
+		expect(report.readyUnits[0]?.cleanOnBase).toBe(false);
+		expect(report.unknownUnits).toEqual([unitId]);
+
+		// Linear preview must not treat it as a clean auto-replayable unit.
+		const preview = await bossTool.execute(
+			"tc-mixed-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(previewText).toContain("Result: UNKNOWN");
+		expect(previewText).not.toContain("Result: CLEAN");
+		expect(previewText).toContain("cannot be auto-replayed");
+
+		// Selecting it explicitly is refused too.
+		const select = await bossTool.execute(
+			"tc-mixed-select",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: [unitId] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const selectText = select.content[0]?.type === "text" ? select.content[0].text : "";
+		expect(select.isError).toBe(true);
+		expect(selectText).toContain("cannot be auto-replayed");
+		expect(selectText).toContain("Result: UNKNOWN");
+
+		// Automatic linear merge is refused without touching the target branch (no duplicate delivery of A).
+		const mergeAll = await bossTool.execute(
+			"tc-mixed-merge-all",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const mergeAllText = mergeAll.content[0]?.type === "text" ? mergeAll.content[0].text : "";
+		expect(mergeAll.isError).toBe(true);
+		expect(mergeAllText).toContain("cannot be auto-replayed");
+		const mergeExplicit = await bossTool.execute(
+			"tc-mixed-merge-explicit",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", units: [unitId], keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(mergeExplicit.isError).toBe(true);
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(baseHeadBefore);
+		expect(existsSync(join(dir, "foo.ts"))).toBe(false);
+		expect(readFileSync(join(dir, "pool.ts"), "utf8")).toBe("export const pool = 1;\n");
+	});
+
+	it("keeps a landed Chinese block landed when base splits it across hunks of another file", () => {
+		const chineseLines = ["\u5bfc\u51fa\u5e38\u91cf\u7532 = 1;", "\u5bfc\u51fa\u5e38\u91cf\u4e59 = 2;", "\u5bfc\u51fa\u5e38\u91cf\u4e19 = 3;", "\u5bfc\u51fa\u5e38\u91cf\u4e01 = 4;"];
+		const bLines = Array.from({ length: 8 }, (_, i) => `export const b${i + 1} = ${i + 1};`);
+		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
+			writeFileSync(join(repo, "b.ts"), `${bLines.join("\n")}\n`);
+			git(repo, ["add", "a.ts", "b.ts"]);
+			git(repo, ["commit", "-m", "Add split-hunk fixture"]);
+		});
+		// Unit appends 4 contiguous Chinese lines to a.ts (no trailer).
+		writeFileSync(join(deptWt.path, "a.ts"), `export const a = 1;\n${chineseLines.join("\n")}\n`);
+		git(deptWt.path, ["add", "a.ts"]);
+		git(deptWt.path, ["commit", "-m", "Append Chinese block"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// Base lands the identical block, then moves the 4 lines into b.ts at 4 separate positions (4 hunks) and removes them from a.ts.
+		writeFileSync(join(dir, "a.ts"), `export const a = 1;\n${chineseLines.join("\n")}\n`);
+		git(dir, ["add", "a.ts"]);
+		git(dir, ["commit", "-m", "Append Chinese block on base"]);
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+		const dispersed = [
+			bLines[0]!,
+			bLines[1]!,
+			chineseLines[0]!,
+			bLines[2]!,
+			bLines[3]!,
+			chineseLines[1]!,
+			bLines[4]!,
+			bLines[5]!,
+			chineseLines[2]!,
+			bLines[6]!,
+			bLines[7]!,
+			chineseLines[3]!,
+		];
+		writeFileSync(join(dir, "b.ts"), `${dispersed.join("\n")}\n`);
+		git(dir, ["add", "a.ts", "b.ts"]);
+		git(dir, ["commit", "-m", "Disperse Chinese lines into b.ts hunks"]);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toEqual([]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+	});
+
+	it("keeps a unit ready when base reverts a.ts while b.ts already had the same lines and only edits other lines", () => {
+		const chineseLines = ["\u5bfc\u51fa\u5e38\u91cf\u7532 = 1;", "\u5bfc\u51fa\u5e38\u91cf\u4e59 = 2;", "\u5bfc\u51fa\u5e38\u91cf\u4e19 = 3;", "\u5bfc\u51fa\u5e38\u91cf\u4e01 = 4;"];
+		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
+			writeFileSync(
+				join(repo, "b.ts"),
+				["export const b1 = 1;", ...chineseLines, "export const b2 = 2;", "export const b3 = 3;"].join("\n") + "\n",
+			);
+			git(repo, ["add", "a.ts", "b.ts"]);
+			git(repo, ["commit", "-m", "Add revert fixture with pre-existing lines"]);
+		});
+		// Unit appends the same 4 Chinese lines to a.ts (no trailer).
+		writeFileSync(join(deptWt.path, "a.ts"), `export const a = 1;\n${chineseLines.join("\n")}\n`);
+		git(deptWt.path, ["add", "a.ts"]);
+		git(deptWt.path, ["commit", "-m", "Append Chinese block"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// Base lands the identical block, then reverts a.ts while only editing OTHER lines in b.ts.
+		writeFileSync(join(dir, "a.ts"), `export const a = 1;\n${chineseLines.join("\n")}\n`);
+		git(dir, ["add", "a.ts"]);
+		git(dir, ["commit", "-m", "Append Chinese block on base"]);
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+		writeFileSync(
+			join(dir, "b.ts"),
+			["export const b1 = 10;", ...chineseLines, "export const b2 = 20;", "export const b3 = 30;"].join("\n") + "\n",
+		);
+		git(dir, ["add", "a.ts", "b.ts"]);
+		git(dir, ["commit", "-m", "Revert a.ts block and edit other b.ts lines"]);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+		expect(report.landedUnits).toEqual([]);
+	});
+
+	it("parses weird quoted/tab paths under core.noPrefix via NUL-separated raw output", () => {
+		const weirdName = 'we ird\tq"uote.ts';
+		const movedName = 'moved\tq"uote.ts';
+		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+			git(repo, ["config", "core.noPrefix", "true"]);
+		});
+		writeFileSync(join(deptWt.path, weirdName), "export const weird = 1;\n");
+		git(deptWt.path, ["add", "--", weirdName]);
+		git(deptWt.path, ["commit", "-m", "Add weird-named file"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		writeFileSync(join(dir, weirdName), "export const weird = 1;\n");
+		git(dir, ["add", "--", weirdName]);
+		git(dir, ["commit", "-m", "Add weird-named file on base"]);
+		git(dir, ["mv", "--", weirdName, movedName]);
+		git(dir, ["commit", "-m", "Rename weird-named file"]);
+		expect(existsSync(join(dir, weirdName))).toBe(false);
+		expect(existsSync(join(dir, movedName))).toBe(true);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toEqual([]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+	});
+
+	it("reports parse failure instead of a false match when diff patch and raw entries cannot be paired", () => {
+		const nul = String.fromCharCode(0);
+		const patch = "diff --git a/x.ts b/x.ts\n@@ -1 +1 @@\n-a\n+b\n";
+		const rawOne = `:100644 100644 aaaa bbbb M${nul}x.ts${nul}`;
+		const parsed = parseDiffSections(patch, rawOne);
+		expect(parsed).toHaveLength(1);
+		expect(parsed?.[0]?.path).toBe("x.ts");
+		expect(parsed?.[0]?.added).toEqual(["b"]);
+		// Mismatched counts and malformed raw headers return undefined (the assessment then blocks auto replay as unknown).
+		expect(parseDiffSections(patch, `${rawOne}:100644 100644 cccc dddd M${nul}y.ts${nul}`)).toBeUndefined();
+		expect(parseDiffSections(patch, "not-a-raw-header")).toBeUndefined();
+	});
+
+	it("keeps a landed contiguous block landed when base moves it to another file and edits one of its lines", () => {
+		const block = Array.from({ length: 8 }, (_, i) => `export const blockLine${i} = ${i};`);
+		const editedBlock = [...block];
+		editedBlock[3] = "export const blockLine3 = 333;";
+		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
+			writeFileSync(join(repo, "b.ts"), "export const b = 2;\n");
+			git(repo, ["add", "a.ts", "b.ts"]);
+			git(repo, ["commit", "-m", "Add move-block fixture"]);
+		});
+		// Unit appends an 8-line contiguous block to the existing a.ts (no trailer).
+		writeFileSync(join(deptWt.path, "a.ts"), `export const a = 1;\n${block.join("\n")}\n`);
+		git(deptWt.path, ["add", "a.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add block to a.ts"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// Base lands the identical block, then moves it to b.ts while editing one of its lines.
+		writeFileSync(join(dir, "a.ts"), `export const a = 1;\n${block.join("\n")}\n`);
+		git(dir, ["add", "a.ts"]);
+		git(dir, ["commit", "-m", "Add block to a.ts on base"]);
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+		writeFileSync(join(dir, "b.ts"), `export const b = 2;\n${editedBlock.join("\n")}\n`);
+		git(dir, ["add", "a.ts", "b.ts"]);
+		git(dir, ["commit", "-m", "Move block to b.ts with one edit"]);
+		const baseHead = git(dir, ["rev-parse", "HEAD"]);
+		const replay = simulateGitMergeTree(dir, baseHead, unitSha, git(deptWt.path, ["rev-parse", "HEAD~1"]));
+		expect(replay.verdict).toBe("clean");
+		expect(replay.verdict === "clean" && replay.treeSha !== git(dir, ["rev-parse", `${baseHead}^{tree}`])).toBe(true);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toEqual([]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+	});
+
+	it("keeps a landed contiguous block landed when base relocates it within the same file and edits one of its lines", () => {
+		const head = ["export const top = 0;"];
+		// A separator region larger than the moved block so git's minimal diff represents the relocation as removed/added
+		// contiguous blocks (pure content verification then sees the move instead of another region's shift).
+		const tail = Array.from({ length: 12 }, (_, i) => `export const tail${i} = ${i};`);
+		const block = Array.from({ length: 8 }, (_, i) => `export const reloc${i} = ${i};`);
+		const edited = [...block];
+		edited[4] = "export const reloc4 = 444;";
+		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "relocate.ts"), `${[...head, ...tail].join("\n")}\n`);
+			git(repo, ["add", "relocate.ts"]);
+			git(repo, ["commit", "-m", "Add relocate block fixture"]);
+		});
+		// Unit inserts the block between head and tail (no trailer).
+		writeFileSync(join(deptWt.path, "relocate.ts"), `${[...head, ...block, ...tail].join("\n")}\n`);
+		git(deptWt.path, ["add", "relocate.ts"]);
+		git(deptWt.path, ["commit", "-m", "Insert block into relocate.ts"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// Base lands the identical block, then relocates it to the end of the file and edits one of its lines.
+		writeFileSync(join(dir, "relocate.ts"), `${[...head, ...block, ...tail].join("\n")}\n`);
+		git(dir, ["add", "relocate.ts"]);
+		git(dir, ["commit", "-m", "Insert block into relocate.ts on base"]);
+		writeFileSync(join(dir, "relocate.ts"), `${[...head, ...tail, ...edited].join("\n")}\n`);
+		git(dir, ["add", "relocate.ts"]);
+		git(dir, ["commit", "-m", "Relocate block to file end with one edit"]);
+		const baseHead = git(dir, ["rev-parse", "HEAD"]);
+		const replay = simulateGitMergeTree(dir, baseHead, unitSha, git(deptWt.path, ["rev-parse", "HEAD~1"]));
+		expect(replay.verdict).toBe("clean");
+		expect(replay.verdict === "clean" && replay.treeSha !== git(dir, ["rev-parse", `${baseHead}^{tree}`])).toBe(true);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toEqual([]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+	});
+
+	it("downgrades a patch-id-only unit to ready when base renames the file and removes the added line", () => {
+		const baseLines = Array.from({ length: 12 }, (_, i) => `export const l${i} = ${i};`);
+		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "a.ts"), `${baseLines.join("\n")}\n`);
+			git(repo, ["add", "a.ts"]);
+			git(repo, ["commit", "-m", "Add rename-and-remove fixture"]);
+		});
+		const addedLine = "export const added = true;";
+		// Unit appends one line to the existing a.ts (no trailer).
+		writeFileSync(join(deptWt.path, "a.ts"), `${[...baseLines, addedLine].join("\n")}\n`);
+		git(deptWt.path, ["add", "a.ts"]);
+		git(deptWt.path, ["commit", "-m", "Append added line to a.ts"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// Base lands the identical line, then renames a.ts -> b.ts (git -M detects ~R092) and removes the added line.
+		writeFileSync(join(dir, "a.ts"), `${[...baseLines, addedLine].join("\n")}\n`);
+		git(dir, ["add", "a.ts"]);
+		git(dir, ["commit", "-m", "Append added line to a.ts on base"]);
+		git(dir, ["mv", "a.ts", "b.ts"]);
+		writeFileSync(join(dir, "b.ts"), `${baseLines.join("\n")}\n`);
+		git(dir, ["add", "b.ts"]);
+		git(dir, ["commit", "-m", "Rename a.ts to b.ts and remove the added line"]);
+		expect(existsSync(join(dir, "a.ts"))).toBe(false);
+		expect(readFileSync(join(dir, "b.ts"), "utf8")).toBe(`${baseLines.join("\n")}\n`);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+		expect(report.landedUnits).toEqual([]);
+	});
+
+	it("does not treat a cross-file identical line as moved evidence for a deleted whole new file", () => {
+		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "b.ts"), "export const b = 1;\n");
+			git(repo, ["add", "b.ts"]);
+			git(repo, ["commit", "-m", "Add existing b.ts"]);
+		});
+		const sharedLine = "export const sameLine = 1;";
+		// Unit adds a whole new file foo.ts with one line (no trailer).
+		writeFileSync(join(deptWt.path, "foo.ts"), `${sharedLine}\n`);
+		git(deptWt.path, ["add", "foo.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add foo file"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// Base lands foo.ts, deletes it, and a later unrelated commit writes the same line into the existing b.ts.
+		writeFileSync(join(dir, "foo.ts"), `${sharedLine}\n`);
+		git(dir, ["add", "foo.ts"]);
+		git(dir, ["commit", "-m", "Add foo file on base"]);
+		git(dir, ["rm", "--quiet", "foo.ts"]);
+		git(dir, ["commit", "-m", "Delete foo file"]);
+		writeFileSync(join(dir, "b.ts"), `export const b = 1;\n${sharedLine}\n`);
+		git(dir, ["add", "b.ts"]);
+		git(dir, ["commit", "-m", "Add the same line to b.ts"]);
+		expect(existsSync(join(dir, "foo.ts"))).toBe(false);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+		expect(report.landedUnits).toEqual([]);
+	});
+
+	it("marks a same-file move-plus-revert unit mixed unknown and blocks automatic replay", async () => {
+		const head = ["export const top = 0;"];
+		const version1 = "export const version = 1;";
+		const middle = Array.from({ length: 12 }, (_, i) => `export const mid${i} = ${i};`);
+		const sentinel = "export const sentinel = 1;";
+		const movedBlock = Array.from({ length: 4 }, (_, i) => `export const spare${i} = ${i};`);
+		const { dir, rt, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "direct.ts"), `${[...head, version1, ...middle, sentinel].join("\n")}\n`);
+			git(repo, ["add", "direct.ts"]);
+			git(repo, ["commit", "-m", "Add direct.ts fixture"]);
+		});
+		const bossTool = createWorktreeTool(() => rt);
+		// Unit changes direct.ts in two places: inserts a block after the top line and bumps the version next to it (no trailer).
+		writeFileSync(
+			join(deptWt.path, "direct.ts"),
+			`${[...head, ...movedBlock, "export const version = 2;", ...middle, sentinel].join("\n")}\n`,
+		);
+		git(deptWt.path, ["add", "direct.ts"]);
+		git(deptWt.path, ["commit", "-m", "Insert spare block and bump version"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const unitId = unitSha.slice(0, 7);
+		// Base lands the identical change, then moves the spare block verbatim to the end and reverts the version bump.
+		writeFileSync(
+			join(dir, "direct.ts"),
+			`${[...head, ...movedBlock, "export const version = 2;", ...middle, sentinel].join("\n")}\n`,
+		);
+		git(dir, ["add", "direct.ts"]);
+		git(dir, ["commit", "-m", "Insert spare block and bump version on base"]);
+		writeFileSync(
+			join(dir, "direct.ts"),
+			`${[...head, "export const version = 2;", ...middle, sentinel, ...movedBlock].join("\n")}\n`,
+		);
+		git(dir, ["add", "direct.ts"]);
+		git(dir, ["commit", "-m", "Move spare block within direct.ts"]);
+		writeFileSync(
+			join(dir, "direct.ts"),
+			`${[...head, version1, ...middle, sentinel, ...movedBlock].join("\n")}\n`,
+		);
+		git(dir, ["add", "direct.ts"]);
+		git(dir, ["commit", "-m", "Revert version bump"]);
+		const baseHeadBefore = git(dir, ["rev-parse", "HEAD"]);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.landedUnits).toEqual([]);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitId]);
+		expect(report.readyUnits[0]?.baseCheckStatus).toBe("unknown");
+		expect(report.readyUnits[0]?.baseCheckError ?? "").toContain("partially moved");
+		expect(report.unknownUnits).toEqual([unitId]);
+
+		// Preview and merge refuse automatic replay: the moved block is not duplicated and the revert is not hidden.
+		const preview = await bossTool.execute(
+			"tc-same-file-mixed-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(previewText).toContain("Result: UNKNOWN");
+		expect(previewText).not.toContain("Result: CLEAN");
+		const merge = await bossTool.execute(
+			"tc-same-file-mixed-merge",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(merge.isError).toBe(true);
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(baseHeadBefore);
+		const targetContent = readFileSync(join(dir, "direct.ts"), "utf8");
+		expect(targetContent).toContain("export const version = 1;");
+		expect(targetContent.split("export const spare0 = 0;").length - 1).toBe(1);
+	});
+
+	it("marks duplicate replay blocks mixed unknown when base moved only one of two identical copies", async () => {
+		const dupBlock = Array.from({ length: 4 }, (_, i) => `export const dup${i} = ${i};`);
+		const { dir, rt, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
+			writeFileSync(join(repo, "b.ts"), "export const b = 1;\n");
+			writeFileSync(join(repo, "c.ts"), "export const c = 1;\n");
+			git(repo, ["add", "a.ts", "b.ts", "c.ts"]);
+			git(repo, ["commit", "-m", "Add duplicate-block fixture"]);
+		});
+		const bossTool = createWorktreeTool(() => rt);
+		// Unit appends the same 4-line block to both a.ts and b.ts (no trailer).
+		writeFileSync(join(deptWt.path, "a.ts"), `export const a = 1;\n${dupBlock.join("\n")}\n`);
+		writeFileSync(join(deptWt.path, "b.ts"), `export const b = 1;\n${dupBlock.join("\n")}\n`);
+		git(deptWt.path, ["add", "a.ts", "b.ts"]);
+		git(deptWt.path, ["commit", "-m", "Append duplicate block to a.ts and b.ts"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const unitId = unitSha.slice(0, 7);
+		// Base lands the identical patch, then removes both copies and keeps only one copy in c.ts.
+		writeFileSync(join(dir, "a.ts"), `export const a = 1;\n${dupBlock.join("\n")}\n`);
+		writeFileSync(join(dir, "b.ts"), `export const b = 1;\n${dupBlock.join("\n")}\n`);
+		git(dir, ["add", "a.ts", "b.ts"]);
+		git(dir, ["commit", "-m", "Append duplicate block to a.ts and b.ts on base"]);
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+		writeFileSync(join(dir, "b.ts"), "export const b = 1;\n");
+		writeFileSync(join(dir, "c.ts"), `export const c = 1;\n${dupBlock.join("\n")}\n`);
+		git(dir, ["add", "a.ts", "b.ts", "c.ts"]);
+		git(dir, ["commit", "-m", "Remove both duplicate blocks and keep one copy in c.ts"]);
+		const baseHeadBefore = git(dir, ["rev-parse", "HEAD"]);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.landedUnits).toEqual([]);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitId]);
+		// The single c.ts copy is consumed by the first replay block; the second identical block has no coverage -> mixed.
+		expect(report.readyUnits[0]?.baseCheckStatus).toBe("unknown");
+		expect(report.readyUnits[0]?.baseCheckError ?? "").toContain("partially moved");
+		expect(report.unknownUnits).toEqual([unitId]);
+
+		const preview = await bossTool.execute(
+			"tc-dup-block-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(previewText).toContain("Result: UNKNOWN");
+		expect(previewText).not.toContain("Result: CLEAN");
+		expect(previewText).toContain("cannot be auto-replayed");
+		const merge = await bossTool.execute(
+			"tc-dup-block-merge",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(merge.isError).toBe(true);
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(baseHeadBefore);
+		// No duplicate delivery: a.ts/b.ts stay original and c.ts keeps exactly one copy.
+		expect(readFileSync(join(dir, "a.ts"), "utf8")).toBe("export const a = 1;\n");
+		expect(readFileSync(join(dir, "b.ts"), "utf8")).toBe("export const b = 1;\n");
+		expect(readFileSync(join(dir, "c.ts"), "utf8").split("export const dup0 = 0;").length - 1).toBe(1);
+	});
+
+	it("marks an anchor-shifted same-file block relocation unknown and blocks automatic replay", async () => {
+		const head = ["export const top = 0;"];
+		const tail = ["export const tail = 1;"];
+		const block = Array.from({ length: 8 }, (_, i) => `export const reloc${i} = ${i};`);
+		const edited = [...block];
+		edited[4] = "export const reloc4 = 444;";
+		const { dir, rt, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "relocate.ts"), `${[...head, ...tail].join("\n")}\n`);
+			git(repo, ["add", "relocate.ts"]);
+			git(repo, ["commit", "-m", "Add anchor-shift fixture"]);
+		});
+		const bossTool = createWorktreeTool(() => rt);
+		// Unit inserts the block between head and tail (no trailer).
+		writeFileSync(join(deptWt.path, "relocate.ts"), `${[...head, ...block, ...tail].join("\n")}\n`);
+		git(deptWt.path, ["add", "relocate.ts"]);
+		git(deptWt.path, ["commit", "-m", "Insert block into relocate.ts"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const unitId = unitSha.slice(0, 7);
+		// Base lands the identical block, then relocates it to the file end with one edited line. Because the tail is shorter
+		// than the block, git's minimal diff shows only the tail moving plus the edited line (no add/remove of the block itself).
+		writeFileSync(join(dir, "relocate.ts"), `${[...head, ...block, ...tail].join("\n")}\n`);
+		git(dir, ["add", "relocate.ts"]);
+		git(dir, ["commit", "-m", "Insert block into relocate.ts on base"]);
+		writeFileSync(join(dir, "relocate.ts"), `${[...head, ...tail, ...edited].join("\n")}\n`);
+		git(dir, ["add", "relocate.ts"]);
+		git(dir, ["commit", "-m", "Relocate block to file end with one edit"]);
+		const baseHeadBefore = git(dir, ["rev-parse", "HEAD"]);
+		const baseContentBefore = readFileSync(join(dir, "relocate.ts"), "utf8");
+		const replay = simulateGitMergeTree(dir, baseHeadBefore, unitSha, git(deptWt.path, ["rev-parse", "HEAD~1"]));
+		expect(replay.verdict).toBe("clean");
+		expect(replay.verdict === "clean" && replay.treeSha !== git(dir, ["rev-parse", `${baseHeadBefore}^{tree}`])).toBe(true);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.landedUnits).toEqual([]);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitId]);
+		// Without enough removed lines for that path the missing block is not a confirmed revert -> unknown, not clean.
+		expect(report.readyUnits[0]?.baseCheckStatus).toBe("unknown");
+		expect(report.readyUnits[0]?.baseCheckError ?? "").toContain("could not be confirmed as a revert");
+		expect(report.unknownUnits).toEqual([unitId]);
+
+		const preview = await bossTool.execute(
+			"tc-anchor-shift-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(previewText).toContain("Result: UNKNOWN");
+		expect(previewText).not.toContain("Result: CLEAN");
+		expect(previewText).toContain("cannot be auto-replayed");
+		const merge = await bossTool.execute(
+			"tc-anchor-shift-merge",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(merge.isError).toBe(true);
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(baseHeadBefore);
+		// No duplicate delivery: the target file is byte-identical and the relocated block appears only once.
+		expect(readFileSync(join(dir, "relocate.ts"), "utf8")).toBe(baseContentBefore);
+		expect(baseContentBefore.split("export const reloc0 = 0;").length - 1).toBe(1);
 	});
 });

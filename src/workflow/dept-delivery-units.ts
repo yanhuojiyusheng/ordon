@@ -157,6 +157,17 @@ function resolveSelectedDepartmentUnits(
 	} else {
 		selected = [...report.readyUnits];
 	}
+	// One consolidated guard for both explicit selections and the default full selection: an unknown unit must never be
+	// auto-replayed (preview reports unknown and linear merge fails without touching the target).
+	const unknownUnit = selected.find((u) => u.baseCheckStatus === "unknown");
+	if (unknownUnit) {
+		const reason = unknownUnit.baseCheckError ?? "base verification is unknown";
+		return {
+			ok: false,
+			message: `Refused: unit "${unknownUnit.unitId}" (${unknownUnit.shortSha}) cannot be auto-replayed on ${report.baseBranch}: ${reason}.`,
+			messageZh: `拒绝：单元 "${unknownUnit.unitId}"（${unknownUnit.shortSha}）在 ${report.baseBranch} 上无法自动重放：${reason}。`,
+		};
+	}
 	const selectedSet = new Set(selected.map((u) => u.unitId));
 	const heldBackUnits = report.readyUnits.filter((u) => !selectedSet.has(u.unitId)).map((u) => u.unitId);
 	return { ok: true, selected, heldBackUnits };
