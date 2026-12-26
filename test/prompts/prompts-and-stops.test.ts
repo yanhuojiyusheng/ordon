@@ -786,4 +786,11 @@ it("org axioms & wf controls distinguish single-thread leaf workers from composi
 		expect(text, `${label} must guide pre-wait ready concurrency check`).toContain("dispatch ready work on idle capacity before `wait()`");
 		expect(text, `${label} must guide structural escalation on repeated failure`).toContain("on repeated failure, split or escalate `target` to `<dept>` keeping `wt/<wfId>`");
 	}
+	// Manager autonomous pipeline cognition + [CWD] vs [WORKFLOW WORKTREE] distinction
+	expect(ROLE_PROMPTS.manager).toContain("share boss's graph power");
+	expect(ROLE_PROMPTS.manager).toContain("never merge into `dept-*` just to verify");
+	expect(ROLE_PROMPTS.manager).toContain("[WORKFLOW WORKTREE]");
+	expect(ROLE_PROMPTS.manager).toContain("[PIPELINE WORKTREE]");
+	expect(ROLE_PROMPTS.explorer).toContain("[WORKFLOW WORKTREE]");
+	expect(ROLE_PROMPTS.explorer).toContain("session `[CWD]`");
 });

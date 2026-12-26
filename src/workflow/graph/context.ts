@@ -1119,6 +1119,9 @@ export function buildWorkflowWorktreeSubjectBlock(
 		lines.push(
 			`Worktree: ${pinnedSnapshot.record.path} (${snapTag}, commit: ${pinnedSnapshot.commit.slice(0, 8)}, source branch: ${wt.branch}, base: ${wt.base})`,
 		);
+		lines.push(
+			"Target note: inspect files and run read-only checks against the Worktree path above (your default session [CWD] may still be root or dept-*).",
+		);
 		const diff = formatDeliverWorktreeDiffDetailed(pinnedSnapshot.record);
 		if (diff?.text) lines.push(clipText(redactCommandSecrets(diff.text), 2_400, "\n… [diff truncated]"));
 	} else {
@@ -1128,6 +1131,9 @@ export function buildWorkflowWorktreeSubjectBlock(
 				: `, commit: ${wsRef.commit.slice(0, 8)}`
 			: "";
 		lines.push(`Worktree: ${wt.path} (branch: ${wt.branch}, base: ${wt.base}${commitNote})`);
+		lines.push(
+			"Target note: inspect files and run read-only checks against the Worktree path above (your default session [CWD] may still be root or dept-*).",
+		);
 		const diff = formatDeliverWorktreeDiffDetailed(wt);
 		if (diff?.text) lines.push(clipText(redactCommandSecrets(diff.text), 2_400, "\n… [diff truncated]"));
 	}

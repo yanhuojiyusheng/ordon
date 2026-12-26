@@ -734,10 +734,11 @@ describe("update_wf execution-binding rebind (next_attempt / handoff / now)", ()
 		expect(liveWf.workspace?.worktreeId).toBe(wfId);
 		expect(liveWf.workspace?.commit).toMatch(/^[0-9a-f]{40}$/);
 
-		// Reviewer sees `[WORKFLOW WORKTREE]` pointing to `wt/<wfId>` with the exact diff and commit.
+		// Reviewer sees `[WORKFLOW WORKTREE]` pointing to `wt/<wfId>` with the exact diff, commit, and target note.
 		const revTaskId = liveWf.nodes.review!.taskId!;
 		const revCtx = h.rt.assignedTasks.get(revTaskId)?.brief?.context ?? "";
 		expect(revCtx).toContain(wt!.path);
+		expect(revCtx).toContain("Target note: inspect files and run read-only checks against the Worktree path above");
 		expect(revCtx).toContain("dept-worker-fix");
 
 		expect(h.deliverAs("r1", revTaskId, "Looks clean", { verdict: "pass" }).ok).toBe(true);
