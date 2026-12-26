@@ -10,7 +10,6 @@ import { readWorkflowHistoryMap } from "../graph-store.js";
 import { readTaskLedger } from "../task-store.js";
 import {
 	acquireWorktreeLock,
-	canonicalDir,
 	createSnapshotWorktree,
 	currentBranch,
 	headCommitOf,
@@ -32,8 +31,10 @@ import {
 	type WorktreeShowOptions,
 } from "../worktree.js";
 import {
-	formatIntegrationPreview,
 	previewWorktreeIntegration,
+	resolveIntegrationPreviewPlan,
+	resolveIntegrationTargetDir,
+	unknownIntegrationPreview,
 	type IntegrationPreviewMode,
 	type IntegrationPreviewResult,
 } from "../worktree-integration-preview.js";
@@ -204,41 +205,6 @@ export function inspectWorktree(
 	};
 }
 
-type IntegrationTargetResolution = { ok: true; targetDir: string } | { ok: false; error: string };
-
-/**
- * Integration previews/snapshots target the same checkout as the real merge: an explicit `targetDir` wins,
- * otherwise every input resolves through `resolveMergeTarget` so nested department worktrees preview against
- * their parent department worktree instead of the root repository. Inputs whose resolved targets differ
- * (different parents, or root mixed with nested) are refused fail-closed: comparing them against the root
- * would misreport a nested conflict as CLEAN.
- */
-function resolveIntegrationTargetDir(
-	state: CoordinatorState,
-	ids: readonly string[],
-	explicitTargetDir?: string,
-): IntegrationTargetResolution {
-	if (explicitTargetDir !== undefined) return { ok: true, targetDir: explicitTargetDir };
-	const targets = new Map<string, string>();
-	for (const id of ids) {
-		const record = state.worktreeOf(id);
-		if (!record) continue;
-		const resolved = resolveMergeTarget(record);
-		if (!resolved.ok) continue;
-		const canonical = canonicalDir(resolved.plan.targetDir);
-		if (!targets.has(canonical)) targets.set(canonical, id);
-	}
-	if (targets.size === 0) return { ok: true, targetDir: state.cwd };
-	if (targets.size === 1) return { ok: true, targetDir: [...targets.keys()][0]! };
-	const described = [...targets.entries()].map(([dir, id]) => `${id} → ${dir}`).join("; ");
-	return {
-		ok: false,
-		error:
-			`Refused: the requested worktree ids resolve to different merge targets (${described}); preview or snapshot worktrees that share a merge target in separate batches. ` +
-			`已拒绝：所选 worktree id 解析出的合并目标不一致（${described}），请按共同合并目标分批预览或生成快照。`,
-	};
-}
-
 export function previewIntegration(
 	state: CoordinatorState,
 	ids: readonly string[],
@@ -251,25 +217,14 @@ export function previewIntegration(
 ): IntegrationPreviewResult {
 	const wantsLinear = options.strategy === "linear" || options.units !== undefined;
 	if (wantsLinear) {
-		const makeUnknown = (subjectId: string | undefined, error: string): IntegrationPreviewResult => {
-			const out: IntegrationPreviewResult = {
-				ok: false,
-				verdict: "unknown",
+		const makeUnknown = (subjectId: string | undefined, error: string): IntegrationPreviewResult =>
+			unknownIntegrationPreview({
 				mode: "linear",
+				sequence: options.units ?? [],
+				heldBack: options.units ?? [],
 				...(subjectId ? { subjectId } : {}),
-				baseBranch: "HEAD",
-				baseDirty: false,
-				sequence: [...(options.units ?? [])],
-				individual: [],
-				combined: [],
-				cleanOrder: [],
-				heldBack: [...(options.units ?? [])],
 				error,
-				text: "",
-			};
-			out.text = formatIntegrationPreview(out);
-			return out;
-		};
+			});
 		if (ids.length !== 1) {
 			return makeUnknown(
 				undefined,
@@ -287,7 +242,7 @@ export function previewIntegration(
 				`Refused: linear integration preview (strategy="linear" or units) only applies to department worktrees (got ${onlyId}).`,
 			);
 		}
-		const targetRes = resolveIntegrationTargetDir(state, [onlyId], options.targetDir);
+		const targetRes = resolveIntegrationTargetDir([{ id: onlyId, record }], options.targetDir, state.cwd);
 		const wfHistory = readWorkflowHistoryMap(state.paths);
 		return previewDepartmentLinearUnits({
 			targetDir: targetRes.ok ? targetRes.targetDir : state.cwd,
@@ -307,44 +262,21 @@ export function previewIntegration(
 	});
 	const requestedStrategy: WorktreeMergeStrategy | undefined =
 		options.strategy === "squash" || options.strategy === "no-ff" ? options.strategy : undefined;
-	const makeUnknownBranch = (error: string): IntegrationPreviewResult => {
-		const out: IntegrationPreviewResult = {
-			ok: false,
-			verdict: "unknown",
-			mode: requestedStrategy ?? "squash",
-			baseBranch: "HEAD",
-			baseDirty: false,
-			sequence: [...ids],
-			individual: [],
-			combined: [],
-			cleanOrder: [],
-			heldBack: [...ids],
-			error,
-			text: "",
-		};
-		out.text = formatIntegrationPreview(out);
-		return out;
-	};
-	const targetRes = resolveIntegrationTargetDir(state, ids, options.targetDir);
-	if (!targetRes.ok) return makeUnknownBranch(targetRes.error);
-	// Every resolvable record follows the real merge's target/strategy judgement: nested department targets switch
-	// to no-ff and an explicit squash is refused instead of silently previewing a squash merge.
-	let branchTargetDir = targetRes.targetDir;
-	let branchStrategy = requestedStrategy;
-	for (const item of items) {
-		if (!item.record) continue;
-		const resolved = resolveMergeTarget(item.record, {
-			...(options.targetDir ? { targetDir: options.targetDir } : {}),
-			...(requestedStrategy ? { strategy: requestedStrategy } : {}),
-		});
-		if (!resolved.ok) return makeUnknownBranch(resolved.reason);
-		branchTargetDir = resolved.plan.targetDir;
-		branchStrategy = resolved.plan.strategy;
-	}
-	return previewWorktreeIntegration({
-		targetDir: branchTargetDir,
+	const makeUnknownBranch = (error: string): IntegrationPreviewResult =>
+		unknownIntegrationPreview({ mode: requestedStrategy, sequence: ids, error });
+	// Target/strategy follow the real merge judgement shared with finish_wf: nested targets switch to no-ff, mixed
+	// targets fail closed, and an explicit squash on a nested target is refused instead of silently previewed.
+	const plan = resolveIntegrationPreviewPlan({
 		items,
-		...(branchStrategy ? { strategy: branchStrategy } : {}),
+		...(options.targetDir !== undefined ? { targetDir: options.targetDir } : {}),
+		...(requestedStrategy ? { strategy: requestedStrategy } : {}),
+		fallbackTargetDir: state.cwd,
+	});
+	if (!plan.ok) return makeUnknownBranch(plan.error);
+	return previewWorktreeIntegration({
+		targetDir: plan.targetDir,
+		items,
+		...(plan.strategy ? { strategy: plan.strategy } : {}),
 	});
 }
 
@@ -367,7 +299,11 @@ export function createIntegrationSnapshot(
 		workflowSnapshotIds?: ReadonlySet<string>;
 	},
 ): CreateIntegrationSnapshotResult {
-	const targetResolution = resolveIntegrationTargetDir(state, ids, options.targetDir);
+	const targetResolution = resolveIntegrationTargetDir(
+		ids.map((id) => ({ id, record: state.worktreeOf(id) })),
+		options.targetDir,
+		state.cwd,
+	);
 	const owner = options.owner.trim() || "boss";
 	const mergedErrors = new Map<string, string>(options.errors ?? []);
 	for (const id of ids) {

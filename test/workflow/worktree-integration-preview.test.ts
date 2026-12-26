@@ -578,3 +578,57 @@ describe("worktree integration preview/snapshot nested department targets", () =
 		expect(nestedSquash.error ?? "").toContain("squash");
 	});
 });
+
+describe("worktree integration preview of a child worktree cut from a parent pipeline worktree", () => {
+	it("targets the parent pipeline worktree with no-ff, refuses mixing it with the root-based parent, and snapshots against the parent branch", () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+
+		const parent = createWorktree({ root: dir, taskId: "wf-parent", owner: "w1" });
+		const child = createWorktree({
+			root: dir,
+			baseDir: parent.path,
+			parentTaskId: "wf-parent",
+			taskId: "wf-child",
+			owner: "w1",
+		});
+		// Parent pipeline worktree advances x.ts after the child was cut; the child edits the same line -> conflict against the parent.
+		writeFileSync(join(parent.path, "x.ts"), "export const x = 2; // parent pipeline\n");
+		git(parent.path, ["add", "x.ts"]);
+		git(parent.path, ["commit", "-m", "parent pipeline edits x.ts"]);
+		const parentBranch = git(parent.path, ["rev-parse", "--abbrev-ref", "HEAD"]);
+		const parentHead = git(parent.path, ["rev-parse", "HEAD"]);
+		writeFileSync(join(child.path, "x.ts"), "export const x = 3; // child\n");
+		git(child.path, ["add", "x.ts"]);
+		git(child.path, ["commit", "-m", "child edits x.ts"]);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+
+		const single = rt.previewWorktreeIntegration(["wf-child"]);
+		expect(single.verdict).toBe("conflict");
+		expect(single.mode).toBe("no-ff");
+		expect(single.baseBranch).toBe(parentBranch);
+		expect(single.baseHead).toBe(parentHead);
+		expect(single.individual[0]).toMatchObject({ id: "wf-child", status: "conflict", conflictingFiles: ["x.ts"] });
+
+		// Mixing the child (parent pipeline target) with its root-based parent worktree is refused fail-closed.
+		const mixed = rt.previewWorktreeIntegration(["wf-child", "wf-parent"]);
+		expect(mixed.ok).toBe(false);
+		expect(mixed.verdict).toBe("unknown");
+		expect(mixed.error ?? "").toContain("separate batches");
+		expect(mixed.error ?? "").not.toContain("targetDir");
+
+		// Snapshot refuses the conflict against the parent branch instead of misreporting CLEAN against master.
+		const snap = rt.createIntegrationSnapshot(["wf-child"], { owner: "boss" });
+		expect(snap.ok).toBe(false);
+		expect(snap.preview.verdict).toBe("conflict");
+		expect(snap.preview.baseBranch).toBe(parentBranch);
+	});
+});

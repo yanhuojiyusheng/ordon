@@ -73,7 +73,7 @@ import {
 	type GetWfJsonWorkflow,
 	type LiveToolRegistrySnapshot,
 } from "../workflow/wf-snapshot.ts";
-import { previewWorktreeIntegration } from "../workflow/worktree-integration-preview.ts";
+import { previewWorktreeIntegration, resolveIntegrationPreviewPlan, unknownIntegrationPreview } from "../workflow/worktree-integration-preview.ts";
 import type { GetWfDetailLevel, GetWfIncludeItem } from "../tools/wf-schema.ts";
 import {
 	buildWfChangeSnapshot,
@@ -2823,7 +2823,10 @@ function attachDiskIntegrationPreview(
 	options?: { emitWhenAllSkipped?: boolean; omitIndividual?: boolean },
 ): { json: GetWfJsonIntegrationPreview; text: string } | undefined {
 	if (!projectRoot) return undefined;
-	const entriesByWtId = new Map<string, { taskId: string; path: string; branch: string; base: string; root: string }>();
+	const entriesByWtId = new Map<
+		string,
+		{ taskId: string; path: string; branch: string; base: string; root: string; parentPath?: string }
+	>();
 	const { includedWfIds, includedWorktreeIds, wfIdByWorktreeId, skipped } = partitionIntegrationCandidates(
 		candidates,
 		(wf) => {
@@ -2839,18 +2842,17 @@ function attachDiskIntegrationPreview(
 				branch: entry.branch,
 				base: entry.base ?? "",
 				root: entry.root ?? projectRoot,
+				...(entry.parentPath ? { parentPath: entry.parentPath } : {}),
 			});
 			return { kind: "integrable", worktreeId: recId };
 		},
 	);
 	const deptWtInfo = ownerDept ? findDiskDeptWorktreeInfo(stewardRoot, ownerDept) : undefined;
 	const hasDeptWt = Boolean(deptWtInfo && existsSync(deptWtInfo.path));
-	const targetDir = hasDeptWt && deptWtInfo ? deptWtInfo.path : projectRoot;
-	const strategy = hasDeptWt ? "no-ff" : "squash";
 	if (includedWorktreeIds.length === 0) {
 		if (options?.emitWhenAllSkipped && skipped.length > 0) {
 			return buildNoIntegrableWorktreesAttachment(skipped, {
-				mode: strategy,
+				mode: hasDeptWt ? "no-ff" : "squash",
 				...(hasDeptWt && deptWtInfo?.branch ? { baseBranch: deptWtInfo.branch } : {}),
 			});
 		}
@@ -2866,11 +2868,20 @@ function attachDiskIntegrationPreview(
 				branch: e.branch,
 				base: e.base,
 				root: e.root,
+				...(e.parentPath ? { parentPath: e.parentPath } : {}),
 				createdAt: 0,
 			},
 		};
 	});
-	const preview = previewWorktreeIntegration({ targetDir, items, strategy });
+	// Same target/strategy resolution as the Host side and the real merge (parentPath → nested no-ff, else root squash).
+	const plan = resolveIntegrationPreviewPlan({ items, fallbackTargetDir: projectRoot });
+	const preview = plan.ok
+		? previewWorktreeIntegration({
+				targetDir: plan.targetDir,
+				items,
+				...(plan.strategy ? { strategy: plan.strategy } : {}),
+			})
+		: unknownIntegrationPreview({ sequence: includedWorktreeIds, error: plan.error });
 	const omitIndividual = Boolean(options?.omitIndividual && serialized && serialized.length > 0);
 	const json = serializeIntegrationPreviewForJson(preview, {
 		included: includedWfIds,

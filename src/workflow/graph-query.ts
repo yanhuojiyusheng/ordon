@@ -458,18 +458,18 @@ function attachHostIntegrationPreview(
 	const isBoss = actor === "boss";
 	const deptWt = !isBoss && ownerDept ? qctx.getDepartmentWorktree(ownerDept) : undefined;
 	const hasDeptWt = Boolean(deptWt && existsSync(deptWt.path));
-	const targetDir = hasDeptWt && deptWt ? deptWt.path : host.cwd;
-	const strategy = hasDeptWt ? "no-ff" : "squash";
 	if (includedWorktreeIds.length === 0) {
 		if (options?.emitWhenAllSkipped && skipped.length > 0) {
 			return buildNoIntegrableWorktreesAttachment(skipped, {
-				mode: strategy,
+				mode: hasDeptWt ? "no-ff" : "squash",
 				...(hasDeptWt && deptWt?.branch ? { baseBranch: deptWt.branch } : {}),
 			});
 		}
 		return undefined;
 	}
-	const preview = host.previewWorktreeIntegration(includedWorktreeIds, { targetDir, strategy });
+	// Resolve each candidate's real merge target/strategy (parentPath → nested no-ff, else root squash) inside the
+	// coordinator, exactly as finish_wf({ merge: true }) settles it; mixed targets fail closed in the shared resolver.
+	const preview = host.previewWorktreeIntegration(includedWorktreeIds);
 	const omitIndividual = Boolean(options?.omitIndividual && serialized && serialized.length > 0);
 	const json = serializeIntegrationPreviewForJson(preview, {
 		included: includedWfIds,

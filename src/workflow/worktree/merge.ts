@@ -19,7 +19,8 @@ import {
 	probeWorktreeBranch,
 	resolveWorktreeBranchIdentity,
 } from "./git-ops.js";
-import { canonicalDir, isDepartmentWorktree, isScratchWorktree, isSnapshotWorktree } from "./paths.js";
+import { resolveIntegrationMergeTarget } from "../worktree-integration-preview.js";
+import { isDepartmentWorktree, isScratchWorktree, isSnapshotWorktree } from "./paths.js";
 import { STATE_PATHSPECS, type MergeTargetPlan, type WorktreeMergeStrategy, type WorktreeRecord } from "./types.js";
 
 /**
@@ -31,22 +32,9 @@ export function resolveMergeTarget(
 	record: WorktreeRecord,
 	options: { targetDir?: string; strategy?: WorktreeMergeStrategy } = {},
 ): { ok: true; plan: MergeTargetPlan } | { ok: false; reason: string; reasonZh: string } {
-	const targetDir = options.targetDir
-		? canonicalDir(options.targetDir)
-		: record.parentPath
-			? canonicalDir(record.parentPath)
-			: canonicalDir(record.root);
-	const isNested = canonicalDir(targetDir) !== canonicalDir(record.root);
-	// Nested department targets always use the three-way --no-ff to keep the baseline; an explicit squash cannot satisfy that and must return
-	// before any git add/commit/merge or directory cleanup, so the user is never told "flattened" while it was silently changed to no-ff and the isolated directory already snapshot-committed.
-	if (isNested && options.strategy === "squash") {
-		return {
-			ok: false,
-			reason: `nested department targets (${targetDir}) always use a --no-ff three-way merge to preserve sibling branch baselines; squash is not supported. Retry with --no-ff or without a strategy; isolation directory ${record.path} and branch ${record.branch} are untouched.`,
-			reasonZh: `嵌套部门目标（${targetDir}）固定使用 --no-ff 三路合并以保住并行兄弟分支基线，不支持 squash。请改用 --no-ff 或省略策略后重试；隔离目录 ${record.path} 与分支 ${record.branch} 均未改动。`,
-		};
-	}
-	return { ok: true, plan: { targetDir, isNested, strategy: isNested ? "no-ff" : (options.strategy ?? "squash") } };
+	// The target/strategy judgement lives in the shared pure module so integration previews (Host, Rack disk,
+	// `worktree show integration`, `worktree snapshot`) resolve exactly the same target as the real merge.
+	return resolveIntegrationMergeTarget(record, options);
 }
 
 /**

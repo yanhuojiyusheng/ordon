@@ -14,7 +14,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
@@ -496,6 +496,149 @@ export interface IntegrationPreviewItemInput {
 	record?: WorktreeRecord;
 	/** Optional pre-resolved refusal/missing reason (e.g. authorization error or missing worktree). */
 	error?: string;
+}
+
+/** The minimal worktree identity needed to resolve a preview target (shared by full Host records and Rack disk-index records). */
+export interface IntegrationTargetRecord {
+	root: string;
+	path: string;
+	branch: string;
+	parentPath?: string;
+}
+
+export interface IntegrationTargetItem {
+	id: string;
+	record?: IntegrationTargetRecord;
+}
+
+/** Canonicalize a directory path (duplicate separators / symlinks), mirroring `canonicalDir` without pulling state-layer modules into the Rack strip-types closure. */
+function canonicalizeDir(dir: string): string {
+	const abs = resolve(dir);
+	try {
+		return realpathSync(abs);
+	} catch {
+		return abs;
+	}
+}
+
+/**
+ * Single-source judgement of merge target and strategy for one worktree record: `parentPath` (a parent department or
+ * parent pipeline worktree) targets that nested checkout with `--no-ff`, everything else targets the repository root
+ * with the requested strategy (`squash` by default). `resolveMergeTarget` (the real merge) and every integration
+ * preview (Host, Rack disk, `worktree show integration`, `worktree snapshot`) all go through this judgement, so
+ * entries never read `parentPath` or compare raw paths and reach different conclusions (especially old records whose
+ * parentPath points at a root alias).
+ */
+export function resolveIntegrationMergeTarget(
+	record: IntegrationTargetRecord,
+	options: { targetDir?: string; strategy?: WorktreeMergeStrategy } = {},
+):
+	| { ok: true; plan: { targetDir: string; isNested: boolean; strategy: WorktreeMergeStrategy } }
+	| { ok: false; reason: string; reasonZh: string } {
+	const targetDir = options.targetDir
+		? canonicalizeDir(options.targetDir)
+		: record.parentPath
+			? canonicalizeDir(record.parentPath)
+			: canonicalizeDir(record.root);
+	const isNested = canonicalizeDir(targetDir) !== canonicalizeDir(record.root);
+	// Nested targets always use the three-way --no-ff to keep the baseline; an explicit squash cannot satisfy that and must be
+	// refused before any git add/commit/merge or directory cleanup, so the user is never told "flattened" while it was silently changed.
+	if (isNested && options.strategy === "squash") {
+		return {
+			ok: false,
+			reason: `nested department targets (${targetDir}) always use a --no-ff three-way merge to preserve sibling branch baselines; squash is not supported. Retry with --no-ff or without a strategy; isolation directory ${record.path} and branch ${record.branch} are untouched.`,
+			reasonZh: `嵌套部门目标（${targetDir}）固定使用 --no-ff 三路合并以保住并行兄弟分支基线，不支持 squash。请改用 --no-ff 或省略策略后重试；隔离目录 ${record.path} 与分支 ${record.branch} 均未改动。`,
+		};
+	}
+	return { ok: true, plan: { targetDir, isNested, strategy: isNested ? "no-ff" : (options.strategy ?? "squash") } };
+}
+
+/**
+ * Resolve the checkout a batch integration preview/snapshot compares against: an explicit `targetDir` wins; otherwise
+ * every input record resolves through `resolveIntegrationMergeTarget`, so nested worktrees preview against their parent
+ * checkout instead of the repository root. Inputs whose resolved targets differ (different parents, or root mixed with
+ * nested) are refused fail-closed: comparing them against the root would misreport a nested conflict as CLEAN.
+ */
+export function resolveIntegrationTargetDir(
+	items: readonly IntegrationTargetItem[],
+	explicitTargetDir: string | undefined,
+	fallbackTargetDir: string,
+): { ok: true; targetDir: string } | { ok: false; error: string } {
+	if (explicitTargetDir !== undefined) return { ok: true, targetDir: explicitTargetDir };
+	const targets = new Map<string, string>();
+	for (const item of items) {
+		if (!item.record) continue;
+		const resolved = resolveIntegrationMergeTarget(item.record);
+		if (!resolved.ok) continue;
+		const canonical = canonicalizeDir(resolved.plan.targetDir);
+		if (!targets.has(canonical)) targets.set(canonical, item.id);
+	}
+	if (targets.size === 0) return { ok: true, targetDir: fallbackTargetDir };
+	if (targets.size === 1) return { ok: true, targetDir: [...targets.keys()][0]! };
+	const described = [...targets.entries()].map(([dir, id]) => `${id} → ${dir}`).join("; ");
+	return {
+		ok: false,
+		error:
+			`Refused: the requested worktree ids resolve to different merge targets (${described}); preview or snapshot worktrees that share a merge target in separate batches. ` +
+			`已拒绝：所选 worktree id 解析出的合并目标不一致（${described}），请按共同合并目标分批预览或生成快照。`,
+	};
+}
+
+/**
+ * Resolve both the target checkout and the merge strategy for a branch-mode integration preview/snapshot: the shared
+ * target resolution above plus each record's real merge judgement (`resolveIntegrationMergeTarget`), so nested
+ * targets switch to `--no-ff` and an explicit squash on a nested target is refused instead of silently previewing
+ * a squash merge.
+ */
+export function resolveIntegrationPreviewPlan(options: {
+	items: readonly IntegrationTargetItem[];
+	targetDir?: string;
+	strategy?: WorktreeMergeStrategy;
+	fallbackTargetDir: string;
+}): { ok: true; targetDir: string; strategy?: WorktreeMergeStrategy } | { ok: false; error: string } {
+	const targetRes = resolveIntegrationTargetDir(options.items, options.targetDir, options.fallbackTargetDir);
+	if (!targetRes.ok) return targetRes;
+	let targetDir = targetRes.targetDir;
+	let strategy = options.strategy;
+	for (const item of options.items) {
+		if (!item.record) continue;
+		const resolved = resolveIntegrationMergeTarget(item.record, {
+			...(options.targetDir ? { targetDir: options.targetDir } : {}),
+			...(options.strategy ? { strategy: options.strategy } : {}),
+		});
+		if (!resolved.ok) return { ok: false, error: resolved.reason };
+		targetDir = resolved.plan.targetDir;
+		strategy = resolved.plan.strategy;
+	}
+	return { ok: true, targetDir, strategy };
+}
+
+/** Fail-closed UNKNOWN preview result (unresolvable/mixed targets, linear refusals) rendered through the shared formatter. */
+export function unknownIntegrationPreview(options: {
+	error: string;
+	mode?: IntegrationPreviewMode;
+	sequence?: readonly string[];
+	heldBack?: readonly string[];
+	subjectId?: string;
+}): IntegrationPreviewResult {
+	const sequence = [...(options.sequence ?? [])];
+	const out: IntegrationPreviewResult = {
+		ok: false,
+		verdict: "unknown",
+		mode: options.mode ?? "squash",
+		...(options.subjectId ? { subjectId: options.subjectId } : {}),
+		baseBranch: "HEAD",
+		baseDirty: false,
+		sequence,
+		individual: [],
+		combined: [],
+		cleanOrder: [],
+		heldBack: [...(options.heldBack ?? sequence)],
+		error: options.error,
+		text: "",
+	};
+	out.text = formatIntegrationPreview(out);
+	return out;
 }
 
 export interface IndividualIntegrationResult {

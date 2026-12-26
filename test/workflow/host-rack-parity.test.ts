@@ -1054,3 +1054,213 @@ it("Host and Rack agree on settlement diff for untracked files, binary files, an
 	);
 	expect(hostDiffs.get("wf-clean")).toMatchObject({ files: 0, added: 0, deleted: 0 });
 });
+
+it("resolves get_wf integration previews against each worktree's real merge target on Host and Rack (nested dept, inherited pipeline worktree, mixed fail-closed)", () => {
+	const dir = freshGitRepo("host-rack-integration-targets");
+	writeFileSync(join(dir, "shared.txt"), ["line-1", "line-2", "line-3", ""].join("\n"));
+	gitIn(dir, "add", "shared.txt");
+	gitIn(dir, "commit", "-m", "shared fixture");
+
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "M1", role: "manager", department: "eng" },
+		{ name: "w1", codename: "W1", role: "worker", department: "eng" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, sessionId: "[REDACTED]", deliverToBoss: () => true });
+	trackRuntime(rt);
+
+	// Department main branch steward/dept-eng; wf-eng-x / wf-eng-y are cut from it at the initial commit.
+	const engDeptInit = rt.ensureDepartmentWorktree("eng", { owner: "m1", assigner: "boss" });
+	expect(engDeptInit.ok).toBe(true);
+	const engDept = engDeptInit.ok ? engDeptInit.record! : undefined;
+	const engBranch = gitIn(engDept!.path, "rev-parse", "--abbrev-ref", "HEAD");
+
+	// Manager-owned pipeline worktree cut from dept-eng: conflicts with the later dept branch advance, clean against master.
+	const wtX = createWorktree({ root: dir, taskId: "wf-eng-x", owner: "w1", department: "eng", assigner: "m1", baseDir: engDept!.path });
+	// Sibling worktree sharing the same parent department worktree, clean against dept-eng.
+	const wtY = createWorktree({ root: dir, taskId: "wf-eng-y", owner: "w1", department: "eng", assigner: "m1", baseDir: engDept!.path });
+
+	// dept-eng advances shared.txt line 2 AFTER the pipeline worktrees were cut...
+	writeFileSync(join(engDept!.path, "shared.txt"), ["line-1", "dept-line-2", "line-3", ""].join("\n"));
+	gitIn(engDept!.path, "add", "shared.txt");
+	gitIn(engDept!.path, "commit", "-m", "dept edits shared line 2");
+	const engHead = gitIn(engDept!.path, "rev-parse", "HEAD");
+
+	// ...so wf-eng-x editing the same line conflicts with dept-eng (no-ff), while remaining clean against master.
+	writeFileSync(join(wtX.path, "shared.txt"), ["line-1", "wf-line-2", "line-3", ""].join("\n"));
+	gitIn(wtX.path, "add", "shared.txt");
+	gitIn(wtX.path, "commit", "-m", "wf-eng-x edits shared line 2");
+	writeFileSync(join(wtY.path, "y.txt"), "from-y\n");
+	gitIn(wtY.path, "add", "y.txt");
+	gitIn(wtY.path, "commit", "-m", "wf-eng-y adds y");
+
+	// Inherited parent pipeline worktree: wf-child was cut from the root-based pipeline worktree wf-parent.
+	const wtParent = createWorktree({ root: dir, taskId: "wf-parent", owner: "w1", department: "eng", assigner: "m1" });
+	writeFileSync(join(wtParent.path, "p.txt"), "from-parent\n");
+	gitIn(wtParent.path, "add", "p.txt");
+	gitIn(wtParent.path, "commit", "-m", "wf-parent adds p");
+	const parentBranch = gitIn(wtParent.path, "rev-parse", "--abbrev-ref", "HEAD");
+	const wtChild = createWorktree({
+		root: dir,
+		taskId: "wf-child",
+		owner: "w1",
+		department: "eng",
+		assigner: "m1",
+		baseDir: wtParent.path,
+		parentTaskId: "wf-parent",
+	});
+	writeFileSync(join(wtChild.path, "c.txt"), "from-child\n");
+	gitIn(wtChild.path, "add", "c.txt");
+	gitIn(wtChild.path, "commit", "-m", "wf-child adds c");
+
+	// Root-level worktree for the mixed-target fail-closed case.
+	const wtRoot = createWorktree({ root: dir, taskId: "wf-root", owner: "w1" });
+	writeFileSync(join(wtRoot.path, "r.txt"), "from-root\n");
+	gitIn(wtRoot.path, "add", "r.txt");
+	gitIn(wtRoot.path, "commit", "-m", "wf-root adds r");
+
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		// The two same-parent siblings await settlement so the Boss `ready` section previews exactly them;
+		// the inherited-pipeline and root worktrees stay running (still visible to single-wfId/wfIds previews).
+		for (const [id, owner, ownerDepartment, status] of [
+			["wf-eng-x", "m1", "eng", "awaiting_settlement"],
+			["wf-eng-y", "m1", "eng", "awaiting_settlement"],
+			["wf-parent", "m1", "eng", "running"],
+			["wf-child", "m1", "eng", "running"],
+			["wf-root", "boss", "", "running"],
+		] as const) {
+			ledger.workflows[id] = makeWf({ id, owner, ownerDepartment, status, worktreeId: id });
+		}
+		markDirty();
+	});
+
+	const stripTiming = <T,>(value: T): T =>
+		JSON.parse(JSON.stringify(value, (key, val) => (key === "generatedAt" || key === "idleMs" ? 0 : val))) as T;
+	const hostJson = (actor: string, params: Record<string, unknown>) =>
+		JSON.parse(rt.getWfText(actor, { format: "json", include: ["integration"], ...params })) as GetWfJsonSnapshot;
+	const rackJson = (actor: string, role: string, params: {
+		wfId?: string;
+		wfIds?: readonly string[];
+		section?: "all" | "ready" | "decisions";
+		include?: readonly ("integration" | "diff" | "deliverables")[];
+	}) =>
+		JSON.parse(
+			readMemberTasksFromDisk(
+				paths.root,
+				actor,
+				role,
+				params.wfId,
+				1,
+				params.section ?? "all",
+				undefined,
+				undefined,
+				"json",
+				params.include ?? ["integration"],
+				params.wfIds,
+			),
+		) as GetWfJsonSnapshot;
+
+	// 1) Boss get_wf Host JSON/text + Rack disk: manager-owned pipeline worktree resolves to dept-eng with --no-ff and CONFLICT.
+	const bossSingleHost = hostJson("boss", { wfId: "wf-eng-x" });
+	expect(bossSingleHost.integration).toMatchObject({ verdict: "conflict", mode: "no-ff", baseBranch: engBranch, baseHead: engHead });
+	expect(bossSingleHost.workflow?.integration).toMatchObject({
+		status: "conflict",
+		conflictingFiles: ["shared.txt"],
+	});
+	const bossSingleRack = rackJson("boss", "boss", { wfId: "wf-eng-x" });
+	expect(stripTiming(bossSingleRack)).toEqual(stripTiming(bossSingleHost));
+	const bossSingleText = rt.getWfText("boss", { wfId: "wf-eng-x", include: ["integration"] });
+	expect(bossSingleText).toContain("Preview: branch (no-ff)");
+	expect(bossSingleText).toContain(`Base: ${engBranch}@${engHead.slice(0, 8)}`);
+	expect(bossSingleText).toContain("Result: CONFLICT");
+	const previewSection = (text: string): string => text.slice(text.indexOf("[INTEGRATION PREVIEW]"));
+	expect(
+		previewSection(
+			readMemberTasksFromDisk(paths.root, "boss", "boss", "wf-eng-x", 1, "all", undefined, undefined, "text", ["integration"]),
+		),
+	).toBe(previewSection(bossSingleText));
+
+	// 2) Manager get_wf reports the same target/strategy/verdict (single + batch parity).
+	const mgrSingleHost = hostJson("m1", { wfId: "wf-eng-x" });
+	expect(mgrSingleHost.integration).toMatchObject({ verdict: "conflict", mode: "no-ff", baseBranch: engBranch, baseHead: engHead });
+	const mgrSingleRack = rackJson("m1", "manager", { wfId: "wf-eng-x" });
+	expect(stripTiming(mgrSingleRack)).toEqual(stripTiming(mgrSingleHost));
+	expect(mgrSingleHost.workflow?.integration).toEqual(bossSingleHost.workflow?.integration);
+
+	// 3) Boss wfIds batch of same-parent siblings matches the single-item target/strategy, and section:"ready" agrees.
+	const batchIds = ["wf-eng-x", "wf-eng-y"];
+	const bossBatchHost = hostJson("boss", { wfIds: batchIds });
+	expect(bossBatchHost.integration).toMatchObject({
+		verdict: "conflict",
+		mode: "no-ff",
+		baseBranch: engBranch,
+		baseHead: engHead,
+		sequence: batchIds,
+		cleanOrder: ["wf-eng-y"],
+		heldBack: ["wf-eng-x"],
+	});
+	expect(bossBatchHost.workflows?.find((w) => w.id === "wf-eng-x")?.integration?.status).toBe("conflict");
+	expect(bossBatchHost.workflows?.find((w) => w.id === "wf-eng-y")?.integration?.status).toBe("clean");
+	const bossBatchRack = rackJson("boss", "boss", { wfIds: batchIds });
+	expect(stripTiming(bossBatchRack)).toEqual(stripTiming(bossBatchHost));
+	const bossBatchText = rt.getWfText("boss", { wfIds: batchIds, include: ["integration"] });
+	expect(bossBatchText).toContain("Preview: branch (no-ff)");
+	expect(bossBatchText).toContain("Result: CONFLICT");
+	expect(
+		readMemberTasksFromDisk(paths.root, "boss", "boss", undefined, 1, "all", undefined, undefined, "text", ["integration"], batchIds),
+	).toBe(bossBatchText);
+	const readyHost = hostJson("boss", { section: "ready" });
+	expect(readyHost.integration).toMatchObject({
+		verdict: "conflict",
+		mode: "no-ff",
+		baseBranch: engBranch,
+		baseHead: engHead,
+		sequence: batchIds,
+	});
+	const readyRack = rackJson("boss", "boss", { section: "ready" });
+	expect(stripTiming(readyRack.integration)).toEqual(stripTiming(readyHost.integration));
+	expect(stripTiming(readyRack.workflows?.map((w) => w.integration))).toEqual(
+		stripTiming(readyHost.workflows?.map((w) => w.integration)),
+	);
+	const readyText = rt.getWfText("boss", { section: "ready", include: ["integration"] });
+	expect(previewSection(readyText)).toContain("Preview: branch (no-ff)");
+	expect(previewSection(readyText)).toContain("Result: CONFLICT");
+
+	// 4) Inherited parent pipeline worktree (wf-child parentPath = wt/wf-parent) previews against wf-parent's checkout.
+	const childHost = hostJson("boss", { wfId: "wf-child" });
+	expect(childHost.integration).toMatchObject({ verdict: "clean", mode: "no-ff", baseBranch: parentBranch });
+	const childRack = rackJson("boss", "boss", { wfId: "wf-child" });
+	expect(stripTiming(childRack)).toEqual(stripTiming(childHost));
+	const childText = rt.getWfText("boss", { wfId: "wf-child", include: ["integration"] });
+	expect(childText).toContain(`Base: ${parentBranch}@`);
+	expect(childText).toContain("Preview: branch (no-ff)");
+	expect(
+		previewSection(
+			readMemberTasksFromDisk(paths.root, "boss", "boss", "wf-child", 1, "all", undefined, undefined, "text", ["integration"]),
+		),
+	).toBe(previewSection(childText));
+
+	// 5) Mixed targets (nested + root, and two different parents) fail closed as UNKNOWN with the batched hint on Host and Rack.
+	for (const mixedIds of [["wf-eng-x", "wf-root"], ["wf-child", "wf-parent"]]) {
+		const mixedHost = hostJson("boss", { wfIds: mixedIds });
+		expect(mixedHost.integration?.verdict, `mixed ${mixedIds.join("+")} must fail closed`).toBe("unknown");
+		expect(mixedHost.integration?.error ?? "").toContain("separate batches");
+		expect(mixedHost.integration?.error ?? "").not.toContain("targetDir");
+		const mixedRack = rackJson("boss", "boss", { wfIds: mixedIds });
+		expect(stripTiming(mixedRack)).toEqual(stripTiming(mixedHost));
+		const mixedText = rt.getWfText("boss", { wfIds: mixedIds, include: ["integration"] });
+		expect(mixedText).toContain("Result: UNKNOWN");
+		expect(
+			readMemberTasksFromDisk(paths.root, "boss", "boss", undefined, 1, "all", undefined, undefined, "text", ["integration"], mixedIds),
+		).toBe(mixedText);
+	}
+
+	// 6) The real merge uses the same target/strategy judgement: merging wf-eng-x into dept-eng conflicts (never silently squash-merged into master).
+	const realMerge = rt.mergeWorktree("wf-eng-x");
+	expect(realMerge.ok, `real merge should hit the previewed conflict: ${realMerge.message}`).toBe(false);
+	expect(realMerge.message).toContain("conflict");
+});
