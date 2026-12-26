@@ -11,6 +11,7 @@ import {
 	type DepartmentDeliveryReport,
 } from "../../src/workflow/dept-delivery-units.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { simulateGitMergeTree } from "../../src/workflow/worktree-integration-preview.js";
 import {
 	createWorktree,
 	inspectWorktreeDeliveryState,
@@ -153,8 +154,9 @@ function setupDepartmentWithThreeUnits() {
 	return { dir, paths, rt, deptWt };
 }
 
-function setupRuntimeDepartment() {
+function setupRuntimeDepartment(prepare?: (dir: string) => void) {
 	const dir = initRepo();
+	prepare?.(dir);
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
@@ -1476,5 +1478,233 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(report.ok, report.error).toBe(true);
 		expect(report.readyUnits).toEqual([]);
 		expect(report.landedUnits.map((u) => u.unitId)).toEqual(["wf-e0000001"]);
+	});
+
+	it("keeps a patch-id-landed unit landed when base renames the landed file, even after a department sync", async () => {
+		const { dir, rt, deptWt } = setupRuntimeDepartment();
+		const bossTool = createWorktreeTool(() => rt);
+		// Department unit D1 adds foo.ts (no trailer: patch-id is the only evidence).
+		writeFileSync(join(deptWt.path, "foo.ts"), "export const foo = 'shared';\n");
+		git(deptWt.path, ["add", "foo.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add foo helper"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const unitId = unitSha.slice(0, 7);
+		// Base lands the identical file, then renames it (a move, not a revert).
+		writeFileSync(join(dir, "foo.ts"), "export const foo = 'shared';\n");
+		git(dir, ["add", "foo.ts"]);
+		git(dir, ["commit", "-m", "Add foo helper on base"]);
+		git(dir, ["mv", "foo.ts", "bar.ts"]);
+		git(dir, ["commit", "-m", "Rename foo to bar"]);
+		expect(existsSync(join(dir, "foo.ts"))).toBe(false);
+		expect(existsSync(join(dir, "bar.ts"))).toBe(true);
+		// The replays cleanly onto baseHead and would change its tree, but there is no inverse-patch revert evidence.
+		const baseHead = git(dir, ["rev-parse", "HEAD"]);
+		const replay = simulateGitMergeTree(dir, baseHead, unitSha, git(deptWt.path, ["rev-parse", "HEAD~1"]));
+		expect(replay.verdict).toBe("clean");
+		expect(replay.verdict === "clean" && replay.treeSha !== git(dir, ["rev-parse", `${baseHead}^{tree}`])).toBe(true);
+
+		const beforeSync = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(beforeSync.ok, beforeSync.error).toBe(true);
+		expect(beforeSync.readyUnits).toEqual([]);
+		expect(beforeSync.landedUnits.map((u) => u.unitId)).toEqual([unitId]);
+
+		// Linear preview does not re-offer it, and selecting its id is refused (no duplicate delivery of foo.ts).
+		const preview = await bossTool.execute(
+			"tc-renamed-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(previewText).toContain("no unlanded delivery units");
+		expect(previewText).not.toContain(unitId);
+		const select = await bossTool.execute(
+			"tc-renamed-select",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: [unitId] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(select.isError).toBe(true);
+		const selectText = select.content[0]?.type === "text" ? select.content[0].text : "";
+		expect(selectText).toContain("already landed");
+
+		// After the department syncs with base the unit stays landed and the clean sync itself never appears.
+		git(deptWt.path, ["merge", "--no-edit", "-m", "steward: sync dept-runtime from master", "master"]);
+		const afterSync = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(afterSync.ok, afterSync.error).toBe(true);
+		expect(afterSync.readyUnits).toEqual([]);
+		expect(afterSync.landedUnits.map((u) => u.unitId)).toEqual([unitId]);
+	});
+
+	it("keeps a patch-id-landed unit landed when base relocates the landed code within the same file", () => {
+		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(
+				join(repo, "relocate.ts"),
+				["export const one = 1;", "export const two = 2;", "export const three = 3;", "export const four = 4;"].join("\n") + "\n",
+			);
+			git(repo, ["add", "relocate.ts"]);
+			git(repo, ["commit", "-m", "Add relocate fixture"]);
+		});
+		const head = ["export const one = 1;", "export const two = 2;", "export const three = 3;", "export const four = 4;"];
+		const withHelperAtBottom = `${[...head, "export function helper() { return 42; }"].join("\n")}\n`;
+		// Department unit appends helper() at the bottom of relocate.ts (no trailer).
+		writeFileSync(join(deptWt.path, "relocate.ts"), withHelperAtBottom);
+		git(deptWt.path, ["add", "relocate.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add helper function"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// Base lands the identical patch, then relocates the helper to the top of the same file.
+		writeFileSync(join(dir, "relocate.ts"), withHelperAtBottom);
+		git(dir, ["add", "relocate.ts"]);
+		git(dir, ["commit", "-m", "Add helper function on base"]);
+		writeFileSync(join(dir, "relocate.ts"), `${["export function helper() { return 42; }", ...head].join("\n")}\n`);
+		git(dir, ["add", "relocate.ts"]);
+		git(dir, ["commit", "-m", "Relocate helper to top of file"]);
+		const baseHead = git(dir, ["rev-parse", "HEAD"]);
+		const replay = simulateGitMergeTree(dir, baseHead, unitSha, git(deptWt.path, ["rev-parse", "HEAD~1"]));
+		expect(replay.verdict).toBe("clean");
+		expect(replay.verdict === "clean" && replay.treeSha !== git(dir, ["rev-parse", `${baseHead}^{tree}`])).toBe(true);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toEqual([]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+	});
+
+	it("keeps a patch-id-landed unit landed when base moves the landed code to another file", () => {
+		const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
+			writeFileSync(join(repo, "b.ts"), "export const b = 2;\n");
+			git(repo, ["add", "a.ts", "b.ts"]);
+			git(repo, ["commit", "-m", "Add cross-file move fixture"]);
+		});
+		const helper = "export function movedHelper() { return 'moved'; }";
+		// Department unit appends movedHelper to a.ts (no trailer).
+		writeFileSync(join(deptWt.path, "a.ts"), `export const a = 1;\n${helper}\n`);
+		git(deptWt.path, ["add", "a.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add moved helper"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// Base lands the identical patch, then moves the helper from a.ts into b.ts.
+		writeFileSync(join(dir, "a.ts"), `export const a = 1;\n${helper}\n`);
+		git(dir, ["add", "a.ts"]);
+		git(dir, ["commit", "-m", "Add moved helper on base"]);
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+		writeFileSync(join(dir, "b.ts"), `export const b = 2;\n${helper}\n`);
+		git(dir, ["add", "a.ts", "b.ts"]);
+		git(dir, ["commit", "-m", "Move helper from a.ts to b.ts"]);
+		const baseHead = git(dir, ["rev-parse", "HEAD"]);
+		const replay = simulateGitMergeTree(dir, baseHead, unitSha, git(deptWt.path, ["rev-parse", "HEAD~1"]));
+		expect(replay.verdict).toBe("clean");
+		expect(replay.verdict === "clean" && replay.treeSha !== git(dir, ["rev-parse", `${baseHead}^{tree}`])).toBe(true);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toEqual([]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+	});
+
+	it("downgrades a patch-id-landed unit to ready when base really reverted the identical edit", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		// Department unit edits pool.ts (no trailer).
+		writeFileSync(join(deptWt.path, "pool.ts"), "export const pool = 2;\n");
+		git(deptWt.path, ["add", "pool.ts"]);
+		git(deptWt.path, ["commit", "-m", "Bump pool to 2"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		// Base lands the identical edit and then reverts it with git revert (inverse patch, no trailers).
+		writeFileSync(join(dir, "pool.ts"), "export const pool = 2;\n");
+		git(dir, ["add", "pool.ts"]);
+		git(dir, ["commit", "-m", "Bump pool to 2 on base"]);
+		git(dir, ["revert", "--no-edit", "HEAD"]);
+		expect(readFileSync(join(dir, "pool.ts"), "utf8")).toBe("export const pool = 1;\n");
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
+		expect(report.readyUnits[0]?.touchedFiles).toEqual(["pool.ts"]);
+		expect(report.landedUnits).toEqual([]);
+	});
+
+	it("keeps a patch-id-only unit landed when base re-added the identical patch after a removal and then renamed it", async () => {
+		const { dir, rt, deptWt } = setupRuntimeDepartment();
+		const bossTool = createWorktreeTool(() => rt);
+		// Department unit adds foo.ts with no trailer (patch-id is the only evidence).
+		writeFileSync(join(deptWt.path, "foo.ts"), "export const foo = 'shared';\n");
+		git(deptWt.path, ["add", "foo.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add foo helper"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		const unitId = unitSha.slice(0, 7);
+		// After the fork: base adds foo.ts, removes it, adds the identical file again, then renames it (the inverse patch is OLDER than the newest forward match).
+		writeFileSync(join(dir, "foo.ts"), "export const foo = 'shared';\n");
+		git(dir, ["add", "foo.ts"]);
+		git(dir, ["commit", "-m", "Add foo helper on base"]);
+		git(dir, ["rm", "--quiet", "foo.ts"]);
+		git(dir, ["commit", "-m", "Remove foo helper"]);
+		writeFileSync(join(dir, "foo.ts"), "export const foo = 'shared';\n");
+		git(dir, ["add", "foo.ts"]);
+		git(dir, ["commit", "-m", "Add foo helper again"]);
+		git(dir, ["mv", "foo.ts", "bar.ts"]);
+		git(dir, ["commit", "-m", "Rename foo to bar"]);
+		expect(existsSync(join(dir, "foo.ts"))).toBe(false);
+		expect(existsSync(join(dir, "bar.ts"))).toBe(true);
+		const baseHead = git(dir, ["rev-parse", "HEAD"]);
+		const replay = simulateGitMergeTree(dir, baseHead, unitSha, git(deptWt.path, ["rev-parse", "HEAD~1"]));
+		expect(replay.verdict).toBe("clean");
+		expect(replay.verdict === "clean" && replay.treeSha !== git(dir, ["rev-parse", `${baseHead}^{tree}`])).toBe(true);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toEqual([]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitId]);
+		// Linear preview does not list it and selecting the unit is refused (the old foo.ts path is not re-delivered).
+		const preview = await bossTool.execute(
+			"tc-readd-mv-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(previewText).toContain("no unlanded delivery units");
+		expect(previewText).not.toContain(unitId);
+		const select = await bossTool.execute(
+			"tc-readd-mv-select",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear", units: [unitId] },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(select.isError).toBe(true);
+		const selectText = select.content[0]?.type === "text" ? select.content[0].text : "";
+		expect(selectText).toContain("already landed");
+
+		// A clean department sync keeps it landed and never surfaces the sync commit.
+		git(deptWt.path, ["merge", "--no-edit", "-m", "steward: sync dept-runtime from master", "master"]);
+		const afterSync = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(afterSync.ok, afterSync.error).toBe(true);
+		expect(afterSync.readyUnits).toEqual([]);
+		expect(afterSync.landedUnits.map((u) => u.unitId)).toEqual([unitId]);
+	});
+
+	it("keeps a patch-id-only unit landed when base re-added the identical patch after a removal", () => {
+		const { dir, deptWt } = setupRuntimeDepartment();
+		writeFileSync(join(deptWt.path, "foo.ts"), "export const foo = 'shared';\n");
+		git(deptWt.path, ["add", "foo.ts"]);
+		git(deptWt.path, ["commit", "-m", "Add foo helper"]);
+		const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+		writeFileSync(join(dir, "foo.ts"), "export const foo = 'shared';\n");
+		git(dir, ["add", "foo.ts"]);
+		git(dir, ["commit", "-m", "Add foo helper on base"]);
+		git(dir, ["rm", "--quiet", "foo.ts"]);
+		git(dir, ["commit", "-m", "Remove foo helper"]);
+		writeFileSync(join(dir, "foo.ts"), "export const foo = 'shared';\n");
+		git(dir, ["add", "foo.ts"]);
+		git(dir, ["commit", "-m", "Add foo helper again"]);
+		expect(existsSync(join(dir, "foo.ts"))).toBe(true);
+
+		const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits).toEqual([]);
+		expect(report.landedUnits.map((u) => u.unitId)).toEqual([unitSha.slice(0, 7)]);
 	});
 });

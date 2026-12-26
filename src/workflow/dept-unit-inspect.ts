@@ -83,8 +83,12 @@ function computePatchId(cwd: string, diffText: string): string | undefined {
 	return firstToken || undefined;
 }
 
-function collectBaseLandedPatchIds(cwd: string, scanFrom: string, baseHead: string): Set<string> {
-	const out = new Set<string>();
+/**
+ * Patch-id → most recent occurrence index (smaller = newer, since `git log --patch` emits newest first and
+ * `git patch-id --stable` preserves that order) among the bounded `scanFrom..baseHead` first-parent commits.
+ */
+function collectBaseLandedPatchRecency(cwd: string, scanFrom: string, baseHead: string): Map<string, number> {
+	const out = new Map<string, number>();
 	if (scanFrom === baseHead) return out;
 	const logRes = runGit(cwd, [
 		"log",
@@ -100,9 +104,14 @@ function collectBaseLandedPatchIds(cwd: string, scanFrom: string, baseHead: stri
 	if (logRes.status !== 0 || !logRes.stdout.trim()) return out;
 	const pidRes = runGit(cwd, ["patch-id", "--stable"], logRes.stdout);
 	if (pidRes.status !== 0) return out;
+	let index = -1;
 	for (const line of pidRes.stdout.split(/\r?\n/)) {
-		const pid = line.trim().split(/\s+/)[0]?.trim();
-		if (pid) out.add(pid);
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		index += 1;
+		const pid = trimmed.split(/\s+/)[0]?.trim();
+		// Keep only the first (newest) occurrence of each patch-id.
+		if (pid && !out.has(pid)) out.set(pid, index);
 	}
 	return out;
 }
@@ -288,7 +297,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 			}
 		}
 	}
-	const landedPatchIds = baseScanFrom ? collectBaseLandedPatchIds(targetDir, baseScanFrom, baseHead) : new Set<string>();
+	const landedPatchIds = baseScanFrom ? collectBaseLandedPatchRecency(targetDir, baseScanFrom, baseHead) : new Map<string, number>();
 	const baseHeadTree = gitTrim(targetDir, ["rev-parse", "--verify", `${baseHead}^{tree}`]);
 
 	const logRes = runGit(targetDir, [
@@ -392,16 +401,28 @@ export function inspectDepartmentDeliveryUnits(options: {
 			const diffRes = runGit(targetDir, ["diff", parent1, sha, "--", ...PROJECT_PATHS]);
 			if (diffRes.status === 0) {
 				const pid = computePatchId(targetDir, diffRes.stdout);
-				if (pid && landedPatchIds.has(pid)) {
+				const forwardIndex = pid ? landedPatchIds.get(pid) : undefined;
+				if (forwardIndex !== undefined) {
 					// Patch-ID is content evidence only (no trailer/landing identity): an identical patch may have been added and
-					// then reverted on base, so confirm its effect still exists on the current baseHead by replaying the unit with
-					// its parent1 three-way base. Clean replay that would change baseHead's tree means the patch is currently
-					// absent -> not landed (stays a ready unit). Clean-and-identical, conflict or unknown keeps the conservative
-					// patch-id landed verdict.
+					// then reverted on base, so confirm its effect is currently absent by replaying the unit with its parent1
+					// three-way base. A missing effect (clean replay that would change baseHead's tree) is only downgraded to a
+					// ready unit when the bounded base patch-id scan also holds the unit patch's inverse NEWER than the most recent
+					// forward match (a later re-add of the same patch wins over an older revert); a rename/move of the landed
+					// content changes the tree too but leaves no inverse patch, so it stays landed. Clean-and-identical,
+					// conflict/unknown or stale/absent inverse evidence keeps the conservative landed verdict.
 					const replay = simulateGitMergeTree(targetDir, baseHead, sha, parent1);
-					const patchCurrentlyAbsent =
+					const replayChangesBase =
 						replay.verdict === "clean" && Boolean(baseHeadTree) && replay.treeSha !== baseHeadTree;
-					if (!patchCurrentlyAbsent) landed = true;
+					let revertedOnBase = false;
+					if (replayChangesBase) {
+						// Inverse patch of the unit: `diff sha parent1` produces the canonical a/b orientation a revert commit has
+						// (`diff -R` swaps the a/b header prefixes and would never match a real base revert/removal patch-id).
+						const inverseDiff = runGit(targetDir, ["diff", sha, parent1, "--", ...PROJECT_PATHS]);
+						const inversePid = inverseDiff.status === 0 ? computePatchId(targetDir, inverseDiff.stdout) : undefined;
+						const inverseIndex = inversePid ? landedPatchIds.get(inversePid) : undefined;
+						revertedOnBase = inverseIndex !== undefined && inverseIndex < forwardIndex;
+					}
+					if (!revertedOnBase) landed = true;
 				}
 			}
 		}
