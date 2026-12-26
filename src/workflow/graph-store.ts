@@ -24,6 +24,7 @@ import {
 	type GraphArchivedNode,
 	type GraphArchivedTopology,
 	type GraphEdgeState,
+	type GraphLoopGroupState,
 	type GraphNodeRecord,
 	type GraphRoundArchive,
 	type GraphWorkflowHistoryRecord,
@@ -152,6 +153,24 @@ function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 			...(extraMax > 0 ? { extraMax } : {}),
 		};
 	}
+	let cleanLoopGroups: Record<string, GraphLoopGroupState> | undefined;
+	if (wf.loopGroupStates && typeof wf.loopGroupStates === "object" && !Array.isArray(wf.loopGroupStates)) {
+		const groups = emptyRecord<GraphLoopGroupState>();
+		let hasGroups = false;
+		for (const [gid, gst] of Object.entries(wf.loopGroupStates)) {
+			if (!Object.hasOwn(wf.loopGroupStates, gid) || isPrototypeUnsafeKey(gid) || !gst) continue;
+			const extraMax =
+				typeof gst.extraMax === "number" && Number.isFinite(gst.extraMax) && gst.extraMax > 0
+					? Math.floor(gst.extraMax)
+					: 0;
+			groups[gid] = {
+				runs: typeof gst.runs === "number" && Number.isFinite(gst.runs) && gst.runs > 0 ? Math.floor(gst.runs) : 0,
+				...(extraMax > 0 ? { extraMax } : {}),
+			};
+			hasGroups = true;
+		}
+		if (hasGroups) cleanLoopGroups = groups;
+	}
 	let redactedNotes: Record<string, string[]> | undefined;
 	if (wf.notes && typeof wf.notes === "object" && !Array.isArray(wf.notes)) {
 		const cleanNotes = emptyRecord<string[]>();
@@ -192,6 +211,8 @@ function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 		edges,
 		edgeStates,
 	};
+	if (cleanLoopGroups) out.loopGroupStates = cleanLoopGroups;
+	else delete out.loopGroupStates;
 	if (typeof wf.board === "string" && wf.board.trim().length > 0) {
 		out.board = redactCommandSecrets(wf.board);
 	} else {
@@ -615,6 +636,15 @@ function isValidArchivedTopology(raw: unknown): boolean {
 		if (node.refs !== undefined && (!Array.isArray(node.refs) || !node.refs.every((r) => typeof r === "string"))) return false;
 		if (node.integration !== undefined && typeof node.integration !== "string") return false;
 		if (node.run !== undefined && (!Array.isArray(node.run) || !node.run.every((c) => typeof c === "string"))) return false;
+		if (
+			node.join !== undefined &&
+			node.join !== "all" &&
+			node.join !== "any" &&
+			!(isFiniteNumber(node.join) && Number.isInteger(node.join) && node.join >= 1)
+		) {
+			return false;
+		}
+		if (node.cancelRest !== undefined && typeof node.cancelRest !== "boolean") return false;
 	}
 	if (!Array.isArray(raw.edges)) return false;
 	for (const edge of raw.edges) {
@@ -626,6 +656,8 @@ function isValidArchivedTopology(raw: unknown): boolean {
 		if (edge.extraMax !== undefined && !isFiniteNumber(edge.extraMax)) return false;
 		if (edge.pipe !== undefined && typeof edge.pipe !== "string") return false;
 		if (edge.ref !== undefined && typeof edge.ref !== "string") return false;
+		if (edge.failFast !== undefined && typeof edge.failFast !== "boolean") return false;
+		if (edge.loopGroup !== undefined && typeof edge.loopGroup !== "string") return false;
 		if (edge.token !== undefined && (typeof edge.token !== "string" || !VALID_EDGE_TOKENS.has(edge.token))) return false;
 		if (edge.runs !== undefined && !isFiniteNumber(edge.runs)) return false;
 	}

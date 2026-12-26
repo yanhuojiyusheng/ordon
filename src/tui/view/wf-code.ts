@@ -46,9 +46,19 @@ export function resolveWorkflowCodeDefinition(wf: ViewWorkflow): GetWfDefinition
 	const nodes: Record<string, GetWfDefinitionNode> = {};
 	for (const n of wf.nodes) {
 		if (n.kind === "external") continue;
+		if (n.kind === "join") {
+			nodes[n.id] = {
+				join: n.join ?? "all",
+				...(n.cancelRest ? { cancelRest: true } : {}),
+				...(n.title ? { title: n.title } : {}),
+			};
+			continue;
+		}
 		if (n.kind === "run") {
 			nodes[n.id] = {
 				run: n.run?.length ? [...n.run] : [n.label.replace(/^\$\s*/, "")],
+				...(n.join !== undefined ? { join: n.join } : {}),
+				...(n.cancelRest ? { cancelRest: true } : {}),
 			};
 			continue;
 		}
@@ -58,6 +68,8 @@ export function resolveWorkflowCodeDefinition(wf: ViewWorkflow): GetWfDefinition
 			...(n.title ? { title: n.title } : {}),
 			...(n.writeScope?.length ? { writeScope: [...n.writeScope] } : {}),
 			...(n.readOnly ? { readOnly: true } : {}),
+			...(n.join !== undefined ? { join: n.join } : {}),
+			...(n.cancelRest ? { cancelRest: true } : {}),
 		};
 	}
 	const edges = wf.edges.map(fallbackEdgeDsl);
@@ -445,6 +457,8 @@ export function buildWorkflowCodeLines(wf: ViewWorkflow, contentWidth: number, o
 			if (nodeDef.target !== undefined) propList.push({ kind: "scalar", key: "target", value: nodeDef.target });
 			if (nodeDef.run?.length) propList.push({ kind: "array", key: "run", value: nodeDef.run });
 			if (nodeDef.integration !== undefined) propList.push({ kind: "scalar", key: "integration", value: nodeDef.integration });
+			if (nodeDef.join !== undefined) propList.push({ kind: "scalar", key: "join", value: nodeDef.join });
+			if (nodeDef.cancelRest === true) propList.push({ kind: "scalar", key: "cancelRest", value: true });
 			if (nodeDef.readOnly === true) propList.push({ kind: "scalar", key: "readOnly", value: true });
 			if (nodeDef.independent === true) propList.push({ kind: "scalar", key: "independent", value: true });
 			if (nodeDef.isolate !== undefined) propList.push({ kind: "scalar", key: "isolate", value: nodeDef.isolate });

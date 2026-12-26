@@ -33,8 +33,17 @@ import {
 export const FORBIDDEN_OWNER_ENDPOINT = "owner";
 const RESERVED_NODE_IDS = new Set(["__proto__", "constructor", "prototype"]);
 
-export const GRAPH_NODE_KINDS = ["agent", "run"] as const;
+export const GRAPH_NODE_KINDS = ["agent", "run", "join"] as const;
 export type GraphNodeKind = (typeof GRAPH_NODE_KINDS)[number];
+
+/** Multi-input synchronization policy: `"all"` (every incoming branch must fire), `"any"` (1-of-N), or integer `K` (`1..MAX_GRAPH_NODES` quorum). */
+export type GraphJoinPolicy = "all" | "any" | number;
+
+export function formatJoinPolicyLabel(join: GraphJoinPolicy, totalInputs?: number): string {
+	if (join === "all") return totalInputs !== undefined ? `all (${totalInputs})` : "all";
+	if (join === "any") return "any";
+	return totalInputs !== undefined ? `quorum ${join}/${totalInputs}` : `quorum ${join}`;
+}
 
 export const GRAPH_NODE_STATES = [
 	"waiting",
@@ -123,6 +132,7 @@ export const GRAPH_WORKFLOW_STATUSES = [
 export type GraphWorkflowStatus = (typeof GRAPH_WORKFLOW_STATUSES)[number];
 
 export const GRAPH_NODE_ID_RE = /^[A-Za-z0-9._-]{1,48}$/;
+export const LOOP_GROUP_ID_RE = /^[A-Za-z0-9._-]{1,32}$/;
 export const MAX_GRAPH_NODES = 128;
 export const MAX_GRAPH_EDGES = 512;
 export const MAX_RUN_COMMANDS = 16;
@@ -132,7 +142,7 @@ export const MAX_TOTAL_LOOP_RUNS = 20;
 /** Maximum number of cross-workflow deliverable references (`refs`) allowed on a single node. */
 export const MAX_WORKFLOW_REFS = 8;
 
-/** Model/tool-side node input (kind inferred from `run` vs `target`). */
+/** Model/tool-side node input (kind inferred from `target` vs `run` vs pure 0-token `join`). */
 export interface GraphNodeInput {
 	run?: string | string[];
 	integration?: AcceptanceIntegrationMode;
@@ -148,6 +158,8 @@ export interface GraphNodeInput {
 	independent?: boolean;
 	pipe?: GraphPipeMode;
 	refs?: string[];
+	join?: GraphJoinPolicy;
+	cancelRest?: boolean;
 }
 
 export interface GraphEdgeObjectInput {
@@ -157,6 +169,9 @@ export interface GraphEdgeObjectInput {
 	max?: number;
 	pipe?: GraphPipeMode;
 	ref?: string;
+	failFast?: boolean;
+	group?: string;
+	loopGroup?: string;
 }
 
 export type GraphEdgeInput = string | GraphEdgeObjectInput;
@@ -169,6 +184,10 @@ export interface GraphEdge {
 	max?: number;
 	pipe?: GraphPipeMode;
 	ref?: string;
+	/** Immediate sibling cancellation on back-edge trigger instead of draining parallel loop siblings. */
+	failFast?: boolean;
+	/** Shared cycle budget group across multiple loop edges (e.g. expanded from `{a, b} -> fix (fail, max=2)`). */
+	loopGroup?: string;
 	/** Closes a cycle along the DFS tree from `entryNodes` / external inputs (drives loop-body reset on re-entry). */
 	back: boolean;
 	/** `true` when `when` was omitted by the caller and defaulted by the compiler (`pass` from run/readOnly, `always` from writers). */
@@ -185,6 +204,12 @@ export interface GraphEdgeState {
 	extraMax?: number;
 }
 
+/** Shared runtime cycle counter and runtime `extendCycles` delta for edges sharing `edge.loopGroup`. */
+export interface GraphLoopGroupState {
+	runs: number;
+	extraMax?: number;
+}
+
 /** Effective loop limit for an edge in the current round (`edge.max + (state.extraMax ?? 0)`). */
 export function effectiveEdgeMax(
 	edge: Pick<GraphEdge, "max">,
@@ -196,6 +221,43 @@ export function effectiveEdgeMax(
 			? Math.floor(state.extraMax)
 			: 0;
 	return edge.max + extra;
+}
+
+/**
+ * Resolve effective `(runs, max, extraMax)` for an edge, reading from `wf.loopGroupStates[edge.loopGroup]`
+ * when the edge belongs to a shared loop group, or `wf.edgeStates[edge.id]` otherwise.
+ */
+export function effectiveEdgeProgress(
+	wf: Pick<GraphWorkflowRecord, "edgeStates"> & { loopGroupStates?: Record<string, GraphLoopGroupState> },
+	edge: Pick<GraphEdge, "id" | "max" | "loopGroup">,
+): { runs: number; max?: number; extraMax: number } {
+	if (edge.loopGroup) {
+		const gst =
+			wf.loopGroupStates && Object.hasOwn(wf.loopGroupStates, edge.loopGroup)
+				? wf.loopGroupStates[edge.loopGroup]
+				: undefined;
+		const runs = gst?.runs ?? 0;
+		const extraMax =
+			typeof gst?.extraMax === "number" && Number.isFinite(gst.extraMax) && gst.extraMax > 0
+				? Math.floor(gst.extraMax)
+				: 0;
+		return {
+			runs,
+			...(edge.max !== undefined ? { max: edge.max + extraMax } : {}),
+			extraMax,
+		};
+	}
+	const st = Object.hasOwn(wf.edgeStates, edge.id) ? wf.edgeStates[edge.id] : undefined;
+	const runs = st?.runs ?? 0;
+	const extraMax =
+		typeof st?.extraMax === "number" && Number.isFinite(st.extraMax) && st.extraMax > 0
+			? Math.floor(st.extraMax)
+			: 0;
+	return {
+		runs,
+		...(edge.max !== undefined ? { max: edge.max + extraMax } : {}),
+		extraMax,
+	};
 }
 
 export interface GraphNodeRecord {
@@ -216,6 +278,10 @@ export interface GraphNodeRecord {
 	refs?: string[];
 	run?: string[];
 	integration?: AcceptanceIntegrationMode;
+	/** Optional multi-input synchronization/quorum policy (required on `kind === "join"`, optional on `agent`/`run`). */
+	join?: GraphJoinPolicy;
+	/** When true alongside `join`, cancels remaining in-flight upstream sibling branches on early pass (`race`/`quorum`) or early fail (`failFast`). */
+	cancelRest?: boolean;
 	/** Live step task bound to the current activation (agent nodes). */
 	taskId?: string;
 	/** Earlier step task ids from previous activations in this round. */
@@ -658,6 +724,8 @@ export interface GraphWorkflowRecord {
 	nodeOrder: string[];
 	edges: GraphEdge[];
 	edgeStates: Record<string, GraphEdgeState>;
+	/** Shared runtime counters for edges carrying `edge.loopGroup`. */
+	loopGroupStates?: Record<string, GraphLoopGroupState>;
 	/** Loop runs already spent in this round on back/bounded edges later deleted via `update_wf` (prevents delete+re-add bypass of `MAX_TOTAL_LOOP_RUNS`). */
 	retiredLoopRuns?: number;
 	/** Deferred loop re-entries waiting for in-flight parallel siblings to finish before re-entering `targetNodeId` once with merged feedback. */
@@ -720,6 +788,8 @@ export interface GraphArchivedNode {
 	refs?: string[];
 	run?: string[];
 	integration?: AcceptanceIntegrationMode;
+	join?: GraphJoinPolicy;
+	cancelRest?: boolean;
 }
 
 /** Archived edge with its static bound (`max`) plus optional runtime extension (`extraMax`) and final token/run counters. */
@@ -732,6 +802,8 @@ export interface GraphArchivedEdge {
 	extraMax?: number;
 	pipe?: GraphPipeMode;
 	ref?: string;
+	failFast?: boolean;
+	loopGroup?: string;
 	token?: GraphEdgeToken;
 	runs?: number;
 }
@@ -766,16 +838,29 @@ function archivedWriteScopeShorthand(entries: readonly WriteScopeEntry[] | undef
 
 /** Build the archived topology of a workflow's current round (pure; callers redact on write). */
 export function archivedTopologyOf(
-	wf: Pick<GraphWorkflowRecord, "entryNodes" | "outputNodes" | "nodes" | "nodeOrder" | "edges" | "edgeStates">,
+	wf: Pick<GraphWorkflowRecord, "entryNodes" | "outputNodes" | "nodes" | "nodeOrder" | "edges" | "edgeStates"> & {
+		loopGroupStates?: Record<string, GraphLoopGroupState>;
+	},
 ): GraphArchivedTopology {
 	const nodes: Record<string, GraphArchivedNode> = {};
 	for (const id of wf.nodeOrder) {
 		const n = wf.nodes[id];
 		if (!n) continue;
+		if (n.kind === "join") {
+			nodes[id] = {
+				join: n.join ?? "all",
+				...(n.cancelRest ? { cancelRest: true } : {}),
+				...(n.title ? { title: n.title } : {}),
+				...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
+			};
+			continue;
+		}
 		if (n.kind === "run") {
 			nodes[id] = {
 				...(n.run?.length ? { run: [...n.run] } : {}),
 				...(n.integration !== undefined ? { integration: n.integration } : {}),
+				...(n.join !== undefined ? { join: n.join } : {}),
+				...(n.cancelRest ? { cancelRest: true } : {}),
 			};
 			continue;
 		}
@@ -792,6 +877,8 @@ export function archivedTopologyOf(
 			...(n.independent ? { independent: true } : {}),
 			...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
 			...(n.refs?.length ? { refs: [...n.refs] } : {}),
+			...(n.join !== undefined ? { join: n.join } : {}),
+			...(n.cancelRest ? { cancelRest: true } : {}),
 		};
 	}
 	return {
@@ -800,21 +887,20 @@ export function archivedTopologyOf(
 		nodes,
 		edges: wf.edges.map((e) => {
 			const st = wf.edgeStates[e.id];
-			const extraMax =
-				typeof st?.extraMax === "number" && Number.isFinite(st.extraMax) && st.extraMax > 0
-					? Math.floor(st.extraMax)
-					: 0;
+			const prog = effectiveEdgeProgress(wf, e);
 			return {
 				from: e.from,
 				to: e.to,
 				when: e.when,
 				back: e.back,
 				...(e.max !== undefined ? { max: e.max } : {}),
-				...(extraMax > 0 ? { extraMax } : {}),
+				...(prog.extraMax > 0 ? { extraMax: prog.extraMax } : {}),
 				...(e.pipe && e.pipe !== "summary" ? { pipe: e.pipe } : {}),
 				...(e.ref ? { ref: e.ref } : {}),
+				...(e.failFast ? { failFast: true } : {}),
+				...(e.loopGroup ? { loopGroup: e.loopGroup } : {}),
 				...(st && st.token !== "none" ? { token: st.token } : {}),
-				...(st?.runs ? { runs: st.runs } : {}),
+				...(prog.runs > 0 ? { runs: prog.runs } : {}),
 			};
 		}),
 	};
@@ -831,12 +917,24 @@ export interface ParsedEdge {
 	max?: number;
 	pipe?: GraphPipeMode;
 	ref?: string;
+	failFast?: boolean;
+	loopGroup?: string;
+	/** Internal marker connecting multiple edges expanded from a single set-arrow `max=N` rule. */
+	autoLoopGroupKey?: string;
 }
 
 const PIPE_SET = new Set<string>(GRAPH_PIPE_MODES);
 const OUTCOME_SET = new Set<string>(GRAPH_EDGE_OUTCOMES);
 
-function parseEndpoint(raw: string, source: string): { id: string; ref?: string } {
+function validateLoopGroupId(raw: string, source: string): string {
+	const clean = raw.trim();
+	if (RESERVED_NODE_IDS.has(clean) || !LOOP_GROUP_ID_RE.test(clean)) {
+		throw new Error(`Edge "${source}": group must be 1..32 chars of [A-Za-z0-9._-] (got "${raw}").`);
+	}
+	return clean;
+}
+
+function parseEndpoint(raw: string, source: string): { id: string; ref?: string; hasHash?: boolean } {
 	const text = raw.trim();
 	if (!text) throw new Error(`Edge "${source}" has an empty endpoint.`);
 	const hash = text.indexOf("#");
@@ -848,14 +946,116 @@ function parseEndpoint(raw: string, source: string): { id: string; ref?: string 
 	const ref = text.slice(sep + 1).trim();
 	if (!id) throw new Error(`Edge "${source}" is missing a node id before "${sym}".`);
 	if (!ref) throw new Error(`Edge "${source}" has an empty reference after "${sym}".`);
-	return { id, ref };
+	return { id, ref, ...(sym === "#" ? { hasHash: true } : {}) };
 }
 
-function parseAnnotation(raw: string, source: string): Pick<ParsedEdge, "when" | "max" | "pipe"> {
-	const out: Pick<ParsedEdge, "when" | "max" | "pipe"> = {};
+function splitArrowSegments(body: string, source: string): string[] {
+	const segments: string[] = [];
+	let braceDepth = 0;
+	let segStart = 0;
+	let i = 0;
+	while (i < body.length) {
+		const ch = body[i]!;
+		if (ch === "{") {
+			if (braceDepth > 0) {
+				throw new Error(`Edge "${source}": nested "{" is not allowed in endpoint groups.`);
+			}
+			braceDepth = 1;
+			i += 1;
+			continue;
+		}
+		if (ch === "}") {
+			if (braceDepth === 0) {
+				throw new Error(`Edge "${source}": unmatched "}".`);
+			}
+			braceDepth = 0;
+			i += 1;
+			continue;
+		}
+		if (braceDepth === 0) {
+			if (ch === "-" && body[i + 1] === ">") {
+				segments.push(body.slice(segStart, i).trim());
+				i += 2;
+				segStart = i;
+				continue;
+			}
+			if (ch === "→") {
+				segments.push(body.slice(segStart, i).trim());
+				i += 1;
+				segStart = i;
+				continue;
+			}
+		}
+		i += 1;
+	}
+	if (braceDepth !== 0) {
+		throw new Error(`Edge "${source}": unmatched "{".`);
+	}
+	segments.push(body.slice(segStart).trim());
+	return segments;
+}
+
+function parseEndpointGroup(
+	rawSeg: string,
+	source: string,
+	forbidHashRef: boolean,
+): Array<{ id: string; ref?: string }> {
+	const text = rawSeg.trim();
+	if (!text) throw new Error(`Edge "${source}" has an empty endpoint.`);
+	if (text.startsWith("{")) {
+		if (!text.endsWith("}") || text.indexOf("}") !== text.length - 1) {
+			throw new Error(`Edge "${source}": malformed endpoint group "${text}" (expected "{a, b}").`);
+		}
+		const inner = text.slice(1, -1).trim();
+		if (!inner) {
+			throw new Error(`Edge "${source}" has an empty endpoint group "{}".`);
+		}
+		const parts = inner.split(",");
+		const out: Array<{ id: string; ref?: string }> = [];
+		const seen = new Set<string>();
+		for (const rawPart of parts) {
+			const trimmed = rawPart.trim();
+			if (!trimmed) {
+				throw new Error(`Edge "${source}" has an empty endpoint inside "${text}".`);
+			}
+			if (trimmed.includes("{") || trimmed.includes("}") || trimmed.includes("->") || trimmed.includes("→")) {
+				throw new Error(`Edge "${source}": invalid endpoint "${trimmed}" inside "${text}".`);
+			}
+			const ep = parseEndpoint(trimmed, source);
+			if (forbidHashRef && ep.hasHash) {
+				throw new Error(`Edge "${source}": "#ref" is only allowed on a source endpoint.`);
+			}
+			const dedupeKey = `${ep.id}\0${ep.ref ?? ""}`;
+			if (seen.has(dedupeKey)) {
+				throw new Error(`Edge "${source}": duplicate endpoint "${trimmed}" in group "${text}".`);
+			}
+			seen.add(dedupeKey);
+			out.push({ id: ep.id, ...(ep.ref ? { ref: ep.ref } : {}) });
+		}
+		return out;
+	}
+	if (text.includes("{") || text.includes("}")) {
+		throw new Error(`Edge "${source}": malformed endpoint group "${text}" (expected "{a, b}").`);
+	}
+	const ep = parseEndpoint(text, source);
+	if (forbidHashRef && ep.hasHash) {
+		throw new Error(`Edge "${source}": "#ref" is only allowed on a source endpoint.`);
+	}
+	return [{ id: ep.id, ...(ep.ref ? { ref: ep.ref } : {}) }];
+}
+
+function parseAnnotation(
+	raw: string,
+	source: string,
+): Pick<ParsedEdge, "when" | "max" | "pipe" | "failFast" | "loopGroup"> {
+	const out: Pick<ParsedEdge, "when" | "max" | "pipe" | "failFast" | "loopGroup"> = {};
 	for (const part of raw.split(",")) {
 		const token = part.trim();
 		if (!token) continue;
+		if (token === "failFast") {
+			out.failFast = true;
+			continue;
+		}
 		const eq = token.indexOf("=");
 		if (eq >= 0) {
 			const key = token.slice(0, eq).trim();
@@ -871,8 +1071,18 @@ function parseAnnotation(raw: string, source: string): Pick<ParsedEdge, "when" |
 					throw new Error(`Edge "${source}": pipe must be summary | full | none (got "${value}").`);
 				}
 				out.pipe = value as GraphPipeMode;
+			} else if (key === "failFast") {
+				if (value === "true") out.failFast = true;
+				else if (value === "false") out.failFast = false;
+				else {
+					throw new Error(`Edge "${source}": failFast must be true or false (got "${value}").`);
+				}
+			} else if (key === "group") {
+				out.loopGroup = validateLoopGroupId(value, source);
 			} else {
-				throw new Error(`Edge "${source}": unknown annotation "${key}" (use max=N, pipe=..., or pass/fail/always).`);
+				throw new Error(
+					`Edge "${source}": unknown annotation "${key}" (use max=N, pipe=..., failFast, group=..., or pass/fail/always).`,
+				);
 			}
 			continue;
 		}
@@ -888,68 +1098,106 @@ function parseAnnotation(raw: string, source: string): Pick<ParsedEdge, "when" |
  * Expand one edge input into concrete hops.
  *
  * - `"a -> b"`, chained `"a -> b -> c"` (also `→`)
+ * - Set-arrow groups: `"a -> {b, c} -> {d, e}"`, `"{checks, revA, revB} -> fix (fail, max=2, failFast)"`
  * - `"audit#F1 -> fix"` (source slice reference)
- * - `"audit -> fix (fail, max=2, pipe=summary)"`: the annotation applies to the final hop
- * - `{ from, to, when?, max?, pipe?, ref? }`
+ * - `"audit -> fix (fail, max=2, pipe=summary, failFast, group=g1)"`: the annotation applies to the final hop
+ * - `{ from, to, when?, max?, pipe?, ref?, failFast?, group? | loopGroup? }`
  */
-export function parseGraphEdge(input: GraphEdgeInput): ParsedEdge[] {
+export function parseGraphEdge(input: GraphEdgeInput, autoLoopGroupKey?: string): ParsedEdge[] {
 	if (typeof input !== "string") {
-		const from = parseEndpoint(String(input.from ?? ""), `${input.from} -> ${input.to}`);
-		const to = parseEndpoint(String(input.to ?? ""), `${input.from} -> ${input.to}`);
-		if (to.ref) throw new Error(`Edge "${input.from} -> ${input.to}": "#ref" is only allowed on the source.`);
-		const ref = input.ref?.trim() || from.ref;
+		const edgeLabel = `${input.from} -> ${input.to}`;
+		const fromList = parseEndpointGroup(String(input.from ?? ""), edgeLabel, false);
+		const toList = parseEndpointGroup(String(input.to ?? ""), edgeLabel, false);
+		for (const to of toList) {
+			if (to.ref) throw new Error(`Edge "${edgeLabel}": "#ref" is only allowed on the source.`);
+		}
 		if (input.max !== undefined && (!Number.isInteger(input.max) || input.max < 1 || input.max > MAX_LOOP_BOUND)) {
-			throw new Error(`Edge "${from.id} -> ${to.id}": max must be an integer 1..${MAX_LOOP_BOUND}.`);
+			throw new Error(`Edge "${edgeLabel}": max must be an integer 1..${MAX_LOOP_BOUND}.`);
 		}
 		if (input.pipe !== undefined && !PIPE_SET.has(input.pipe)) {
-			throw new Error(`Edge "${from.id} -> ${to.id}": pipe must be summary | full | none.`);
+			throw new Error(`Edge "${edgeLabel}": pipe must be summary | full | none.`);
 		}
-		return [
-			{
-				from: from.id,
-				to: to.id,
-				...(input.when?.trim() ? { when: input.when.trim() } : {}),
-				...(input.max !== undefined ? { max: input.max } : {}),
-				...(input.pipe ? { pipe: input.pipe } : {}),
-				...(ref ? { ref } : {}),
-			},
-		];
+		const rawGroup = input.group ?? input.loopGroup;
+		const loopGroup = rawGroup !== undefined ? validateLoopGroupId(String(rawGroup), edgeLabel) : undefined;
+		const explicitRef = input.ref?.trim();
+		const assignAuto =
+			input.max !== undefined && !loopGroup && Boolean(autoLoopGroupKey) && fromList.length * toList.length > 1;
+		const out: ParsedEdge[] = [];
+		for (const from of fromList) {
+			for (const to of toList) {
+				const ref = explicitRef || from.ref;
+				out.push({
+					from: from.id,
+					to: to.id,
+					...(input.when?.trim() ? { when: input.when.trim() } : {}),
+					...(input.max !== undefined ? { max: input.max } : {}),
+					...(input.pipe ? { pipe: input.pipe } : {}),
+					...(ref ? { ref } : {}),
+					...(input.failFast === true ? { failFast: true } : {}),
+					...(loopGroup ? { loopGroup } : {}),
+					...(assignAuto ? { autoLoopGroupKey } : {}),
+				});
+			}
+		}
+		return out;
 	}
 
 	const source = input.trim();
 	if (!source) throw new Error("Edge string must not be empty.");
 	let body = source;
-	let annotation: Pick<ParsedEdge, "when" | "max" | "pipe"> = {};
+	let annotation: Pick<ParsedEdge, "when" | "max" | "pipe" | "failFast" | "loopGroup"> = {};
 	const open = source.lastIndexOf("(");
 	if (open >= 0) {
 		if (!source.endsWith(")")) throw new Error(`Edge "${source}": annotation must end with ")".`);
-		annotation = parseAnnotation(source.slice(open + 1, -1), source);
+		const rawAnnot = source.slice(open + 1, -1);
+		if (rawAnnot.includes("{") || rawAnnot.includes("}")) {
+			throw new Error(`Edge "${source}": annotation cannot contain "{...}".`);
+		}
+		annotation = parseAnnotation(rawAnnot, source);
 		body = source.slice(0, open).trim();
 	} else if (source.includes(")")) {
 		throw new Error(`Edge "${source}": unmatched ")".`);
 	}
 
-	const segments = body.split(/\s*(?:->|→)\s*/);
+	const segments = splitArrowSegments(body, source);
 	if (segments.length < 2) {
 		throw new Error(
 			`Edge "${source}" must connect at least two endpoints with "->", e.g. "work -> gate" or "gate -> work (fail, max=2)".`,
 		);
 	}
+	const segGroups = segments.map((seg, idx) =>
+		parseEndpointGroup(seg, source, idx === segments.length - 1),
+	);
 	const hops: ParsedEdge[] = [];
-	for (let i = 0; i < segments.length - 1; i += 1) {
-		const from = parseEndpoint(segments[i] ?? "", source);
-		const to = parseEndpoint(segments[i + 1] ?? "", source);
-		const last = i === segments.length - 2;
-		hops.push({
-			from: from.id,
-			to: to.id,
-			...(from.ref ? { ref: from.ref } : {}),
-			...(last ? annotation : {}),
-		});
-	}
-	const lastSeg = segments[segments.length - 1] ?? "";
-	if (lastSeg.includes("#")) {
-		throw new Error(`Edge "${source}": "#ref" is only allowed on a source endpoint.`);
+	for (let i = 0; i < segGroups.length - 1; i += 1) {
+		const fromList = segGroups[i]!;
+		const toList = segGroups[i + 1]!;
+		const last = i === segGroups.length - 2;
+		const assignAuto =
+			last &&
+			annotation.max !== undefined &&
+			!annotation.loopGroup &&
+			Boolean(autoLoopGroupKey) &&
+			fromList.length * toList.length > 1;
+		for (const from of fromList) {
+			for (const to of toList) {
+				hops.push({
+					from: from.id,
+					to: to.id,
+					...(from.ref ? { ref: from.ref } : {}),
+					...(last
+						? {
+								...(annotation.when !== undefined ? { when: annotation.when } : {}),
+								...(annotation.max !== undefined ? { max: annotation.max } : {}),
+								...(annotation.pipe !== undefined ? { pipe: annotation.pipe } : {}),
+								...(annotation.failFast === true ? { failFast: true } : {}),
+								...(annotation.loopGroup !== undefined ? { loopGroup: annotation.loopGroup } : {}),
+								...(assignAuto ? { autoLoopGroupKey } : {}),
+							}
+						: {}),
+				});
+			}
+		}
 	}
 	return hops;
 }
@@ -1041,6 +1289,16 @@ function validateRunCommands(nodeId: string, commands: readonly string[]): strin
 	});
 }
 
+function validateJoinPolicy(nodeId: string, raw: unknown): GraphJoinPolicy {
+	if (raw === "all" || raw === "any") return raw;
+	if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_GRAPH_NODES) {
+		return raw;
+	}
+	throw new Error(
+		`Node "${nodeId}": join must be "all", "any", or an integer quorum 1..${MAX_GRAPH_NODES} (got ${JSON.stringify(raw)}).`,
+	);
+}
+
 function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext): GraphNodeRecord {
 	if (!input || typeof input !== "object" || Array.isArray(input)) {
 		throw new Error(`Node "${id}" must be an object.`);
@@ -1050,6 +1308,15 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 			`Node "${id}": { owner: true } checkpoints are removed; workflows run one-shot and return automatically. To continue after reviewing results, call create_wf({ wfId, ... }).`,
 		);
 	}
+	if (input.cancelRest !== undefined && typeof input.cancelRest !== "boolean") {
+		throw new Error(`Node "${id}": cancelRest must be a boolean.`);
+	}
+	if (input.cancelRest === true && input.join === undefined) {
+		throw new Error(
+			`Node "${id}": cancelRest requires an explicit join policy ("all", "any", or quorum integer K).`,
+		);
+	}
+	const joinPolicy = input.join !== undefined ? validateJoinPolicy(id, input.join) : undefined;
 	const hasRun = input.run !== undefined;
 	const target = input.target?.trim() || undefined;
 	if (target && ["boss", "self", "me"].includes(target.toLowerCase())) {
@@ -1058,18 +1325,47 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		);
 	}
 	const kinds = [hasRun, Boolean(target)].filter(Boolean).length;
-	if (kinds === 0) {
-		throw new Error(
-			`Node "${id}" needs exactly one of: target (agent) or run (commands), e.g. { target: "w1", goal: "..." } or { run: ["..."] }.`,
-		);
-	}
 	if (kinds > 1) {
 		throw new Error(
 			`Node "${id}" mixes node kinds; use either target (agent) or run (commands) — split into two nodes linked by edges: ["work -> gate", "gate -> work (fail, max=2)"].`,
 		);
 	}
-	const goal = input.goal?.trim() || undefined;
 	const base = { id, state: "waiting" as const, activations: 0, updatedAt: ctx.now };
+
+	if (kinds === 0) {
+		if (joinPolicy !== undefined) {
+			const stray = ([
+				"writeScope",
+				"files",
+				"readOnly",
+				"isolate",
+				"independent",
+				"contextMode",
+				"context",
+				"refs",
+				"goal",
+				"integration",
+			] as const).filter((k) => input[k] !== undefined);
+			if (stray.length) {
+				throw new Error(
+					`Join node "${id}" only accepts join, cancelRest, title, and pipe (got ${stray.join(", ")}); add target or run to make it an agent or command node.`,
+				);
+			}
+			const title = input.title?.trim() || undefined;
+			return {
+				...base,
+				kind: "join",
+				pipe: input.pipe ?? "summary",
+				join: joinPolicy,
+				...(input.cancelRest === true ? { cancelRest: true } : {}),
+				...(title ? { title } : {}),
+			};
+		}
+		throw new Error(
+			`Node "${id}" needs target (agent), run (commands), or join (barrier), e.g. { target: "w1", goal: "..." } or { run: ["..."] } or { join: "all" }.`,
+		);
+	}
+	const goal = input.goal?.trim() || undefined;
 
 	if (hasRun) {
 		const stray = ([
@@ -1092,7 +1388,15 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		}
 		const rawRun = typeof input.run === "string" ? [input.run] : Array.isArray(input.run) ? input.run : [];
 		const run = validateRunCommands(id, rawRun);
-		return { ...base, kind: "run", pipe: "none", run, ...(input.integration ? { integration: input.integration } : {}) };
+		return {
+			...base,
+			kind: "run",
+			pipe: "none",
+			run,
+			...(input.integration ? { integration: input.integration } : {}),
+			...(joinPolicy !== undefined ? { join: joinPolicy } : {}),
+			...(input.cancelRest === true ? { cancelRest: true } : {}),
+		};
 	}
 
 	const independent = input.independent === true;
@@ -1132,12 +1436,16 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		...(input.isolate !== undefined ? { isolate: input.isolate } : {}),
 		...(input.contextMode ? { contextMode: input.contextMode } : {}),
 		...(independent ? { independent: true } : {}),
+		...(joinPolicy !== undefined ? { join: joinPolicy } : {}),
+		...(input.cancelRest === true ? { cancelRest: true } : {}),
 	};
 }
 
-/** Pass/fail node: run commands or read-only agent evaluations. */
+/** Pass/fail node: run commands, 0-token join/quorum gates, or read-only agent evaluations. */
 export function isVerdictNode(node: Pick<GraphNodeRecord, "kind" | "readOnly"> | undefined): boolean {
-	return Boolean(node && (node.kind === "run" || (node.kind === "agent" && node.readOnly === true)));
+	return Boolean(
+		node && (node.kind === "run" || node.kind === "join" || (node.kind === "agent" && node.readOnly === true)),
+	);
 }
 
 /**
@@ -1458,15 +1766,45 @@ function assertSerialWritesInComponent(
 	}
 }
 
+type InternalCompilingEdge = GraphEdge & { autoLoopGroupKey?: string };
+
 function compileSingleComponent(
 	compNodeOrder: string[],
 	allNodes: Readonly<Record<string, GraphNodeRecord>>,
-	compEdges: GraphEdge[],
+	rawCompEdges: InternalCompilingEdge[],
 	explicitOutput: readonly string[] | undefined,
 ): CompiledComponent {
 	const compSet = new Set(compNodeOrder);
 	const nodes: Record<string, GraphNodeRecord> = {};
 	for (const id of compNodeOrder) nodes[id] = allNodes[id]!;
+
+	// Resolve auto-assigned loop groups for set-arrow `max=N` expansions (e.g. `{a, b} -> fix (fail, max=2)` -> `g1`).
+	const usedGroups = new Set<string>();
+	const autoCounts = new Map<string, number>();
+	for (const e of rawCompEdges) {
+		if (e.loopGroup) usedGroups.add(e.loopGroup);
+		if (e.autoLoopGroupKey) {
+			autoCounts.set(e.autoLoopGroupKey, (autoCounts.get(e.autoLoopGroupKey) ?? 0) + 1);
+		}
+	}
+	const resolvedAutoGroups = new Map<string, string>();
+	let groupSeq = 1;
+	for (const [autoKey, count] of autoCounts) {
+		if (count < 2) continue;
+		while (usedGroups.has(`g${groupSeq}`)) groupSeq += 1;
+		const gid = `g${groupSeq}`;
+		usedGroups.add(gid);
+		resolvedAutoGroups.set(autoKey, gid);
+		groupSeq += 1;
+	}
+	const compEdges: GraphEdge[] = rawCompEdges.map(({ autoLoopGroupKey, ...rest }) => {
+		const autoGid = autoLoopGroupKey ? resolvedAutoGroups.get(autoLoopGroupKey) : undefined;
+		const loopGroup = rest.loopGroup ?? autoGid;
+		return {
+			...rest,
+			...(loopGroup ? { loopGroup } : {}),
+		};
+	});
 
 	const internalEdges = compEdges.filter((e) => compSet.has(e.from) && compSet.has(e.to));
 	const externalRefs = [...new Set(compEdges.filter((e) => !compSet.has(e.from)).map((e) => e.from))];
@@ -1483,10 +1821,30 @@ function compileSingleComponent(
 	}
 
 	// 2) Cycle validation:
-	//    (a) every edge carrying `max=N` must actually belong to a cycle (`e.from` reachable from `e.to` in internalEdges);
-	//    (b) removing all `max`-bounded edges must leave a DAG (so EVERY cycle is bounded!).
+	//    (a) every edge carrying `max=N` / `failFast` / `loopGroup` must actually belong to a cycle;
+	//    (b) all edges sharing `loopGroup` must declare the same `max=N`;
+	//    (c) removing all `max`-bounded edges must leave a DAG (so EVERY cycle is bounded!).
 	const internalAdj = buildAdjacency(internalEdges, false);
+	const groupMaxById = new Map<string, number>();
 	for (const e of compEdges) {
+		if (e.loopGroup !== undefined && e.max === undefined) {
+			throw new Error(
+				`Edge "${e.from} -> ${e.to}" declares group="${e.loopGroup}" without max=N; add max=1..${MAX_LOOP_BOUND}.`,
+			);
+		}
+		if (e.failFast === true) {
+			if (!compSet.has(e.from)) {
+				throw new Error(
+					`Edge "${e.from} -> ${e.to}" has failFast on an external input edge; failFast is only valid on cycle/loop edges.`,
+				);
+			}
+			const reachFromTo = bfsReach([e.to], internalAdj);
+			if (!reachFromTo.has(e.from)) {
+				throw new Error(
+					`Edge "${e.from} -> ${e.to}" has failFast outside a cycle; failFast is only valid on cycle/loop edges.`,
+				);
+			}
+		}
 		if (e.max === undefined) continue;
 		if (!compSet.has(e.from)) {
 			throw new Error(`Edge "${e.from} -> ${e.to}" has max=${e.max} on an external input edge; max=N is only valid on edges inside a cycle.`);
@@ -1496,6 +1854,15 @@ function compileSingleComponent(
 			throw new Error(
 				`Edge "${e.from} -> ${e.to}" has max=${e.max} but is not part of any cycle (add a back-edge like "${e.to} -> ${e.from} (fail, max=2)" or remove max).`,
 			);
+		}
+		if (e.loopGroup !== undefined) {
+			const prevMax = groupMaxById.get(e.loopGroup);
+			if (prevMax !== undefined && prevMax !== e.max) {
+				throw new Error(
+					`Loop group "${e.loopGroup}" declares conflicting max bounds (${prevMax} vs ${e.max}); all edges sharing group="${e.loopGroup}" must declare the same max=N.`,
+				);
+			}
+			groupMaxById.set(e.loopGroup, e.max);
 		}
 	}
 	const unboundedEdges = internalEdges.filter((e) => e.max === undefined);
@@ -1509,9 +1876,28 @@ function compileSingleComponent(
 		);
 	}
 
-	// 3) Back-edge classification (DFS from entryNodes + externalRefs).
+	// 3) Back-edge classification (DFS from entryNodes + externalRefs) & join/quorum cardinality validation.
 	const backFlags = classifyBackEdges(compNodeOrder, compEdges, [...entryNodes, ...externalRefs]);
 	const edges = compEdges.map((e, i) => ({ ...e, back: backFlags[i] === true }));
+	for (const id of compNodeOrder) {
+		const n = nodes[id]!;
+		const fwdIn = edges.filter((e) => e.to === id && !e.back);
+		if (n.kind === "join" && fwdIn.length === 0) {
+			throw new Error(
+				`Join node "${id}" requires at least one incoming forward edge (e.g. "{a, b} -> ${id}").`,
+			);
+		}
+		if (typeof n.join === "number") {
+			if (fwdIn.length === 0) {
+				throw new Error(`Node "${id}" declares quorum join=${n.join} but has no incoming forward edges.`);
+			}
+			if (n.join > fwdIn.length) {
+				throw new Error(
+					`Node "${id}" declares quorum join=${n.join}, which exceeds its ${fwdIn.length} incoming forward edge(s) (${fwdIn.map((e) => e.from).join(", ")}).`,
+				);
+			}
+		}
+	}
 
 	// 4) Output (normal exit) inference & validation + dead-end check.
 	const outsByNode = new Map<string, GraphEdge[]>();
@@ -1618,13 +2004,15 @@ export function compileWorkflowComponents(
 	const rawEdges: readonly GraphEdgeInput[] =
 		input.edges === undefined ? [] : Array.isArray(input.edges) ? input.edges : [input.edges as GraphEdgeInput];
 	const parsed: ParsedEdge[] = [];
-	for (const raw of rawEdges) parsed.push(...parseGraphEdge(raw));
+	rawEdges.forEach((raw, ruleIdx) => {
+		parsed.push(...parseGraphEdge(raw, `auto_${ruleIdx}`));
+	});
 	if (parsed.length > MAX_GRAPH_EDGES) {
 		throw new Error(`Workflow cannot exceed ${MAX_GRAPH_EDGES} edges (got ${parsed.length}).`);
 	}
 
 	const seenKey = new Set<string>();
-	const allEdges: GraphEdge[] = [];
+	const allEdges: InternalCompilingEdge[] = [];
 	let seq = 0;
 
 	for (const p of parsed) {
@@ -1662,6 +2050,9 @@ export function compileWorkflowComponents(
 			...(p.max !== undefined ? { max: p.max } : {}),
 			...(p.pipe ? { pipe: p.pipe } : {}),
 			...(p.ref ? { ref: p.ref } : {}),
+			...(p.failFast === true ? { failFast: true } : {}),
+			...(p.loopGroup ? { loopGroup: p.loopGroup } : {}),
+			...(p.autoLoopGroupKey ? { autoLoopGroupKey: p.autoLoopGroupKey } : {}),
 			back: false,
 		});
 	}
@@ -1961,8 +2352,15 @@ function sanitizeStoredNode(
 	if (run) node.run = run;
 	const writeScope = sanitizeStoredWriteScope(n.writeScope);
 	if (writeScope) node.writeScope = writeScope;
-	for (const key of ["readOnly", "isolate", "independent", "artifactStaleOnComplete"] as const) {
+	for (const key of ["readOnly", "isolate", "independent", "artifactStaleOnComplete", "cancelRest"] as const) {
 		if (typeof n[key] === "boolean") node[key] = n[key];
+	}
+	if (
+		n.join === "all" ||
+		n.join === "any" ||
+		(typeof n.join === "number" && Number.isInteger(n.join) && n.join >= 1 && n.join <= MAX_GRAPH_NODES)
+	) {
+		node.join = n.join;
 	}
 	if (typeof n.artifactRev === "number" && Number.isFinite(n.artifactRev) && n.artifactRev > 0) {
 		node.artifactRev = Math.floor(n.artifactRev);
@@ -2080,6 +2478,10 @@ function sanitizeStoredEdge(raw: unknown, wfKey: string): { ok: true; edge: Grap
 	if (typeof e.max === "number" && Number.isFinite(e.max)) edge.max = e.max;
 	if (typeof e.pipe === "string" && STORED_VALID_PIPES.has(e.pipe)) edge.pipe = e.pipe as GraphPipeMode;
 	if (typeof e.ref === "string") edge.ref = e.ref;
+	if (e.failFast === true) edge.failFast = true;
+	if (typeof e.loopGroup === "string" && !storedPrototypeUnsafe(e.loopGroup) && LOOP_GROUP_ID_RE.test(e.loopGroup)) {
+		edge.loopGroup = e.loopGroup;
+	}
 	return { ok: true, edge };
 }
 
@@ -2167,6 +2569,38 @@ export function sanitizeStoredWorkflow(
 			runs: storedFiniteOr(st?.runs, 0),
 			...(extraMax > 0 ? { extraMax } : {}),
 		};
+	}
+	let loopGroupStates: Record<string, GraphLoopGroupState> | undefined;
+	if (storedIsPlainObject(rec.loopGroupStates)) {
+		for (const key of Object.keys(rec.loopGroupStates)) {
+			if (storedPrototypeUnsafe(key)) {
+				return {
+					ok: false,
+					reason: `workflow "${wfKey}" loopGroupStates key "${key}" uses a reserved JavaScript prototype property name`,
+				};
+			}
+		}
+		const cleanGroups = Object.create(null) as Record<string, GraphLoopGroupState>;
+		let hasGroups = false;
+		const activeGroups = new Set(edges.map((e) => e.loopGroup).filter((g): g is string => Boolean(g)));
+		for (const gid of activeGroups) {
+			const rawGst = Object.hasOwn(rec.loopGroupStates, gid) ? rec.loopGroupStates[gid] : undefined;
+			if (!storedIsPlainObject(rawGst)) continue;
+			const gst = rawGst as Partial<GraphLoopGroupState>;
+			const extraMax =
+				typeof gst.extraMax === "number" && Number.isFinite(gst.extraMax) && gst.extraMax > 0
+					? Math.floor(gst.extraMax)
+					: 0;
+			const runs = Math.max(0, Math.floor(storedFiniteOr(gst.runs, 0)));
+			if (runs > 0 || extraMax > 0) {
+				cleanGroups[gid] = {
+					runs,
+					...(extraMax > 0 ? { extraMax } : {}),
+				};
+				hasGroups = true;
+			}
+		}
+		if (hasGroups) loopGroupStates = cleanGroups;
 	}
 
 	const round = Math.max(1, Math.floor(storedFiniteOr(rec.round, 1)));
@@ -2385,6 +2819,7 @@ export function sanitizeStoredWorkflow(
 			nodeOrder,
 			edges,
 			edgeStates,
+			...(loopGroupStates ? { loopGroupStates } : {}),
 			...(typeof rec.retiredLoopRuns === "number" && Number.isFinite(rec.retiredLoopRuns) && rec.retiredLoopRuns > 0
 				? { retiredLoopRuns: Math.floor(rec.retiredLoopRuns) }
 				: {}),

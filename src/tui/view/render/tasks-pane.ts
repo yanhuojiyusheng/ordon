@@ -72,7 +72,7 @@ export function drawTasksPane(
 
 	const title = detailOpen
 		? tab === "workflows" && wfSel
-			? wfSel.node.kind === "run"
+			? wfSel.node.kind === "run" || wfSel.node.kind === "join"
 				? fill(lang, TXT.wf.gateOutputTitle, { wf: wfSel.wf.id, node: wfSel.node.id })
 				: fill(lang, wfDetailMode === "task" ? TXT.wf.nodeTaskTitle : TXT.wf.nodeOutputTitle, {
 						wf: wfSel.wf.id,

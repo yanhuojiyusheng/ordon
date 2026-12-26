@@ -161,11 +161,14 @@ export function cloneLiveWorkflowDefinitionNodes(existing: GraphWorkflowRecord):
 	const nodes: Record<string, GraphNodeInput> = Object.create(null);
 	for (const [nid, defNode] of Object.entries(definition.nodes)) {
 		const origNode = ownNode(existing, nid);
+		const isPureJoin = defNode.run === undefined && defNode.target === undefined && defNode.join !== undefined;
 		nodes[nid] = {
 			...(defNode.target !== undefined ? { target: defNode.target } : {}),
 			...(defNode.goal !== undefined ? { goal: defNode.goal } : {}),
 			...(defNode.run !== undefined ? { run: [...defNode.run] } : {}),
 			...(origNode?.integration !== undefined ? { integration: origNode.integration } : {}),
+			...(defNode.join !== undefined ? { join: defNode.join } : {}),
+			...(defNode.cancelRest === true ? { cancelRest: true } : {}),
 			...(defNode.title !== undefined ? { title: defNode.title } : {}),
 			...(defNode.context !== undefined ? { context: defNode.context } : {}),
 			...(defNode.files !== undefined ? { files: [...defNode.files] } : {}),
@@ -174,9 +177,11 @@ export function cloneLiveWorkflowDefinitionNodes(existing: GraphWorkflowRecord):
 			...(defNode.isolate !== undefined ? { isolate: defNode.isolate } : {}),
 			...(origNode?.contextMode !== undefined ? { contextMode: origNode.contextMode } : {}),
 			...(defNode.independent !== undefined ? { independent: defNode.independent } : {}),
-			// `pipe` is an agent-only field: run nodes carry `pipe: "none"` in the record, and re-injecting it here would make
-			// untouched run nodes fail compileNode ("only accepts run and integration") on any graph edit or clone.
-			...(defNode.run === undefined && origNode?.pipe && origNode.pipe !== "summary" ? { pipe: origNode.pipe } : {}),
+			// `pipe` is allowed on agent and pure join nodes: run nodes carry `pipe: "none"` in the record, and re-injecting it
+			// here would make untouched run nodes fail compileNode ("only accepts run and integration") on any graph edit or clone.
+			...((defNode.run === undefined || isPureJoin) && origNode?.pipe && origNode.pipe !== "summary"
+				? { pipe: origNode.pipe }
+				: {}),
 			...(defNode.refs !== undefined ? { refs: [...defNode.refs] } : {}),
 		};
 	}
@@ -218,13 +223,17 @@ export function mergePartialWorkflowNodes(
 		}
 		if (patch.run !== undefined) {
 			const nextIntegration = patch.integration ?? base.integration;
+			const nextJoin = patch.join ?? base.join;
+			const nextCancelRest = patch.cancelRest ?? base.cancelRest;
 			merged[nid] = {
 				run: Array.isArray(patch.run) ? [...patch.run] : patch.run,
 				...(nextIntegration !== undefined ? { integration: nextIntegration } : {}),
+				...(nextJoin !== undefined ? { join: nextJoin } : {}),
+				...(nextCancelRest !== undefined ? { cancelRest: nextCancelRest } : {}),
 			};
 			continue;
 		}
-		if (base.run !== undefined && patch.target !== undefined) {
+		if ((base.run !== undefined || (base.target === undefined && base.join !== undefined)) && patch.target !== undefined) {
 			merged[nid] = { ...patch };
 			continue;
 		}
@@ -248,6 +257,8 @@ export function mergePartialWorkflowNodes(
 		if (patch.independent !== undefined) next.independent = patch.independent;
 		if (patch.pipe !== undefined) next.pipe = patch.pipe;
 		if (patch.integration !== undefined) next.integration = patch.integration;
+		if (patch.join !== undefined) next.join = patch.join;
+		if (patch.cancelRest !== undefined) next.cancelRest = patch.cancelRest;
 		merged[nid] = next;
 	}
 	return merged;
@@ -273,11 +284,14 @@ export function cloneArchivedWorkflowDefinitionNodes(hist: GraphWorkflowHistoryR
 	const nodes: Record<string, GraphNodeInput> = Object.create(null);
 	for (const [nid, defNode] of Object.entries(snap.definition.nodes)) {
 		const origNode = Object.hasOwn(hist.topology.nodes, nid) ? hist.topology.nodes[nid] : undefined;
+		const isPureJoin = defNode.run === undefined && defNode.target === undefined && defNode.join !== undefined;
 		nodes[nid] = {
 			...(defNode.target !== undefined ? { target: defNode.target } : {}),
 			...(defNode.goal !== undefined ? { goal: defNode.goal } : {}),
 			...(defNode.run !== undefined ? { run: [...defNode.run] } : {}),
 			...(origNode?.integration !== undefined ? { integration: origNode.integration } : {}),
+			...(defNode.join !== undefined ? { join: defNode.join } : {}),
+			...(defNode.cancelRest === true ? { cancelRest: true } : {}),
 			...(defNode.title !== undefined ? { title: defNode.title } : {}),
 			...(defNode.files !== undefined ? { files: [...defNode.files] } : {}),
 			...(defNode.writeScope !== undefined ? { writeScope: [...defNode.writeScope] } : {}),
@@ -285,9 +299,10 @@ export function cloneArchivedWorkflowDefinitionNodes(hist: GraphWorkflowHistoryR
 			...(defNode.isolate !== undefined ? { isolate: defNode.isolate } : {}),
 			...(origNode?.contextMode !== undefined ? { contextMode: origNode.contextMode } : {}),
 			...(defNode.independent !== undefined ? { independent: defNode.independent } : {}),
-			// `pipe` is an agent-only field: run nodes carry `pipe: "none"` in the record, and re-injecting it here would make
-			// untouched run nodes fail compileNode ("only accepts run and integration") on any graph edit or clone.
-			...(defNode.run === undefined && origNode?.pipe && origNode.pipe !== "summary" ? { pipe: origNode.pipe } : {}),
+			// `pipe` is allowed on agent and pure join nodes (never on run nodes).
+			...((defNode.run === undefined || isPureJoin) && origNode?.pipe && origNode.pipe !== "summary"
+				? { pipe: origNode.pipe }
+				: {}),
 			...(defNode.refs !== undefined ? { refs: [...defNode.refs] } : {}),
 		};
 	}
@@ -553,9 +568,18 @@ export function liveWorkflowIsReadOnly(wf: Pick<GraphWorkflowRecord, "nodeOrder"
 export function archivedWorkflowIsReadOnly(hist: GraphWorkflowHistoryRecord): boolean | undefined {
 	if (hist.topology) {
 		const nodes = Object.values(hist.topology.nodes);
-		if (nodes.length > 0) return !nodes.some((node) => !node.readOnly && !(node.run && node.run.length > 0));
+		if (nodes.length > 0) {
+			return !nodes.some(
+				(node) =>
+					!node.readOnly &&
+					!(node.run && node.run.length > 0) &&
+					!(node.target === undefined && node.join !== undefined),
+			);
+		}
 	}
-	if (hist.nodeSummary.length > 0 && hist.nodeSummary.every((node) => node.kind === "run")) return true;
+	if (hist.nodeSummary.length > 0 && hist.nodeSummary.every((node) => node.kind === "run" || node.kind === "join")) {
+		return true;
+	}
 	return undefined;
 }
 
@@ -826,17 +850,62 @@ export function buildUpstreamPipeBlock(
 	wfHistoryMap: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
 	taskHistoryMap: ReadonlyMap<string, TaskHistoryRecord>,
 ): string | undefined {
-	const incoming = wf.edges.filter(
+	const directIncoming = wf.edges.filter(
 		(e) =>
 			e.to === node.id &&
 			ownEdgeStateOf(wf, e.id)?.token === "fired" &&
 			(!e.back || e.id === node.enteredVia || Boolean(node.enteredViaEdges?.includes(e.id))),
 	);
+	// Expand 0-token `kind === "join"` barrier/quorum nodes transparently so downstream consumers receive
+	// the actual upstream deliverables that satisfied (or, on a `fail` / back-edge route, failed) the join.
+	interface EffectivePipeHop {
+		edge: (typeof wf.edges)[number];
+		mode: "summary" | "full";
+		loopFeedback: boolean;
+	}
+	const effectiveHops: EffectivePipeHop[] = [];
+	const expandHop = (
+		edge: (typeof wf.edges)[number],
+		inheritedMode: "summary" | "full" | "none",
+		loopFeedback: boolean,
+		visitedJoins: Set<string>,
+	): void => {
+		const mode = edge.pipe ?? inheritedMode;
+		if (mode === "none") return;
+		const up = ownNode(wf, edge.from);
+		if (up && up.kind === "join") {
+			if (up.pipe === "none" || visitedJoins.has(up.id)) return;
+			const nextVisited = new Set(visitedJoins);
+			nextVisited.add(up.id);
+			const nextMode: "summary" | "full" =
+				edge.pipe !== undefined ? mode : up.pipe === "full" ? "full" : mode;
+			const wantFailedFeeders = edge.when === "fail" || loopFeedback;
+			const joinIncoming = wf.edges.filter((je) => {
+				if (je.back || je.to !== up.id) return false;
+				const tok = ownEdgeStateOf(wf, je.id)?.token;
+				if (wantFailedFeeders) {
+					if (tok !== "skipped") return false;
+					const src = ownNode(wf, je.from);
+					return Boolean(!src || src.state !== "skipped");
+				}
+				return tok === "fired";
+			});
+			if (joinIncoming.length > 0) {
+				for (const je of joinIncoming) {
+					expandHop(je, nextMode, loopFeedback, nextVisited);
+				}
+				return;
+			}
+		}
+		effectiveHops.push({ edge, mode, loopFeedback });
+	};
+	for (const edge of directIncoming) {
+		expandHop(edge, node.pipe, edge.back, new Set());
+	}
+
 	const entries: string[] = [];
 	const seen = new Set<string>();
-	for (const edge of incoming) {
-		const mode = edge.pipe ?? node.pipe;
-		if (mode === "none") continue;
+	for (const { edge, mode, loopFeedback } of effectiveHops) {
 		const key = `${edge.from}#${edge.ref ?? ""}`;
 		if (seen.has(key)) continue;
 		seen.add(key);
@@ -902,7 +971,7 @@ export function buildUpstreamPipeBlock(
 			}
 		}
 		const refTag = edge.ref ? ` · ref #${edge.ref}` : "";
-		const loopTag = edge.back ? " · loop feedback" : "";
+		const loopTag = loopFeedback ? " · loop feedback" : "";
 		const lines = [`- ${label}${verdictText}${refTag}${loopTag}`];
 		if (upstreamWs && upstreamWs.kind !== "root") {
 			const live = resolveLiveWorkspaceFromRef(host, upstreamWs);
@@ -993,7 +1062,12 @@ export function buildDownstreamGateBlock(
 			if (e.back || e.from !== curId) continue;
 			if (!isOrigin && e.when === "fail") continue;
 			const target = ownNode(wf, e.to);
-			if (!target || target.kind !== "run" || !target.run?.length) continue;
+			if (!target) continue;
+			if (target.kind === "join" && !queue.includes(target.id)) {
+				queue.push(target.id);
+				continue;
+			}
+			if (target.kind !== "run" || !target.run?.length) continue;
 			if (!seenGates.has(target.id)) {
 				seenGates.add(target.id);
 				gates.push(target);

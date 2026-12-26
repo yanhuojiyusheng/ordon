@@ -219,6 +219,128 @@ describe("loop-reentry-branch-reset", () => {
 			await deliver("r1", "c", "c 2", "pass");
 			await waitFor(() => wf().status === "awaiting_settlement", 10_000, "awaiting settlement");
 		});
+
+		it("shares one loopGroup budget across set-arrow back-edges (charging 1 run on merged parallel failures) and resumes cleanly via extendCycles", async () => {
+			const h = makeHarness("steward-shared-loop-group-", [
+				{ name: "w1", codename: "Ada", role: "worker" },
+				{ name: "r1", codename: "Mira", role: "reviewer" },
+				{ name: "r2", codename: "Felix", role: "reviewer" },
+			]);
+			const created = await h.rt.createWf("boss", {
+				nodes: {
+					repair: { target: "w1", goal: "Repair a.ts", writeScope: ["a.ts"] },
+					reviewA: { target: "r1", goal: "Review A" },
+					reviewB: { target: "r2", goal: "Review B" },
+				},
+				edges: [
+					"repair -> {reviewA, reviewB}",
+					"{reviewA, reviewB} -> repair (fail, max=2)",
+				],
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+			// Attempt 1: BOTH reviewA and reviewB fail in parallel -> drains & merges into ONE re-entry (shared group = 1/2, NOT 2/2!).
+			await h.waitForMemberRunning("w1");
+			expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "repair 1").ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "revA fail 1", { verdict: "fail" }).ok).toBe(true);
+			expect(h.deliverAs("r2", wf().nodes.reviewB!.taskId!, "revB fail 1", { verdict: "fail" }).ok).toBe(true);
+
+			await h.waitForMemberRunning("w1");
+			expect(wf().nodes.repair!.activations).toBe(2);
+			expect(wf().loopGroupStates?.g1?.runs).toBe(1);
+
+			// Attempt 2: reviewA passes, reviewB fails -> consumes 2nd shared unit (2/2) and launches repair #3.
+			expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "repair 2").ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "revA pass 2", { verdict: "pass" }).ok).toBe(true);
+			expect(h.deliverAs("r2", wf().nodes.reviewB!.taskId!, "revB fail 2", { verdict: "fail" }).ok).toBe(true);
+
+			await h.waitForMemberRunning("w1");
+			expect(wf().nodes.repair!.activations).toBe(3);
+			expect(wf().loopGroupStates?.g1?.runs).toBe(2);
+
+			// Attempt 3: reviewA fails while reviewB passes -> shared budget (2/2) is exhausted even though reviewA individually only failed once before!
+			expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "repair 3").ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "revA fail 3", { verdict: "fail" }).ok).toBe(true);
+			expect(h.deliverAs("r2", wf().nodes.reviewB!.taskId!, "revB pass 3", { verdict: "pass" }).ok).toBe(true);
+
+			await waitFor(() => wf().status === "blocked", 10_000, "shared loop budget blocked");
+			expect(wf().nodes.reviewA!.state).toBe("blocked");
+			expect(wf().nodes.reviewA!.blockReason).toContain("(2/2)");
+
+			// Extending cycles by +1 unlocks the shared group once (to 3, not +2) and resumes repair #4!
+			const resumed = await h.rt.updateWf("boss", { wfId, extendCycles: 1 });
+			expect(resumed.ok, resumed.message).toBe(true);
+			await h.waitForMemberRunning("w1");
+			expect(wf().loopGroupStates?.g1).toEqual({ runs: 3, extraMax: 1 });
+			expect(wf().nodes.repair!.activations).toBe(4);
+			expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "repair 4").ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "revA pass 4", { verdict: "pass" }).ok).toBe(true);
+			expect(h.deliverAs("r2", wf().nodes.reviewB!.taskId!, "revB pass 4", { verdict: "pass" }).ok).toBe(true);
+			await waitFor(() => wf().status === "awaiting_settlement", 10_000, "awaiting settlement after extend");
+		});
+
+		it("preempts running parallel loop siblings immediately when failFast is set on a back-edge", async () => {
+			const h = makeHarness("steward-failfast-backedge-", [
+				{ name: "w1", codename: "Ada", role: "worker" },
+				{ name: "r1", codename: "Mira", role: "reviewer" },
+				{ name: "r2", codename: "Felix", role: "reviewer" },
+			]);
+			let cancelledR2 = 0;
+			const realFinish = h.rt.finishTask.bind(h.rt);
+			h.rt.finishTask = async (actor, taskId, options) => {
+				if (options?.outcome === "cancelled" && h.rt.assignedTasks.get(taskId)?.target === "r2") {
+					cancelledR2 += 1;
+				}
+				return realFinish(actor, taskId, options);
+			};
+
+			const created = await h.rt.createWf("boss", {
+				nodes: {
+					repair: { target: "w1", goal: "Repair a.ts", writeScope: ["a.ts"] },
+					reviewA: { target: "r1", goal: "Fast review A" },
+					reviewB: { target: "r2", goal: "Slow review B" },
+				},
+				edges: [
+					"repair -> {reviewA, reviewB}",
+					"{reviewA, reviewB} -> repair (fail, max=1, failFast)",
+				],
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+			await h.waitForMemberRunning("w1");
+			expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "repair 1").ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+
+			// reviewA fails while reviewB is STILL running -> failFast cancels reviewB and immediately launches repair #2!
+			expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "fast fail", { verdict: "fail" }).ok).toBe(true);
+			await h.waitForMemberRunning("w1");
+			expect(cancelledR2).toBe(1);
+			expect(wf().nodes.repair!.activations).toBe(2);
+			expect(wf().nodes.reviewB!.state).toBe("waiting");
+			expect(wf().pendingLoopReentries).toBeUndefined();
+
+			// On round 2 (budget 1/1 spent), reviewA fails again while reviewB is running -> failFast preempts reviewB and blocks immediately!
+			expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "repair 2").ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "exhausted fail", { verdict: "fail" }).ok).toBe(true);
+			await waitFor(() => wf().status === "blocked", 10_000, "blocked immediately on failFast exhaustion");
+			expect(cancelledR2).toBe(2);
+			expect(wf().nodes.reviewB!.state).toBe("skipped");
+		});
 	});
 });
 

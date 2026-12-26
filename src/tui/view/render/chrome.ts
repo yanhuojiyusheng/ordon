@@ -251,7 +251,7 @@ export function drawBottomBar(
 			if (state.tasksTab === "workflows") {
 				const sel = workflowSelectedNode(snapshot.workflows ?? [], state.wf);
 				const mode: WfDetailMode = state.wfDetailMode ?? "output";
-				if (sel?.node.kind === "run") {
+				if (sel?.node.kind === "run" || sel?.node.kind === "join") {
 					hints = [
 						["Esc/q", K("back"), 0],
 						["↑↓", K("scrollLog"), 4],

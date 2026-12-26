@@ -897,7 +897,12 @@ function drawOverviewSelectedStrip(
 		dot,
 		[whoLabel, palette.style(node.pool ? "mdLink" : "text")],
 	];
-	const summary = node.kind === "run" && node.run?.length ? node.run.join(" ; ") : (node.goal ?? node.title);
+	const summary =
+		node.kind === "run" && node.run?.length
+			? node.run.join(" ; ")
+			: node.kind === "join"
+				? node.title
+				: (node.goal ?? node.title);
 	if (summary) segs.push(dot, [summary, palette.style("muted")]);
 	drawSegments(canvas, rect.x, rect.y, rect.w, segs, ascii);
 }

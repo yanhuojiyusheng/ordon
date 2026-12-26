@@ -792,4 +792,166 @@ describe("v3 edge parser & connected component compiler", () => {
 			expect(req.nodes.step?.readOnly).toBe(false);
 		}
 	});
+
+	it("expands set-arrow edge chains ({a, b} -> {c, d}), auto-assigns shared loopGroup on grouped max=N, and validates malformed groups & failFast", () => {
+		const [comp] = compileWorkflowComponents(
+			{
+				nodes: {
+					repair: { target: "w1", goal: "Repair", writeScope: ["src/a.ts"] },
+					checks: { run: ["echo ok"] },
+					reviewA: { target: "r1", goal: "Review A" },
+					reviewB: { target: "r2", goal: "Review B" },
+					acceptanceA: { target: "e1", goal: "Accept A" },
+					acceptanceB: { target: "e1", goal: "Accept B" },
+				},
+				edges: [
+					"repair -> checks -> {reviewA, reviewB} -> {acceptanceA, acceptanceB}",
+					"{checks, reviewA, reviewB, acceptanceA, acceptanceB} -> repair (fail, max=2, failFast)",
+				],
+			},
+			compileOpts(),
+		);
+		expect(comp).toBeTruthy();
+		expect(comp!.entryNodes).toEqual(["repair"]);
+		expect(comp!.outputNodes).toEqual(["acceptanceA", "acceptanceB"]);
+		expect(comp!.edges).toHaveLength(12);
+
+		const fwdPairs = comp!.edges.filter((e) => !e.back).map((e) => `${e.from}->${e.to}:${e.when}`);
+		expect(fwdPairs).toEqual([
+			"repair->checks:always",
+			"checks->reviewA:pass",
+			"checks->reviewB:pass",
+			"reviewA->acceptanceA:pass",
+			"reviewA->acceptanceB:pass",
+			"reviewB->acceptanceA:pass",
+			"reviewB->acceptanceB:pass",
+		]);
+
+		const backEdges = comp!.edges.filter((e) => e.back);
+		expect(backEdges).toHaveLength(5);
+		for (const b of backEdges) {
+			expect(b.to).toBe("repair");
+			expect(b.when).toBe("fail");
+			expect(b.max).toBe(2);
+			expect(b.failFast).toBe(true);
+			expect(b.loopGroup).toBe("g1");
+		}
+
+		// Syntax and semantic guardrails
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { a: { target: "w1", goal: "A" }, b: { target: "r1", goal: "B" } }, edges: ["{} -> b"] },
+				compileOpts(),
+			),
+		).toThrow(/empty endpoint group/);
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { a: { target: "w1", goal: "A" }, b: { target: "r1", goal: "B" } }, edges: ["{a, a} -> b"] },
+				compileOpts(),
+			),
+		).toThrow(/duplicate endpoint "a"/);
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { a: { target: "w1", goal: "A" }, b: { target: "r1", goal: "B" } }, edges: ["{a, b -> b"] },
+				compileOpts(),
+			),
+		).toThrow(/unmatched "\{"/);
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { a: { target: "w1", goal: "A" }, b: { target: "r1", goal: "B" } }, edges: ["a -> {b#r1}"] },
+				compileOpts(),
+			),
+		).toThrow(/"#ref" is only allowed on a source endpoint/);
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { a: { target: "r1", goal: "A" }, b: { target: "r2", goal: "B" } }, edges: ["a -> b (pass, failFast)"] },
+				compileOpts(),
+			),
+		).toThrow(/failFast outside a cycle/);
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: {
+						fix: { target: "w1", goal: "Fix", writeScope: ["src/a.ts"] },
+						r1: { target: "r1", goal: "R1" },
+						r2: { target: "r2", goal: "R2" },
+					},
+					edges: ["fix -> {r1, r2}", "r1 -> fix (fail, max=2, group=shared)", "r2 -> fix (fail, max=3, group=shared)"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/conflicting max bounds \(2 vs 3\)/);
+	});
+
+	it("compiles 0-token join/quorum/race barrier nodes and validates join cardinality & cancelRest invariants", () => {
+		const [comp] = compileWorkflowComponents(
+			{
+				nodes: {
+					repair: { target: "w1", goal: "Repair", writeScope: ["src/a.ts"] },
+					r1: { target: "r1", goal: "Review 1" },
+					r2: { target: "r2", goal: "Review 2" },
+					r3: { target: "e1", goal: "Review 3" },
+					quorumGate: { join: 2, cancelRest: true, title: "2-of-3 quorum" },
+					finalGate: { run: ["echo ok"], join: "all" },
+				},
+				edges: [
+					"repair -> {r1, r2, r3} -> quorumGate -> finalGate",
+					"{quorumGate, finalGate} -> repair (fail, max=2)",
+				],
+			},
+			compileOpts(),
+		);
+		expect(comp).toBeTruthy();
+		expect(comp!.nodes.quorumGate?.kind).toBe("join");
+		expect(comp!.nodes.quorumGate?.join).toBe(2);
+		expect(comp!.nodes.quorumGate?.cancelRest).toBe(true);
+		expect(comp!.nodes.finalGate?.kind).toBe("run");
+		expect(comp!.nodes.finalGate?.join).toBe("all");
+		expect(comp!.outputNodes).toEqual(["finalGate"]);
+
+		// Fail-closed validation checks
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { orphan: { join: "all" } } },
+				compileOpts(),
+			),
+		).toThrow(/requires at least one incoming forward edge/);
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: {
+						a: { target: "r1", goal: "A" },
+						b: { target: "r2", goal: "B" },
+						q: { join: 3 },
+					},
+					edges: ["{a, b} -> q"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/declares quorum join=3, which exceeds its 2 incoming forward edge/);
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: {
+						a: { target: "r1", goal: "A" },
+						b: { target: "r2", goal: "B", cancelRest: true },
+					},
+					edges: ["a -> b"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/cancelRest requires an explicit join policy/);
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: {
+						a: { target: "r1", goal: "A" },
+						bad: { join: "any", writeScope: ["src/a.ts"] },
+					},
+					edges: ["a -> bad"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/Join node "bad" only accepts join, cancelRest, title, and pipe/);
+	});
 });

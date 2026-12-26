@@ -102,7 +102,7 @@ export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
 				return { color: "muted", bold: false, dim: false, border: "double" };
 		}
 	}
-	const base = node.kind === "run" ? "single" : "rounded";
+	const base = node.kind === "run" || node.kind === "join" ? "single" : "rounded";
 	switch (node.state) {
 		case "running":
 			if (node.gateQueuePos !== undefined) {
@@ -325,7 +325,7 @@ export function drawWorkflowGraph(
 			}
 			canvas.drawBox(x, y, box.w, box.h, color, { kind: vis.border, fill: true, ascii });
 			// Keep rounded corners on dashed single-agent/external cards so `agent` (rounded), `pool` (double), and `run` (square) hold in every state.
-			if (!ascii && vis.border === "dashed" && node.kind !== "run" && !node.pool) {
+			if (!ascii && vis.border === "dashed" && node.kind !== "run" && node.kind !== "join" && !node.pool) {
 				canvas.setCell(x, y, "╭", color);
 				canvas.setCell(x + box.w - 1, y, "╮", color);
 				canvas.setCell(x, y + box.h - 1, "╰", color);

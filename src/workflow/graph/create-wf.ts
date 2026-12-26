@@ -383,11 +383,18 @@ function formatWorkflowPreview(
 		for (const id of comp.nodeOrder) {
 			const node = comp.nodes[id]!;
 			const padId = id.padEnd(idWidth);
+			if (node.kind === "join") {
+				const policy = node.join === "any" ? "any" : typeof node.join === "number" ? `quorum=${node.join}` : "all";
+				const fast = node.cancelRest ? ", cancelRest" : "";
+				lines.push(`    ${padId}  -> join (${policy}${fast}, 0-token barrier)`);
+				continue;
+			}
 			if (node.kind === "run") {
 				const cmds = node.run ?? [];
 				const integ = node.integration ? `, integration=${node.integration}` : "";
+				const joinTag = node.join !== undefined ? `, join=${node.join}${node.cancelRest ? "+cancelRest" : ""}` : "";
 				const runAccess = runNodeIsReadOnly(node, runBaseCwd) ? "read-only" : "writable";
-				lines.push(`    ${padId}  -> run (${cmds.length} ${cmds.length === 1 ? "cmd" : "cmds"}${integ}, 0-token host gate, ${runAccess})`);
+				lines.push(`    ${padId}  -> run (${cmds.length} ${cmds.length === 1 ? "cmd" : "cmds"}${integ}${joinTag}, 0-token host gate, ${runAccess})`);
 				continue;
 			}
 			const target = node.target ?? "?";
@@ -405,6 +412,7 @@ function formatWorkflowPreview(
 			if (!node.readOnly && node.isolate === false) tags.push("isolate=false");
 			if (node.independent) tags.push("independent");
 			if (nodeRequiresExplicitVerdict(tempWf, node)) tags.push("verdict required");
+			if (node.join !== undefined) tags.push(`join=${node.join}${node.cancelRest ? "+cancelRest" : ""}`);
 			if (node.writeScope && node.writeScope.length > 0) tags.push(`writeScope:${node.writeScope.length}`);
 			lines.push(`    ${padId}  -> ${targetLabel} (${tags.join(", ")})`);
 		}
@@ -415,12 +423,14 @@ function formatWorkflowPreview(
 				const fromTag = e.ref ? `${e.from}#${e.ref}` : e.from;
 				const guardTag = e.whenInferred ? `${e.when} [default]` : e.when;
 				const maxTag = e.max !== undefined ? `, max=${e.max}` : "";
+				const fastTag = e.failFast ? ", failFast" : "";
+				const groupTag = e.loopGroup ? `, group=${e.loopGroup}` : "";
 				const pipeTag = `, pipe=${e.pipe ?? "summary"}`;
 				const flags: string[] = [];
 				if (e.back) flags.push("[loop]");
 				if (!comp.nodes[e.from]) flags.push("[external]");
 				const flagTail = flags.length > 0 ? ` ${flags.join(" ")}` : "";
-				lines.push(`    ${fromTag} -> ${e.to} (${guardTag}${maxTag}${pipeTag})${flagTail}`);
+				lines.push(`    ${fromTag} -> ${e.to} (${guardTag}${maxTag}${fastTag}${groupTag}${pipeTag})${flagTail}`);
 			}
 		}
 
@@ -746,7 +756,7 @@ export async function createWfForHost(
 			if (overrideKeys.length > 0) {
 				const entryAgents = baseEntryNodes.filter((id) => {
 					const n = Object.hasOwn(finalNodes, id) ? finalNodes[id] : undefined;
-					return Boolean(n && n.run === undefined);
+					return Boolean(n && n.run === undefined && !(n.target === undefined && n.join !== undefined));
 				});
 				if (entryAgents.length !== 1) {
 					return {
@@ -777,7 +787,13 @@ export async function createWfForHost(
 		}
 
 		const missingGoalNodes = Object.entries(finalNodes)
-			.filter(([, def]) => def.run === undefined && (!def.goal || !def.goal.trim()))
+			.filter(
+				([, def]) =>
+					def.run === undefined &&
+					!(def.target === undefined && def.join !== undefined) &&
+					!def.independent &&
+					(!def.goal || !def.goal.trim()),
+			)
 			.map(([nid]) => nid);
 		if (missingGoalNodes.length > 0) {
 			return {

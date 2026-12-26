@@ -103,11 +103,13 @@ export function wfPillText(node: ViewWfNode, ascii = false): string {
 	const name =
 		node.kind === "run"
 			? `$${node.id}`
-			: node.kind === "external"
-				? node.label
-				: node.pool
-					? `${ascii ? "[P]" : "⊞"}${node.id}`
-					: node.id;
+			: node.kind === "join"
+				? `${ascii ? "&" : "⋈"}${node.id}`
+				: node.kind === "external"
+					? node.label
+					: node.pool
+						? `${ascii ? "[P]" : "⊞"}${node.id}`
+						: node.id;
 	const queueTag = isQueuedGate ? ` #${node.gateQueuePos}` : "";
 	const times = node.activations > 1 ? ` ${ascii ? "x" : "×"}${node.activations}` : "";
 	const exit = node.isOutput ? (ascii ? "#" : "⇥") : "";

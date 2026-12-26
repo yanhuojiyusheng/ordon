@@ -9,10 +9,12 @@ import { Type, type Static } from "typebox";
 import type { ContextMode } from "../rack/rack-protocol.ts";
 import { parseWriteScopeShorthand } from "../workflow/brief.ts";
 import {
+	MAX_GRAPH_NODES,
 	MAX_LOOP_BOUND,
 	MAX_RUN_COMMANDS,
 	MAX_WORKFLOW_REFS,
 	type GraphEdgeInput,
+	type GraphJoinPolicy,
 	type GraphNodeInput,
 	type GraphPipeMode,
 } from "../workflow/graph-model.ts";
@@ -85,6 +87,17 @@ const runCommandsSchema = Type.Union(
 	},
 );
 
+const joinPolicySchema = Type.Union(
+	[
+		Type.Enum(["all", "any"]),
+		Type.Integer({ minimum: 1, maximum: MAX_GRAPH_NODES }),
+	],
+	{
+		description:
+			'Multi-input join policy: "all" (every incoming branch must fire), "any" (1-of-N), or integer K (K-of-N quorum). Omit target & run for a 0-token barrier/quorum gate.',
+	},
+);
+
 export const wfNodeInputSchema = Type.Object(
 	{
 		...makeAgentStepProps(true, 'Member, department (routes to its manager), or in-scope pool (no "owner"/"boss")'),
@@ -94,11 +107,18 @@ export const wfNodeInputSchema = Type.Object(
 				description: "[run] Trial-merge check if base branch advanced",
 			}),
 		),
+		join: Type.Optional(joinPolicySchema),
+		cancelRest: Type.Optional(
+			Type.Boolean({
+				description:
+					"With join: cancel remaining in-flight upstream branches as soon as join passes (race/quorum) or fails (fail-fast)",
+			}),
+		),
 		pipe: Type.Optional(pipeSchema),
 	},
 	{
 		description:
-			"Either an Agent step ({ target, goal, ... } targeting a member, manager/department, or pool) OR a host 0-token shell gate ({ run: string | string[], integration? }).",
+			'An Agent step ({ target, goal, ... }), a host 0-token shell gate ({ run: string | string[], integration? }), or a 0-token barrier/quorum/race gate ({ join: "all" | "any" | K, cancelRest? }).',
 	},
 );
 
@@ -119,13 +139,24 @@ export const wfEdgeObjectSchema = Type.Object({
 	),
 	pipe: Type.Optional(barePipeSchema),
 	ref: Type.Optional(Type.String({ minLength: 1, description: "Source output slice label" })),
+	failFast: Type.Optional(
+		Type.Boolean({
+			description: "Cycle edge: cancel running parallel loop siblings and re-enter immediately on fail",
+		}),
+	),
+	group: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: "Shared cycle budget group id across multiple loop edges (auto-shared on \"{a, b} -> fix (fail, max=N)\")",
+		}),
+	),
 });
 
 export const wfEdgeInputSchema = Type.Union([
 	Type.String({
 		minLength: 1,
 		description:
-			'Arrow DSL: "a -> b -> c" or "from[/node|#ref] -> to [(always|pass|fail, max=1..5, pipe=summary|full|none)]" (from = nodeId or upstream <wfId>[/<nodeId>])',
+			'Arrow DSL: "a -> b -> c", set fan-out/in "{a, b} -> {c, d}", or "{g1, g2} -> fix (fail, max=1..5, failFast, pipe=summary|full|none)" (from = nodeId or upstream <wfId>[/<nodeId>]; grouped max=N shares one loop budget)',
 	}),
 	wfEdgeObjectSchema,
 ]);
@@ -271,7 +302,19 @@ const commonUpdateWfProps = {
 	edges: Type.Optional(
 		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
 			description:
-				"[in-flight graph edit, single wfId only] Full revised edge list (same DSL as create_wf; omit to inherit existing edges when only patching waiting nodes). Already-fired/traversed edges may be removed or rewired as long as the workflow stays one connected component.",
+				"[in-flight graph edit, single wfId only] Full revised edge list (same DSL as create_wf; mutually exclusive with addEdges/removeEdges; omit to inherit existing edges when only patching waiting nodes). Already-fired/traversed edges may be removed or rewired as long as the workflow stays one connected component.",
+		}),
+	),
+	addEdges: Type.Optional(
+		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
+			description:
+				"[in-flight graph edit, single wfId only] Incrementally add edge(s) (supports set-arrow DSL like \"draft -> {revA, revB}\"; mutually exclusive with full edges replacement).",
+		}),
+	),
+	removeEdges: Type.Optional(
+		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
+			description:
+				'[in-flight graph edit, single wfId only] Incrementally remove existing edge(s) matching "from -> to" or "{a, b} -> c [(when)]" (mutually exclusive with full edges replacement).',
 		}),
 	),
 	output: Type.Optional(outputSchema),
@@ -758,6 +801,8 @@ export function normalizeCreateWfRequest(
 					...(def.independent !== undefined ? { independent: def.independent } : {}),
 					...(def.pipe !== undefined ? { pipe: def.pipe as GraphPipeMode } : {}),
 					...(def.integration !== undefined ? { integration: def.integration } : {}),
+					...(def.join !== undefined ? { join: def.join as GraphJoinPolicy } : {}),
+					...(def.cancelRest !== undefined ? { cancelRest: def.cancelRest } : {}),
 				};
 			}
 			const coercedEdges: GraphEdgeInput[] =
@@ -858,6 +903,8 @@ export function normalizeCreateWfRequest(
 				...(def.independent !== undefined ? { independent: def.independent } : {}),
 				...(def.pipe !== undefined ? { pipe: def.pipe as GraphPipeMode } : {}),
 				...(def.integration !== undefined ? { integration: def.integration } : {}),
+				...(def.join !== undefined ? { join: def.join as GraphJoinPolicy } : {}),
+				...(def.cancelRest !== undefined ? { cancelRest: def.cancelRest } : {}),
 			};
 		}
 		const coercedEdges: GraphEdgeInput[] =

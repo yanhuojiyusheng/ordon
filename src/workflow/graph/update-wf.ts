@@ -19,6 +19,7 @@ import {
 	compileWorkflowComponents,
 	edgeMatchesOutcome,
 	effectiveEdgeMax,
+	effectiveEdgeProgress,
 	finalizeNodeAttempt,
 	formatContentRev,
 	isVerdictNode,
@@ -29,13 +30,16 @@ import {
 	MAX_TOTAL_LOOP_RUNS,
 	nodeBindingVersion,
 	nodeRequiresExplicitVerdict,
+	parseGraphEdge,
 	recordWorkflowContentRevision,
 	validateNodeId,
 	workflowHasMutableContent,
 	type CompiledComponent,
 	type GraphEdge,
+	type GraphEdgeInput,
 	type GraphEdgeOutcome,
 	type GraphEdgeState,
+	type GraphLoopGroupState,
 	type GraphNodeHandoffState,
 	type GraphNodeInput,
 	type GraphNodeRecord,
@@ -79,6 +83,7 @@ import { executeEffects } from "./effects.js";
 import {
 	advanceInLock,
 	edgeState,
+	loopGroupState,
 	newEffects,
 	ownEdgeStateOf,
 	routeCompletion,
@@ -110,21 +115,43 @@ function loopBlockedEdgesOfNode(wf: GraphWorkflowRecord, node: GraphNodeRecord):
 	return [];
 }
 
-function parseExtendEdgeKey(rawKey: string): { from: string; to: string; when?: GraphEdgeOutcome } | undefined {
+function parseExtendEdgeKey(
+	rawKey: string,
+):
+	| { kind: "group"; loopGroup: string }
+	| { kind: "edges"; pairs: Array<{ from: string; to: string; when?: GraphEdgeOutcome }> }
+	| undefined {
 	const trimmed = rawKey.trim();
-	const m = /^([^\s]+)\s*(?:->|→)\s*([^\s(]+)(?:\s*\(\s*(always|pass|fail)\s*\))?$/i.exec(trimmed);
-	if (!m) return undefined;
-	const from = m[1]!.trim();
-	const to = m[2]!.trim();
-	const when = m[3] ? (m[3].toLowerCase() as GraphEdgeOutcome) : undefined;
-	return { from, to, ...(when ? { when } : {}) };
+	if (/^group:/i.test(trimmed)) {
+		const gid = trimmed.slice(6).trim();
+		return gid ? { kind: "group", loopGroup: gid } : undefined;
+	}
+	try {
+		const hops = parseGraphEdge(trimmed);
+		if (hops.length === 0) return undefined;
+		const pairs: Array<{ from: string; to: string; when?: GraphEdgeOutcome }> = [];
+		for (const h of hops) {
+			if (h.max !== undefined || h.pipe !== undefined || h.failFast !== undefined || h.loopGroup !== undefined) {
+				return undefined;
+			}
+			let when: GraphEdgeOutcome | undefined;
+			if (h.when !== undefined) {
+				const w = h.when.toLowerCase();
+				if (w !== "always" && w !== "pass" && w !== "fail") return undefined;
+				when = w;
+			}
+			pairs.push({ from: h.from, to: h.to, ...(when ? { when } : {}) });
+		}
+		return { kind: "edges", pairs };
+	} catch {
+		return undefined;
+	}
 }
 
 function formatEdgeProgress(wf: GraphWorkflowRecord, e: GraphEdge): string {
-	const st = ownEdgeStateOf(wf, e.id);
-	const runs = st?.runs ?? 0;
-	const effMax = effectiveEdgeMax(e, st);
-	return `"${e.from} -> ${e.to}" (${runs}/${effMax ?? "?"})`;
+	const prog = effectiveEdgeProgress(wf, e);
+	const groupTag = e.loopGroup ? ` [group=${e.loopGroup}]` : "";
+	return `"${e.from} -> ${e.to}" (${prog.runs}/${prog.max ?? "?"})${groupTag}`;
 }
 
 /** Find max-bounded edge(s) lying on a common directed cycle with an unbounded edge (for self-healing hints). */
@@ -159,6 +186,11 @@ function findCycleBoundedEdges(wf: GraphWorkflowRecord, seed: GraphEdge): GraphE
 interface ExtendEdgeEntry {
 	edge: GraphEdge;
 	delta: number;
+	loopGroup?: string;
+}
+
+function budgetUnitOf(edge: Pick<GraphEdge, "id" | "loopGroup">): string {
+	return edge.loopGroup ? `group:${edge.loopGroup}` : `edge:${edge.id}`;
 }
 
 function resolveExtendCyclesPlan(
@@ -182,7 +214,7 @@ function resolveExtendCyclesPlan(
 		return val;
 	};
 
-	const planByEdgeId = new Map<string, ExtendEdgeEntry>();
+	const planByUnit = new Map<string, ExtendEdgeEntry>();
 
 	if (typeof extendCycles === "number") {
 		const delta = validateDelta(extendCycles, "value");
@@ -200,13 +232,13 @@ function resolveExtendCyclesPlan(
 			}
 		} else {
 			const exhausted = boundedEdges.filter((e) => {
-				const st = ownEdgeStateOf(wf, e.id);
-				const effMax = effectiveEdgeMax(e, st);
-				return effMax !== undefined && (st?.runs ?? 0) >= effMax;
+				const prog = effectiveEdgeProgress(wf, e);
+				return prog.max !== undefined && prog.runs >= prog.max;
 			});
+			const distinctUnits = new Set(boundedEdges.map(budgetUnitOf));
 			if (exhausted.length > 0) {
 				targets = exhausted;
-			} else if (boundedEdges.length === 1) {
+			} else if (distinctUnits.size === 1) {
 				targets = [boundedEdges[0]!];
 			} else {
 				return {
@@ -216,7 +248,12 @@ function resolveExtendCyclesPlan(
 				};
 			}
 		}
-		for (const edge of targets) planByEdgeId.set(edge.id, { edge, delta });
+		for (const edge of targets) {
+			const unit = budgetUnitOf(edge);
+			if (!planByUnit.has(unit)) {
+				planByUnit.set(unit, { edge, delta, ...(edge.loopGroup ? { loopGroup: edge.loopGroup } : {}) });
+			}
+		}
 	} else if (extendCycles && typeof extendCycles === "object" && !Array.isArray(extendCycles)) {
 		const entries = Object.entries(extendCycles);
 		if (entries.length === 0) {
@@ -234,34 +271,62 @@ function resolveExtendCyclesPlan(
 				return {
 					ok: false,
 					status: "error",
-					message: `Refused: invalid extendCycles edge key "${rawKey}" (expected "from -> to"). Bounded loop edges: ${boundedEdges.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`,
+					message: `Refused: invalid extendCycles edge key "${rawKey}" (expected "from -> to", "{a, b} -> to", or "group:<id>"). Bounded loop edges: ${boundedEdges.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`,
 				};
 			}
-			const matchedAny = wf.edges.filter(
-				(e) => e.from === parsed.from && e.to === parsed.to && (parsed.when === undefined || e.when === parsed.when),
-			);
-			if (matchedAny.length === 0) {
-				return {
-					ok: false,
-					status: "error",
-					message: `Refused: edge "${rawKey}" not found in workflow "${wf.id}". Bounded loop edges: ${boundedEdges.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`,
-				};
+			const matchedBounded: GraphEdge[] = [];
+			if (parsed.kind === "group") {
+				const groupHits = boundedEdges.filter((e) => e.loopGroup === parsed.loopGroup);
+				if (groupHits.length === 0) {
+					return {
+						ok: false,
+						status: "error",
+						message: `Refused: loop group "${parsed.loopGroup}" not found in workflow "${wf.id}". Bounded loop edges: ${boundedEdges.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`,
+					};
+				}
+				matchedBounded.push(...groupHits);
+			} else {
+				for (const pair of parsed.pairs) {
+					const matchedAny = wf.edges.filter(
+						(e) => e.from === pair.from && e.to === pair.to && (pair.when === undefined || e.when === pair.when),
+					);
+					if (matchedAny.length === 0) {
+						return {
+							ok: false,
+							status: "error",
+							message: `Refused: edge "${pair.from} -> ${pair.to}" not found in workflow "${wf.id}". Bounded loop edges: ${boundedEdges.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`,
+						};
+					}
+					const pairBounded = matchedAny.filter((e) => e.max !== undefined);
+					if (pairBounded.length === 0) {
+						const cycleBounds = findCycleBoundedEdges(wf, matchedAny[0]!);
+						const hint =
+							cycleBounds.length > 0
+								? `the cycle bound is on ${cycleBounds.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`
+								: `bounded loop edges in "${wf.id}": ${boundedEdges.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`;
+						return {
+							ok: false,
+							status: "error",
+							message: `Refused: edge "${pair.from} -> ${pair.to}" carries no max bound; ${hint}`,
+						};
+					}
+					matchedBounded.push(...pairBounded);
+				}
 			}
-			const matchedBounded = matchedAny.filter((e) => e.max !== undefined);
-			if (matchedBounded.length === 0) {
-				const cycleBounds = findCycleBoundedEdges(wf, matchedAny[0]!);
-				const hint =
-					cycleBounds.length > 0
-						? `the cycle bound is on ${cycleBounds.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`
-						: `bounded loop edges in "${wf.id}": ${boundedEdges.map((e) => formatEdgeProgress(wf, e)).join(", ")}.`;
-				return {
-					ok: false,
-					status: "error",
-					message: `Refused: edge "${parsed.from} -> ${parsed.to}" carries no max bound; ${hint}`,
-				};
-			}
+			const unitsInThisEntry = new Set<string>();
 			for (const edge of matchedBounded) {
-				const prev = planByEdgeId.get(edge.id);
+				const unit = budgetUnitOf(edge);
+				if (unitsInThisEntry.has(unit)) continue;
+				unitsInThisEntry.add(unit);
+				const prev = planByUnit.get(unit);
+				if (prev && edge.loopGroup && prev.delta !== delta) {
+					return {
+						ok: false,
+						status: "error",
+						message: `Refused: conflicting extendCycles deltas (${prev.delta} vs ${delta}) for shared loop group "${edge.loopGroup}".`,
+					};
+				}
+				if (prev && edge.loopGroup) continue;
 				const combined = (prev?.delta ?? 0) + delta;
 				if (combined > MAX_LOOP_BOUND) {
 					return {
@@ -270,7 +335,11 @@ function resolveExtendCyclesPlan(
 						message: `Refused: extendCycles for "${edge.from} -> ${edge.to}" exceeds the single-call maximum of +${MAX_LOOP_BOUND}.`,
 					};
 				}
-				planByEdgeId.set(edge.id, { edge, delta: combined });
+				planByUnit.set(unit, {
+					edge,
+					delta: combined,
+					...(edge.loopGroup ? { loopGroup: edge.loopGroup } : {}),
+				});
 			}
 		}
 	} else {
@@ -281,11 +350,11 @@ function resolveExtendCyclesPlan(
 		};
 	}
 
-	const plan = [...planByEdgeId.values()];
+	const plan = [...planByUnit.values()];
 	const retiredRuns = wf.retiredLoopRuns ?? 0;
 	for (const { edge, delta } of plan) {
-		const st = ownEdgeStateOf(wf, edge.id);
-		const currentEff = effectiveEdgeMax(edge, st)!;
+		const prog = effectiveEdgeProgress(wf, edge);
+		const currentEff = prog.max!;
 		const nextEff = currentEff + delta;
 		if (nextEff > MAX_TOTAL_LOOP_RUNS || retiredRuns + nextEff > MAX_TOTAL_LOOP_RUNS) {
 			const effectiveTotal = Math.max(nextEff, retiredRuns + nextEff);
@@ -301,11 +370,10 @@ function resolveExtendCyclesPlan(
 		const uncovered: string[] = [];
 		for (const [nodeId, edges] of loopBlockedByNode.entries()) {
 			for (const e of edges) {
-				const st = ownEdgeStateOf(wf, e.id);
-				const runs = st?.runs ?? 0;
-				const currentEff = effectiveEdgeMax(e, st)!;
-				const granted = planByEdgeId.get(e.id)?.delta ?? 0;
-				if (runs >= currentEff + granted) {
+				const prog = effectiveEdgeProgress(wf, e);
+				const currentEff = prog.max!;
+				const granted = planByUnit.get(budgetUnitOf(e))?.delta ?? 0;
+				if (prog.runs >= currentEff + granted) {
 					uncovered.push(`node "${nodeId}" (${formatEdgeProgress(wf, e)})`);
 				}
 			}
@@ -466,13 +534,15 @@ function edgeSemanticKey(edge: Pick<GraphEdge, "from" | "to" | "when">): string 
 }
 
 function formatGraphEdgeLabel(
-	edge: Pick<GraphEdge, "from" | "to" | "when" | "max" | "pipe" | "ref">,
+	edge: Pick<GraphEdge, "from" | "to" | "when" | "max" | "pipe" | "ref" | "failFast" | "loopGroup">,
 	fromNode?: Pick<GraphNodeRecord, "kind" | "readOnly">,
 ): string {
 	const src = edge.ref ? `${edge.from}/${edge.ref}` : edge.from;
 	const mods: string[] = [];
 	if (edge.when !== "always" || isVerdictNode(fromNode)) mods.push(edge.when);
 	if (edge.max !== undefined) mods.push(`max=${edge.max}`);
+	if (edge.failFast) mods.push("failFast");
+	if (edge.loopGroup) mods.push(`group=${edge.loopGroup}`);
 	if (edge.pipe) mods.push(`pipe=${edge.pipe}`);
 	return mods.length > 0 ? `${src} -> ${edge.to} (${mods.join(", ")})` : `${src} -> ${edge.to}`;
 }
@@ -480,6 +550,7 @@ function formatGraphEdgeLabel(
 export interface InFlightGraphTransitionPlan {
 	mergedNodes: Record<string, GraphNodeRecord>;
 	nextEdgeStates: Record<string, GraphEdgeState>;
+	nextLoopGroupStates?: Record<string, GraphLoopGroupState>;
 	nextRetiredLoopRuns?: number;
 	nextPendingLoopReentries?: Record<string, GraphPendingLoopReentry>;
 	addedEdges: string[];
@@ -587,19 +658,28 @@ export function planInFlightGraphTransition(
 					};
 				}
 			}
-			const effMax = effectiveEdgeMax(newEdge, prev.state);
-			if (effMax !== undefined && prev.state.runs > effMax) {
-				const extraNote = (prev.state.extraMax ?? 0) > 0 ? ` (base ${newEdge.max} + ${prev.state.extraMax} extended)` : "";
+			const prevProg = effectiveEdgeProgress(liveWf, prev.edge);
+			const nextExtra = newEdge.loopGroup
+				? (liveWf.loopGroupStates && Object.hasOwn(liveWf.loopGroupStates, newEdge.loopGroup)
+						? (liveWf.loopGroupStates[newEdge.loopGroup]?.extraMax ?? 0)
+						: 0)
+				: (prev.state.extraMax ?? 0);
+			const effMax = newEdge.max !== undefined ? newEdge.max + nextExtra : undefined;
+			const currentRuns = newEdge.loopGroup === prev.edge.loopGroup ? prevProg.runs : prev.state.runs;
+			if (effMax !== undefined && currentRuns > effMax) {
+				const extraNote = nextExtra > 0 ? ` (base ${newEdge.max} + ${nextExtra} extended)` : "";
 				return {
 					ok: false,
 					status: "blocked",
-					message: `Refused: edge "${formatGraphEdgeLabel(newEdge)}" already ran ${prev.state.runs} time(s), exceeding effective max=${effMax}${extraNote}.`,
+					message: `Refused: edge "${formatGraphEdgeLabel(newEdge)}" already ran ${currentRuns} time(s), exceeding effective max=${effMax}${extraNote}.`,
 				};
 			}
 			if (
 				prev.edge.max !== newEdge.max ||
 				prev.edge.pipe !== newEdge.pipe ||
 				prev.edge.ref !== newEdge.ref ||
+				prev.edge.failFast !== newEdge.failFast ||
+				prev.edge.loopGroup !== newEdge.loopGroup ||
 				prev.edge.back !== newEdge.back
 			) {
 				edgeMetaChanged = true;
@@ -649,12 +729,32 @@ export function planInFlightGraphTransition(
 		}
 	}
 
-	const removedEdges: string[] = [];
+	const activeNewGroups = new Set<string>();
+	for (const e of compiled.edges) {
+		if (e.loopGroup) activeNewGroups.add(e.loopGroup);
+	}
+	let nextLoopGroupStates: Record<string, GraphLoopGroupState> | undefined;
 	let removedLoopRuns = 0;
+	if (liveWf.loopGroupStates) {
+		const migratedGroups = Object.create(null) as Record<string, GraphLoopGroupState>;
+		let hasMigrated = false;
+		for (const [gid, gst] of Object.entries(liveWf.loopGroupStates)) {
+			if (!Object.hasOwn(liveWf.loopGroupStates, gid) || !gst) continue;
+			if (activeNewGroups.has(gid)) {
+				migratedGroups[gid] = { ...gst };
+				hasMigrated = true;
+			} else if (gst.runs > 0) {
+				removedLoopRuns += gst.runs;
+			}
+		}
+		if (hasMigrated) nextLoopGroupStates = migratedGroups;
+	}
+
+	const removedEdges: string[] = [];
 	for (const [key, { edge, state }] of oldEdgeByKey) {
 		if (!newEdgeByKey.has(key)) {
 			removedEdges.push(formatGraphEdgeLabel(edge));
-			if ((edge.back || edge.max !== undefined) && state.runs > 0) {
+			if (!edge.loopGroup && (edge.back || edge.max !== undefined) && state.runs > 0) {
 				removedLoopRuns += state.runs;
 			}
 		}
@@ -662,14 +762,27 @@ export function planInFlightGraphTransition(
 
 	const nextRetiredLoopRuns = (liveWf.retiredLoopRuns ?? 0) + removedLoopRuns;
 	let spentRoundLoopRuns = nextRetiredLoopRuns;
+	if (nextLoopGroupStates) {
+		for (const gid of activeNewGroups) {
+			const gst = Object.hasOwn(nextLoopGroupStates, gid) ? nextLoopGroupStates[gid] : undefined;
+			spentRoundLoopRuns += gst?.runs ?? 0;
+		}
+	}
 	for (const newEdge of compiled.edges) {
+		if (newEdge.loopGroup) continue;
 		if (!newEdge.back && newEdge.max === undefined) continue;
 		const st = nextEdgeStates[newEdge.id];
 		spentRoundLoopRuns += st?.runs ?? 0;
 	}
+	const checkedNewGroups = new Set<string>();
 	for (const newEdge of compiled.edges) {
 		if (oldEdgeByKey.has(edgeSemanticKey(newEdge))) continue;
 		if (!newEdge.back && newEdge.max === undefined) continue;
+		if (newEdge.loopGroup) {
+			if (checkedNewGroups.has(newEdge.loopGroup)) continue;
+			checkedNewGroups.add(newEdge.loopGroup);
+			if (liveWf.loopGroupStates && Object.hasOwn(liveWf.loopGroupStates, newEdge.loopGroup)) continue;
+		}
 		const addedCap = newEdge.max ?? 1;
 		if (spentRoundLoopRuns >= MAX_TOTAL_LOOP_RUNS || (nextRetiredLoopRuns > 0 && spentRoundLoopRuns + addedCap > MAX_TOTAL_LOOP_RUNS)) {
 			return {
@@ -799,6 +912,7 @@ export function planInFlightGraphTransition(
 		plan: {
 			mergedNodes,
 			nextEdgeStates,
+			...(nextLoopGroupStates ? { nextLoopGroupStates } : {}),
 			...(nextRetiredLoopRuns > 0 ? { nextRetiredLoopRuns } : {}),
 			...(nextPendingLoopReentries ? { nextPendingLoopReentries } : {}),
 			addedEdges,
@@ -859,12 +973,26 @@ export async function applyInFlightGraphPatchForHost(
 			message: `Refused: in-flight graph edits (nodes/edges/output/preview) cannot be combined with single-node fields (${forbiddenMixed.join(", ")}).`,
 		};
 	}
-	if (params.nodes === undefined && params.edges === undefined && params.output === undefined) {
+	if (params.edges !== undefined && (params.addEdges !== undefined || params.removeEdges !== undefined)) {
 		return {
 			ok: false,
 			status: "error",
 			wfId: cleanId,
-			message: "Refused: in-flight graph preview requires at least one of nodes, edges, or output.",
+			message: 'Refused: update_wf cannot combine full "edges" replacement with incremental "addEdges" or "removeEdges".',
+		};
+	}
+	if (
+		params.nodes === undefined &&
+		params.edges === undefined &&
+		params.addEdges === undefined &&
+		params.removeEdges === undefined &&
+		params.output === undefined
+	) {
+		return {
+			ok: false,
+			status: "error",
+			wfId: cleanId,
+			message: "Refused: in-flight graph edit requires at least one of nodes, edges, addEdges, removeEdges, or output.",
 		};
 	}
 	if (host.isPaused && params.preview !== true) {
@@ -950,9 +1078,12 @@ export async function applyInFlightGraphPatchForHost(
 						message: `Refused: cannot modify node "${id}" in graph edit because its state is "${existing.state}" (completed/blocked nodes are immutable; use single-node update_wf({ wfId: "${cleanId}", nodeId: "${id}", ... }) for running nodes).`,
 					};
 				}
+				const patchIsPureJoin =
+					patch.run === undefined && patch.target === undefined && patch.join !== undefined;
 				const switchesKind =
-					(patch.run !== undefined && existing.kind === "agent") ||
-					(patch.target !== undefined && existing.kind === "run");
+					(patch.run !== undefined && existing.kind !== "run") ||
+					(patch.target !== undefined && existing.kind !== "agent") ||
+					(patchIsPureJoin && existing.kind !== "join");
 				if (switchesKind) {
 					mergedNodeInputs[id] = { ...(patch as GraphNodeInput) };
 				} else {
@@ -999,13 +1130,59 @@ export async function applyInFlightGraphPatchForHost(
 		}
 	}
 
-	const effectiveEdges = params.edges !== undefined ? params.edges : baseDef.edges;
+	const hasIncrementalEdges = params.addEdges !== undefined || params.removeEdges !== undefined;
+	let effectiveEdges: string | GraphEdgeInput[] | undefined =
+		params.edges !== undefined ? params.edges : baseDef.edges;
+	if (hasIncrementalEdges) {
+		const coerceEdgeList = (raw: string | readonly GraphEdgeInput[] | undefined): GraphEdgeInput[] => {
+			if (raw === undefined) return [];
+			if (typeof raw === "string") return raw.trim() ? [raw] : [];
+			return [...raw];
+		};
+		const removedIdxSet = new Set<number>();
+		if (params.removeEdges !== undefined) {
+			const rawRemovals = coerceEdgeList(params.removeEdges);
+			for (const rawRule of rawRemovals) {
+				let specs: ReturnType<typeof parseGraphEdge>;
+				try {
+					specs = parseGraphEdge(rawRule);
+				} catch (error) {
+					return { ok: false, status: "error", wfId: cleanId, message: `Refused: ${(error as Error).message}` };
+				}
+				for (const spec of specs) {
+					const matchedIndices: number[] = [];
+					wf.edges.forEach((e, idx) => {
+						if (
+							e.from === spec.from &&
+							e.to === spec.to &&
+							(spec.when === undefined || e.when === spec.when)
+						) {
+							matchedIndices.push(idx);
+						}
+					});
+					if (matchedIndices.length === 0) {
+						return {
+							ok: false,
+							status: "error",
+							wfId: cleanId,
+							message: `Refused: removeEdges entry "${spec.from} -> ${spec.to}${spec.when ? ` (${spec.when})` : ""}" not found in workflow "${cleanId}".`,
+						};
+					}
+					for (const idx of matchedIndices) removedIdxSet.add(idx);
+				}
+			}
+		}
+		const baseEdgeStrings = baseDef.edges ?? [];
+		const keptBase: GraphEdgeInput[] = baseEdgeStrings.filter((_, idx) => !removedIdxSet.has(idx));
+		const addedList = coerceEdgeList(params.addEdges);
+		effectiveEdges = [...keptBase, ...addedList];
+	}
 	const effectiveOutput =
 		params.output !== undefined
 			? Array.isArray(params.output)
 				? params.output
 				: [params.output]
-			: params.edges === undefined && addedNodes.length === 0 && removedNodes.length === 0
+			: params.edges === undefined && !hasIncrementalEdges && addedNodes.length === 0 && removedNodes.length === 0
 				? baseDef.output
 				: undefined;
 
@@ -1167,6 +1344,11 @@ export async function applyInFlightGraphPatchForHost(
 		liveWf.outputNodes = [...compiled.outputNodes];
 		liveWf.edges = compiled.edges.map((e) => ({ ...e }));
 		liveWf.edgeStates = livePlan.plan.nextEdgeStates;
+		if (livePlan.plan.nextLoopGroupStates) {
+			liveWf.loopGroupStates = livePlan.plan.nextLoopGroupStates;
+		} else {
+			delete liveWf.loopGroupStates;
+		}
 		if (livePlan.plan.nextRetiredLoopRuns && livePlan.plan.nextRetiredLoopRuns > 0) {
 			liveWf.retiredLoopRuns = livePlan.plan.nextRetiredLoopRuns;
 		}
@@ -1245,6 +1427,8 @@ export async function updateWfForHost(
 	const hasGraphEdit =
 		params.nodes !== undefined ||
 		params.edges !== undefined ||
+		params.addEdges !== undefined ||
+		params.removeEdges !== undefined ||
 		params.output !== undefined ||
 		params.preview === true;
 
@@ -1695,10 +1879,17 @@ async function updateSingleWfForHost(
 			if (!rechecked.ok) return rechecked;
 
 			const extendedSummaries: string[] = [];
-			for (const { edge, delta } of rechecked.plan) {
-				const st = edgeState(liveWf, edge);
-				st.extraMax = (st.extraMax ?? 0) + delta;
-				extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+			for (const { edge, delta, loopGroup } of rechecked.plan) {
+				if (loopGroup) {
+					const gst = loopGroupState(liveWf, loopGroup);
+					gst.extraMax = (gst.extraMax ?? 0) + delta;
+					const prog = effectiveEdgeProgress(liveWf, edge);
+					extendedSummaries.push(`${edge.from} -> ${edge.to} [group=${loopGroup}]: ${prog.runs}/${prog.max} (+${delta})`);
+				} else {
+					const st = edgeState(liveWf, edge);
+					st.extraMax = (st.extraMax ?? 0) + delta;
+					extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+				}
 			}
 
 			if (targetNode && hasContractPatch) {
@@ -1803,10 +1994,17 @@ async function updateSingleWfForHost(
 			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
 			if (!rechecked.ok) return rechecked;
 			const summaries: string[] = [];
-			for (const { edge, delta } of rechecked.plan) {
-				const st = edgeState(liveWf, edge);
-				st.extraMax = (st.extraMax ?? 0) + delta;
-				summaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+			for (const { edge, delta, loopGroup } of rechecked.plan) {
+				if (loopGroup) {
+					const gst = loopGroupState(liveWf, loopGroup);
+					gst.extraMax = (gst.extraMax ?? 0) + delta;
+					const prog = effectiveEdgeProgress(liveWf, edge);
+					summaries.push(`${edge.from} -> ${edge.to} [group=${loopGroup}]: ${prog.runs}/${prog.max} (+${delta})`);
+				} else {
+					const st = edgeState(liveWf, edge);
+					st.extraMax = (st.extraMax ?? 0) + delta;
+					summaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+				}
 			}
 			liveWf.updatedAt = Date.now();
 			markDirty();
@@ -1932,10 +2130,17 @@ async function updateSingleWfForHost(
 			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
 			if (!rechecked.ok) return rechecked;
 			const summaries: string[] = [];
-			for (const { edge, delta } of rechecked.plan) {
-				const st = edgeState(liveWf, edge);
-				st.extraMax = (st.extraMax ?? 0) + delta;
-				summaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+			for (const { edge, delta, loopGroup } of rechecked.plan) {
+				if (loopGroup) {
+					const gst = loopGroupState(liveWf, loopGroup);
+					gst.extraMax = (gst.extraMax ?? 0) + delta;
+					const prog = effectiveEdgeProgress(liveWf, edge);
+					summaries.push(`${edge.from} -> ${edge.to} [group=${loopGroup}]: ${prog.runs}/${prog.max} (+${delta})`);
+				} else {
+					const st = edgeState(liveWf, edge);
+					st.extraMax = (st.extraMax ?? 0) + delta;
+					summaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+				}
 			}
 			if (hasContractPatch) applyNodeContractPatch(cur, params, parsedWriteScope, now);
 			liveWf.updatedAt = now;
@@ -2281,10 +2486,17 @@ async function rebindWorkflowNodeForHost(
 			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, liveLoopBlocked);
 			if (!rechecked.ok) return rechecked;
 			const extendedSummaries: string[] = [];
-			for (const { edge, delta } of rechecked.plan) {
-				const st = edgeState(liveWf, edge);
-				st.extraMax = (st.extraMax ?? 0) + delta;
-				extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+			for (const { edge, delta, loopGroup } of rechecked.plan) {
+				if (loopGroup) {
+					const gst = loopGroupState(liveWf, loopGroup);
+					gst.extraMax = (gst.extraMax ?? 0) + delta;
+					const prog = effectiveEdgeProgress(liveWf, edge);
+					extendedSummaries.push(`${edge.from} -> ${edge.to} [group=${loopGroup}]: ${prog.runs}/${prog.max} (+${delta})`);
+				} else {
+					const st = edgeState(liveWf, edge);
+					st.extraMax = (st.extraMax ?? 0) + delta;
+					extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+				}
 			}
 			cur.target = newTargetCanonical;
 			cur.bindingVersion = nodeBindingVersion(cur) + 1;

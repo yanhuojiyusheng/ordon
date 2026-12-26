@@ -77,6 +77,71 @@ export function drawWorkflowNodeOutputContent(input: {
 					? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
 					: wfStateWord(node, lang);
 
+	if (node.kind === "join") {
+		const roundPart = wf.round > 1 ? ` · ${fill(lang, TXT.wf.round, { round: wf.round, rework: wf.reworkCount })}` : "";
+		const actPart = node.activations > 1 ? ` · ${ascii ? "x" : "×"}${node.activations}` : "";
+		const headLine = `${stateIcon} ${node.id} · ${stateText}${roundPart}${actPart}`;
+		if (curY <= maxY) {
+			canvas.drawText(innerX, curY++, headLine, palette.style(vis.color, { bold: true }), innerW, true, ascii);
+		}
+		const policy = node.join === "any" ? "any" : typeof node.join === "number" ? `quorum ${node.join}` : "all";
+		const policyLine = `join: ${policy}${node.cancelRest ? " · cancelRest: true" : ""}${node.title ? ` · ${node.title}` : ""}`;
+		if (curY <= maxY) {
+			canvas.drawText(innerX, curY++, policyLine, palette.style("muted"), innerW, true, ascii);
+		}
+		if (node.blockReason && curY <= maxY) {
+			canvas.drawText(
+				innerX,
+				curY++,
+				`${pickLang(lang, TXT.wf.labelBlocked)}: ${node.blockReason}`,
+				palette.style("error"),
+				innerW,
+				true,
+				ascii,
+			);
+		} else if (node.outputSummary && curY <= maxY) {
+			canvas.drawText(
+				innerX,
+				curY++,
+				`${pickLang(lang, TXT.wf.labelOut)}: ${node.outputSummary}`,
+				palette.style("muted"),
+				innerW,
+				true,
+				ascii,
+			);
+		}
+		if (curY <= maxY) {
+			canvas.drawHLine(innerX, curY++, innerW, hLineChar, palette.style("borderMuted"));
+		}
+		const fwdIn = wf.edges.filter((e) => !e.back && e.to === node.id);
+		for (const e of fwdIn) {
+			if (curY > maxY) break;
+			const tokIcon =
+				e.token === "fired"
+					? ascii
+						? "v"
+						: "✓"
+					: e.token === "skipped"
+						? ascii
+							? "-"
+							: "⊘"
+						: ascii
+							? "o"
+							: "○";
+			const tokTone = e.token === "fired" ? "success" : "dim";
+			canvas.drawText(
+				innerX,
+				curY++,
+				`  ${tokIcon} ${e.from} ${ascii ? "->" : "→"} ${node.id} (${e.when} · ${e.token})`,
+				palette.style(tokTone, { dim: e.token !== "fired" }),
+				innerW,
+				true,
+				ascii,
+			);
+		}
+		return 0;
+	}
+
 	if (node.kind === "run") {
 		// Gate header metadata
 		const roundPart = wf.round > 1 ? ` · ${fill(lang, TXT.wf.round, { round: wf.round, rework: wf.reworkCount })}` : "";

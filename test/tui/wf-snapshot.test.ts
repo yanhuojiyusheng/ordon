@@ -416,4 +416,47 @@ describe("buildViewWorkflows", () => {
 		expect(archNode?.label).toBe("Evan");
 		expect(archNode?.executor).toBe("exp1");
 	});
+
+	it("normalizes 0-token join/quorum nodes and shared loopGroupStates edge progress across live and archived views", () => {
+		const live = [
+			makeLive("wf-join-loop", {
+				nodes: {
+					fix: { id: "fix", kind: "agent", state: "running", pipe: "summary", target: "w1", activations: 2, updatedAt: 2_000 },
+					r1: { id: "r1", kind: "agent", state: "waiting", pipe: "summary", target: "r1", readOnly: true, activations: 1, updatedAt: 1_500 },
+					r2: { id: "r2", kind: "agent", state: "waiting", pipe: "summary", target: "r1", readOnly: true, activations: 1, updatedAt: 1_500 },
+					gate: { id: "gate", kind: "join", state: "waiting", pipe: "summary", join: 2, cancelRest: true, title: "Quorum", activations: 1, updatedAt: 1_600 },
+				},
+				nodeOrder: ["fix", "r1", "r2", "gate"],
+				outputNodes: ["gate"],
+				edges: [
+					{ id: "e1", from: "fix", to: "r1", when: "always", back: false },
+					{ id: "e2", from: "fix", to: "r2", when: "always", back: false },
+					{ id: "e3", from: "r1", to: "gate", when: "pass", back: false },
+					{ id: "e4", from: "r2", to: "gate", when: "pass", back: false },
+					{ id: "e5", from: "gate", to: "fix", when: "fail", back: true, max: 2, failFast: true, loopGroup: "g1" },
+				],
+				edgeStates: {
+					e1: { token: "none", runs: 1 },
+					e2: { token: "none", runs: 1 },
+					e3: { token: "none", runs: 0 },
+					e4: { token: "none", runs: 0 },
+					e5: { token: "fired", runs: 1 },
+				},
+				loopGroupStates: {
+					g1: { runs: 1, extraMax: 1 },
+				},
+			}),
+		];
+		const [wf] = buildViewWorkflows({ live, history: [] }, TEAM, []);
+		const joinNode = wf?.nodes.find((n) => n.id === "gate");
+		expect(joinNode?.kind).toBe("join");
+		expect(joinNode?.join).toBe(2);
+		expect(joinNode?.cancelRest).toBe(true);
+		expect(joinNode?.label).toBe("⋈ quorum 2 · fast");
+		expect(wf?.definition?.nodes.gate).toEqual({ join: 2, cancelRest: true, title: "Quorum" });
+
+		const backEdge = wf?.edges.find((e) => e.id === "e5");
+		expect(backEdge?.runs).toBe(1);
+		expect(backEdge?.max).toBe(3); // base 2 + extraMax 1 from loopGroupStates
+	});
 });

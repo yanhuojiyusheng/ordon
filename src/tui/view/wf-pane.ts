@@ -503,6 +503,10 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 	const second: Segment[] = [];
 	if (node.kind === "run" && node.run?.length) {
 		second.push([`  ${pickLang(lang, TXT.wf.labelRun)}  `, palette.style("muted", { bold: true })], [node.run.join(" ; "), palette.style("text")]);
+	} else if (node.kind === "join") {
+		const policy = node.join === "any" ? "any" : typeof node.join === "number" ? `quorum ${node.join}` : "all";
+		const desc = `${policy}${node.cancelRest ? " · cancelRest" : ""}${node.title ? ` · ${node.title}` : ""}`;
+		second.push(["  join  ", palette.style("muted", { bold: true })], [desc, palette.style("text")]);
 	} else if (node.goal || node.title) {
 		second.push([`  ${pickLang(lang, TXT.wf.labelGoal)}  `, palette.style("muted", { bold: true })], [node.goal ?? node.title ?? "", palette.style("text")]);
 	} else if (node.kind === "external") {

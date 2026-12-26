@@ -354,11 +354,13 @@ export interface ViewWfNodeAttempt {
 /** One normalized, M13-redacted workflow node for the `k` pane Workflows graph. */
 export interface ViewWfNode {
 	id: string;
-	kind: "agent" | "run" | "external";
+	kind: "agent" | "run" | "join" | "external";
 	state: ViewWfNodeState;
-	/** Short middle-row label: executor codename (agent), `$ first command` (run), or upstream wf id (external). */
+	/** Short middle-row label: executor codename (agent), `$ first command` (run), `join ...` (join), or upstream wf id (external). */
 	label: string;
 	target?: string;
+	join?: "all" | "any" | number;
+	cancelRest?: boolean;
 	/** Monotonic execution-binding version (`>= 2` once rebound via `update_wf({ target })`). */
 	bindingVersion?: number;
 	/** Target display label while a cooperative handoff (`effective: "handoff"`) is waiting for the outgoing attempt to wrap up. */

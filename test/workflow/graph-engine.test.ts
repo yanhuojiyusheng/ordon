@@ -3280,4 +3280,191 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("supports 0-token race (join='any', cancelRest=true) auto-completing on the first winner and surfacing winner output in JSON", async () => {
+		const h = makeHarness("steward-graph-race-join-", [
+			{ name: "e1", codename: "Echo", role: "explorer" },
+			{ name: "e2", codename: "Nova", role: "explorer" },
+		]);
+		let cancelledE2 = 0;
+		const realFinish = h.rt.finishTask.bind(h.rt);
+		h.rt.finishTask = async (actor, taskId, options) => {
+			if (options?.outcome === "cancelled" && h.rt.assignedTasks.get(taskId)?.target === "e2") {
+				cancelledE2 += 1;
+			}
+			return realFinish(actor, taskId, options);
+		};
+
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				exp1: { target: "e1", goal: "Probe hypothesis A" },
+				exp2: { target: "e2", goal: "Probe hypothesis B" },
+				winner: { join: "any", cancelRest: true, title: "First root cause wins" },
+			},
+			edges: ["{exp1, exp2} -> winner"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("e1");
+		await h.waitForMemberRunning("e2");
+
+		const e1Task = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.exp1!.taskId!;
+		expect(h.deliverAs("e1", e1Task, "Found race condition in cache lock", { verdict: "pass" }).ok).toBe(true);
+
+		// Read-only pipeline auto-completes immediately once `winner` passes, preempting `e2` (status="completed", NOT "cancelled"!).
+		await waitFor(
+			() => readWorkflowHistory(h.paths).some((r) => r.id === wfId),
+			10_000,
+			"race workflow archived as completed",
+		);
+		expect(cancelledE2).toBe(1);
+		const archived = readWorkflowHistory(h.paths).find((r) => r.id === wfId)!;
+		expect(archived.status).toBe("completed");
+		expect(archived.nodeSummary.find((n) => n.id === "winner")?.state).toBe("passed");
+		expect(archived.nodeSummary.find((n) => n.id === "exp2")?.state).toBe("skipped");
+
+		const jsonSnap = JSON.parse(
+			h.rt.getWfText("boss", { wfId, format: "json", include: ["deliverables"] }),
+		) as { workflow?: { status: string; output?: { summary?: string } } };
+		expect(jsonSnap.workflow?.status).toBe("completed");
+		expect(jsonSnap.workflow?.output?.summary).toContain("Found race condition in cache lock");
+	});
+
+	it("evaluates 2-of-3 quorum join with cancelRest short-circuiting on both early fail and early pass, piping deliverables transparently through join", async () => {
+		const h = makeHarness("steward-graph-quorum-join-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+			{ name: "r3", codename: "Sora", role: "reviewer" },
+			{ name: "e1", codename: "Echo", role: "explorer" },
+		]);
+
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				repair: { target: "w1", goal: "Implement fix", writeScope: ["a.ts"] },
+				rev1: { target: "r1", goal: "Review 1" },
+				rev2: { target: "r2", goal: "Review 2" },
+				rev3: { target: "r3", goal: "Review 3" },
+				qGate: { join: 2, cancelRest: true },
+				accept: { target: "e1", goal: "Final acceptance" },
+			},
+			edges: [
+				"repair -> {rev1, rev2, rev3} -> qGate -> accept",
+				"{qGate, accept} -> repair (fail, max=2)",
+			],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		// Round 1: repair delivers -> 3 reviewers start -> rev1 & rev2 both fail while rev3 is still running!
+		// Quorum 2/3 is now impossible (0 + 1 < 2), so qGate preempts rev3 and routes fail back to repair #2!
+		await h.waitForMemberRunning("w1");
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		writeFileSync(join(wtPath, "a.ts"), "export const a = 2;\n", "utf8");
+		expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "draft v1").ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		await h.waitForMemberRunning("r3");
+
+		expect(h.deliverAs("r1", wf().nodes.rev1!.taskId!, "rev1: missing null check", { verdict: "fail" }).ok).toBe(true);
+		// After 1 fail (0 + 2 >= 2), quorum is still reachable, so repair has NOT re-entered yet.
+		expect(wf().nodes.repair!.activations).toBe(1);
+		expect(h.deliverAs("r2", wf().nodes.rev2!.taskId!, "rev2: edge case broken", { verdict: "fail" }).ok).toBe(true);
+
+		// 2 fails -> impossible to reach quorum 2 -> rev3 cancelled and repair #2 starts immediately with piped rev1 & rev2 feedback!
+		await h.waitForMemberRunning("w1");
+		expect(wf().nodes.repair!.activations).toBe(2);
+		const repair2Context = h.rt.assignedTasks.get(wf().nodes.repair!.taskId!)?.brief?.context ?? "";
+		expect(repair2Context).toContain("rev1: missing null check");
+		expect(repair2Context).toContain("rev2: edge case broken");
+
+		// Round 2: rev1 fails (still reachable), rev2 passes, rev3 passes -> quorum 2/3 met!
+		// qGate passes and transparently pipes rev2 & rev3 deliverables into `accept`!
+		writeFileSync(join(wtPath, "a.ts"), "export const a = 3;\n", "utf8");
+		expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "draft v2").ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		await h.waitForMemberRunning("r3");
+		expect(h.deliverAs("r1", wf().nodes.rev1!.taskId!, "rev1: nitpick", { verdict: "fail" }).ok).toBe(true);
+		expect(h.deliverAs("r2", wf().nodes.rev2!.taskId!, "rev2: solid fix", { verdict: "pass" }).ok).toBe(true);
+		expect(h.deliverAs("r3", wf().nodes.rev3!.taskId!, "rev3: verified clean", { verdict: "pass" }).ok).toBe(true);
+
+		await h.waitForMemberRunning("e1");
+		const acceptContext = h.rt.assignedTasks.get(wf().nodes.accept!.taskId!)?.brief?.context ?? "";
+		expect(acceptContext).toContain("[UPSTREAM]");
+		expect(acceptContext).toContain("rev2");
+		expect(acceptContext).toContain("rev3");
+
+		expect(h.deliverAs("e1", wf().nodes.accept!.taskId!, "accepted", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => wf().status === "awaiting_settlement", 10_000, "quorum workflow awaiting settlement");
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("supports incremental update_wf({ addEdges, removeEdges }) and lossless definition/fromWfId round-trip for join & loopGroup", async () => {
+		const h = makeHarness("steward-graph-incremental-edges-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+		]);
+
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				draft: { target: "w1", goal: "Write draft", writeScope: ["a.ts"] },
+				oldRev: { target: "r1", goal: "Old single review" },
+			},
+			edges: ["draft -> oldRev"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		// Mutual exclusion guard: cannot combine full `edges` with `addEdges`.
+		const badMix = await h.rt.updateWf("boss", {
+			wfId,
+			edges: ["draft -> oldRev"],
+			addEdges: ["oldRev -> draft (fail, max=1)"],
+		});
+		expect(badMix.ok).toBe(false);
+		expect(badMix.message).toContain('cannot combine full "edges" replacement');
+
+		// Incrementally swap `oldRev` for a 2-reviewer `join: "all"` barrier + shared loop back to `draft`!
+		const patched = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: {
+				oldRev: null,
+				revA: { target: "r1", goal: "Review A" },
+				revB: { target: "r2", goal: "Review B" },
+				gate: { join: "all", cancelRest: true },
+			},
+			removeEdges: "draft -> oldRev",
+			addEdges: [
+				"draft -> {revA, revB} -> gate",
+				"gate -> draft (fail, max=2, failFast)",
+			],
+		});
+		expect(patched.ok, patched.message).toBe(true);
+		const live = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(live.outputNodes).toEqual(["gate"]);
+		expect(live.nodes.gate?.kind).toBe("join");
+		expect(live.nodes.gate?.cancelRest).toBe(true);
+
+		// Export definition and clone via `fromWfId` -> preserves `join`, `cancelRest`, and `failFast`!
+		const defSnap = JSON.parse(h.rt.getWfText("boss", { wfId, format: "definition" })) as {
+			complete: boolean;
+			definition: { nodes: Record<string, { join?: unknown; cancelRest?: boolean }>; edges?: string[] };
+		};
+		expect(defSnap.complete).toBe(true);
+		expect(defSnap.definition.nodes.gate).toEqual({ join: "all", cancelRest: true });
+		expect(defSnap.definition.edges?.some((e) => e.includes("failFast"))).toBe(true);
+
+		const clonedPreview = await h.rt.createWf("boss", {
+			fromWfId: wfId,
+			preview: true,
+		});
+		expect(clonedPreview.ok, clonedPreview.message).toBe(true);
+		expect(clonedPreview.message).toContain("join (all, cancelRest, 0-token barrier)");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
 });

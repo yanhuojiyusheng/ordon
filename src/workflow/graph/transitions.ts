@@ -11,7 +11,7 @@
 import type { DeliverableDecisionBrief, DeliverableVerdict } from "../deliverable.js";
 import {
 	edgeMatchesOutcome,
-	effectiveEdgeMax,
+	effectiveEdgeProgress,
 	finalizeNodeAttempt,
 	formatContentRev,
 	isTerminalNodeState,
@@ -27,6 +27,7 @@ import {
 	type GraphEdge,
 	type GraphEdgeState,
 	type GraphEdgeToken,
+	type GraphLoopGroupState,
 	type GraphNodeRecord,
 	type GraphPendingLoopEntry,
 	type GraphPendingLoopReentry,
@@ -156,6 +157,42 @@ export function edgeState(wf: GraphWorkflowRecord, e: GraphEdge): GraphEdgeState
 		wf.edgeStates[e.id] = st;
 	}
 	return st;
+}
+
+export function loopGroupState(wf: GraphWorkflowRecord, groupId: string): GraphLoopGroupState {
+	wf.loopGroupStates ??= Object.create(null) as Record<string, GraphLoopGroupState>;
+	let gst = ownRecordValue(wf.loopGroupStates, groupId);
+	if (!gst) {
+		gst = { runs: 0 };
+		wf.loopGroupStates[groupId] = gst;
+	}
+	return gst;
+}
+
+function preemptRunningSiblings(ctx: TransitionCtx, wf: GraphWorkflowRecord, siblings: readonly GraphNodeRecord[], fx: Effects): void {
+	for (const sib of siblings) {
+		if (sib.state === "running" && sib.kind === "run") {
+			fx.abortRuns.push(sib.id);
+		}
+		if (sib.kind === "agent" && sib.taskId) {
+			if (sib.state === "running") {
+				fx.cancelTasks.push({ nodeId: sib.id, taskId: sib.taskId });
+				finalizeNodeAttempt(sib, sib.taskId, {
+					status: "cancelled",
+					finishedAt: ctx.now,
+					executor: sib.assignedMember,
+				});
+			}
+			sib.historyTaskIds = [...(sib.historyTaskIds ?? []), sib.taskId];
+			delete sib.taskId;
+			delete sib.assignedMember;
+			delete sib.pendingHandoff;
+		}
+		sib.state = "skipped";
+		clearRoundOutcome(sib);
+		sib.updatedAt = ctx.now;
+		skipOutgoing(wf, sib.id);
+	}
 }
 
 export function summarizeRoundNodes(wf: GraphWorkflowRecord): GraphRoundNodeSummary[] {
@@ -337,6 +374,12 @@ export function activateNode(
 	wf.activitySeq += 1;
 	clearRoundOutcome(node);
 
+	if (node.kind === "join") {
+		node.state = "passed";
+		node.verdict = "pass";
+		routeCompletion(ctx, wf, node, fx);
+		return true;
+	}
 	if (node.kind === "run") {
 		node.state = "running";
 		fx.runs.push({ nodeId: node.id, ...(triggerSender ? { triggerSender } : {}) });
@@ -496,16 +539,21 @@ export function computePendingReentryFrozenNodes(
 	return frozen;
 }
 
-export function formatLoopFeedbackBlock(wfId: string, back: GraphEdge, st: GraphEdgeState, detail: string): string {
-	const effMax = effectiveEdgeMax(back, st);
-	const bound = effMax !== undefined ? `${st.runs}/${effMax}` : `#${st.runs}`;
-	const header = `[workflow ${wfId} · loop ${back.from} → ${back.to} ${bound}]`;
+export function formatLoopFeedbackBlock(
+	wf: Pick<GraphWorkflowRecord, "id" | "edgeStates" | "loopGroupStates">,
+	back: GraphEdge,
+	detail: string,
+): string {
+	const prog = effectiveEdgeProgress(wf, back);
+	const bound = prog.max !== undefined ? `${prog.runs}/${prog.max}` : `#${prog.runs}`;
+	const header = `[workflow ${wf.id} · loop ${back.from} → ${back.to} ${bound}]`;
 	const clean = redactCommandSecrets(detail).trim();
 	return clean ? `${header}\n${clean}` : header;
 }
 
 function nodeDisplayLabel(codenameOf: (memberName: string) => string, node: GraphNodeRecord): string {
 	if (node.kind === "run") return "run gate";
+	if (node.kind === "join") return `join (${node.join ?? "all"})`;
 	const who = node.assignedMember ?? node.target;
 	return who ? codenameOf(who) : node.id;
 }
@@ -608,6 +656,14 @@ export function reenterLoop(
 		}
 		if (Object.keys(wf.pendingLoopReentries).length === 0) delete wf.pendingLoopReentries;
 	}
+	const isStrictlyInnerCycleEdge = (e: GraphEdge): boolean =>
+		body.has(e.from) &&
+		body.has(e.to) &&
+		e.from !== targetNodeId &&
+		e.to !== targetNodeId &&
+		reachable(innerAdj, e.to, e.from) &&
+		!liesOnHeaderCycle(e);
+
 	for (const e of wf.edges) {
 		if (backIdSet.has(e.id)) continue;
 		const st = edgeState(wf, e);
@@ -619,17 +675,29 @@ export function reenterLoop(
 		// Reset run counters ONLY on strictly inner cycles: the edge must remain on a cycle inside the body
 		// with `targetNodeId` removed (so outer-loop bound edges, even when not adjacent to `targetNodeId`, keep their
 		// count), and must not also lie on a cycle through the header (overlapping loops sharing the edge).
-		if (
-			body.has(e.from) &&
-			body.has(e.to) &&
-			e.from !== targetNodeId &&
-			e.to !== targetNodeId &&
-			reachable(innerAdj, e.to, e.from) &&
-			!liesOnHeaderCycle(e)
-		) {
+		if (isStrictlyInnerCycleEdge(e)) {
 			st.runs = 0;
 			delete st.extraMax;
 		}
+	}
+	if (wf.loopGroupStates) {
+		const edgesByGroup = new Map<string, GraphEdge[]>();
+		for (const e of wf.edges) {
+			if (!e.loopGroup) continue;
+			const list = edgesByGroup.get(e.loopGroup);
+			if (list) list.push(e);
+			else edgesByGroup.set(e.loopGroup, [e]);
+		}
+		for (const [gid, groupEdges] of edgesByGroup) {
+			if (
+				groupEdges.length > 0 &&
+				groupEdges.every((e) => !backIdSet.has(e.id) && isStrictlyInnerCycleEdge(e)) &&
+				Object.hasOwn(wf.loopGroupStates, gid)
+			) {
+				delete wf.loopGroupStates[gid];
+			}
+		}
+		if (Object.keys(wf.loopGroupStates).length === 0) delete wf.loopGroupStates;
 	}
 	const target = ownNodeEntry(wf, targetNodeId);
 	if (!target) return;
@@ -659,9 +727,20 @@ export function reenterLoop(
  * - If any queued entry exhausted its `max` budget, blocks the exhausted node(s) cleanly with a combined
  *   reason summarizing all sibling failures (without charging phantom runs to non-exhausted siblings).
  */
-function totalRoundLoopRuns(wf: Pick<GraphWorkflowRecord, "edges" | "edgeStates" | "retiredLoopRuns">): number {
+function totalRoundLoopRuns(
+	wf: Pick<GraphWorkflowRecord, "edges" | "edgeStates" | "loopGroupStates" | "retiredLoopRuns">,
+): number {
 	let sum = wf.retiredLoopRuns ?? 0;
+	const seenGroups = new Set<string>();
 	for (const e of wf.edges) {
+		if (e.loopGroup) {
+			if (!seenGroups.has(e.loopGroup)) {
+				seenGroups.add(e.loopGroup);
+				const gst = wf.loopGroupStates ? ownRecordValue(wf.loopGroupStates, e.loopGroup) : undefined;
+				sum += gst?.runs ?? 0;
+			}
+			continue;
+		}
 		if (!e.back && e.max === undefined) continue;
 		const st = ownRecordValue(wf.edgeStates, e.id);
 		sum += st?.runs ?? 0;
@@ -713,13 +792,12 @@ export function flushPendingLoopReentries(ctx: TransitionCtx, wf: GraphWorkflowR
 		const roundSpent = totalRoundLoopRuns(wf);
 		const exhaustedItems: Array<{ entry: GraphPendingLoopEntry; edge: GraphEdge; runs: number; effMax: number }> = [];
 		for (const item of validEntries) {
-			const st = edgeState(wf, item.edge);
-			const effMax = effectiveEdgeMax(item.edge, st);
-			if (item.entry.exhausted === true || (effMax !== undefined && st.runs >= effMax)) {
+			const prog = effectiveEdgeProgress(wf, item.edge);
+			if (item.entry.exhausted === true || (prog.max !== undefined && prog.runs >= prog.max)) {
 				exhaustedItems.push({
 					...item,
-					runs: st.runs,
-					effMax: effMax ?? st.runs,
+					runs: prog.runs,
+					effMax: prog.max ?? prog.runs,
 				});
 			} else if (roundSpent >= MAX_TOTAL_LOOP_RUNS) {
 				exhaustedItems.push({
@@ -768,15 +846,19 @@ export function flushPendingLoopReentries(ctx: TransitionCtx, wf: GraphWorkflowR
 			continue;
 		}
 
-		const blocks: string[] = [];
+		const chargedGroups = new Set<string>();
 		let triggerSender: string | undefined;
 		for (const item of validEntries) {
 			const st = edgeState(wf, item.edge);
 			st.runs += 1;
 			st.token = "fired";
-			blocks.push(formatLoopFeedbackBlock(wf.id, item.edge, st, item.entry.feedback));
+			if (item.edge.loopGroup && !chargedGroups.has(item.edge.loopGroup)) {
+				chargedGroups.add(item.edge.loopGroup);
+				loopGroupState(wf, item.edge.loopGroup).runs += 1;
+			}
 			if (item.entry.triggerSender) triggerSender = item.entry.triggerSender;
 		}
+		const blocks = validEntries.map((item) => formatLoopFeedbackBlock(wf, item.edge, item.entry.feedback));
 		reenterLoop(ctx, wf, targetId, backs, fx, blocks.join("\n\n"), triggerSender);
 		dirty = true;
 	}
@@ -805,14 +887,14 @@ export function routeCompletion(
 	const back = matched.find((e) => e.back);
 	if (back) {
 		const st = edgeState(wf, back);
-		const effMax = effectiveEdgeMax(back, st);
+		const prog = effectiveEdgeProgress(wf, back);
 		const roundSpent = totalRoundLoopRuns(wf);
-		const edgeExhausted = effMax !== undefined && st.runs >= effMax;
+		const edgeExhausted = prog.max !== undefined && prog.runs >= prog.max;
 		const roundExhausted = roundSpent >= MAX_TOTAL_LOOP_RUNS;
 		const isExhausted = edgeExhausted || roundExhausted;
 		const detail = redactCommandSecrets(failReason ?? node.outputSummary ?? "").trim();
 		const exhaustedReason = edgeExhausted
-			? `loop limit reached on ${back.from} -> ${back.to} (${st.runs}/${effMax})${detail ? `: ${detail}` : ""}`
+			? `loop limit reached on ${back.from} -> ${back.to} (${prog.runs}/${prog.max})${detail ? `: ${detail}` : ""}`
 			: roundExhausted
 				? `round loop ceiling reached on ${back.from} -> ${back.to} (${roundSpent}/${MAX_TOTAL_LOOP_RUNS})${detail ? `: ${detail}` : ""}`
 				: undefined;
@@ -840,6 +922,77 @@ export function routeCompletion(
 
 		const triggerSender = node.kind === "agent" ? node.assignedMember : undefined;
 		if (siblings.running.length > 0 || existingPending) {
+			if (back.failFast === true) {
+				// `failFast` back-edge: immediately interrupt running parallel loop siblings instead of draining them.
+				const pendingItems: Array<{ edge: GraphEdge; detail: string; sender?: string; exhausted?: boolean; fromNodeId: string }> = [];
+				if (existingPending) {
+					for (const pe of existingPending.entries) {
+						const peEdge = edgeById.get(pe.edgeId);
+						if (!peEdge || !peEdge.back || peEdge.to !== back.to || peEdge.id === back.id) continue;
+						const peProg = effectiveEdgeProgress(wf, peEdge);
+						pendingItems.push({
+							edge: peEdge,
+							detail: pe.feedback,
+							...(pe.triggerSender ? { sender: pe.triggerSender } : {}),
+							exhausted: pe.exhausted === true || (peProg.max !== undefined && peProg.runs >= peProg.max),
+							fromNodeId: pe.fromNodeId,
+						});
+					}
+					if (wf.pendingLoopReentries) {
+						delete wf.pendingLoopReentries[back.to];
+						if (Object.keys(wf.pendingLoopReentries).length === 0) delete wf.pendingLoopReentries;
+					}
+				}
+				const anyPendingExhausted = pendingItems.some((item) => item.exhausted === true);
+				if (isExhausted || anyPendingExhausted) {
+					preemptRunningSiblings(ctx, wf, siblings.running, fx);
+					const reason = exhaustedReason ?? `loop limit reached on ${back.from} -> ${back.to}`;
+					for (const item of pendingItems) {
+						if (!item.exhausted) continue;
+						const src = ownNodeEntry(wf, item.fromNodeId);
+						if (src) {
+							src.state = "blocked";
+							src.blockReason = reason;
+							src.blockedLoopEdges = [item.edge.id];
+							src.updatedAt = ctx.now;
+						}
+					}
+					node.state = "blocked";
+					node.blockReason = reason;
+					node.blockedLoopEdges = [back.id];
+					fx.blocked.push({ nodeId: node.id, reason });
+					return;
+				}
+				const allFiring = [
+					...pendingItems.map((p) => ({ edge: p.edge, detail: p.detail, sender: p.sender })),
+					{ edge: back, detail, sender: triggerSender },
+				];
+				const chargedGroups = new Set<string>();
+				let effectiveSender: string | undefined;
+				for (const item of allFiring) {
+					const itemSt = edgeState(wf, item.edge);
+					itemSt.runs += 1;
+					itemSt.token = "fired";
+					if (item.edge.loopGroup && !chargedGroups.has(item.edge.loopGroup)) {
+						chargedGroups.add(item.edge.loopGroup);
+						loopGroupState(wf, item.edge.loopGroup).runs += 1;
+					}
+					if (item.sender) effectiveSender = item.sender;
+				}
+				const mergedFeedback = allFiring
+					.map((item) => formatLoopFeedbackBlock(wf, item.edge, item.detail))
+					.join("\n\n");
+				reenterLoop(
+					ctx,
+					wf,
+					back.to,
+					allFiring.map((item) => item.edge),
+					fx,
+					mergedFeedback,
+					effectiveSender,
+				);
+				return;
+			}
 			const entry: GraphPendingLoopEntry = {
 				edgeId: back.id,
 				fromNodeId: node.id,
@@ -893,7 +1046,8 @@ export function routeCompletion(
 
 		st.runs += 1;
 		st.token = "fired";
-		const feedback = formatLoopFeedbackBlock(wf.id, back, st, detail);
+		if (back.loopGroup) loopGroupState(wf, back.loopGroup).runs += 1;
+		const feedback = formatLoopFeedbackBlock(wf, back, detail);
 		reenterLoop(ctx, wf, back.to, [back], fx, feedback, triggerSender);
 		return;
 	}
@@ -901,11 +1055,10 @@ export function routeCompletion(
 	// Check cycle budget on EVERY matched forward edge that carries `max=N` (e.g. `audit -> fix (fail, max=2)`).
 	const exhausted: Array<{ edge: GraphEdge; runs: number; effMax: number }> = [];
 	for (const e of matched) {
-		const st = edgeState(wf, e);
-		const effMax = effectiveEdgeMax(e, st);
-		if (effMax === undefined) continue;
-		if (st.runs >= effMax) {
-			exhausted.push({ edge: e, runs: st.runs, effMax });
+		const prog = effectiveEdgeProgress(wf, e);
+		if (prog.max === undefined) continue;
+		if (prog.runs >= prog.max) {
+			exhausted.push({ edge: e, runs: prog.runs, effMax: prog.max });
 		}
 	}
 	if (exhausted.length > 0) {
@@ -928,7 +1081,21 @@ export function routeCompletion(
 	// (`nodeRequiresExplicitVerdict`), so an unhandled fail verdict must block instead of settling.
 	const isVerdictGate =
 		isVerdictNode(node) || (node.kind === "agent" && outs.some((e) => e.when === "pass" || e.when === "fail"));
-	if (matched.length === 0 && isVerdictGate && node.verdict === "fail" && !isStandaloneReadOnlyEval) {
+	// When an upstream verdict node feeds an explicit `join` consumer via a forward `pass` edge, do not
+	// prematurely self-block on `fail`: mark the `pass` edge `"skipped"` so the downstream `join` evaluates
+	// its `all` / `any` / `quorum(K)` policy (and `cancelRest` / `fail` routing or fail-closed block).
+	const forwardsToExplicitJoin = outs.some((e) => {
+		if (e.back || e.when !== "pass") return false;
+		const dest = ownNodeEntry(wf, e.to);
+		return Boolean(dest && dest.join !== undefined);
+	});
+	if (
+		matched.length === 0 &&
+		isVerdictGate &&
+		node.verdict === "fail" &&
+		!isStandaloneReadOnlyEval &&
+		!forwardsToExplicitJoin
+	) {
 		const reason = failReason ?? `"${node.id}" returned fail and no outgoing edge handles fail`;
 		node.state = "blocked";
 		node.blockReason = reason;
@@ -947,6 +1114,9 @@ export function routeCompletion(
 		if (matched.includes(e)) {
 			st.token = "fired";
 			st.runs += 1;
+			if (e.loopGroup && e.max !== undefined) {
+				loopGroupState(wf, e.loopGroup).runs += 1;
+			}
 		} else {
 			st.token = "skipped";
 		}
@@ -961,6 +1131,197 @@ export function skipOutgoing(wf: GraphWorkflowRecord, nodeId: string): void {
 	}
 }
 
+/**
+ * Cancel/skip remaining pending upstream branches feeding `joinNodeId` when `cancelRest: true` resolves early.
+ * Only preempts upstream running/waiting nodes that exclusively serve `joinNodeId` (preserving shared ancestors
+ * that also feed other active/waiting downstream branches).
+ */
+function preemptJoinPendingUpstream(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	joinNodeId: string,
+	pendingEdges: readonly GraphEdge[],
+	fx: Effects,
+): void {
+	for (const pe of pendingEdges) {
+		edgeState(wf, pe).token = "skipped";
+	}
+	const rev = new Map<string, string[]>();
+	for (const e of wf.edges) {
+		if (e.back) continue;
+		const list = rev.get(e.to);
+		if (list) list.push(e.from);
+		else rev.set(e.to, [e.from]);
+	}
+	const candidates = new Set<string>();
+	const queue: string[] = [];
+	for (const pe of pendingEdges) {
+		const src = ownNodeEntry(wf, pe.from);
+		if (src && (src.state === "running" || src.state === "waiting") && pe.from !== joinNodeId && !candidates.has(pe.from)) {
+			candidates.add(pe.from);
+			queue.push(pe.from);
+		}
+	}
+	while (queue.length > 0) {
+		const cur = queue.shift()!;
+		for (const prevId of rev.get(cur) ?? []) {
+			if (prevId === joinNodeId || candidates.has(prevId)) continue;
+			const prevNode = ownNodeEntry(wf, prevId);
+			if (prevNode && (prevNode.state === "running" || prevNode.state === "waiting")) {
+				candidates.add(prevId);
+				queue.push(prevId);
+			}
+		}
+	}
+	if (candidates.size === 0) return;
+
+	// Fixed-point prune: drop any candidate that still has a live forward edge to a non-skipped branch outside `candidates` + `joinNodeId`.
+	let pruned = true;
+	while (pruned) {
+		pruned = false;
+		for (const uid of [...candidates]) {
+			const neededElsewhere = wf.edges.some((e) => {
+				if (e.back || e.from !== uid || e.to === joinNodeId) return false;
+				if (edgeState(wf, e).token === "skipped") return false;
+				if (candidates.has(e.to)) return false;
+				const dest = ownNodeEntry(wf, e.to);
+				return Boolean(dest && dest.state !== "skipped" && dest.state !== "cancelled");
+			});
+			if (neededElsewhere) {
+				candidates.delete(uid);
+				pruned = true;
+			}
+		}
+	}
+
+	const runningVictims: GraphNodeRecord[] = [];
+	for (const uid of candidates) {
+		const u = ownNodeEntry(wf, uid);
+		if (!u) continue;
+		if (u.state === "running") {
+			runningVictims.push(u);
+		} else if (u.state === "waiting") {
+			u.state = "skipped";
+			clearRoundOutcome(u);
+			u.updatedAt = ctx.now;
+			skipOutgoing(wf, u.id);
+		}
+	}
+	if (runningVictims.length > 0) {
+		preemptRunningSiblings(ctx, wf, runningVictims, fx);
+	}
+}
+
+function evaluateExplicitJoinNode(
+	ctx: TransitionCtx,
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
+	fwdIn: readonly GraphEdge[],
+	fx: Effects,
+): boolean {
+	const total = fwdIn.length;
+	const firedEdges: GraphEdge[] = [];
+	const skippedEdges: GraphEdge[] = [];
+	const pendingEdges: GraphEdge[] = [];
+	for (const e of fwdIn) {
+		const tok = edgeState(wf, e).token;
+		if (tok === "fired") firedEdges.push(e);
+		else if (tok === "skipped") skippedEdges.push(e);
+		else pendingEdges.push(e);
+	}
+
+	// Pure untaken-branch cascade: when every incoming edge was skipped solely because its upstream branch
+	// was skipped (never executed), propagate `skipped` without treating it as a verdict failure.
+	if (
+		pendingEdges.length === 0 &&
+		firedEdges.length === 0 &&
+		skippedEdges.length > 0 &&
+		skippedEdges.every((e) => {
+			const src = ownNodeEntry(wf, e.from);
+			return Boolean(src && src.state === "skipped");
+		})
+	) {
+		node.state = "skipped";
+		node.updatedAt = ctx.now;
+		skipOutgoing(wf, node.id);
+		return true;
+	}
+
+	const policy = node.join ?? "all";
+	const required =
+		policy === "all"
+			? total
+			: policy === "any"
+				? 1
+				: Math.min(total, Math.max(1, Math.floor(policy)));
+	const thresholdMet = firedEdges.length >= required;
+	const thresholdImpossible = firedEdges.length + pendingEdges.length < required;
+	const canResolve =
+		node.cancelRest === true ? thresholdMet || thresholdImpossible : pendingEdges.length === 0;
+	if (!canResolve) return false;
+
+	if (pendingEdges.length > 0) {
+		preemptJoinPendingUpstream(ctx, wf, node.id, pendingEdges, fx);
+	}
+
+	const policyLabel = policy === "all" ? "all" : policy === "any" ? "any" : `quorum ${required}`;
+	delete node.enteredVia;
+	delete node.enteredViaEdges;
+
+	if (thresholdMet) {
+		if (node.kind === "join") {
+			node.activations += 1;
+			node.updatedAt = ctx.now;
+			wf.activitySeq += 1;
+			clearRoundOutcome(node);
+			node.verdict = "pass";
+			node.state = "passed";
+			const passParts: string[] = [];
+			let sharedWs: GraphWorkspaceRef | undefined;
+			let wsConflict = false;
+			for (const fe of firedEdges) {
+				const src = ownNodeEntry(wf, fe.from);
+				if (src?.outputSummary?.trim() && passParts.length < 3) {
+					passParts.push(`[${src.id}] ${clipText(redactCommandSecrets(src.outputSummary.trim()), 140, "…")}`);
+				}
+				if (src?.workspace && !wsConflict) {
+					if (!sharedWs) sharedWs = src.workspace;
+					else if (sharedWs.path !== src.workspace.path) {
+						sharedWs = undefined;
+						wsConflict = true;
+					}
+				}
+			}
+			const summaryBody = passParts.length > 0 ? passParts.join(" | ") : `${policyLabel}: ${firedEdges.length}/${total} passed`;
+			node.outputSummary = clipText(summaryBody, MAX_UPSTREAM_SUMMARY_CHARS, "…");
+			if (sharedWs) node.workspace = { ...sharedWs };
+			else if (wf.workspace) node.workspace = { ...wf.workspace };
+			routeCompletion(ctx, wf, node, fx);
+			return true;
+		}
+		return activateNode(ctx, wf, node, fx);
+	}
+
+	const failedParts: string[] = [];
+	for (const se of skippedEdges) {
+		const src = ownNodeEntry(wf, se.from);
+		if (!src || src.state === "skipped") continue;
+		const text = (src.outputSummary ?? src.blockReason ?? "failed").trim();
+		if (text && failedParts.length < 4) {
+			failedParts.push(`[${src.id}] ${clipText(redactCommandSecrets(text), 160, "…")}`);
+		}
+	}
+	const failDetail = `join "${node.id}" (${policyLabel}: ${firedEdges.length}/${total} passed) failed${failedParts.length > 0 ? `: ${failedParts.join(" | ")}` : ""}`;
+	if (node.kind === "join") node.activations += 1;
+	node.updatedAt = ctx.now;
+	wf.activitySeq += 1;
+	clearRoundOutcome(node);
+	node.verdict = "fail";
+	node.state = "failed";
+	node.outputSummary = clipText(failDetail, MAX_UPSTREAM_SUMMARY_CHARS, "…");
+	routeCompletion(ctx, wf, node, fx, failDetail);
+	return true;
+}
 /** Advance joins to a fixed point: resolve external edges, activate entry nodes, skip all-null joins, activate satisfied joins. */
 export function advanceInLock(
 	ctx: TransitionCtx,
@@ -991,6 +1352,12 @@ export function advanceInLock(
 			if (!node || node.state !== "waiting") continue;
 			const fwdIn = wf.edges.filter((e) => e.to === id && !e.back);
 			if (fwdIn.length === 0) continue;
+			if (node.join !== undefined || node.kind === "join") {
+				if (evaluateExplicitJoinNode(ctx, wf, node, fwdIn, fx)) {
+					dirty = true;
+				}
+				continue;
+			}
 			const tokens = fwdIn.map((e) => edgeState(wf, e).token);
 			if (tokens.some((t) => t === "none") || tokens.every((t) => t === "skipped")) continue;
 			delete node.enteredVia;
@@ -1024,6 +1391,13 @@ export function advanceInLock(
 			if (frozenByPending.has(id)) continue;
 			const fwdIn = wf.edges.filter((e) => e.to === id && !e.back);
 			if (fwdIn.length === 0) continue;
+			if (node.join !== undefined || node.kind === "join") {
+				if (evaluateExplicitJoinNode(ctx, wf, node, fwdIn, fx)) {
+					changed = true;
+					dirty = true;
+				}
+				continue;
+			}
 			const tokens = fwdIn.map((e) => edgeState(wf, e).token);
 			if (tokens.some((t) => t === "none")) continue;
 			if (tokens.every((t) => t === "skipped")) {
@@ -1599,6 +1973,7 @@ export function applyReworkRoundInLock(
 	const edgeStates = Object.create(null) as Record<string, GraphEdgeState>;
 	for (const edge of component.edges) edgeStates[edge.id] = { token: "none", runs: 0 };
 	wf.edgeStates = edgeStates;
+	delete wf.loopGroupStates;
 	delete wf.retiredLoopRuns;
 	delete wf.pendingLoopReentries;
 	wf.edgeSeq = component.edgeSeq;

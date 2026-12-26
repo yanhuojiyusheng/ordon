@@ -13,6 +13,7 @@ import type { WriteScopeEntry } from "../../workflow/brief.js";
 import type { GateQueueEntryInfo } from "../../workflow/gate-queue.js";
 import {
 	effectiveEdgeMax,
+	effectiveEdgeProgress,
 	type GraphArchivedTopology,
 	type GraphRoundNodeSummary,
 	type GraphWorkflowHistoryRecord,
@@ -48,6 +49,11 @@ function runLabel(run: readonly string[] | undefined): string {
 	const first = flat(run?.[0]) ?? "";
 	const more = (run?.length ?? 0) > 1 ? ` (+${(run?.length ?? 1) - 1})` : "";
 	return `$ ${first}${more}`;
+}
+
+function joinLabel(join: "all" | "any" | number | undefined, cancelRest: boolean | undefined): string {
+	const policy = join === "any" ? "any" : typeof join === "number" ? `quorum ${join}` : "all";
+	return cancelRest ? `⋈ ${policy} · fast` : `⋈ ${policy}`;
 }
 
 interface Labeler {
@@ -140,17 +146,17 @@ function liveWorkflow(
 	}
 	const edges: ViewWfEdge[] = wf.edges.map((e) => {
 		const st = wf.edgeStates[e.id];
-		const effMax = effectiveEdgeMax(e, st);
+		const prog = effectiveEdgeProgress(wf, e);
 		return {
 			id: e.id,
 			from: e.from,
 			to: e.to,
 			when: e.when,
 			back: e.back,
-			...(effMax !== undefined ? { max: effMax } : {}),
+			...(prog.max !== undefined ? { max: prog.max } : {}),
 			...(e.ref ? { ref: flat(e.ref) } : {}),
 			token: st?.token ?? "none",
-			runs: st?.runs ?? 0,
+			runs: prog.runs,
 			...(pendingEdgeIds.has(e.id) ? { pendingReentry: true } : {}),
 		};
 	});
@@ -224,8 +230,10 @@ function liveWorkflow(
 			id,
 			kind: n.kind,
 			state: n.state,
-			label: n.kind === "run" ? runLabel(n.run) : agentLabel,
+			label: n.kind === "run" ? runLabel(n.run) : n.kind === "join" ? joinLabel(n.join, n.cancelRest) : agentLabel,
 			...(n.target ? { target: n.target, targetLabel: poolInfo ? poolInfo.name : L.codename(executor) } : {}),
+			...(n.join !== undefined ? { join: n.join } : {}),
+			...(n.cancelRest ? { cancelRest: true } : {}),
 			...(n.bindingVersion && n.bindingVersion > 1 ? { bindingVersion: n.bindingVersion } : {}),
 			...(handingOffTo ? { handingOffTo } : {}),
 			...(attempts ? { attempts } : {}),
@@ -332,8 +340,10 @@ function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWork
 			id: n.id,
 			kind: n.kind,
 			state: n.state,
-			label: n.kind === "run" ? runLabel(desc?.run) : agentLabel,
+			label: n.kind === "run" ? runLabel(desc?.run) : n.kind === "join" ? joinLabel(desc?.join, desc?.cancelRest) : agentLabel,
 			...(desc?.target ? { target: desc.target, targetLabel: poolInfo ? poolInfo.name : L.codename(executor) } : {}),
+			...(desc?.join !== undefined ? { join: desc.join } : {}),
+			...(desc?.cancelRest ? { cancelRest: true } : {}),
 			...(n.bindingVersion && n.bindingVersion > 1 ? { bindingVersion: n.bindingVersion } : {}),
 			...(attempts ? { attempts } : {}),
 			...(poolInfo ? { pool: poolInfo.name } : {}),

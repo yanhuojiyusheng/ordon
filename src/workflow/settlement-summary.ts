@@ -317,9 +317,31 @@ function computeSiblingOverlaps(inputs: readonly SettlementWorkflowInput[]): Map
 }
 
 function formatPrimarySummaryLine(wf: GraphWorkflowRecord, projectRoot: string | undefined): string | undefined {
-	const outputNodes = wf.outputNodes
+	const rawOutputNodes = wf.outputNodes
 		.map((id) => ownNodeOf(wf, id))
 		.filter((n): n is GraphNodeRecord => Boolean(n && n.state !== "skipped" && n.state !== "waiting"));
+	const outputNodes: GraphNodeRecord[] = [];
+	const pushExpanded = (n: GraphNodeRecord, visited: Set<string>): void => {
+		if (n.kind === "join" && !visited.has(n.id)) {
+			const nextVisited = new Set(visited);
+			nextVisited.add(n.id);
+			let expandedAny = false;
+			for (const e of wf.edges) {
+				if (e.back || e.to !== n.id || wf.edgeStates[e.id]?.token !== "fired") continue;
+				const src = ownNodeOf(wf, e.from);
+				if (src && src.state !== "skipped" && src.state !== "waiting") {
+					pushExpanded(src, nextVisited);
+					expandedAny = true;
+				}
+			}
+			if (expandedAny) {
+				outputNodes.push(n);
+				return;
+			}
+		}
+		outputNodes.push(n);
+	};
+	for (const n of rawOutputNodes) pushExpanded(n, new Set());
 	const candidates =
 		outputNodes.length > 0
 			? outputNodes

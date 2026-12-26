@@ -7,13 +7,14 @@
  */
 
 import {
-	effectiveEdgeMax,
+	effectiveEdgeProgress,
 	evaluateNodeContentFreshness,
 	formatContentRev,
 	latestWorkflowContentRevision,
 	lookupWorkflowContentRev,
 	type GraphContentRevision,
 	type GraphEdge,
+	type GraphLoopGroupState,
 	type GraphNodeRecord,
 	type GraphWorkflowBaseSync,
 	type GraphWorkflowRecord,
@@ -119,9 +120,17 @@ function describeNode(
 	const parts: string[] = [];
 	if (node.kind === "agent") {
 		parts.push(`${node.target ?? "?"}${node.readOnly ? " (ro)" : ""}`);
+		if (node.join !== undefined) {
+			parts.push(`join:${node.join}${node.cancelRest ? "+fast" : ""}`);
+		}
+	} else if (node.kind === "join") {
+		parts.push(`join: ${node.join ?? "all"}${node.cancelRest ? " (cancelRest)" : ""}`);
 	} else {
 		const cmds = node.run ?? [];
 		parts.push(`run: ${clip(cmds[0] ?? "", 40)}${cmds.length > 1 ? ` (+${cmds.length - 1})` : ""}`);
+		if (node.join !== undefined) {
+			parts.push(`join:${node.join}${node.cancelRest ? "+fast" : ""}`);
+		}
 	}
 	if (extra) parts.push(extra);
 	if (node.pendingHandoff) parts.push(`handing off → ${node.pendingHandoff.toTarget}`);
@@ -135,13 +144,19 @@ function describeNode(
 	return parts.join(" · ");
 }
 
-function edgeLine(edge: GraphEdge, wf: Pick<GraphWorkflowRecord, "edgeStates">): string {
+function edgeLine(
+	edge: GraphEdge,
+	wf: Pick<GraphWorkflowRecord, "edgeStates"> & { loopGroupStates?: Record<string, GraphLoopGroupState> },
+): string {
 	const label = edge.when === "always" ? "" : edge.when;
 	const ref = edge.ref ? `#${edge.ref}` : "";
-	const st = wf.edgeStates[edge.id];
-	const runs = st?.runs ?? 0;
-	const effMax = effectiveEdgeMax(edge, st);
-	const bound = effMax !== undefined ? ` ${runs}/${effMax}` : edge.back && runs > 0 ? ` ×${runs}` : "";
+	const prog = effectiveEdgeProgress(wf, edge);
+	const bound =
+		prog.max !== undefined
+			? ` ${prog.runs}/${prog.max}`
+			: edge.back && prog.runs > 0
+				? ` ×${prog.runs}`
+				: "";
 	const arrow = edge.back ? "↺" : "→";
 	return `${ref}─${label}${arrow} ${edge.to}${bound}`;
 }
@@ -192,13 +207,17 @@ export function renderWorkflowSummaryLine(
 			const who =
 				node.kind === "run"
 					? "run"
-					: options.describe?.(node) || node.assignedMember || node.target || "?";
+					: node.kind === "join"
+						? "join"
+						: options.describe?.(node) || node.assignedMember || node.target || "?";
 			runningLabels.push(`● ${id}(${who})`);
 		} else if (node.state === "blocked") {
 			const who =
 				node.kind === "run"
 					? "run"
-					: options.describe?.(node) || node.assignedMember || node.target || "?";
+					: node.kind === "join"
+						? "join"
+						: options.describe?.(node) || node.assignedMember || node.target || "?";
 			const reason = node.blockReason ? `: ${clip(node.blockReason, 48)}` : "";
 			blockedLabels.push(`✗ ${id}(${who})${reason}`);
 		}
@@ -241,6 +260,7 @@ export function renderWorkflowGraph(
 		contentSeq?: number;
 		contentRevisions?: GraphContentRevision[];
 		baseSync?: GraphWorkflowBaseSync;
+		loopGroupStates?: Record<string, GraphLoopGroupState>;
 	},
 	options: RenderGraphOptions = {},
 ): string {
