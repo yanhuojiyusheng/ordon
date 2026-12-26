@@ -424,6 +424,7 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 	const dot = [" · ", palette.style("dim")] as Segment;
 	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
 	const isQueuedPool = node.state === "running" && node.poolQueued === true;
+	const isHandingOff = node.state === "running" && Boolean(node.handingOffTo);
 	const runSince = node.state === "running" && !isQueuedGate && !isQueuedPool ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
 	const stateIcon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
 	const stateLabel = isQueuedGate
@@ -435,9 +436,11 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 			? fill(lang, TXT.wf.poolQueuedInspector, {
 					dur: wfClock(opts.now - (node.poolQueuedAt ?? node.updatedAt ?? opts.now)),
 				})
-			: runSince !== undefined
-				? `${wfStateWord(node, lang)} ${wfClock(opts.now - runSince)}`
-				: wfStateWord(node, lang);
+			: isHandingOff
+				? fill(lang, TXT.wf.handingOffInspector, { to: node.handingOffTo! })
+				: runSince !== undefined
+					? `${wfStateWord(node, lang)} ${wfClock(opts.now - runSince)}`
+					: wfStateWord(node, lang);
 	const head: Segment[] = [
 		[`${ascii ? ">" : "▸"} `, palette.style("accent", { bold: true })],
 		[`${stateIcon} ${node.id}`, palette.style(vis.color, { bold: true })],
@@ -493,6 +496,7 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 		head.push(dot, [whoText, palette.style("text", { bold: true })]);
 	}
 	if (node.taskId) head.push(dot, [node.taskId, palette.style("dim")]);
+	if (node.bindingVersion && node.bindingVersion > 1) head.push(dot, [`v${node.bindingVersion}`, palette.style("warning")]);
 	if (node.activations > 1) head.push(dot, [`${ascii ? "x" : "×"}${node.activations}`, palette.style("warning")]);
 	if (node.enteredVia) head.push(dot, [fill(lang, TXT.wf.via, { from: node.enteredVia }), palette.style("warning")]);
 
@@ -506,8 +510,16 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 	}
 
 	const third: Segment[] = [];
+	const attemptTrail =
+		node.attempts && (node.attempts.length > 1 || node.attempts.some((a) => a.status === "handing_off" || a.status === "handed_off"))
+			? node.attempts
+					.map((a) => `#${a.attempt} ${a.executorLabel}(${a.status}${a.verdict ? `:${a.verdict}` : ""})`)
+					.join(ascii ? " -> " : " → ")
+			: undefined;
 	if (node.blockReason) {
 		third.push([`  ${pickLang(lang, TXT.wf.labelBlocked)}  `, palette.style("error", { bold: true })], [node.blockReason, palette.style("error")]);
+	} else if (attemptTrail) {
+		third.push([`  ${pickLang(lang, TXT.wf.labelAttempts)}  `, palette.style("warning", { bold: true })], [attemptTrail, palette.style("muted")]);
 	} else if (node.outputSummary) {
 		third.push([`  ${pickLang(lang, TXT.wf.labelOut)}  `, palette.style("muted", { bold: true })], [node.outputSummary, palette.style("muted")]);
 	} else if (!wf.live && wf.reason) {

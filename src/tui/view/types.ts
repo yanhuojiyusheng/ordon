@@ -343,6 +343,14 @@ export interface GateOutputView {
 	entries: GateCheckLogEntry[];
 }
 
+export interface ViewWfNodeAttempt {
+	attempt: number;
+	bindingVersion: number;
+	executorLabel: string;
+	status: "running" | "handing_off" | "handed_off" | "done" | "failed" | "blocked" | "cancelled";
+	verdict?: "pass" | "fail";
+}
+
 /** One normalized, M13-redacted workflow node for the `k` pane Workflows graph. */
 export interface ViewWfNode {
 	id: string;
@@ -351,6 +359,12 @@ export interface ViewWfNode {
 	/** Short middle-row label: executor codename (agent), `$ first command` (run), or upstream wf id (external). */
 	label: string;
 	target?: string;
+	/** Monotonic execution-binding version (`>= 2` once rebound via `update_wf({ target })`). */
+	bindingVersion?: number;
+	/** Target display label while a cooperative handoff (`effective: "handoff"`) is waiting for the outgoing attempt to wrap up. */
+	handingOffTo?: string;
+	/** Ordered execution attempt lineage (rebinds, loop retries, and recoveries). */
+	attempts?: ViewWfNodeAttempt[];
 	/** Homogeneous pool name when this agent node dispatches through a `MemberPool` (`pool:<name>` or bare pool name). */
 	pool?: string;
 	/** True while this pool-targeted node's step task is waiting in the pool FIFO queue before a member claims it. */

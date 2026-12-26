@@ -2,4 +2,4 @@
   - **Parallel subgraphs**: Put disconnected nodes or closed-loop subgraphs in one `{ nodes, edges }` call (own `wfId`s, disjoint `writeScope`).
   - **Chains & joins**: `draft -> polish` (shared `wt/<wfId>`); `["p1 -> synth (always)", "p2 -> synth (always)"]`; `<wfId>[/node|#ref] -> next` or `refs`.
   - **Gates & loops**: 0-token `{ run }` + review (`work -> check -> eval`, `check -> work (fail, max=2)`, `eval -> work (fail, max=2)`; slow suites: `bg_task`).
-  - **Adapt**: `update_wf` amends contracts, unstarted nodes/edges, or `extendCycles`; `wfId` reworks/reshapes (never `talk`); `fromWfId` clones templates.
+  - **Adapt**: `update_wf` amends contracts, unstarted nodes/edges, `extendCycles`, or rebinds `target`; `wfId` reworks (never `talk`); `fromWfId` clones.

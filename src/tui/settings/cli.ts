@@ -74,7 +74,8 @@ export function parseSettingCliAssignment(
 			return { ok: true, patch: { bossDelivery: val }, display: `bossDelivery = ${val}` };
 		}
 		case "codemode":
-		case "readonlySandbox": {
+		case "readonlySandbox":
+		case "deptAutoCheckpoint": {
 			const b = parseBoolArg(val);
 			if (b === undefined) {
 				return { ok: false, message: pickLang(lang, { en: `${key} must be true | false`, zh: `${key} 仅支持 true | false` }) };
@@ -522,7 +523,7 @@ export function parseSettingCliAssignment(
 				};
 			}
 			const supportedList =
-				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / notifyCoalesceMs / view.motion / view.ascii";
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / deptAutoCheckpoint / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / notifyCoalesceMs / view.motion / view.ascii";
 			return {
 				ok: false,
 				message:
@@ -558,6 +559,7 @@ export function formatSettingsSummary(cfg: StewardConfig, configPath: string): s
 		`  bossDelivery                    ${cfg.bossDelivery}`,
 		`  codemode                        ${cfg.codemode}`,
 		`  readonlySandbox                 ${cfg.readonlySandbox}`,
+		`  deptAutoCheckpoint              ${cfg.deptAutoCheckpoint}`,
 		`  roleModels / managerModels      ${summarizeModelOverrides(cfg, lang)}`,
 		`  roleThinking / managerThinking  ${summarizeThinkingOverrides(cfg, lang)}`,
 		`  roleSkills / managerSkills      ${summarizeSkillOverrides(cfg, lang)}`,

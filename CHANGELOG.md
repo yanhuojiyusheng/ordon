@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **Decoupled Workflow Node Execution Binding & Live Executor Handoff**: Separated workflow nodes from their mutable execution binding (`bindingVersion`, `pendingHandoff`) and immutable per-activation attempt history (`attempts[]`) in `GraphNodeRecord`, and added `update_wf({ wfId, nodeId?, target, effective?: "handoff" | "next_attempt" | "now", handoffNote? })` so Boss and Managers can switch a node's executor across individuals, pools, and departments without rebuilding the workflow or losing `wt/<wfId>` work:
+  - `effective: "handoff"` (default) steers the outgoing executor to wrap up, intercepts its `deliver()` as an in-place handover (preserving downstream state and loop budgets), checkpoints `wt/<wfId>`, injects `[HANDOFF FROM ...]` context, and dispatches the incoming target on the same worktree (with automatic checkpoint cutover fallback on outgoing error/abort and immediate cutover for unclaimed pool-queued tickets);
+  - `effective: "next_attempt"` updates the binding silently for the next activation/re-entry without interrupting the running attempt;
+  - `effective: "now"` performs immediate deterministic host cutover with checkpoint preservation of disk edits and active plan progress, plus direct recovery for non-loop `blocked` nodes and atomic `target + extendCycles` unblocking for loop-blocked nodes;
+  - Enforces fail-closed capability and authority guards (write nodes refuse read-only targets; Boss direct-command gates apply to both incoming and outgoing targets).
+- **Parent Pipeline Worktree Inheritance on Manager Handoff**: When a write node inside an existing `wt/<parentWfId>` is handed off to a Department Manager, the Manager executes inside `wt/<parentWfId>` (with `worktree init` preserving that binding and `deliver()` refusing while child workflows or child worktrees remain open), and child workflows spawned by that Manager inherit `parentWorktreeId` — branching from and `--no-ff` merging back into `wt/<parentWfId>` without touching the standing `dept-*` branch before Boss squashes the complete worktree onto the root branch.
+- **Department / Parent Worktree Auto-Checkpoint Before Branching**: Added `config.deptAutoCheckpoint` (default `true`, exposed in `/steward settings` and `config.json`) and per-call `create_wf({ includeDeptChanges?: boolean })` to automatically checkpoint dirty project files on internal `dept-*` and inherited `wt/<parentWfId>` base worktrees before cutting subordinate worktrees so child branches inherit WIP cleanly without merge-back conflicts (never touching the user's root main repository).
+
+### Added
+
+- Surfaced live cooperative handoff badges (`handing off → <target>` in amber), binding version tags (`vN`), and multi-attempt execution lineage (`#1 Min(handed_off) → #2 Ada(done)`) across `get_wf` (text + JSON) and `/steward view` `[5] Workflows` (graph cards, node inspector, `c` code view, and node output detail).
+
 ## [0.8.10] - 2026-12-26
 
 ### Added

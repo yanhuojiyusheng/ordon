@@ -84,7 +84,7 @@ export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
 	if (node.pool) {
 		switch (node.state) {
 			case "running":
-				if (node.poolQueued) {
+				if (node.poolQueued || node.handingOffTo) {
 					return { color: "warning", bold: true, dim: false, border: "double" };
 				}
 				return { color: "accent", bold: true, dim: false, border: "double" };
@@ -107,6 +107,9 @@ export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
 		case "running":
 			if (node.gateQueuePos !== undefined) {
 				return { color: "warning", bold: true, dim: false, border: "dashed" };
+			}
+			if (node.handingOffTo) {
+				return { color: "warning", bold: true, dim: false, border: "heavy" };
 			}
 			return { color: "accent", bold: true, dim: false, border: "heavy" };
 		case "passed":
@@ -301,12 +304,13 @@ export function drawWorkflowGraph(
 			const selected = node.id === opts.selectedId;
 			const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
 			const isQueuedPool = node.state === "running" && node.poolQueued === true;
+			const isHandingOff = node.state === "running" && Boolean(node.handingOffTo);
 			const isQueued = isQueuedGate || isQueuedPool;
-			// Queued gates / pool tasks pulse at a distinct 900ms cadence in amber (`warning`), vs 600ms magenta (`accent`) for actively executing nodes.
+			// Queued gates / pool tasks / handing-off nodes pulse at a distinct 900ms cadence in amber (`warning`), vs 600ms magenta (`accent`) for actively executing nodes.
 			const breathe =
 				opts.motion &&
 				node.state === "running" &&
-				Math.floor(opts.now / (isQueued ? 900 : 600)) % 2 === 1;
+				Math.floor(opts.now / (isQueued || isHandingOff ? 900 : 600)) % 2 === 1;
 			const color: CellStyle = palette.style(vis.color, {
 				bold: vis.bold || selected,
 				...(vis.dim || breathe ? { dim: true } : {}),
@@ -363,9 +367,11 @@ export function drawWorkflowGraph(
 					? fill(lang, TXT.wf.poolQueuedCard, {
 							dur: wfClock(opts.now - (node.poolQueuedAt ?? node.updatedAt ?? opts.now)),
 						})
-					: runSince !== undefined
-						? wfClock(opts.now - runSince)
-						: wfStateWord(node, lang);
+					: isHandingOff
+						? fill(lang, TXT.wf.handingOffCard, { to: node.handingOffTo! })
+						: runSince !== undefined
+							? wfClock(opts.now - runSince)
+							: wfStateWord(node, lang);
 			if (node.activations > 1) status += ` ${ascii ? "x" : "×"}${node.activations}`;
 			const tailFree =
 				Boolean(node.isOutput) &&

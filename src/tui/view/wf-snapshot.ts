@@ -182,6 +182,29 @@ function liveWorkflow(
 			: [];
 		const via = viaList.length > 1 ? viaList.join(" + ") : (n.enteredVia ? edgeById.get(n.enteredVia)?.from : undefined);
 		const pendingFrom = pendingFromByTarget.get(id);
+		const handingOffTo = n.pendingHandoff?.toTarget
+			? (() => {
+					const destPool = L.poolOf(n.pendingHandoff.toTarget, undefined, id, wf.poolRoutes);
+					return destPool ? `pool:${destPool.name}` : (L.codename(n.pendingHandoff.toTarget) ?? n.pendingHandoff.toTarget);
+				})()
+			: undefined;
+		const attempts = n.attempts?.length
+			? n.attempts.map((a) => {
+					const destPool = !a.executor ? L.poolOf(a.boundTarget, undefined, id, wf.poolRoutes) : undefined;
+					const who = a.executor
+						? (L.codename(a.executor) ?? a.executor)
+						: destPool
+							? `pool:${destPool.name}`
+							: (L.codename(a.boundTarget) ?? a.boundTarget);
+					return {
+						attempt: a.attempt,
+						bindingVersion: a.bindingVersion,
+						executorLabel: who,
+						status: a.status,
+						...(a.verdict ? { verdict: a.verdict } : {}),
+					};
+				})
+			: undefined;
 		const scope = n.writeScope?.map(scopeText).filter(Boolean);
 		const gateResults: ViewWfGateResult[] | undefined = n.gateResults?.length
 			? n.gateResults.map((r) => ({
@@ -203,6 +226,9 @@ function liveWorkflow(
 			state: n.state,
 			label: n.kind === "run" ? runLabel(n.run) : agentLabel,
 			...(n.target ? { target: n.target, targetLabel: poolInfo ? poolInfo.name : L.codename(executor) } : {}),
+			...(n.bindingVersion && n.bindingVersion > 1 ? { bindingVersion: n.bindingVersion } : {}),
+			...(handingOffTo ? { handingOffTo } : {}),
+			...(attempts ? { attempts } : {}),
 			...(poolInfo ? { pool: poolInfo.name } : {}),
 			...(poolQueued ? { poolQueued: true, poolQueuedAt: taskTiming?.createdAt ?? n.updatedAt } : {}),
 			...(concreteExecutor ? { executor: concreteExecutor } : {}),
@@ -285,12 +311,31 @@ function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWork
 		// The archived topology persists the static node descriptor (`goal`, `writeScope` shorthand strings, ...), so the archived
 		// node must carry the same fields the live node does: dropping them blanked the goal and write scope in the k-pane/detail view.
 		const scope = desc?.writeScope?.map((s) => s.trim()).filter(Boolean);
+		const attempts = n.attempts?.length
+			? n.attempts.map((a) => {
+					const destPool = !a.executor ? L.poolOf(a.boundTarget, undefined, n.id) : undefined;
+					const who = a.executor
+						? (L.codename(a.executor) ?? a.executor)
+						: destPool
+							? `pool:${destPool.name}`
+							: (L.codename(a.boundTarget) ?? a.boundTarget);
+					return {
+						attempt: a.attempt,
+						bindingVersion: a.bindingVersion,
+						executorLabel: who,
+						status: a.status,
+						...(a.verdict ? { verdict: a.verdict } : {}),
+					};
+				})
+			: undefined;
 		return {
 			id: n.id,
 			kind: n.kind,
 			state: n.state,
 			label: n.kind === "run" ? runLabel(desc?.run) : agentLabel,
 			...(desc?.target ? { target: desc.target, targetLabel: poolInfo ? poolInfo.name : L.codename(executor) } : {}),
+			...(n.bindingVersion && n.bindingVersion > 1 ? { bindingVersion: n.bindingVersion } : {}),
+			...(attempts ? { attempts } : {}),
 			...(poolInfo ? { pool: poolInfo.name } : {}),
 			...(concreteExecutor ? { executor: concreteExecutor } : {}),
 			...(resolvedRole ? { role: resolvedRole } : {}),

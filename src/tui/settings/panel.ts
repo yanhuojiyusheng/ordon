@@ -240,6 +240,17 @@ export class StewardSettingsComponent extends Container {
 				values: ["true", "false"],
 			},
 			{
+				id: "deptAutoCheckpoint",
+				label: pickLang(lang, { en: "Dept Worktree Auto-Checkpoint", zh: "部门工作树切出前自动快照" }),
+				description:
+					pickLang(lang, {
+						en: "Auto-checkpoint dirty department/parent worktrees before branching child worktrees (never touches root repo)",
+						zh: "从部门或父流水线工作树切出子工作树前自动快照未提交改动，让下级完整继承现场（绝不触碰根主仓）",
+					}),
+				currentValue: cfg.deptAutoCheckpoint ? "true" : "false",
+				values: ["true", "false"],
+			},
+			{
 				id: "roleModels",
 				label: pickLang(lang, { en: "Role & Manager Models", zh: "角色与分级部长模型" }),
 				description:
@@ -353,6 +364,7 @@ export class StewardSettingsComponent extends Container {
 		this.settingsList.updateValue("bossDelivery", cfg.bossDelivery);
 		this.settingsList.updateValue("codemode", cfg.codemode ? "true" : "false");
 		this.settingsList.updateValue("readonlySandbox", cfg.readonlySandbox ? "true" : "false");
+		this.settingsList.updateValue("deptAutoCheckpoint", cfg.deptAutoCheckpoint ? "true" : "false");
 		this.settingsList.updateValue("roleModels", summarizeModelOverrides(cfg, lang));
 		this.settingsList.updateValue("roleThinking", summarizeThinkingOverrides(cfg, lang));
 		this.settingsList.updateValue("roleSkills", summarizeSkillOverrides(cfg, lang));
@@ -394,6 +406,9 @@ export class StewardSettingsComponent extends Container {
 				return;
 			case "readonlySandbox":
 				this.applyAndSync({ readonlySandbox: newValue === "true" });
+				return;
+			case "deptAutoCheckpoint":
+				this.applyAndSync({ deptAutoCheckpoint: newValue === "true" });
 				return;
 			case "view.motion":
 				this.applyAndSync({ view: { motion: newValue === "off" ? "off" : "on" } });

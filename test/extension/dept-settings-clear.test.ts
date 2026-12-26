@@ -254,8 +254,8 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			expect(rt.config.memberCompaction.bili, "Enter in the interactive panel toggles bili immediately").toBe(true);
 			expect(comp.render(100).join("\n").includes("✓ applied(project)"), "the bottom status line must show the hot-apply feedback").toBeTruthy();
 
-			// Navigate straight down to maxTeamSize (index 2 -> index 12, ten down presses)
-			for (let i = 0; i < 10; i += 1) comp.handleInput("\x1b[B");
+			// Navigate straight down to maxTeamSize (index 2 -> index 13, eleven down presses)
+			for (let i = 0; i < 11; i += 1) comp.handleInput("\x1b[B");
 			expect(comp.render(100).join("\n").includes("团队人数硬上限"), "the cursor must land on the maxTeamSize item").toBeTruthy();
 			// Right steps +5 (15 -> 20), left steps -5 (20 -> 15)
 			comp.handleInput("\x1b[C");
@@ -277,7 +277,7 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			comp.handleInput("\r");
 			expect(rt.config.maxTeamSize, "digits-only input must filter non-digit characters and submit 24").toBe(24);
 
-			// Two rows further down to the department-direct-report reminder count (index 12 -> index 14), then exercise left/right stepping
+			// Two rows further down to the department-direct-report reminder count (index 13 -> index 15), then exercise left/right stepping
 			comp.handleInput("\x1b[B");
 			comp.handleInput("\x1b[B");
 			expect(comp.render(100).join("\n").includes("划分部门直属提醒人数"), "the cursor must land on the department direct-report reminder item").toBeTruthy();
@@ -286,7 +286,7 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			comp.handleInput("\x1b[D");
 			expect(rt.config.directSpanRemindThreshold, "the left arrow must step -1 (8 -> 7)").toBe(7);
 
-			// Up to the role and tiered-manager model (index 14 -> index 9, five up presses), Enter opens the multi-tier manager submenu
+			// Up to the role and tiered-manager model (index 15 -> index 10, five up presses), Enter opens the multi-tier manager submenu
 			for (let i = 0; i < 5; i += 1) comp.handleInput("\x1b[A");
 			comp.handleInput("\r");
 			const roleSubScreen = comp.render(100).join("\n");

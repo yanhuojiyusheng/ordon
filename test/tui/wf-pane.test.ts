@@ -1517,4 +1517,118 @@ describe("k pane [5] Workflows tab", () => {
 		}
 		expect(rendered.join("\n")).toContain("TAIL_MARKER_999");
 	});
+
+	it("surfaces cooperative handoff badges (handingOffTo), binding version vN, and multi-attempt lineage across graph cards, inspector, code view, and node detail", () => {
+		const team: Team = {
+			version: 1,
+			createdAt: new Date(NOW - 200_000).toISOString(),
+			root: "/tmp/wf-handoff",
+			members: {
+				m1: { name: "m1", codename: "Min", role: "worker", department: "", sessionFile: "", hiredAt: new Date(NOW - 100_000).toISOString(), generation: 1 },
+				m2: { name: "m2", codename: "Kai", role: "worker", department: "", sessionFile: "", hiredAt: new Date(NOW - 100_000).toISOString(), generation: 1 },
+			},
+			departments: [],
+			recalls: [],
+			tombstones: {},
+			retired: {},
+		};
+		const liveWf: GraphWorkflowRecord = {
+			version: 3,
+			id: "wf-handoff",
+			name: "handoff-demo",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: ["m1"],
+			worktreeId: "wf-handoff",
+			entryNodes: ["repair"],
+			outputNodes: ["repair"],
+			status: "running",
+			nodes: {
+				repair: {
+					id: "repair",
+					kind: "agent",
+					state: "running",
+					pipe: "summary",
+					target: "m2",
+					assignedMember: "m1",
+					bindingVersion: 2,
+					goal: "Finish migration",
+					activations: 2,
+					taskId: "t-att-1",
+					pendingHandoff: {
+						fromTaskId: "t-att-1",
+						fromExecutor: "m1",
+						toTarget: "m2",
+						toBindingVersion: 2,
+						requestedAt: NOW - 5_000,
+					},
+					attempts: [
+						{
+							attempt: 1,
+							taskId: "t-att-1",
+							bindingVersion: 1,
+							boundTarget: "m1",
+							executor: "m1",
+							status: "handing_off",
+							startedAt: NOW - 60_000,
+						},
+					],
+					updatedAt: NOW - 5_000,
+				},
+			},
+			nodeOrder: ["repair"],
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+			activitySeq: 0,
+			createdAt: NOW - 60_000,
+			roundStartedAt: NOW - 60_000,
+			updatedAt: NOW - 5_000,
+		};
+		const source: SnapshotSource = {
+			...makeSnapshotSource(team),
+			workflows: () => ({ live: [liveWf], history: [] }),
+		};
+		const feed = new ViewFeed();
+		const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: NOW });
+		const wfView = snap.workflows!.find((w) => w.id === "wf-handoff")!;
+		const nodeView = wfView.nodes.find((n) => n.id === "repair")!;
+		expect(nodeView.bindingVersion).toBe(2);
+		expect(nodeView.handingOffTo).toBe("Kai");
+		expect(nodeView.attempts).toEqual([
+			{ attempt: 1, bindingVersion: 1, executorLabel: "Min", status: "handing_off" },
+		]);
+
+		const palette = createPalette(fakeTheme(), false, "en");
+		const codeLines = buildWorkflowCodeLines(wfView, 80, { palette, lang: "en", now: NOW });
+		const codeText = codeLines.map((l) => l.segs.map(([t]) => t).join("")).join("\n");
+		expect(codeText).toContain("handing off -> Kai");
+		expect(codeText).toContain("v2");
+
+		const tui = dev<TUI>({ terminal: { rows: 30, columns: 112 }, requestRender: () => {} });
+		const bridge: ViewHostBridge = {
+			getCtx: () => undefined,
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
+		};
+		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		comp.handleInput("w"); // open Workflows tab directly
+		comp.render(112);
+		comp.handleInput("\r"); // enter graph
+		const graphText = stripTerminalSequences(comp.render(112).join("\n"));
+		expect(graphText).toContain("-> Kai");
+		expect(graphText).toContain("handing off -> Kai");
+		expect(graphText).toContain("#1 Min(handing_off)");
+
+		comp.handleInput("\r"); // open node output detail
+		const detailText = stripTerminalSequences(comp.render(112).join("\n"));
+		expect(detailText).toContain("handing off -> Kai");
+		expect(detailText).toContain("v2");
+		expect(detailText).toContain("attempts: #1 Min(handing_off)");
+		comp.dispose();
+	});
 });

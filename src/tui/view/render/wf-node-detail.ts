@@ -59,6 +59,7 @@ export function drawWorkflowNodeOutputContent(input: {
 	const vis = wfNodeVisual(node);
 	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
 	const isQueuedPool = node.state === "running" && node.poolQueued === true;
+	const isHandingOff = node.state === "running" && Boolean(node.handingOffTo);
 	const runSince = node.state === "running" && !isQueuedGate && !isQueuedPool ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
 	const stateIcon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
 	const stateText = isQueuedGate
@@ -70,9 +71,11 @@ export function drawWorkflowNodeOutputContent(input: {
 			? fill(lang, TXT.wf.poolQueuedInspector, {
 					dur: wfClock(now - (node.poolQueuedAt ?? node.updatedAt ?? now)),
 				})
-			: runSince !== undefined
-				? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
-				: wfStateWord(node, lang);
+			: isHandingOff
+				? fill(lang, TXT.wf.handingOffInspector, { to: node.handingOffTo! })
+				: runSince !== undefined
+					? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
+					: wfStateWord(node, lang);
 
 	if (node.kind === "run") {
 		// Gate header metadata
@@ -254,9 +257,28 @@ export function drawWorkflowNodeOutputContent(input: {
 			: `${palette.icons.pool} ${node.pool}${roleSuffix}`
 		: `${node.label}${roleSuffix}`;
 	const taskPart = node.taskId ? ` · ${node.taskId}` : "";
-	const headLine = `${stateIcon} ${node.id} · ${stateText} · ${whoPart}${taskPart}`;
+	const bindingPart = node.bindingVersion && node.bindingVersion > 1 ? ` · v${node.bindingVersion}` : "";
+	const headLine = `${stateIcon} ${node.id} · ${stateText} · ${whoPart}${taskPart}${bindingPart}`;
 	if (curY <= maxY) {
 		canvas.drawText(innerX, curY++, headLine, palette.style(vis.color, { bold: true }), innerW, true, ascii);
+	}
+	if (
+		node.attempts &&
+		(node.attempts.length > 1 || node.attempts.some((a) => a.status === "handing_off" || a.status === "handed_off")) &&
+		curY <= maxY
+	) {
+		const trail = node.attempts
+			.map((a) => `#${a.attempt} ${a.executorLabel}(${a.status}${a.verdict ? `:${a.verdict}` : ""})`)
+			.join(ascii ? " -> " : " → ");
+		canvas.drawText(
+			innerX,
+			curY++,
+			`${pickLang(lang, TXT.wf.labelAttempts)}: ${trail}`,
+			palette.style("warning"),
+			innerW,
+			true,
+			ascii,
+		);
 	}
 	if (poolDept && !executor && curY <= maxY) {
 		const queuedCount = poolDept.queuedCount ?? 0;
