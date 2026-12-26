@@ -608,20 +608,46 @@ it("non-boss bg_task blocks cross-worktree writes while manager worktree and bos
 	const rootApp = join(dir, "app.ts");
 	const before = readFileSync(rootApp, "utf8");
 
-	// Omitting taskId defaults a department manager to its department worktree; an absolute write to the main repo root must be blocked.
-	const blocked = rt.runBgTask("lead", { action: "start", command: `echo PWNED > ${JSON.stringify(rootApp)}` }, 1);
-	expect(blocked.ok).toBe(false);
-	expect(blocked.text).toContain("main repository root");
-	expect(readFileSync(rootApp, "utf8")).toBe(before);
+	// Omitting taskId defaults a department manager to its department worktree; an explicit taskId bound to the
+	// manager's own department worktree takes the same guard path. Cross-worktree writes to the main repo root are
+	// refused in two different ways depending on the host: without a kernel sandbox (degraded path) the guard
+	// statically rejects them; with the bwrap worktree sandbox the command is allowed to start but runs inside the
+	// write boundary, so it fails and the root file stays intact.
+	const crossRootCommand = `echo PWNED > ${JSON.stringify(rootApp)}`;
+	const crossRootTargets = [
+		{ action: "start", command: crossRootCommand },
+		{ action: "start", taskId: deptWt.taskId, command: crossRootCommand },
+	] as const;
 
-	// An explicit taskId bound to the manager's own department worktree takes the same guard path.
-	const blockedExplicit = rt.runBgTask(
-		"lead",
-		{ action: "start", taskId: deptWt.taskId, command: `echo PWNED > ${JSON.stringify(rootApp)}` },
-		1,
-	);
-	expect(blockedExplicit.ok).toBe(false);
-	expect(readFileSync(rootApp, "utf8")).toBe(before);
+	// Static refusal path (readonlySandbox disabled = no kernel sandbox on any host).
+	rt.config.readonlySandbox = false;
+	for (const params of crossRootTargets) {
+		const blocked = rt.runBgTask("lead", params, 1);
+		expect(blocked.ok).toBe(false);
+		expect(blocked.text).toContain("main repository root");
+		expect(readFileSync(rootApp, "utf8")).toBe(before);
+	}
+
+	// Default path: kernel sandbox when available, static refusal otherwise.
+	rt.config.readonlySandbox = true;
+	for (const params of crossRootTargets) {
+		const res = rt.runBgTask("lead", params, 1);
+		if (rt.sandboxed) {
+			expect(res.ok, res.text).toBe(true);
+			expect(res.task?.sandboxed).toBe(true);
+			expect(res.task?.taskId).toBe(deptWt.taskId);
+			if (res.task?.id) {
+				await waitFor(() => rt.bgTasks.status("lead", res.task!.id).task?.status !== "running");
+				const finished = rt.bgTasks.status("lead", res.task.id).task;
+				expect(finished?.status).toBe("failed");
+				expect(finished?.exitCode).not.toBe(0);
+			}
+		} else {
+			expect(res.ok).toBe(false);
+			expect(res.text).toContain("main repository root");
+		}
+		expect(readFileSync(rootApp, "utf8")).toBe(before);
+	}
 
 	// Normal writes and commands inside the manager's own department worktree stay allowed.
 	const ownWrite = rt.runBgTask("lead", { action: "start", command: "echo ok > local.txt" }, 1);
@@ -1767,14 +1793,38 @@ it("createBgTaskTool only emits PAUSED / EMPTY_TEAM_BOOTSTRAP error codes when t
 	const tool = createBgTaskTool(() => rt);
 
 	// During empty-team bootstrap: status on missing id is a normal validation error (NO EMPTY_TEAM_BOOTSTRAP code),
-	// whereas a mutating start command blocked by bootstrap DOES carry EMPTY_TEAM_BOOTSTRAP.
+	// whereas a mutating start command is either refused with EMPTY_TEAM_BOOTSTRAP (no kernel sandbox) or allowed
+	// to run read-only inside bwrap (the mutation fails and the file survives).
+	const appPath = join(dir, "app.ts");
+	const appBefore = readFileSync(appPath, "utf8");
 	const missingStatus = await tool.execute("b1", { action: "status", id: "bg-999" }, undefined, undefined, {} as never);
 	expect(missingStatus.isError).toBe(true);
 	expect((missingStatus.details as { code?: string })?.code).toBeUndefined();
 
-	const blockedStart = await tool.execute("b2", { command: "rm -rf src" }, undefined, undefined, {} as never);
+	// Degraded path (readonlySandbox disabled = no kernel sandbox on any host): static refusal carries the code.
+	rt.config.readonlySandbox = false;
+	const blockedStart = await tool.execute("b2", { command: "rm -rf app.ts" }, undefined, undefined, {} as never);
 	expect(blockedStart.isError).toBe(true);
 	expect((blockedStart.details as { code?: string })?.code).toBe("EMPTY_TEAM_BOOTSTRAP");
+	expect(readFileSync(appPath, "utf8")).toBe(appBefore);
+
+	// Default path: kernel sandbox when available, static refusal otherwise.
+	rt.config.readonlySandbox = true;
+	const sandboxedStart = await tool.execute("b2b", { command: "rm -rf app.ts" }, undefined, undefined, {} as never);
+	const sandboxedDetails = sandboxedStart.details as { code?: string; ok?: boolean; id?: string };
+	if (rt.sandboxed) {
+		expect(sandboxedStart.isError).toBeUndefined();
+		expect(sandboxedDetails.code).toBeUndefined();
+		expect(sandboxedDetails.ok).toBe(true);
+		expect(sandboxedDetails.id).toBeTruthy();
+		await waitFor(() => rt.bgTasks.status("boss", sandboxedDetails.id!).task?.status !== "running");
+		expect(rt.bgTasks.status("boss", sandboxedDetails.id!).task?.status).toBe("failed");
+	} else {
+		expect(sandboxedStart.isError).toBe(true);
+		expect(sandboxedDetails.code).toBe("EMPTY_TEAM_BOOTSTRAP");
+	}
+	expect(existsSync(appPath)).toBe(true);
+	expect(readFileSync(appPath, "utf8")).toBe(appBefore);
 
 	// Hire a worker and pause: status on missing id must NOT carry PAUSED, while starting a new bg_task DOES carry PAUSED.
 	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
