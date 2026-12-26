@@ -966,6 +966,21 @@ export interface ParsedEdge {
 	autoLoopGroupKey?: string;
 }
 
+/**
+ * Effective non-identity edge annotations, used to tell an exact duplicate declaration apart from a
+ * conflicting redeclaration of the same `(from, to, when, ref)` edge. Defaults (`pipe=summary`, absent
+ * boolean flags) are normalized away so `"a -> b"` and `"a -> b (pipe=summary)"` count as the same edge.
+ */
+function edgeAnnotationTokens(p: Pick<ParsedEdge, "max" | "pipe" | "failFast" | "drain" | "loopGroup">): string[] {
+	const tokens: string[] = [];
+	if (p.max !== undefined) tokens.push(`max=${p.max}`);
+	if (p.pipe && p.pipe !== "summary") tokens.push(`pipe=${p.pipe}`);
+	if (p.failFast === true) tokens.push("failFast");
+	if (p.drain === true) tokens.push("drain");
+	if (p.loopGroup) tokens.push(`group=${p.loopGroup}`);
+	return tokens;
+}
+
 const PIPE_SET = new Set<string>(GRAPH_PIPE_MODES);
 const OUTCOME_SET = new Set<string>(GRAPH_EDGE_OUTCOMES);
 
@@ -2102,7 +2117,10 @@ export function compileWorkflowComponents(
 		throw new Error(`Workflow cannot exceed ${MAX_GRAPH_EDGES} edges (got ${parsed.length}).`);
 	}
 
-	const seenKey = new Set<string>();
+	// Edge identity is (from, to, when, ref): `ref` selects a node inside an external upstream workflow, so
+	// `wf-a#scan -> fix` and `wf-a#tests -> fix` are two distinct edges that must both be preserved.
+	// Repeating the exact same edge is idempotent; repeating it with conflicting annotations is an error.
+	const seenByKey = new Map<string, string>();
 	const allEdges: InternalCompilingEdge[] = [];
 	let seq = 0;
 
@@ -2128,9 +2146,17 @@ export function compileWorkflowComponents(
 			throw new Error(`Edge "${label}": "${whenRaw}" is not valid; use always | pass | fail.`);
 		}
 		const when = whenRaw as GraphEdgeOutcome;
-		const key = `${fromId}|${toId}|${when}`;
-		if (seenKey.has(key)) continue;
-		seenKey.add(key);
+		const key = `${fromId}\0${toId}\0${when}\0${p.ref ?? ""}`;
+		const annotationSig = edgeAnnotationTokens(p).join(", ");
+		const prevAnnotationSig = seenByKey.get(key);
+		if (prevAnnotationSig !== undefined) {
+			if (prevAnnotationSig === annotationSig) continue;
+			const refSuffix = p.ref ? `#${p.ref}` : "";
+			throw new Error(
+				`Edge "${fromId}${refSuffix} -> ${toId}" (${when}) is declared more than once with conflicting annotations (${prevAnnotationSig || "none"} vs ${annotationSig || "none"}); merge them into one edge or remove the duplicate.`,
+			);
+		}
+		seenByKey.set(key, annotationSig);
 		seq += 1;
 		allEdges.push({
 			id: `e${seq}`,

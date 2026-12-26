@@ -529,8 +529,8 @@ type SingleUpdateWfParams = Omit<BossUpdateWfParams | MemberUpdateWfParams, "wfI
 	overrideManager?: boolean;
 };
 
-function edgeSemanticKey(edge: Pick<GraphEdge, "from" | "to" | "when">): string {
-	return `${edge.from}\0${edge.to}\0${edge.when}`;
+function edgeSemanticKey(edge: Pick<GraphEdge, "from" | "to" | "when" | "ref">): string {
+	return `${edge.from}\0${edge.to}\0${edge.when}\0${edge.ref ?? ""}`;
 }
 
 function formatGraphEdgeLabel(
@@ -1158,17 +1158,19 @@ export async function applyInFlightGraphPatchForHost(
 						if (
 							e.from === spec.from &&
 							e.to === spec.to &&
-							(spec.when === undefined || e.when === spec.when)
+							(spec.when === undefined || e.when === spec.when) &&
+							(spec.ref === undefined || e.ref === spec.ref)
 						) {
 							matchedIndices.push(idx);
 						}
 					});
 					if (matchedIndices.length === 0) {
+						const refSuffix = spec.ref ? `#${spec.ref}` : "";
 						return {
 							ok: false,
 							status: "error",
 							wfId: cleanId,
-							message: `Refused: removeEdges entry "${spec.from} -> ${spec.to}${spec.when ? ` (${spec.when})` : ""}" not found in workflow "${cleanId}".`,
+							message: `Refused: removeEdges entry "${spec.from}${refSuffix} -> ${spec.to}${spec.when ? ` (${spec.when})` : ""}" not found in workflow "${cleanId}".`,
 						};
 					}
 					for (const idx of matchedIndices) removedIdxSet.add(idx);

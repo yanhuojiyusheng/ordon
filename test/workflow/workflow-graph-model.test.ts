@@ -362,6 +362,86 @@ describe("v3 edge parser & connected component compiler", () => {
 		expect(override?.edges[0]?.when).toBe("always");
 	});
 
+	it("keeps distinct external #ref edges apart, dedupes exact duplicates idempotently, and rejects conflicting annotations", () => {
+		const resolveExternalWf = (id: string) => (id === "wf-up" ? { readOnly: true } : undefined);
+		const [comp] = compileWorkflowComponents(
+			{
+				nodes: { fix: { target: "w1", goal: "Fix findings" } },
+				edges: ["wf-up#scan -> fix", "wf-up#tests -> fix"],
+			},
+			{ ...compileOpts(), resolveExternalWf },
+		);
+		expect(comp?.edges.map((e) => `${e.from}#${e.ref ?? ""} -> ${e.to}:${e.when}`)).toEqual([
+			"wf-up#scan -> fix:pass",
+			"wf-up#tests -> fix:pass",
+		]);
+		expect(comp?.entryNodes).toEqual([]);
+		expect(comp?.externalRefs).toEqual(["wf-up"]);
+
+		// Repeating an identical edge (including an equivalent default annotation) stays idempotent.
+		const [deduped] = compileWorkflowComponents(
+			{
+				nodes: { fix: { target: "w1", goal: "Fix findings" } },
+				edges: ["wf-up#scan -> fix", "wf-up#scan -> fix (pass)", "wf-up#scan -> fix (pass, pipe=summary)"],
+			},
+			{ ...compileOpts(), resolveExternalWf },
+		);
+		expect(deduped?.edges).toHaveLength(1);
+		expect(deduped?.edges[0]?.ref).toBe("scan");
+
+		// Same (from, to, when, ref) with different annotations is an explicit conflict, never a silent drop.
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: { a: { target: "w1", goal: "A" }, b: { target: "r1", goal: "B" } },
+					edges: ["a -> b", "a -> b (pipe=full)"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/conflicting annotations \(none vs pipe=full\)/);
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: {
+						a: { target: "w1", goal: "A", writeScope: ["src/a.ts"] },
+						b: { target: "r1", goal: "B" },
+					},
+					edges: ["a -> b (fail, max=2)", "a -> b (fail, max=3)", "b -> a (fail, max=2)"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/conflicting annotations \(max=2 vs max=3\)/);
+	});
+
+	it("renders distinct external #ref sources separately in the ASCII topology", () => {
+		const resolveExternalWf = (id: string) => (id === "wf-up" ? { readOnly: true } : undefined);
+		const render = (edges: string[]) => {
+			const [comp] = compileWorkflowComponents(
+				{ nodes: { fix: { target: "w1", goal: "Fix findings" } }, edges },
+				{ ...compileOpts(), resolveExternalWf },
+			);
+			return renderWorkflowGraph({
+				id: "wf-ref-render",
+				round: 1,
+				reworkCount: 0,
+				contributors: [],
+				entryNodes: comp!.entryNodes,
+				outputNodes: comp!.outputNodes,
+				status: "running",
+				nodes: comp!.nodes,
+				nodeOrder: comp!.nodeOrder,
+				edges: comp!.edges,
+				edgeStates: Object.fromEntries(comp!.edges.map((e) => [e.id, { token: "none" as const, runs: 0 }])),
+			});
+		};
+		const rendered = render(["wf-up#scan -> fix", "wf-up#tests -> fix"]);
+		expect(rendered).toContain("wf-up#scan (upstream) → (pass) fix");
+		expect(rendered).toContain("wf-up#tests (upstream) → (pass) fix");
+		expect(rendered).not.toContain("wf-up (upstream)");
+		// External edges without a ref keep the plain upstream label.
+		expect(render(["wf-up -> fix"])).toContain("wf-up (upstream) → (pass) fix");
+	});
+
 	it("compiles the canonical audit -> fix -> check -> audit nested loop with exact cycle bounds and output inference", () => {
 		const comps = compileWorkflowComponents(
 			{

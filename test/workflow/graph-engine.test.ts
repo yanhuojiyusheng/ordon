@@ -3519,6 +3519,103 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
 
+	it("preserves distinct external #ref edges across create_wf, incremental add/removeEdges, edge-state remap, and definition/fromWfId clone", async () => {
+		const h = makeHarness("steward-graph-external-ref-edges-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+		]);
+
+		const upstream = await h.rt.createWf("boss", {
+			nodes: {
+				scan: { target: "r1", goal: "Scan the module" },
+				tests: { target: "r2", goal: "Run the tests" },
+			},
+			edges: ["scan -> tests"],
+		});
+		expect(upstream.ok, upstream.message).toBe(true);
+		const upId = upstream.wfId!;
+		await h.waitForMemberRunning("r1");
+
+		// Two different source nodes of the same upstream workflow are distinct edges, not duplicates.
+		const created = await h.rt.createWf("boss", {
+			nodes: { fix: { target: "w1", goal: "Fix every reported finding", writeScope: ["a.ts"] } },
+			edges: [`${upId}#scan -> fix`, `${upId}#tests -> fix`],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const before = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(before.edges.map((e) => `${e.from}#${e.ref ?? ""} -> ${e.to}`)).toEqual([
+			`${upId}#scan -> fix`,
+			`${upId}#tests -> fix`,
+		]);
+		expect(before.nodes.fix?.state).toBe("waiting");
+
+		// Conflicting annotations on the same edge are refused instead of silently dropping one.
+		const conflict = await h.rt.createWf("boss", {
+			nodes: { a: { target: "w1", goal: "A" }, b: { target: "r1", goal: "B" } },
+			edges: ["a -> b", "a -> b (pipe=full)"],
+		});
+		expect(conflict.ok).toBe(false);
+		expect(conflict.message).toMatch(/conflicting annotations/);
+
+		// Definition export round-trips both ref edges losslessly.
+		const defSnap = JSON.parse(h.rt.getWfText("boss", { wfId, format: "definition" })) as {
+			definition: { edges?: string[] };
+		};
+		expect(defSnap.definition.edges?.map((e) => e.replace(/ \(.*\)$/, ""))).toEqual([
+			`${upId}#scan -> fix`,
+			`${upId}#tests -> fix`,
+		]);
+
+		// Seed a non-trivial state on the tests edge to prove state follows (from, to, when, ref) across edits.
+		const testsEdgeId = before.edges.find((e) => e.ref === "tests")!.id;
+		mutateWorkflowLedger(h.paths, (ledger, markDirty) => {
+			const wf = ledger.workflows[wfId]!;
+			wf.edgeStates[testsEdgeId] = { token: "none", runs: 2 };
+			wf.updatedAt = Date.now();
+			markDirty();
+		});
+
+		// Incremental addEdges keeps both ref edges and remaps the tests edge state onto its new edge id.
+		const patched = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: { gate: { run: ["echo ok"] } },
+			addEdges: ["fix -> gate"],
+		});
+		expect(patched.ok, patched.message).toBe(true);
+		const afterAdd = readWorkflowLedger(h.paths).workflows[wfId]!;
+		const scanAfterAdd = afterAdd.edges.find((e) => e.ref === "scan")!;
+		const testsAfterAdd = afterAdd.edges.find((e) => e.ref === "tests")!;
+		expect(scanAfterAdd).toBeTruthy();
+		expect(testsAfterAdd).toBeTruthy();
+		expect(afterAdd.edgeStates[scanAfterAdd.id]?.runs ?? 0).toBe(0);
+		expect(afterAdd.edgeStates[testsAfterAdd.id]).toEqual({ token: "none", runs: 2 });
+
+		// Template clone (fromWfId preview) inherits both ref edges.
+		const clonedPreview = await h.rt.createWf("boss", { fromWfId: wfId, preview: true });
+		expect(clonedPreview.ok, clonedPreview.message).toBe(true);
+		expect(clonedPreview.message).toContain(`${upId}#scan -> fix`);
+		expect(clonedPreview.message).toContain(`${upId}#tests -> fix`);
+
+		// removeEdges with an explicit #ref removes only that ref edge and keeps the other edge's state.
+		const removed = await h.rt.updateWf("boss", { wfId, removeEdges: `${upId}#scan -> fix` });
+		expect(removed.ok, removed.message).toBe(true);
+		const afterRemove = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(afterRemove.edges.some((e) => e.ref === "scan")).toBe(false);
+		const testsAfterRemove = afterRemove.edges.find((e) => e.ref === "tests")!;
+		expect(testsAfterRemove).toBeTruthy();
+		expect(afterRemove.edgeStates[testsAfterRemove.id]).toEqual({ token: "none", runs: 2 });
+
+		// Removing a non-existent ref edge reports a precise not-found error instead of deleting a sibling ref edge.
+		const missing = await h.rt.updateWf("boss", { wfId, removeEdges: `${upId}#ghost -> fix` });
+		expect(missing.ok).toBe(false);
+		expect(missing.message).toContain(`${upId}#ghost -> fix`);
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+		expect((await h.rt.finishWf("boss", { wfId: upId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
 	it("supports immediate+drain (join: 'all', onFail: 'drain'): starts rework immediately while slow sibling drains on an immutable @c1 snapshot and steers version-tagged findings", async () => {
 		const h = makeHarness("steward-graph-immediate-drain-join-", [
 			{ name: "w1", codename: "Ada", role: "worker" },

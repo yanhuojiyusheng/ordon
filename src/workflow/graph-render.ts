@@ -298,12 +298,19 @@ export function renderWorkflowGraph(
 	if (wf.entryNodes.length > 0) {
 		lines.push(`  entry → ${wf.entryNodes.join(", ")}`);
 	}
-	const externals = [...new Set(wf.edges.filter((e) => !wf.nodes[e.from]).map((e) => e.from))];
-	for (const ext of externals) {
-		const outs = wf.edges
-			.filter((e) => e.from === ext)
-			.map((e) => `${e.when === "always" ? "" : `(${e.when}) `}${e.to}`);
-		lines.push(`  ${ext} (upstream) → ${outs.join(", ")}`);
+	// Group external upstream edges by `wfId#ref` so distinct source slices (e.g. `wf-up#scan` vs `wf-up#tests`)
+	// stay distinguishable in the model-facing topology instead of collapsing into one anonymous upstream line.
+	const externalGroups = new Map<string, { from: string; ref?: string; outs: string[] }>();
+	for (const e of wf.edges) {
+		if (wf.nodes[e.from]) continue;
+		const key = `${e.from}\0${e.ref ?? ""}`;
+		const group = externalGroups.get(key) ?? { from: e.from, ...(e.ref ? { ref: e.ref } : {}), outs: [] };
+		group.outs.push(`${e.when === "always" ? "" : `(${e.when}) `}${e.to}`);
+		externalGroups.set(key, group);
+	}
+	for (const group of externalGroups.values()) {
+		const sourceLabel = group.ref ? `${group.from}#${group.ref}` : group.from;
+		lines.push(`  ${sourceLabel} (upstream) → ${group.outs.join(", ")}`);
 	}
 	const outputSet = new Set(wf.outputNodes);
 	const order = topologicalNodeOrder(wf);
