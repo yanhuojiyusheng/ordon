@@ -775,3 +775,15 @@ it("prompts & tools: plan guides the model to update alongside the next tool at 
 		expect(!/re-anchor|no popups|no dialogs/i.test(combined), `${label} must not leak host-internal re-anchor/dialog jargon: ${combined}`).toBeTruthy();
 	}
 });
+
+it("org axioms & wf controls distinguish single-thread leaf workers from composite department workflow nodes and guide structural escalation on repeated failures", () => {
+	for (const [label, text] of [
+		["BOSS_PROMPT", BOSS_PROMPT],
+		["ROLE_PROMPTS.manager", ROLE_PROMPTS.manager],
+	] as const) {
+		expect(text, `${label} must frame leaf worker vs department node granularity`).toContain('route that node to `target: "<dept>"`');
+		expect(text, `${label} must note department manager sub-workflow & staffing capability`).toContain("parallelize sub-workflows, and integrate inside `wt/<wfId>`");
+		expect(text, `${label} must guide pre-wait ready concurrency check`).toContain("dispatch ready work on idle capacity before `wait()`");
+		expect(text, `${label} must guide structural escalation on repeated failure`).toContain("on repeated failure, split or escalate `target` to `<dept>` keeping `wt/<wfId>`");
+	}
+});
