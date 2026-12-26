@@ -36,7 +36,6 @@ import {
 	computeWorkflowContentDigest,
 	evaluateNodeContentFreshness,
 	formatContentRev,
-	isVerdictNode,
 	isWorkflowQuiescent,
 	isWriteNode,
 	latestWorkflowContentRevision,
@@ -2293,15 +2292,14 @@ export function buildPreviewPredictabilitySummary(graph: PreviewTopologyGraph): 
 			failOuts.length > 0 ||
 			node.kind === "run" ||
 			node.kind === "join" ||
-			(isVerdictNode(node) &&
-				nodeRequiresExplicitVerdict(
-					{
-						nodeOrder: [...graph.nodeOrder],
-						edges: [...graph.edges],
-						...(graph.worktreeId ? { worktreeId: graph.worktreeId } : {}),
-					},
-					node,
-				));
+			nodeRequiresExplicitVerdict(
+				{
+					nodeOrder: [...graph.nodeOrder],
+					edges: [...graph.edges],
+					...(graph.worktreeId ? { worktreeId: graph.worktreeId } : {}),
+				},
+				node,
+			);
 		if (!tracksVerdict) continue;
 		// Mirror exact runtime precedence in `routeCompletion` (`src/workflow/graph/transitions.ts`):
 		// 1) Back-edges matching `fail`/`always` win first (taking the loop or blocking on budget exhaustion —

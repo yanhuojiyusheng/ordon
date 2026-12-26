@@ -806,6 +806,75 @@ it("propagates ancestor pass/fail exclusivity across multi-hop branches and incl
 	expect(alwaysAndFailText).toContain("Concurrent nodes: level 2 (record, failure)");
 });
 
+it("reports writable agent verdict gates and read-only agent gates in Failure destinations consistently", async () => {
+	const dir = freshGitRepo("wf-preview-write-agent-verdict-gate");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "lin", codename: "Lin", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+
+	const { rt } = makeRuntime(dir);
+	const bossTool = createCreateWfTool(() => rt);
+	const textOf = (res: { content: Array<{ type: string; text?: string }> }) =>
+		res.content[0]?.type === "text" ? (res.content[0].text ?? "") : "";
+
+	// 1) Writable agent with only a forward `pass` edge is still a runtime verdict gate: a `fail` verdict blocks the workflow.
+	const writable = await bossTool.execute(
+		"tc-preview-write-agent-gate",
+		{
+			preview: true,
+			nodes: {
+				work: { target: "lin", goal: "Do the work" },
+				next: { run: "true" },
+			},
+			edges: ["work -> next (pass)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(writable.isError).toBeFalsy();
+	expect(textOf(writable)).toContain("Failure destinations: work -> BLOCK workflow; next -> BLOCK workflow");
+
+	// 2) Isomorphic read-only agent graph keeps reporting both gates.
+	const readOnly = await bossTool.execute(
+		"tc-preview-readonly-agent-gate",
+		{
+			preview: true,
+			nodes: {
+				probe: { target: "lin", goal: "Probe the state", readOnly: true },
+				next: { run: "true" },
+			},
+			edges: ["probe -> next (pass)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(readOnly.isError).toBeFalsy();
+	expect(textOf(readOnly)).toContain("Failure destinations: probe -> BLOCK workflow; next -> BLOCK workflow");
+
+	// 3) Writable agent whose only outgoing edge is unconditional `always` is not a verdict gate in the preview.
+	const alwaysOnly = await bossTool.execute(
+		"tc-preview-write-agent-always",
+		{
+			preview: true,
+			nodes: {
+				work: { target: "lin", goal: "Do the work" },
+				next: { run: "true" },
+			},
+			edges: ["work -> next (always)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(alwaysOnly.isError).toBeFalsy();
+	expect(textOf(alwaysOnly)).toContain("Failure destinations: next -> BLOCK workflow");
+	expect(textOf(alwaysOnly)).not.toContain("work -> BLOCK workflow");
+});
+
 it("accurately previews omitted-join concurrency, explicit join:all failure remediation concurrency, join-deferred failures, and loop-priority failure destinations", async () => {
 	const dir = freshGitRepo("wf-preview-join-loop-parity");
 	const paths = stewardPaths(dir);
