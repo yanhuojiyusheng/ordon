@@ -114,9 +114,11 @@ const CODE_ASSIGN_NON_SECRET_RE =
 	/^(?:true|false|null|undefined|void|this|super|new|await|async|function|class|typeof|keyof|readonly|return|throw|NaN|Infinity|string|number|boolean|unknown|any|never|object|symbol|bigint)[,;)\]}]*$/;
 /** Code declaration keywords immediately preceding a variable assignment (`const nextToken = ...`, `let inToken = ...`). */
 const CODE_DECL_BEFORE_ASSIGN_RE = /\b(?:const|let|var|readonly|private|public|protected|static|return)\s+$/;
-/** Unquoted JS/TS expression shapes (calls, indexing, dot-property chains) on the RHS of code assignments. */
+/** Unquoted JS/TS no-arg call / indexing / dot-property chains on the RHS of code assignments. */
 const CODE_ASSIGN_EXPR_RE =
-	/^[A-Za-z_$][A-Za-z0-9_$]*(?:\??\.[A-Za-z_$][A-Za-z0-9_$]*|\([^)]*|\[\S*)+[,;)\]}]*$/;
+	/^[A-Za-z_$][A-Za-z0-9_$]*(?:\??\.[A-Za-z_$][A-Za-z0-9_$]*|\(\)|\[\S*)+[,;)\]}]*$/;
+/** Unquoted single bare function call with arguments (`stripMarks(rawToken)`, `getNext(i)`) on the RHS of code assignments. */
+const CODE_ASSIGN_SINGLE_CALL_RE = /^[A-Za-z_$][A-Za-z0-9_$]*\([^)]*[,;)\]}]*$/;
 /** Unquoted plain identifier on the RHS of a code declaration (`const nextToken = rawToken;`). */
 const CODE_PLAIN_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*[,;)\]}]*$/;
 /** Lexer/parser state identifiers (`inToken`, `nextToken`, `rawToken`, …) whose unquoted code assignments are not secrets. */
@@ -429,6 +431,22 @@ function isStatisticalSecretKey(key: string): boolean {
 	return segments.some((segment) => /^(?:count|total|num|number|max|min)$/.test(segment));
 }
 
+/** Bare `tokenShare` / `token_share` ratio field: only unquoted numeric or `number | undefined` values are statistics. */
+function isBareTokenShareKey(key: string): boolean {
+	const segments = credentialKeySegments(key);
+	return segments.length === 2 && segments[0] === "token" && segments[1] === "share";
+}
+
+/** Unquoted numeric statistic under a bare `tokenShare` key (quoted numbers stay redacted). */
+function isTokenShareNumericValue(value: string, isQuoted: boolean): boolean {
+	return !isQuoted && isNumericColonValue(value);
+}
+
+/** Unquoted `number | undefined` TS type annotation under a bare `tokenShare` key. */
+function isTokenShareTypeAnnotation(value: string): boolean {
+	return /^number\s*\|\s*undefined$/i.test(value);
+}
+
 /** Credential-shaped numeric counters such as `password_count`, `pass_count`, `token_count` or `secretCount` are statistics, not secrets. */
 function isStatisticalCredentialKey(key: string): boolean {
 	if (isStatisticalTokenKey(key) || isStatisticalSecretKey(key)) return true;
@@ -476,7 +494,7 @@ function isSourceCodeAssignment(text: string, matchIndex: number, key: string, v
 	const hasCodeDecl = CODE_DECL_BEFORE_ASSIGN_RE.test(before);
 	const isCamelCodeKey = /[a-z]/.test(key) && /[A-Z]/.test(key);
 	const isMemberLhs = key.includes(".") && /[a-z]/.test(key);
-	if (CODE_ASSIGN_EXPR_RE.test(value) && (hasCodeDecl || isCamelCodeKey || isMemberLhs || value.includes("(") || value.includes("["))) {
+	if ((CODE_ASSIGN_EXPR_RE.test(value) || CODE_ASSIGN_SINGLE_CALL_RE.test(value)) && (hasCodeDecl || isCamelCodeKey || isMemberLhs || value.includes("(") || value.includes("["))) {
 		return true;
 	}
 	if ((hasCodeDecl || isMemberLhs || PARSER_TOKEN_IDENT_RE.test(key)) && CODE_PLAIN_IDENT_RE.test(value)) {
@@ -514,6 +532,7 @@ function redactSecretAssignment(
 	if (key.toLowerCase() === "secret" && source.slice(Math.max(0, offset - 2), offset) === "--" && isPulumiConfigSetSegment(source, offset)) return match;
 	if (!isCredentialKeyName(key)) return match;
 	if (isStatisticalCredentialKey(key) && isNumericColonValue(value)) return match;
+	if (isBareTokenShareKey(key) && !value.startsWith('"') && !value.startsWith("'") && isNumericColonValue(value)) return match;
 	if (key.toLowerCase() === "cookie") {
 		const inner = value.replace(/^["']|["']$/g, "");
 		// Keep bare cookie-jar paths readable (`curl --cookie=/path/to/cookies.txt`); every other raw cookie value is a credential.
@@ -768,6 +787,10 @@ function redactColonSecrets(text: string): string {
 		const trimmed = value.replace(/[ \t]+$/, "");
 		if (!isQuoted && !quotedKey && isSourceFileLineLocation(key, trimmed)) continue;
 		if (isStatisticalCredentialKey(key) && isNumericColonValue(value)) continue;
+		if (isBareTokenShareKey(key)) {
+			if (isTokenShareNumericValue(value, isQuoted)) continue;
+			if (!isQuoted && isTokenShareTypeAnnotation(trimmed)) continue;
+		}
 		if (!isQuoted && COLON_NON_SECRET_LITERAL_RE.test(trimmed)) continue;
 		if (!isQuoted && !quotedKey && isCodeColonExpression(key, trimmed)) continue;
 		if (!isQuoted && !lineStart && !structured && !looksLikeInlineColonSecret(trimmed)) continue;

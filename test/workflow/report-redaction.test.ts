@@ -846,6 +846,38 @@ describe("report-redaction-json-yaml", () => {
 			expect(redactCommandSecrets(stats)).toBe(stats);
 		});
 
+		it("keeps tokenShare numeric statistics and TS type annotations readable while redacting non-numeric or credential-prefixed shares", () => {
+			const safeStats = [
+				"tokenShare: 0,",
+				"\ttokenShare: number | undefined;",
+				'{"tokenShare": 0, "inputTokenShare": 0.25}',
+				"const tokenShare = 0;",
+			].join("\n");
+			expect(redactCommandSecrets(safeStats)).toBe(safeStats);
+
+			const redacted = redactCommandSecrets(
+				[
+					'tokenShare: "abc123secret"',
+					'accessTokenShare: "abc123secret"',
+					'{"tokenShare": "abc123secret"}',
+				].join("\n"),
+			);
+			expect(redacted).not.toContain("abc123secret");
+			expect(redacted).toContain('tokenShare: "[REDACTED]"');
+			expect(redacted).toContain('accessTokenShare: "[REDACTED]"');
+			expect(redacted).toContain('{"tokenShare": "[REDACTED]"}');
+
+			// Conservative negatives: non-`number | undefined` types and quoted numerics stay redacted.
+			const conservative = redactCommandSecrets(
+				[
+					`tokenShare: string | number;`,
+					`tokenShare: "0.25"`,
+				].join("\n"),
+			);
+			expect(conservative).not.toContain("string | number");
+			expect(conservative).not.toContain("0.25");
+		});
+
 		it("keeps long keys and plural token string credentials redacted", () => {
 			const longKey = JSON.stringify({ organization_department_service_integration_secret: "hunter2" });
 			expect(redactCommandSecrets(longKey)).toBe('{"organization_department_service_integration_secret":"[REDACTED]"}');
@@ -1317,6 +1349,16 @@ describe("report-redaction-json-yaml", () => {
 			].join("\n");
 			expect(redactCommandSecrets(codeDiff)).toBe(codeDiff);
 
+			// Argument-bearing or derived call chains on token-named variables stay redacted.
+			for (const unsafe of [
+				"+  const token = raw.slice(0, 8);",
+				"+  const token = getToken().then(cb);",
+			]) {
+				const out = redactCommandSecrets(unsafe);
+				expect(out, unsafe).not.toBe(unsafe);
+				expect(out).toContain("[REDACTED]");
+			}
+
 			const leakedInDiff = [
 				`+const apiKey = "${SECRET}";`,
 				`+const password = 'my-secret-pass';`,
@@ -1327,6 +1369,23 @@ describe("report-redaction-json-yaml", () => {
 			expect(redactedDiff).not.toContain(SECRET);
 			expect(redactedDiff).not.toContain("my-secret-pass");
 			expect(redactedDiff).toContain("[REDACTED]");
+		});
+
+		it("preserves chained no-arg method call assignments on token-named variables but still redacts real secrets", () => {
+			const codeDiff = [
+				"+  const token = raw.trim().toLowerCase();",
+				"+  const nextToken = raw.trim().toLowerCase();",
+			].join("\n");
+			expect(redactCommandSecrets(codeDiff)).toBe(codeDiff);
+
+			const leaked = [
+				'password: "hunter2"',
+				'{"access_token": "abc123secret"}',
+			].join("\n");
+			const redacted = redactCommandSecrets(leaked);
+			expect(redacted).not.toContain("abc123secret");
+			expect(redacted).not.toContain("hunter2");
+			expect(redacted).toContain("[REDACTED]");
 		});
 	});
 
