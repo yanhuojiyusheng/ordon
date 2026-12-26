@@ -36,6 +36,7 @@ import {
 	type NodeContentFreshness,
 } from "./graph-model.ts";
 import type { GetWfDetailLevel } from "../tools/wf-schema.ts";
+import { isReadOnlyCommand } from "./readonly.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
 import type { SettlementWorkflowInput } from "./settlement-summary.ts";
 import { isTrustworthyVerificationCommand } from "./verification.ts";
@@ -185,11 +186,28 @@ export interface GetWfJsonOutput {
 	path?: string;
 }
 
+export type WorkflowSettlementMode = "automatic" | "conditional" | "manual";
+
+export interface DescribeWorkflowSettlementOptions {
+	/** Optional live or standing `dept-*` worktree ID (`dept-<name>`). */
+	departmentWorktreeId?: string;
+	/** Whether the project workspace is inside a Git repository (defaults to `true` when omitted by standalone callers). */
+	inGitRepo?: boolean;
+	/** Predicate identifying a non-read-only manager node (matches runtime `nodeIsNonReadOnlyManager`). */
+	isNonReadOnlyManager?: (node: GraphNodeRecord) => boolean;
+	/** Base working directory used to classify `{ run }` commands with `isReadOnlyCommand`. */
+	runBaseCwd?: string;
+	/** When `true` (compile-time preview before launch), treat `entryNodes` as immediately starting on launch. */
+	preview?: boolean;
+}
+
 export interface GetWfJsonSettlementMechanics {
-	/** True when clean completion auto-completes/archives without calling `finish_wf`. */
+	/** True when clean completion is guaranteed to auto-complete/archive without calling `finish_wf`. */
 	automatic: boolean;
 	/** True only when the workflow is currently in `awaiting_settlement` and ready for executable merge/settle tool calls. */
 	readyToSettle: boolean;
+	/** Predicted or realized settlement path: `"automatic"`, `"conditional"` (depends on whether a worktree or manager step runs), or `"manual"` (`finish_wf`). */
+	settlementMode: WorkflowSettlementMode;
 	/** Mechanical merge path when accepting changes: `"finish_wf"` (`wt/<wfId>`), `"worktree_then_finish_wf"` (`dept-*`), or `"none"`. */
 	mergeMode: "finish_wf" | "worktree_then_finish_wf" | "none";
 	/** Exact tool name that performs the merge (populated ONLY when `readyToSettle === true` and `mergeMode !== "none"`). */
@@ -206,6 +224,7 @@ export interface GetWfJsonSettlement {
 	/** Objective settlement/merge mechanics for this workflow (never a prescriptive recommendation to merge). */
 	automatic?: boolean;
 	readyToSettle?: boolean;
+	settlementMode?: WorkflowSettlementMode;
 	mergeMode?: "finish_wf" | "worktree_then_finish_wf" | "none";
 	mergeTool?: "finish_wf" | "worktree";
 	mergeId?: string;
@@ -1366,6 +1385,7 @@ export function toCompactJsonWorkflow(wf: GetWfJsonWorkflow, options?: { keepSli
 					settlement: {
 						...(wf.settlement.automatic !== undefined ? { automatic: wf.settlement.automatic } : {}),
 						...(wf.settlement.readyToSettle !== undefined ? { readyToSettle: wf.settlement.readyToSettle } : {}),
+						...(wf.settlement.settlementMode !== undefined ? { settlementMode: wf.settlement.settlementMode } : {}),
 						mergeMode: wf.settlement.mergeMode,
 						...(wf.settlement.mergeTool ? { mergeTool: wf.settlement.mergeTool } : {}),
 						...(wf.settlement.mergeId ? { mergeId: wf.settlement.mergeId } : {}),
@@ -1388,6 +1408,8 @@ export function serializeLiveWorkflowForJson(
 		includeDeliverableBodies?: boolean;
 		includeNotesFor?: { actor: string; isOwner: boolean };
 		settlementInput?: SettlementWorkflowInput;
+		/** Optional runtime environment context (`inGitRepo`, manager predicate, `runBaseCwd`) for live settlement prediction. */
+		settlementPrediction?: DescribeWorkflowSettlementOptions;
 		/** Optional live `dept-*` worktree ID fallback when `wf.workspace` was not persisted on a legacy manager workflow. */
 		departmentWorktreeId?: string;
 		liveContentDigest?: string;
@@ -1525,10 +1547,21 @@ export function serializeLiveWorkflowForJson(
 		if (Object.keys(filtered).length > 0) notes = filtered;
 	}
 
-	const deptWtId = options.departmentWorktreeId ?? options.settlementInput?.departmentWorktreeId;
+	const basePred = options.settlementPrediction ?? options.settlementInput?.settlementPrediction;
+	const deptWtId =
+		options.departmentWorktreeId ??
+		options.settlementInput?.departmentWorktreeId ??
+		basePred?.departmentWorktreeId;
+	const settlementOpts: DescribeWorkflowSettlementOptions | undefined =
+		basePred || deptWtId
+			? {
+					...(basePred ?? {}),
+					...(deptWtId ? { departmentWorktreeId: deptWtId } : {}),
+				}
+			: undefined;
 	const settlementMechanics =
 		wf.status === "awaiting_settlement" || options.settlementInput
-			? describeWorkflowSettlementMechanics(wf, deptWtId ? { departmentWorktreeId: deptWtId } : undefined)
+			? describeWorkflowSettlementMechanics(wf, settlementOpts)
 			: undefined;
 
 	let settlement: GetWfJsonSettlement | undefined;
@@ -2107,41 +2140,39 @@ export function collectActiveWorkflowOwners(workflows: Iterable<GraphWorkflowRec
 }
 
 /**
- * Derive exact, Schema-aligned mechanical settlement metadata for a workflow, separating:
- * 1) `automatic`: whether clean completion auto-completes without `finish_wf` (true for terminal
- *    `completed`/`cancelled` workflows and for live pure read-only pipelines with no worktree/department branch);
- * 2) `readyToSettle`: whether the workflow is currently in `awaiting_settlement` and ready to settle now;
- * 3) Executable tool hints (`mergeTool`/`mergeId`/`settleTool`/`settleId`): emitted ONLY when
+ * Derive exact, Schema-aligned mechanical settlement metadata for a workflow, sharing the exact same
+ * runtime decision criteria as `settleQuiescenceInLock`, `dispatchAgent`, `launchRun`, and `create_wf({ preview: true })`:
+ * 1) `settlementMode`: `"automatic"` (clean completion auto-archives), `"conditional"` (auto-completes unless a
+ *    reachable worktree-allocating step or non-read-only manager runs), or `"manual"` (requires `finish_wf`);
+ * 2) `automatic`: true ONLY when `settlementMode === "automatic"`;
+ * 3) `readyToSettle`: true ONLY when `wf.status === "awaiting_settlement"`;
+ * 4) Executable tool hints (`mergeTool`/`mergeId`/`settleTool`/`settleId`): emitted ONLY when
  *    `readyToSettle === true` so running/blocked workflows never advertise unexecutable `finish_wf` calls.
  *
- * Pure and strip-types safe so Host `get_wf`, Rack `get_wf`, `[WF DONE]` cards, and `AWAITING SETTLEMENT`
- * dossiers all agree 100% on the required merge/settle tool and target ID.
+ * Pure and strip-types safe so Preview, Host `get_wf`, Rack `get_wf`, `[WF DONE]` cards, and `AWAITING SETTLEMENT`
+ * dossiers all agree 100% with actual runtime settlement behavior.
  */
 export function describeWorkflowSettlementMechanics(
 	wf: Pick<GraphWorkflowRecord, "id" | "status" | "worktreeId" | "workspace"> &
-		Partial<Pick<GraphWorkflowRecord, "nodeOrder" | "nodes">>,
-	options?: { departmentWorktreeId?: string },
+		Partial<Pick<GraphWorkflowRecord, "owner" | "parentWorktreeId" | "nodeOrder" | "entryNodes" | "nodes">>,
+	options?: DescribeWorkflowSettlementOptions,
 ): GetWfJsonSettlementMechanics {
 	if (wf.status === "completed" || wf.status === "cancelled") {
-		return { automatic: true, readyToSettle: false, mergeMode: "none" };
+		return { automatic: true, readyToSettle: false, settlementMode: "automatic", mergeMode: "none" };
 	}
 
 	const hasPipelineWt = Boolean(wf.worktreeId?.trim());
+	const recordedDeptWtId = wf.workspace?.kind === "department" ? wf.workspace.worktreeId?.trim() || undefined : undefined;
+	const inGitRepo = options?.inGitRepo ?? true;
 	const deptWtId =
-		(wf.workspace?.kind === "department" ? wf.workspace.worktreeId?.trim() : undefined) ||
-		options?.departmentWorktreeId?.trim() ||
-		undefined;
-	const mergeMode: GetWfJsonSettlementMechanics["mergeMode"] = hasPipelineWt
-		? "finish_wf"
-		: deptWtId
-			? "worktree_then_finish_wf"
-			: "none";
+		recordedDeptWtId || (inGitRepo || wf.status === "awaiting_settlement" ? options?.departmentWorktreeId?.trim() || undefined : undefined);
 
 	if (wf.status === "awaiting_settlement") {
 		if (hasPipelineWt) {
 			return {
 				automatic: false,
 				readyToSettle: true,
+				settlementMode: "manual",
 				mergeMode: "finish_wf",
 				mergeTool: "finish_wf",
 				mergeId: wf.id,
@@ -2153,6 +2184,7 @@ export function describeWorkflowSettlementMechanics(
 			return {
 				automatic: false,
 				readyToSettle: true,
+				settlementMode: "manual",
 				mergeMode: "worktree_then_finish_wf",
 				mergeTool: "worktree",
 				mergeId: deptWtId,
@@ -2163,25 +2195,78 @@ export function describeWorkflowSettlementMechanics(
 		return {
 			automatic: false,
 			readyToSettle: true,
+			settlementMode: "manual",
 			mergeMode: "none",
 			settleTool: "finish_wf",
 			settleId: wf.id,
 		};
 	}
 
-	// Still `running` or `blocked`: never emit executable `mergeTool`/`settleTool` hints.
-	// Determine accurately whether clean completion will auto-complete (`automatic: true`) vs require manual settlement.
-	const hasReachableWritableAgent =
-		Boolean(wf.nodeOrder?.length && wf.nodes) &&
-		wf.nodeOrder!.some((id) => {
-			const node = Object.hasOwn(wf.nodes!, id) ? wf.nodes![id] : undefined;
-			return Boolean(node && node.state !== "skipped" && isWriteNode(node) && node.isolate !== false);
-		});
-	const automatic = !hasPipelineWt && !deptWtId && !hasReachableWritableAgent;
+	// Still `running` or `blocked` (or compile-time preview): never emit executable `mergeTool`/`settleTool` hints.
+	// Mirror exact runtime rules from `nodeUsesPipelineWorktree`, `workflowNeedsPipelineWorktree`, `launchRun`, and `settleQuiescenceInLock`.
+	const allNodes: GraphNodeRecord[] = [];
+	if (wf.nodes) {
+		const ids = wf.nodeOrder?.length ? wf.nodeOrder : Object.keys(wf.nodes);
+		for (const id of ids) {
+			const node = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
+			if (node) allNodes.push(node);
+		}
+	}
+	const nonSkippedNodes = allNodes.filter((n) => n.state !== "skipped");
+	const nodeCount = wf.nodeOrder?.length ?? allNodes.length;
+	const isMgr = options?.isNonReadOnlyManager;
+	const nodeIsMgr = (n: GraphNodeRecord): boolean => Boolean(isMgr && isMgr(n));
+	const usesPipelineWt = (n: GraphNodeRecord): boolean => {
+		if (!isWriteNode(n) || n.isolate === false) return false;
+		if (hasPipelineWt || Boolean(wf.parentWorktreeId) || nodeCount > 1) return true;
+		return !nodeIsMgr(n);
+	};
+
+	const hasReachablePipelineWriter = nonSkippedNodes.some((n) => usesPipelineWt(n));
+	const hasReachableMutatingRun =
+		wf.owner !== undefined &&
+		wf.owner !== "boss" &&
+		nonSkippedNodes.some(
+			(n) =>
+				n.kind === "run" &&
+				Array.isArray(n.run) &&
+				n.run.length > 0 &&
+				!n.run.every((cmd) => isReadOnlyCommand(cmd, options?.runBaseCwd)),
+		);
+	const canAllocatePipelineWt = inGitRepo && (hasPipelineWt || hasReachablePipelineWriter || hasReachableMutatingRun);
+
+	const entrySet = new Set(wf.entryNodes ?? []);
+	const hasStarted = (n: GraphNodeRecord): boolean =>
+		options?.preview === true ? entrySet.has(n.id) : n.state !== "waiting" && n.state !== "skipped";
+
+	const guaranteedPipelineWt =
+		hasPipelineWt ||
+		(canAllocatePipelineWt && nonSkippedNodes.some((n) => hasStarted(n) && (n.kind === "run" || usesPipelineWt(n))));
+	const hasStartedNonReadOnlyManager =
+		Boolean(recordedDeptWtId) ||
+		(!isMgr && Boolean(deptWtId)) ||
+		nonSkippedNodes.some((n) => hasStarted(n) && nodeIsMgr(n));
+	const hasPendingNonReadOnlyManager = nonSkippedNodes.some((n) => !hasStarted(n) && nodeIsMgr(n));
+
+	const settlementMode: WorkflowSettlementMode =
+		guaranteedPipelineWt || hasStartedNonReadOnlyManager
+			? "manual"
+			: canAllocatePipelineWt || hasPendingNonReadOnlyManager
+				? "conditional"
+				: "automatic";
+	const automatic = settlementMode === "automatic";
+	const mergeMode: GetWfJsonSettlementMechanics["mergeMode"] =
+		hasPipelineWt || (settlementMode === "manual" && guaranteedPipelineWt)
+			? "finish_wf"
+			: !automatic && deptWtId
+				? "worktree_then_finish_wf"
+				: "none";
+
 	return {
 		automatic,
 		readyToSettle: false,
-		mergeMode: automatic ? "none" : mergeMode,
+		settlementMode,
+		mergeMode,
 	};
 }
 

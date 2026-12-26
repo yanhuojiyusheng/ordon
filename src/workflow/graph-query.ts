@@ -25,7 +25,11 @@ import {
 	WF_NOT_FOUND_PREFIX,
 	type WorkflowEngineHooks,
 } from "./graph-engine.js";
-import { resolveDepartmentWorktreeIdForWorkflow } from "./graph/context.js";
+import {
+	nodeIsNonReadOnlyManager,
+	resolveDepartmentWorktreeIdForWorkflow,
+	resolveWorkflowRunTarget,
+} from "./graph/context.js";
 import {
 	computeWorkflowContentDigest,
 	isWorkflowVerificationStaleAfterSync,
@@ -89,6 +93,7 @@ import {
 	serializeIntegrationPreviewForJson,
 	serializeLiveWorkflowForJson,
 	relOutputPath as projectRelativePath,
+	type DescribeWorkflowSettlementOptions,
 	type GetWfJsonCapabilities,
 	type GetWfJsonDepartment,
 	type GetWfJsonIntegrationPreview,
@@ -192,6 +197,7 @@ function writeCleanSettlementCache(key: string, entry: CleanSettlementCacheEntry
 interface HostSettlementQueryContext {
 	getWorktree(taskId: string): WorktreeRecord | undefined;
 	getDepartmentWorktree(dept: string): WorktreeRecord | undefined;
+	inGitRepo(): boolean;
 	driftBatch: SettlementDriftBatchCache;
 }
 
@@ -199,6 +205,7 @@ function createHostSettlementQueryContext(host: RuntimeHost): HostSettlementQuer
 	let wtList: WorktreeRecord[] | undefined;
 	let wtByTaskId: Map<string, WorktreeRecord> | undefined;
 	let deptWtByName: Map<string, WorktreeRecord> | undefined;
+	let cachedInGitRepo: boolean | undefined;
 	const ensureLoaded = (): void => {
 		if (wtList) return;
 		wtList = host.worktreeList();
@@ -222,7 +229,25 @@ function createHostSettlementQueryContext(host: RuntimeHost): HostSettlementQuer
 			ensureLoaded();
 			return deptWtByName!.get(clean) ?? wtByTaskId!.get(`dept-${clean}`);
 		},
+		inGitRepo() {
+			if (cachedInGitRepo === undefined) cachedInGitRepo = Boolean(repoRoot(host.cwd));
+			return cachedInGitRepo;
+		},
 		driftBatch: createSettlementDriftBatchCache(),
+	};
+}
+
+function buildHostSettlementPrediction(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	qctx: HostSettlementQueryContext,
+	departmentWorktreeId?: string,
+): DescribeWorkflowSettlementOptions {
+	return {
+		inGitRepo: qctx.inGitRepo(),
+		isNonReadOnlyManager: (node) => nodeIsNonReadOnlyManager(host, node),
+		runBaseCwd: resolveWorkflowRunTarget(host, wf).cwd,
+		...(departmentWorktreeId ? { departmentWorktreeId } : {}),
 	};
 }
 
@@ -326,6 +351,7 @@ function buildSettlementWorkflowInput(
 	}
 
 	const departmentWorktreeId = resolveDepartmentWorktreeIdForWorkflow(host, wf);
+	const settlementPrediction = buildHostSettlementPrediction(host, wf, qctx, departmentWorktreeId);
 	return {
 		wf,
 		formatMember: (name: string) => (name === "boss" ? "boss" : `${host.codenameOf(name)}(${name})`),
@@ -337,6 +363,7 @@ function buildSettlementWorkflowInput(
 		...(liveContentDigest ? { liveContentDigest } : {}),
 		...(contentDigestUnreadable ? { contentDigestUnreadable: true } : {}),
 		...(departmentWorktreeId ? { departmentWorktreeId } : {}),
+		settlementPrediction,
 	};
 }
 
@@ -550,15 +577,21 @@ function buildHostOverviewJsonSnapshot(
 			wf.status === "awaiting_settlement" || includeDiff
 				? resolveDepartmentWorktreeIdForWorkflow(host, wf)
 				: undefined;
+		const settlementInput =
+			(includeSettlementDetails && wf.status === "awaiting_settlement") || includeDiff
+				? buildSettlementWorkflowInput(host, wf, settlementCtx)
+				: undefined;
 		return serializeLiveWorkflowForJson(wf, {
 			now,
 			projectRoot: host.paths.projectRoot,
 			membersRoot: host.paths.members,
 			...(includeOutput ? { includeOutput: true } : {}),
 			...(includeDeliverableBodies ? { includeDeliverableBodies: true } : {}),
-			...((includeSettlementDetails && wf.status === "awaiting_settlement") || includeDiff
-				? { settlementInput: buildSettlementWorkflowInput(host, wf, settlementCtx) }
-				: {}),
+			...(settlementInput
+				? { settlementInput }
+				: wf.status === "awaiting_settlement"
+					? { settlementPrediction: buildHostSettlementPrediction(host, wf, settlementCtx, deptWtId) }
+					: {}),
 			...(deptWtId ? { departmentWorktreeId: deptWtId } : {}),
 			detail,
 		});

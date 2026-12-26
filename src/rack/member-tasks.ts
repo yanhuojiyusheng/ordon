@@ -23,6 +23,7 @@ import {
 	isWorkflowVerificationStaleAfterSync,
 	sanitizeStoredWorkflow,
 	workflowHasMutableContent,
+	type GraphNodeRecord,
 	type GraphWorkflowHistoryRecord,
 	type GraphWorkflowRecord,
 } from "../workflow/graph-model.ts";
@@ -61,6 +62,7 @@ import {
 	serializeIntegrationPreviewForJson,
 	serializeLiveWorkflowForJson,
 	relOutputPath as projectRelativePath,
+	type DescribeWorkflowSettlementOptions,
 	type GetWfJsonCapabilities,
 	type GetWfJsonDepartment,
 	type GetWfJsonIntegrationPreview,
@@ -1365,12 +1367,61 @@ function readDiskWorkflowHistoryMap(stewardRoot: string): ReadonlyMap<string, Gr
 interface DiskSettlementQueryContext {
 	driftBatch: SettlementDriftBatchCache;
 	deptWtPathCache: Map<string, string | undefined>;
+	gitRepoCache: Map<string, boolean>;
 }
 
 function createDiskSettlementQueryContext(): DiskSettlementQueryContext {
 	return {
 		driftBatch: createSettlementDriftBatchCache(),
 		deptWtPathCache: new Map(),
+		gitRepoCache: new Map(),
+	};
+}
+
+function isDiskProjectInGitRepo(projectRoot: string | undefined, qctx: DiskSettlementQueryContext): boolean {
+	if (!projectRoot) return false;
+	const cached = qctx.gitRepoCache.get(projectRoot);
+	if (cached !== undefined) return cached;
+	const inGit = runGit(projectRoot, ["rev-parse", "--show-toplevel"]).status === 0;
+	qctx.gitRepoCache.set(projectRoot, inGit);
+	return inGit;
+}
+
+function isDiskNonReadOnlyManager(diskTeam: DiskTeamJson, node: GraphNodeRecord): boolean {
+	if (node.kind !== "agent" || node.readOnly) return false;
+	const rawWho = (node.assignedMember ?? node.target ?? "").trim();
+	if (!rawWho) return false;
+	const members = diskTeam.members ?? {};
+	const direct = Object.hasOwn(members, rawWho) ? members[rawWho] : undefined;
+	if (direct) return direct.role === "manager";
+	const lower = rawWho.toLowerCase();
+	for (const [name, meta] of Object.entries(members)) {
+		if (!meta) continue;
+		if (name.toLowerCase() === lower || meta.codename?.trim().toLowerCase() === lower) {
+			return meta.role === "manager";
+		}
+	}
+	return false;
+}
+
+function buildDiskSettlementPrediction(
+	stewardRoot: string,
+	diskTeam: DiskTeamJson,
+	wf: GraphWorkflowRecord,
+	qctx: DiskSettlementQueryContext,
+	projectRoot: string | undefined,
+	departmentWorktreeId?: string,
+	runBaseCwd?: string,
+): DescribeWorkflowSettlementOptions {
+	const resolvedBase =
+		runBaseCwd ??
+		(wf.ownerDepartment?.trim() ? findDiskDeptWorktreePath(stewardRoot, wf.ownerDepartment.trim()) : undefined) ??
+		projectRoot;
+	return {
+		inGitRepo: isDiskProjectInGitRepo(projectRoot, qctx),
+		isNonReadOnlyManager: (node) => isDiskNonReadOnlyManager(diskTeam, node),
+		...(resolvedBase ? { runBaseCwd: resolvedBase } : {}),
+		...(departmentWorktreeId ? { departmentWorktreeId } : {}),
 	};
 }
 
@@ -1595,7 +1646,23 @@ function buildDiskSettlementWorkflowInput(
 		...(contentDigestUnreadable ? { contentDigestUnreadable: true } : {}),
 		...(() => {
 			const deptWtId = resolveDiskDepartmentWorktreeIdForWorkflow(stewardRoot, diskTeam, wf);
-			return deptWtId ? { departmentWorktreeId: deptWtId } : {};
+			const runBaseCwd =
+				wtPath && wtEntry?.kind !== "department"
+					? wtPath
+					: (getDeptWtPath() ?? projectRoot);
+			const settlementPrediction = buildDiskSettlementPrediction(
+				stewardRoot,
+				diskTeam,
+				wf,
+				qctx,
+				projectRoot,
+				deptWtId,
+				runBaseCwd,
+			);
+			return {
+				...(deptWtId ? { departmentWorktreeId: deptWtId } : {}),
+				settlementPrediction,
+			};
 		})(),
 	};
 }
@@ -2926,15 +2993,30 @@ function buildDiskOverviewJsonSnapshot(input: {
 			wf.status === "awaiting_settlement" || includeDiff
 				? resolveDiskDepartmentWorktreeIdForWorkflow(stewardRoot, diskTeam, wf)
 				: undefined;
+		const settlementInput =
+			(includeSettlementDetails && wf.status === "awaiting_settlement") || includeDiff
+				? buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks, diskSettlementCtx)
+				: undefined;
 		return serializeLiveWorkflowForJson(wf, {
 			now,
 			...(projectRoot ? { projectRoot } : {}),
 			membersRoot,
 			...(includeOutput ? { includeOutput: true } : {}),
 			...(includeDeliverableBodies ? { includeDeliverableBodies: true } : {}),
-			...((includeSettlementDetails && wf.status === "awaiting_settlement") || includeDiff
-				? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks, diskSettlementCtx) }
-				: {}),
+			...(settlementInput
+				? { settlementInput }
+				: wf.status === "awaiting_settlement"
+					? {
+							settlementPrediction: buildDiskSettlementPrediction(
+								stewardRoot,
+								diskTeam,
+								wf,
+								diskSettlementCtx,
+								projectRoot,
+								deptWtId,
+							),
+						}
+					: {}),
 			...(deptWtId ? { departmentWorktreeId: deptWtId } : {}),
 			detail,
 		});

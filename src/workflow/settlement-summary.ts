@@ -25,7 +25,11 @@ import {
 	normalizeVerificationCommand,
 	type WorktreeVerificationEntry,
 } from "./verification.ts";
-import { describeWorkflowSettlementMechanics, relOutputPath as projectRelativePath } from "./wf-snapshot.ts";
+import {
+	describeWorkflowSettlementMechanics,
+	relOutputPath as projectRelativePath,
+	type DescribeWorkflowSettlementOptions,
+} from "./wf-snapshot.ts";
 import { shortContentDigest } from "./worktree-fingerprint.ts";
 
 export interface SettlementDiffInfo {
@@ -63,6 +67,8 @@ export interface SettlementWorkflowInput {
 	contentDigestUnreadable?: boolean;
 	/** Optional live standing department worktree ID fallback (`dept-*`) when `wf.workspace` was not persisted. */
 	departmentWorktreeId?: string;
+	/** Optional runtime environment context (`inGitRepo`, manager predicate, `runBaseCwd`) for live settlement prediction. */
+	settlementPrediction?: DescribeWorkflowSettlementOptions;
 }
 
 const ownNodeOf = (wf: GraphWorkflowRecord, id: string): GraphNodeRecord | undefined =>
@@ -406,7 +412,12 @@ export function renderAwaitingSettlementWorkflowsBlock(inputs: readonly Settleme
 
 		const mech = describeWorkflowSettlementMechanics(
 			wf,
-			item.departmentWorktreeId ? { departmentWorktreeId: item.departmentWorktreeId } : undefined,
+			item.settlementPrediction || item.departmentWorktreeId
+				? {
+						...(item.settlementPrediction ?? {}),
+						...(item.departmentWorktreeId ? { departmentWorktreeId: item.departmentWorktreeId } : {}),
+					}
+				: undefined,
 		);
 		if (mech.mergeMode === "worktree_then_finish_wf" && mech.mergeId) {
 			lines.push(

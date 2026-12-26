@@ -848,6 +848,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(describeWorkflowSettlementMechanics(pipelineWf)).toEqual({
 			automatic: false,
 			readyToSettle: true,
+			settlementMode: "manual",
 			mergeMode: "finish_wf",
 			mergeTool: "finish_wf",
 			mergeId: "wf-pipe1",
@@ -857,6 +858,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(describeWorkflowSettlementMechanics(deptWf)).toEqual({
 			automatic: false,
 			readyToSettle: true,
+			settlementMode: "manual",
 			mergeMode: "worktree_then_finish_wf",
 			mergeTool: "worktree",
 			mergeId: deptId,
@@ -866,6 +868,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(describeWorkflowSettlementMechanics(plainWf)).toEqual({
 			automatic: false,
 			readyToSettle: true,
+			settlementMode: "manual",
 			mergeMode: "none",
 			settleTool: "finish_wf",
 			settleId: "wf-plain1",
@@ -873,6 +876,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(describeWorkflowSettlementMechanics(completedWf)).toEqual({
 			automatic: true,
 			readyToSettle: false,
+			settlementMode: "automatic",
 			mergeMode: "none",
 		});
 
@@ -899,6 +903,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(describeWorkflowSettlementMechanics(runningReadOnlyWf)).toEqual({
 			automatic: true,
 			readyToSettle: false,
+			settlementMode: "automatic",
 			mergeMode: "none",
 		});
 		// Even when `include: ["diff"]` supplies `settlementInput` on a running read-only workflow, JSON must never advertise `finish_wf`.
@@ -909,17 +914,19 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(runningRoWithDiff.settlement).toMatchObject({
 			automatic: true,
 			readyToSettle: false,
+			settlementMode: "automatic",
 			mergeMode: "none",
 		});
 		expect(runningRoWithDiff.settlement?.settleTool).toBeUndefined();
 		expect(runningRoWithDiff.settlement?.settleId).toBeUndefined();
 		expect(runningRoWithDiff.settlement?.mergeTool).toBeUndefined();
 
-		// Running write workflow (with wt/<wfId>): automatic=false, readyToSettle=false, mergeMode="finish_wf", NO executable tool hints yet!
+		// Running write workflow (with wt/<wfId>): automatic=false, readyToSettle=false, settlementMode="manual", mergeMode="finish_wf", NO executable tool hints yet!
 		const runningWriteWf = makeWorkflowRecord({ id: "wf-w-run", status: "running", worktreeId: "wf-w-run" });
 		expect(describeWorkflowSettlementMechanics(runningWriteWf)).toEqual({
 			automatic: false,
 			readyToSettle: false,
+			settlementMode: "manual",
 			mergeMode: "finish_wf",
 		});
 		const runningWriteWithDiff = serializeLiveWorkflowForJson(runningWriteWf, {
@@ -932,13 +939,14 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(runningWriteWithDiff.settlement).toMatchObject({
 			automatic: false,
 			readyToSettle: false,
+			settlementMode: "manual",
 			mergeMode: "finish_wf",
 			diff: { files: 1, added: 5, deleted: 1, touchedFiles: ["a.ts"], provenance: "observed" },
 		});
 		expect(runningWriteWithDiff.settlement?.settleTool).toBeUndefined();
 		expect(runningWriteWithDiff.settlement?.mergeTool).toBeUndefined();
 
-		// Running workflow with lazy writer (no worktree allocated yet): automatic=false, readyToSettle=false, NO executable tool hints!
+		// Running workflow with lazy writer (no worktree allocated yet): automatic=false, settlementMode="conditional", readyToSettle=false, NO executable tool hints!
 		const runningLazyWriteWf: GraphWorkflowRecord = {
 			...makeWorkflowRecord({ id: "wf-lazy-run", status: "running" }),
 			nodeOrder: ["review", "fix"],
@@ -969,6 +977,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(describeWorkflowSettlementMechanics(runningLazyWriteWf)).toEqual({
 			automatic: false,
 			readyToSettle: false,
+			settlementMode: "conditional",
 			mergeMode: "none",
 		});
 
@@ -977,6 +986,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(describeWorkflowSettlementMechanics(blockedWriteWf)).toEqual({
 			automatic: false,
 			readyToSettle: false,
+			settlementMode: "manual",
 			mergeMode: "finish_wf",
 		});
 
@@ -985,6 +995,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(deptStdJson.settlement).toEqual({
 			automatic: false,
 			readyToSettle: true,
+			settlementMode: "manual",
 			mergeMode: "worktree_then_finish_wf",
 			mergeTool: "worktree",
 			mergeId: deptId,
@@ -998,6 +1009,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		expect(pipeCompactJson.settlement).toEqual({
 			automatic: false,
 			readyToSettle: true,
+			settlementMode: "manual",
 			mergeMode: "finish_wf",
 			mergeTool: "finish_wf",
 			mergeId: "wf-pipe1",
@@ -1088,5 +1100,232 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 			}
 		}
 		expect(matchedCalls).toBeGreaterThanOrEqual(10);
+	});
+
+	it("aligns preview, Host JSON, Rack JSON, and runtime settlement across non-Git worker pipelines and Git Manager read-only -> mutating run pipelines", async () => {
+		// Scenario 1: Non-Git project, ordinary Worker writes then runs check -> automatic in preview, Host JSON, Rack JSON, and actual runtime!
+		const nonGitDir = mkdtempSync(join(tmpdir(), "steward-nongit-settlement-"));
+		tempDirs.push(nonGitDir);
+		writeFileSync(join(nonGitDir, "notes.txt"), "initial\n", "utf8");
+		const nonGitPaths = stewardPaths(nonGitDir);
+		ensureDirs(nonGitPaths);
+		const nonGitTeam = loadTeam(nonGitPaths);
+		hireMembers(nonGitTeam, nonGitPaths, [
+			{ name: "w1", codename: "Ada", role: "worker", department: "" },
+			{ name: "mgr", codename: "Lead", role: "manager", department: "eng" },
+		]);
+		saveTeam(nonGitPaths, nonGitTeam);
+
+		const nonGitRt = new StewardRuntime({ cwd: nonGitDir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+		runtimes.push(nonGitRt);
+		const nonGitGates: Array<() => void> = [];
+		nonGitRt.pool.say = async () => {};
+		nonGitRt.pool.insert = async () => "";
+		nonGitRt.pool.setMemberDir = async () => {};
+		nonGitRt.pool.releaseMemberDir = async () => {};
+		nonGitRt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		nonGitRt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+		nonGitRt.pool.runTask = async () =>
+			await new Promise<{ status: "done"; text: string }>((resolve) => {
+				nonGitGates.push(() => resolve({ status: "done", text: "done" }));
+			});
+
+		try {
+			// Preview for ordinary worker in non-Git repo: automatic, no worktree
+			const nonGitPreview = await nonGitRt.createWf("boss", {
+				preview: true,
+				nodes: {
+					edit: { target: "w1", goal: "Update notes.txt" },
+					check: { run: ["echo ok"] },
+				},
+				edges: ["edit -> check"],
+			});
+			expect(nonGitPreview.ok, nonGitPreview.message).toBe(true);
+			expect(nonGitPreview.message).toContain("Worktree: none");
+			expect(nonGitPreview.message).toContain("Settlement: automatic (auto-completes without finish_wf)");
+
+			// Preview for non-read-only manager in non-Git repo: still manual (manager requires finish_wf)
+			const nonGitMgrPreview = await nonGitRt.createWf("boss", {
+				preview: true,
+				target: "eng",
+				goal: "Deliver non-git milestone",
+			});
+			expect(nonGitMgrPreview.ok, nonGitMgrPreview.message).toBe(true);
+			expect(nonGitMgrPreview.message).toContain("Settlement: manual (requires finish_wf)");
+
+			// Launch worker -> check in non-Git repo and inspect running Host JSON + Rack JSON
+			const started = await nonGitRt.createWf("boss", {
+				nodes: {
+					edit: { target: "w1", goal: "Update notes.txt" },
+					check: { run: ["echo ok"] },
+				},
+				edges: ["edit -> check"],
+			});
+			expect(started.ok, started.message).toBe(true);
+			const nonGitWfId = started.wfId!;
+			const editTaskId = readWorkflowLedger(nonGitPaths).workflows[nonGitWfId]!.nodes.edit!.taskId!;
+
+			const hostRunning = JSON.parse(
+				nonGitRt.getWfText("boss", { wfId: nonGitWfId, format: "json", include: ["diff"] }),
+			) as { workflow: { status: string; settlement?: Record<string, unknown> } };
+			expect(hostRunning.workflow.status).toBe("running");
+			expect(hostRunning.workflow.settlement).toMatchObject({
+				automatic: true,
+				readyToSettle: false,
+				settlementMode: "automatic",
+				mergeMode: "none",
+			});
+
+			const rackRunning = JSON.parse(
+				readMemberTasksFromDisk(nonGitPaths.root, "w1", "worker", nonGitWfId, 1, undefined, undefined, undefined, "json", ["diff"]),
+			) as { workflow: { status: string; settlement?: Record<string, unknown> } };
+			expect(rackRunning.workflow.settlement).toMatchObject({
+				automatic: true,
+				readyToSettle: false,
+				settlementMode: "automatic",
+				mergeMode: "none",
+			});
+
+			// Deliver worker step -> check passes -> actual runtime auto-archives as completed!
+			const w1Meta = nonGitRt.reload().members.w1!;
+			const deliv = await nonGitRt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "req-nongit-deliver",
+				generation: w1Meta.generation ?? 1,
+				taskId: editTaskId,
+				expectedVersion: 1,
+				fields: normalizeDeliverableFields({ summary: "Updated notes.txt" }),
+				body: "## Summary\nUpdated notes.txt\n",
+			});
+			expect(deliv.ok, deliv.text).toBe(true);
+			while (nonGitGates.length) nonGitGates.pop()!();
+			await waitFor(() => !readWorkflowLedger(nonGitPaths).workflows[nonGitWfId], 10_000, "non-git workflow auto-archive");
+			const afterDone = JSON.parse(nonGitRt.getWfText("boss", { wfId: nonGitWfId, format: "json" })) as {
+				workflow: { status: string; archived?: boolean };
+			};
+			expect(afterDone.workflow.status).toBe("completed");
+			expect(afterDone.workflow.archived).toBe(true);
+		} finally {
+			while (nonGitGates.length) nonGitGates.pop()!();
+		}
+
+		// Scenario 2: Git repo, Manager launches read-only Agent -> mutating `{ run }` node:
+		// Preview & live running JSON (Host + Rack) MUST report conditional (`automatic: false`), and runtime stops at `awaiting_settlement`!
+		const gitDir = initGitRepo();
+		const gitPaths = stewardPaths(gitDir);
+		ensureDirs(gitPaths);
+		const gitTeam = loadTeam(gitPaths);
+		hireMembers(gitTeam, gitPaths, [
+			{ name: "mgr", codename: "Lead", role: "manager", department: "eng" },
+			{ name: "e1", codename: "Nova", role: "explorer", department: "eng" },
+		]);
+		saveTeam(gitPaths, gitTeam);
+
+		const gitRt = new StewardRuntime({ cwd: gitDir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+		runtimes.push(gitRt);
+		const gitGates: Array<() => void> = [];
+		gitRt.pool.say = async () => {};
+		gitRt.pool.insert = async () => "";
+		gitRt.pool.setMemberDir = async () => {};
+		gitRt.pool.releaseMemberDir = async () => {};
+		gitRt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		gitRt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+		gitRt.pool.runTask = async () =>
+			await new Promise<{ status: "done"; text: string }>((resolve) => {
+				gitGates.push(() => resolve({ status: "done", text: "done" }));
+			});
+
+		try {
+			const mgr = gitRt.reload().members.mgr!;
+			const preview = await gitRt.handleMemberRpc("mgr", {
+				kind: "create_wf",
+				requestId: "req-mgr-ro-mut-preview",
+				generation: mgr.generation ?? 1,
+				preview: true,
+				nodes: {
+					probe: { target: "e1", goal: "Check prerequisites", readOnly: true },
+					mutate: { run: ["printf 'generated\\n' > generated.txt"] },
+				},
+				edges: ["probe -> mutate (pass)"],
+			});
+			expect(preview.ok, preview.text).toBe(true);
+			expect(preview.text).toContain("Worktree: lazy wt/<wfId> (for { run } gate)");
+			expect(preview.text).toContain("Settlement: conditional (manual if a worktree is created, otherwise automatic)");
+
+			const launched = await gitRt.handleMemberRpc("mgr", {
+				kind: "create_wf",
+				requestId: "req-mgr-ro-mut-live",
+				generation: mgr.generation ?? 1,
+				nodes: {
+					probe: { target: "e1", goal: "Check prerequisites", readOnly: true },
+					mutate: { run: ["printf 'generated\\n' > generated.txt"] },
+				},
+				edges: ["probe -> mutate (pass)"],
+			});
+			expect(launched.ok, launched.text).toBe(true);
+			const gitWfId = (launched.details as { wfId?: string } | undefined)?.wfId;
+			expect(gitWfId).toBeTruthy();
+			const probeTaskId = readWorkflowLedger(gitPaths).workflows[gitWfId!]!.nodes.probe!.taskId!;
+
+			// While read-only `probe` is running (before `wt/<wfId>` exists), BOTH Host and Rack JSON must report `automatic: false, settlementMode: "conditional"`.
+			const hostRunning = JSON.parse(
+				gitRt.getWfText("boss", { wfId: gitWfId!, format: "json", include: ["diff"] }),
+			) as { workflow: { status: string; hasWorktree: boolean; settlement?: Record<string, unknown> } };
+			expect(hostRunning.workflow.status).toBe("running");
+			expect(hostRunning.workflow.hasWorktree).toBe(false);
+			expect(hostRunning.workflow.settlement).toMatchObject({
+				automatic: false,
+				readyToSettle: false,
+				settlementMode: "conditional",
+				mergeMode: "none",
+			});
+
+			const rackRunning = JSON.parse(
+				readMemberTasksFromDisk(gitPaths.root, "mgr", "manager", gitWfId!, 1, undefined, undefined, undefined, "json", ["diff"]),
+			) as { workflow: { status: string; hasWorktree: boolean; settlement?: Record<string, unknown> } };
+			expect(rackRunning.workflow.settlement).toMatchObject({
+				automatic: false,
+				readyToSettle: false,
+				settlementMode: "conditional",
+				mergeMode: "none",
+			});
+
+			// Deliver `probe` with `verdict: "pass"` -> `mutate` allocates `wt/<wfId>` -> workflow stops in `awaiting_settlement`!
+			const e1Meta = gitRt.reload().members.e1!;
+			const deliv = await gitRt.handleMemberRpc("e1", {
+				kind: "deliver",
+				requestId: "req-git-probe-deliver",
+				generation: e1Meta.generation ?? 1,
+				taskId: probeTaskId,
+				expectedVersion: 1,
+				fields: normalizeDeliverableFields({ summary: "Prerequisites ok", verdict: "pass" }),
+				body: "## Summary\nPrerequisites ok\n",
+			});
+			expect(deliv.ok, deliv.text).toBe(true);
+			while (gitGates.length) gitGates.pop()!();
+			await waitFor(
+				() => readWorkflowLedger(gitPaths).workflows[gitWfId!]?.status === "awaiting_settlement",
+				10_000,
+				"manager read-only -> mutating run awaiting_settlement",
+			);
+
+			const rackAwaiting = JSON.parse(
+				readMemberTasksFromDisk(gitPaths.root, "mgr", "manager", gitWfId!, 1, undefined, undefined, undefined, "json"),
+			) as { workflow: { status: string; hasWorktree: boolean; settlement?: Record<string, unknown> } };
+			expect(rackAwaiting.workflow.status).toBe("awaiting_settlement");
+			expect(rackAwaiting.workflow.hasWorktree).toBe(true);
+			expect(rackAwaiting.workflow.settlement).toMatchObject({
+				automatic: false,
+				readyToSettle: true,
+				settlementMode: "manual",
+				mergeMode: "finish_wf",
+				mergeTool: "finish_wf",
+				mergeId: gitWfId!,
+				settleTool: "finish_wf",
+				settleId: gitWfId!,
+			});
+		} finally {
+			while (gitGates.length) gitGates.pop()!();
+		}
 	});
 });

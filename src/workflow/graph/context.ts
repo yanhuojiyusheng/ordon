@@ -1345,22 +1345,22 @@ export function workflowHasMutatingRun(host: RuntimeHost, wf: GraphWorkflowRecor
 	const baseCwd = resolveWorkflowRunTarget(host, wf).cwd;
 	return wf.nodeOrder.some((id) => {
 		const node = ownNode(wf, id);
-		if (!node || node.kind !== "run" || !node.run?.length) return false;
+		if (!node || node.state === "skipped" || node.kind !== "run" || !node.run?.length) return false;
 		return !runNodeIsReadOnly(node, baseCwd);
 	});
 }
 
 /**
  * Whether a workflow runs inside its own pipeline worktree (`wf.worktreeId === wf.id`):
- * - any write agent step that dispatches into the shared pipeline worktree, or
- * - a non-boss workflow with a run node that is not purely read-only (its writes must stay in the
+ * - any non-skipped write agent step that dispatches into the shared pipeline worktree, or
+ * - a non-boss workflow with a non-skipped run node that is not purely read-only (its writes must stay in the
  *   workflow worktree instead of the department main-branch worktree).
  * Pure read-only pipelines and boss run-only pipelines keep their legacy directory semantics (no worktree).
  */
 export function workflowNeedsPipelineWorktree(host: RuntimeHost, wf: GraphWorkflowRecord): boolean {
 	const hasWriteAgent = wf.nodeOrder.some((id) => {
 		const node = ownNode(wf, id);
-		return Boolean(node && nodeUsesPipelineWorktree(host, node, wf));
+		return Boolean(node && node.state !== "skipped" && nodeUsesPipelineWorktree(host, node, wf));
 	});
 	if (hasWriteAgent) return true;
 	if (wf.owner === "boss") return false;

@@ -40,6 +40,7 @@ import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
 import { collectWriteScopeOverlapWarningsForHost, resolveTaskLineageForHost } from "../tasks/dispatch.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import { resolveWorkflowRefsBlock } from "../wf-refs.js";
+import { describeWorkflowSettlementMechanics } from "../wf-snapshot.js";
 import {
 	departmentWorktreeId,
 	isDepartmentWorktree,
@@ -286,19 +287,11 @@ function formatWorkflowPreview(
 			const node = comp.nodes[id];
 			return Boolean(node && nodeUsesPipelineWorktree(host, node, tempWf));
 		});
+		const inGitRepo = Boolean(repoRoot(host.cwd));
 		const hasWritableAgent = comp.nodeOrder.some((id) => isWriteNode(comp.nodes[id]));
 		const hasWritableRun = workflowHasMutatingRun(host, tempWf);
 		const reusesWt = Boolean(options.reworkExisting?.worktreeId);
-		const needsWt = reusesWt || workflowNeedsPipelineWorktree(host, tempWf);
-		// Mirrors runtime lazy allocation: a worktree is guaranteed at start only when
-		// reusing an existing worktree or when an entry node is a `run` node or pipeline writer. If entry
-		// nodes are all read-only agents and writers only sit downstream (e.g. `review -> fix (fail)`),
-		// normal completion auto-completes whenever no worktree-allocating node is reached.
-		const entryAllocatesWt = comp.entryNodes.some((id) => {
-			const node = comp.nodes[id];
-			if (!node) return false;
-			return node.kind === "run" || nodeUsesPipelineWorktree(host, node, tempWf);
-		});
+		const needsWt = reusesWt || (inGitRepo && workflowNeedsPipelineWorktree(host, tempWf));
 		const wtDesc = reusesWt
 			? `reuse wt/${options.reworkExisting!.worktreeId}`
 			: needsWt
@@ -315,13 +308,12 @@ function formatWorkflowPreview(
 			if (!node || !nodeIsNonReadOnlyManager(host, node)) continue;
 			const mgrDept = (findMember(team, node.target ?? "")?.department ?? "").trim();
 			if (!mgrDept) continue;
-			if (nodeUsesPipelineWorktree(host, node, tempWf)) {
+			if (inGitRepo && nodeUsesPipelineWorktree(host, node, tempWf)) {
 				if (!compositeMgrDepts.includes(mgrDept)) compositeMgrDepts.push(mgrDept);
 			} else if (!standingMgrDepts.includes(mgrDept)) {
 				standingMgrDepts.push(mgrDept);
 			}
 		}
-		const inGitRepo = Boolean(repoRoot(host.cwd));
 		const standingPrimaryDept = standingMgrDepts[0];
 		const standingDeptWtExisting = standingPrimaryDept ? host.departmentWorktreeOf(standingPrimaryDept) : undefined;
 		const standingDeptWtId = standingPrimaryDept
@@ -341,18 +333,24 @@ function formatWorkflowPreview(
 						? "root main directory (direct edits; no isolated worktree)"
 						: "none (read-only)";
 
-		const entryRequiresManual =
-			(needsWt && entryAllocatesWt) || comp.entryNodes.some((id) => nodeIsNonReadOnlyManager(host, comp.nodes[id]));
+		// Share the exact same settlement prediction core used by live `get_wf({ format: "json" })` and `settleQuiescenceInLock`.
+		const settlementPred = describeWorkflowSettlementMechanics(tempWf, {
+			inGitRepo,
+			isNonReadOnlyManager: (n) => nodeIsNonReadOnlyManager(host, n),
+			runBaseCwd: resolveWorkflowRunTarget(host, tempWf).cwd,
+			...(standingDeptWtId ? { departmentWorktreeId: standingDeptWtId } : {}),
+			preview: true,
+		});
 		const settlementDesc =
-			reusesWt || entryRequiresManual
+			settlementPred.settlementMode === "manual"
 				? "manual (requires finish_wf)"
-				: needsWt && hasNonReadOnlyManager
-					? "conditional (manual if a worktree or non-read-only manager step runs, otherwise automatic)"
-					: needsWt
-						? "conditional (manual if a worktree is created, otherwise automatic)"
-						: hasNonReadOnlyManager
-							? "conditional (manual if a non-read-only manager step runs, otherwise automatic)"
-							: "automatic (auto-completes without finish_wf)";
+				: settlementPred.settlementMode === "conditional"
+					? needsWt && hasNonReadOnlyManager
+						? "conditional (manual if a worktree or non-read-only manager step runs, otherwise automatic)"
+						: needsWt
+							? "conditional (manual if a worktree is created, otherwise automatic)"
+							: "conditional (manual if a non-read-only manager step runs, otherwise automatic)"
+					: "automatic (auto-completes without finish_wf)";
 
 		const ownerLabel =
 			owner === "boss"
@@ -363,17 +361,17 @@ function formatWorkflowPreview(
 				? ` into ${host.departmentWorktreeOf(ownerDepartment)?.taskId ?? departmentWorktreeId(ownerDepartment)}`
 				: "";
 		const settlementOwnerDesc =
-			!reusesWt && !entryRequiresManual && !needsWt && !hasNonReadOnlyManager
+			settlementPred.settlementMode === "automatic"
 				? "automatic (no finish_wf needed)"
 				: standingPrimaryDept && !needsWt
 					? inGitRepo
 						? `${ownerLabel} · merge: worktree({ action: "merge", id: "${standingDeptWtId}" }) then finish_wf`
 						: `${ownerLabel} · settle via finish_wf`
 					: needsWt || reusesWt
-						? entryRequiresManual || reusesWt
+						? settlementPred.settlementMode === "manual" || reusesWt
 							? `${ownerLabel} · merge: finish_wf({ merge: true })${ownerMergeDest}`
 							: `${ownerLabel} · merge: finish_wf({ merge: true })${ownerMergeDest} if worktree is created, otherwise automatic`
-						: `${ownerLabel} · settle via finish_wf${entryRequiresManual ? "" : " if manager step runs, otherwise automatic"}`;
+						: `${ownerLabel} · settle via finish_wf${settlementPred.settlementMode === "manual" ? "" : " if manager step runs, otherwise automatic"}`;
 
 		const pred = buildPreviewPredictabilitySummary({
 			nodeOrder: comp.nodeOrder,
