@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.11] - 2026-12-26
+
 ### New Features
 
 - **Set-Arrow Workflow Edges, Shared Loop Budgets, 0-Token `join` Barriers/Quorums/Races, & Incremental `update_wf` Edge Edits**: Expanded the flat `{ nodes, edges }` workflow graph engine (`src/workflow/graph-model.ts`, `src/workflow/graph/transitions.ts`, `src/workflow/graph/update-wf.ts`, `src/tools/wf-schema.ts`) without introducing nested AST schemas or synthetic node IDs:
