@@ -476,6 +476,16 @@ export async function autoReleaseTemporaryMemberForHost(
 		const openWorkflows = openWorkflowsForTargets(host, memberSet, options.triggeredByTaskId);
 		if (openWorkflows.length > 0) return { released: false };
 
+		if (host.isPaused) {
+			// Pause freezes releases: persist the durable hold and let resume's `retryDeferredTemporaryReleases` release it.
+			setMemberAutoReleasePending(host, hooks, name, true);
+			return {
+				released: false,
+				deferred: true,
+				note: `[temp hold] Temporary member ${member.codename}(${name}) auto-release deferred while the team is paused.`,
+			};
+		}
+
 		if (host.hasRunningBgTasks(name)) {
 			setMemberAutoReleasePending(host, hooks, name, true);
 			return {
@@ -513,7 +523,7 @@ export async function autoReleaseTemporaryMemberForHost(
 		// Persist the hold before the first await so a stop landing mid-settlement still leaves a durable marker for restart.
 		setMemberAutoReleasePending(host, hooks, name, true);
 		for (const wt of emptyWorktrees) {
-			if (host.stopped || host.closing) return { released: false };
+			if (host.stopped || host.closing || host.isPaused) return { released: false };
 			const dropped = await host.settleWorktree(wt.taskId, "drop", { skipTempSweep: true });
 			if (!dropped.ok) {
 				setMemberAutoReleasePending(host, hooks, name, true);
@@ -525,7 +535,7 @@ export async function autoReleaseTemporaryMemberForHost(
 			}
 		}
 
-		if (host.stopped || host.closing) return { released: false };
+		if (host.stopped || host.closing || host.isPaused) return { released: false };
 		const now = Date.now();
 		const archive = hooks.collectArchive(
 			member,
@@ -539,8 +549,10 @@ export async function autoReleaseTemporaryMemberForHost(
 			let fired: Member[] = [];
 			let removedStopped: UnifiedTaskRecord[] = [];
 			hooks.commitRosterChange((disk) => {
-				if (host.stopped || host.closing) {
-					throw new Error("runtime stopped; temporary auto-release skipped");
+				if (host.stopped || host.closing || host.isPaused) {
+					throw new Error(
+						host.isPaused ? "team paused; temporary auto-release skipped" : "runtime stopped; temporary auto-release skipped",
+					);
 				}
 				const live = disk.members[name];
 				if (!live || (live.generation ?? 1) !== gen || !live.temporary) {
@@ -661,6 +673,16 @@ export async function autoDissolveTemporaryDepartmentForHost(
 			};
 		}
 
+		if (host.isPaused) {
+			// Pause freezes releases: persist the durable hold and let resume's `retryDeferredTemporaryReleases` dissolve it.
+			setDepartmentAutoReleasePending(host, hooks, deptName, true);
+			return {
+				released: false,
+				deferred: true,
+				note: `[temp hold] Temporary department "${deptName}" auto-dissolve deferred while the team is paused.`,
+			};
+		}
+
 		// Queued unclaimed pool tickets of this subtree's pools (even an empty pool) must settle first: dissolving the
 		// department also dissolves its pools, which would orphan those queued rows.
 		let queuedPools: ReturnType<typeof queuedPoolTasksInDepartments>;
@@ -736,7 +758,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 		setDepartmentAutoReleasePending(host, hooks, deptName, true);
 		// Drop empty child worktrees before empty department worktrees (children first, deepest dept first).
 		for (const wt of [...emptyChildWts, ...emptyDeptWts]) {
-			if (host.stopped || host.closing) return { released: false };
+			if (host.stopped || host.closing || host.isPaused) return { released: false };
 			const dropped = await host.settleWorktree(wt.taskId, "drop", { skipTempSweep: true });
 			if (!dropped.ok) {
 				setDepartmentAutoReleasePending(host, hooks, deptName, true);
@@ -748,7 +770,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 			}
 		}
 
-		if (host.stopped || host.closing) return { released: false };
+		if (host.stopped || host.closing || host.isPaused) return { released: false };
 		const now = Date.now();
 		const triggerActor = options.actor ?? "boss";
 		const finalizeBoardsAndHandover = (
@@ -784,8 +806,12 @@ export async function autoDissolveTemporaryDepartmentForHost(
 		if (memberNames.length === 0) {
 			try {
 				hooks.commitRosterChange((disk) => {
-					if (host.stopped || host.closing) {
-						throw new Error("runtime stopped; temporary department auto-dissolve skipped");
+					if (host.stopped || host.closing || host.isPaused) {
+						throw new Error(
+							host.isPaused
+								? "team paused; temporary department auto-dissolve skipped"
+								: "runtime stopped; temporary department auto-dissolve skipped",
+						);
 					}
 					const liveRoot = departmentBy(disk, deptName);
 					if (!liveRoot || !liveRoot.temporary) {
@@ -833,8 +859,12 @@ export async function autoDissolveTemporaryDepartmentForHost(
 			let fired: Member[] = [];
 			let removedStopped: UnifiedTaskRecord[] = [];
 			hooks.commitRosterChange((disk) => {
-				if (host.stopped || host.closing) {
-					throw new Error("runtime stopped; temporary department auto-dissolve skipped");
+				if (host.stopped || host.closing || host.isPaused) {
+					throw new Error(
+						host.isPaused
+							? "team paused; temporary department auto-dissolve skipped"
+							: "runtime stopped; temporary department auto-dissolve skipped",
+					);
 				}
 				const liveRoot = departmentBy(disk, deptName);
 				if (!liveRoot || !liveRoot.temporary) {
@@ -1019,7 +1049,7 @@ export async function sweepDeferredTemporaryReleasesForHost(
 	hooks: TemporaryReleaseHooks,
 	options: { actor?: string; members?: readonly string[]; departments?: readonly string[] } = {},
 ): Promise<string[]> {
-	if (host.stopped || host.closing) return [];
+	if (host.stopped || host.closing || host.isPaused) return [];
 	host.reload();
 	const notes: string[] = [];
 	const requestedDeptFilter = options.departments ? new Set(options.departments) : undefined;

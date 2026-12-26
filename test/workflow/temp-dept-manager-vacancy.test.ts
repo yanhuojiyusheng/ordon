@@ -410,3 +410,130 @@ describe("Temporary department manager vacancy", () => {
 		expect(released.members.cv_staff).toBeUndefined();
 	});
 });
+
+describe("Paused temporary release freeze", () => {
+	async function pauseWithHoldTask(rt: StewardRuntime): Promise<{ holdTaskId: string; releaseHold: () => void }> {
+		let releaseHold: (() => void) | undefined;
+		rt.pool.runTask = async (member, _prompt, _timeoutMs, signal) => {
+			if (member !== "w_hold") return { status: "done", text: "done" };
+			await new Promise<void>((resolve) => {
+				releaseHold = resolve;
+				signal?.addEventListener("abort", () => resolve(), { once: true });
+			});
+			return { status: "done", text: "done" };
+		};
+		const holdTask = await rt.createTask("w_hold", "Keep team active for pause", "boss", undefined, { readOnly: true });
+		const paused = await rt.pauseWork("maintenance window");
+		expect(paused.ok, paused.message).toBe(true);
+		expect(rt.isPaused).toBe(true);
+		return { holdTaskId: holdTask.taskId, releaseHold: () => releaseHold?.() };
+	}
+
+	it("keeps a standalone temporary member on the roster while paused and releases it on resume", async () => {
+		const dir = freshGitRepo("pause-member-release");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "tw", codename: "TW", role: "worker", temporary: true },
+			{ name: "w_hold", codename: "Hold", role: "worker" },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		const tempTask = await rt.createTask("tw", "Temporary work", "boss");
+		await rt.settlePending(5_000);
+
+		const { holdTaskId, releaseHold } = await pauseWithHoldTask(rt);
+		const finished = await rt.finishTask("boss", tempTask.taskId, { outcome: "done" });
+		expect(finished.ok, finished.message).toBe(true);
+		expect(finished.message).toContain("[temp hold]");
+
+		// While paused, finishing the task must only persist the durable hold: the temporary member stays on the roster and is not archived.
+		const pausedTeam = loadTeam(rt.paths);
+		expect(pausedTeam.members.tw).toBeDefined();
+		expect(pausedTeam.members.tw?.autoReleasePending).toBe(true);
+		expect(pausedTeam.archived?.tw).toBeUndefined();
+
+		// Resuming retries the deferred hold through the existing resume sweep.
+		rt.pool.runTask = async () => ({ status: "done", text: "done" });
+		const resumed = await rt.resumeWork();
+		expect(resumed.ok, resumed.message).toBe(true);
+		releaseHold();
+		const releasedTeam = loadTeam(rt.paths);
+		expect(releasedTeam.members.tw).toBeUndefined();
+		expect(releasedTeam.archived?.tw).toBeGreaterThan(0);
+		await rt.settlePending(5_000);
+		await rt.finishTask("boss", holdTaskId, { outcome: "done" });
+	});
+
+	it("keeps a temporary department and its staff while paused and dissolves them on resume", async () => {
+		const dir = freshGitRepo("pause-dept-release");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "pm_mgr", codename: "PmMgr", role: "manager", department: "pm-squad", temporary: true, departmentTemporary: true },
+			{ name: "pm_staff", codename: "PmStaff", role: "worker", department: "pm-squad", temporary: true, departmentTemporary: true },
+			{ name: "w_hold", codename: "Hold", role: "worker" },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		const mgrTask = await rt.createTask("pm_mgr", "Coordinate temporary department", "boss");
+		await rt.settlePending(5_000);
+
+		const { holdTaskId, releaseHold } = await pauseWithHoldTask(rt);
+		const finished = await rt.finishTask("boss", mgrTask.taskId, { outcome: "done" });
+		expect(finished.ok, finished.message).toBe(true);
+		expect(finished.message).toContain("[temp hold]");
+
+		// While paused, the temporary department must not dissolve or fire its staff.
+		const pausedTeam = loadTeam(rt.paths);
+		expect(departmentBy(pausedTeam, "pm-squad")).toBeDefined();
+		expect(pausedTeam.members.pm_mgr).toBeDefined();
+		expect(pausedTeam.members.pm_staff).toBeDefined();
+		expect(pausedTeam.archived?.pm_mgr).toBeUndefined();
+
+		rt.pool.runTask = async () => ({ status: "done", text: "done" });
+		const resumed = await rt.resumeWork();
+		expect(resumed.ok, resumed.message).toBe(true);
+		releaseHold();
+		const releasedTeam = loadTeam(rt.paths);
+		expect(departmentBy(releasedTeam, "pm-squad")).toBeUndefined();
+		expect(releasedTeam.members.pm_mgr).toBeUndefined();
+		expect(releasedTeam.members.pm_staff).toBeUndefined();
+		await rt.settlePending(5_000);
+		await rt.finishTask("boss", holdTaskId, { outcome: "done" });
+	});
+
+	it("still releases a temporary member immediately while the team is not paused", async () => {
+		const dir = freshGitRepo("active-member-release");
+		const rt = makeRuntime(dir);
+		rt.pool.runTask = async () => ({ status: "done", text: "done" });
+		const seed = await rt.hire([{ name: "ac_tw", codename: "AcTW", role: "worker", temporary: true }]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		const tempTask = await rt.createTask("ac_tw", "Temporary work", "boss");
+		await rt.settlePending(5_000);
+		const finished = await rt.finishTask("boss", tempTask.taskId, { outcome: "done" });
+		expect(finished.ok, finished.message).toBe(true);
+		expect(finished.message).toContain("[temp released]");
+		const team = loadTeam(rt.paths);
+		expect(team.members.ac_tw).toBeUndefined();
+		expect(team.archived?.ac_tw).toBeGreaterThan(0);
+	});
+
+	it("still dissolves a temporary department immediately while the team is not paused", async () => {
+		const dir = freshGitRepo("active-dept-release");
+		const rt = makeRuntime(dir);
+		rt.pool.runTask = async () => ({ status: "done", text: "done" });
+		const seed = await rt.hire([
+			{ name: "ad_mgr", codename: "AdMgr", role: "manager", department: "ad-squad", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		const task = await rt.createTask("ad_mgr", "Coordinate temporary department", "boss");
+		await rt.settlePending(5_000);
+		const finished = await rt.finishTask("boss", task.taskId, { outcome: "done" });
+		expect(finished.ok, finished.message).toBe(true);
+		expect(finished.message).toContain("[temp released]");
+		const team = loadTeam(rt.paths);
+		expect(departmentBy(team, "ad-squad")).toBeUndefined();
+		expect(team.members.ad_mgr).toBeUndefined();
+	});
+});
