@@ -10,6 +10,9 @@ import { mutateWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { TaskStore } from "../../src/workflow/task-store.ts";
 import type { GetWfChangesJsonSnapshot } from "../../src/workflow/wf-changes.ts";
+import { buildWfChangesJsonPayload } from "../../src/workflow/wf-changes.ts";
+import { applyJsonMaxCharsBudget, applyWfChangesJsonMaxCharsBudget } from "../../src/workflow/wf-query-core.ts";
+import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.ts";
 import * as wt from "../../src/workflow/worktree.ts";
 import { contentText, freshRepo, TOOL_CTX, trackRuntime } from "./_worktree-fixture.ts";
 
@@ -505,5 +508,130 @@ describe("get_wf({ section: 'changes' }) incremental queries", () => {
 		wtCoord.releaseOnce({ release: fn });
 		expect(calls).toBe(1);
 		expect(wtCoord.orphanedLocks.has(fn)).toBe(false);
+	});
+});
+
+describe("wf changes JSON maxChars budget (baseline snapshot & departments tags)", () => {
+	const scope = { actor: "boss", role: "boss", department: "" };
+	const baseWf = {
+		id: "wf-0",
+		name: "Workflow 0",
+		status: "running",
+		round: 1,
+		reworkCount: 0,
+		owner: "boss",
+		ownerDepartment: "",
+		hasWorktree: false,
+		contributors: [],
+		createdAt: 1,
+		updatedAt: 1,
+		idleMs: 0,
+		entryNodes: [],
+		outputNodes: [],
+		nodes: [],
+	};
+	const minimalSnapshot = (): GetWfJsonSnapshot =>
+		({
+			schemaVersion: 1,
+			scope,
+			section: "assigned",
+			generatedAt: 1700000000000,
+			workflows: [baseWf],
+			members: [],
+			tasks: [],
+			departments: [],
+			pools: [],
+		}) as unknown as GetWfJsonSnapshot;
+
+	it("keeps the embedded baseline snapshot whenever any degraded candidate fits maxChars", () => {
+		const fullSnapshot = minimalSnapshot();
+		const payload = buildWfChangesJsonPayload({
+			scope,
+			now: 1700000000000,
+			baselineReset: true,
+			fullSnapshot,
+		});
+		const rawLen = JSON.stringify(payload).length;
+		const emitWithNested = (nested: GetWfJsonSnapshot): string => {
+			const tags = nested.truncated
+				? (nested.omitted ?? []).length > 0
+					? (nested.omitted ?? []).map((tag) => `snapshot.${tag}`)
+					: ["snapshot"]
+				: [];
+			return JSON.stringify({ ...payload, snapshot: nested, truncated: true, omitted: tags });
+		};
+		// bestFit[b] = shortest achievable payload carrying the snapshot with nested budget <= b.
+		const bestFit: number[] = [Number.POSITIVE_INFINITY];
+		for (let budget = 1; budget <= rawLen; budget += 1) {
+			const nested = JSON.parse(applyJsonMaxCharsBudget(fullSnapshot, budget)) as GetWfJsonSnapshot;
+			bestFit.push(Math.min(bestFit[budget - 1]!, emitWithNested(nested).length));
+		}
+		let minSnapshotBudget = -1;
+		for (let maxChars = rawLen - 1; maxChars >= 400; maxChars -= 1) {
+			const out = applyWfChangesJsonMaxCharsBudget(payload, maxChars);
+			expect(out.length).toBeLessThanOrEqual(maxChars);
+			const parsed = JSON.parse(out) as GetWfChangesJsonSnapshot;
+			const candidateFits = bestFit[Math.min(maxChars, rawLen)]! <= maxChars;
+			if (parsed.snapshot) {
+				minSnapshotBudget = maxChars;
+				expect(parsed.truncated).toBe(true);
+				expect(parsed.omitted?.some((tag) => tag === "snapshot" || tag.startsWith("snapshot."))).toBe(true);
+			} else {
+				expect(candidateFits, `maxChars=${maxChars} dropped snapshot although a candidate fits`).toBe(false);
+			}
+		}
+		// The exact fitting degraded candidate right at its own length must be retained (the old overhead
+		// overestimate dropped it and returned a snapshot-less payload instead).
+		expect(minSnapshotBudget).toBeGreaterThan(0);
+		expect(bestFit[Math.min(minSnapshotBudget, rawLen)]).toBeLessThanOrEqual(minSnapshotBudget);
+		expect(bestFit[Math.min(minSnapshotBudget - 1, rawLen)]).toBeGreaterThan(minSnapshotBudget - 1);
+	});
+
+	it("tags departments as omitted only when stage-5 filtering actually drops a department", () => {
+		const dept = (name: string, readyOutputs: number) => ({
+			name,
+			parent: "",
+			temporary: false,
+			totalStaff: 1,
+			activeStaff: 0,
+			availableStaff: 1,
+			queuedPoolTasks: 0,
+			readyOutputs,
+			readyUnitIds: [],
+		});
+		const task = (i: number) => ({
+			taskId: `t-${i}`,
+			target: "w1",
+			state: "pending_review" as const,
+			lastBlockerText: "x".repeat(40),
+		});
+		const snapshotWith = (departments: unknown[]): GetWfJsonSnapshot =>
+			({
+				schemaVersion: 1,
+				scope,
+				section: "assigned",
+				generatedAt: 1700000000000,
+				tasks: [task(1), task(2), task(3)],
+				departments,
+			}) as unknown as GetWfJsonSnapshot;
+
+		// Nothing filtered from `departments` -> no misleading `departments` omission tag.
+		const keptAll = snapshotWith([dept("eng", 1)]);
+		const expectedKept = JSON.stringify({ ...keptAll, tasks: undefined, truncated: true, omitted: ["tasks"] });
+		const outKept = applyJsonMaxCharsBudget(keptAll, expectedKept.length);
+		expect(outKept).toBe(expectedKept);
+		expect((JSON.parse(outKept) as GetWfJsonSnapshot).omitted).toEqual(["tasks"]);
+
+		// One department actually filtered out -> `departments` is tagged.
+		const droppedOne = snapshotWith([dept("eng", 1), dept("qa", 0)]);
+		const expectedDropped = JSON.stringify({
+			...droppedOne,
+			departments: [dept("eng", 1)],
+			tasks: undefined,
+			truncated: true,
+			omitted: ["tasks", "departments"],
+		});
+		const outDropped = applyJsonMaxCharsBudget(droppedOne, expectedDropped.length);
+		expect(outDropped).toBe(expectedDropped);
 	});
 });

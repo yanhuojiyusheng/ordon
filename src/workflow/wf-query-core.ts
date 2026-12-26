@@ -721,9 +721,12 @@ export function applyJsonMaxCharsBudget(snapshot: GetWfJsonSnapshot, maxChars: n
 		markOmitted("tasks");
 	}
 	if (work.departments?.length) {
-		work.departments = work.departments.filter((d) => d.readyOutputs > 0 || d.dirtyWorkingTree);
-		if (work.departments.length === 0) delete work.departments;
-		markOmitted("departments");
+		const kept = work.departments.filter((d) => d.readyOutputs > 0 || d.dirtyWorkingTree);
+		if (kept.length !== work.departments.length) {
+			if (kept.length === 0) delete work.departments;
+			else work.departments = kept;
+			markOmitted("departments");
+		}
 	}
 	if (work.workflow?.nodes) {
 		delete work.workflow.nodes;
@@ -771,27 +774,27 @@ export function applyWfChangesJsonMaxCharsBudget(
 	const { work, omitted, markOmitted, emit, clearTags } = createJsonBudgetEmitter(payload);
 	const clearSnapshotTags = (): void => clearTags((tag) => tag === "snapshot" || tag.startsWith("snapshot."));
 
-	// Baseline-reset payloads embed a full overview snapshot: reserve the envelope overhead once (using the
-	// snapshot's maximal omission-tag set) and budget the nested snapshot in a single pass.
+	// Baseline-reset payloads embed a full overview snapshot: budget the nested snapshot against the exact
+	// envelope overhead of the candidate we would emit (its `snapshot.<tag>` omission tags depend on how far the
+	// nested snapshot degrades), iterating to a fixed point instead of reserving a maximal-tag overestimate.
 	if (work.baselineReset && payload.snapshot) {
 		const fullSnapshot = payload.snapshot;
-		const minimalNested = JSON.parse(applyJsonMaxCharsBudget(fullSnapshot, 1)) as GetWfJsonSnapshot;
-		const minimalNestedRaw = JSON.stringify(minimalNested);
-		work.snapshot = minimalNested;
-		markOmitted("snapshot");
-		for (const tag of minimalNested.omitted ?? []) markOmitted(`snapshot.${tag}`);
-		const maxEnvelopeLen = emit().length;
-		const maxOverhead = maxEnvelopeLen - minimalNestedRaw.length;
-		clearSnapshotTags();
-		if (maxEnvelopeLen <= maxChars) {
-			const nested = JSON.parse(applyJsonMaxCharsBudget(fullSnapshot, maxChars - maxOverhead)) as GetWfJsonSnapshot;
+		let nestedBudget = maxChars;
+		for (let attempt = 0; attempt < 8 && nestedBudget > 0; attempt += 1) {
+			const nested = JSON.parse(applyJsonMaxCharsBudget(fullSnapshot, nestedBudget)) as GetWfJsonSnapshot;
+			const nestedRaw = JSON.stringify(nested);
 			work.snapshot = nested;
+			clearSnapshotTags();
 			if (nested.truncated) {
 				for (const tag of nested.omitted ?? []) markOmitted(`snapshot.${tag}`);
 				if (omitted.length === 0) markOmitted("snapshot");
 			}
 			const candidate = emit();
 			if (candidate.length <= maxChars && omitted.length > 0) return candidate;
+			const overhead = candidate.length - nestedRaw.length;
+			const nextBudget = maxChars - overhead;
+			if (nextBudget >= nestedBudget) break;
+			nestedBudget = nextBudget;
 		}
 		// Even the minimal nested snapshot cannot fit alongside the changes envelope: drop it explicitly.
 		delete work.snapshot;
