@@ -41,6 +41,7 @@ import { recordWorkflowPoolRoute } from "../tasks/pool-scheduler.js";
 import { clearTaskVerification } from "../verification-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import { resolveWorkflowRefsBlock } from "../wf-refs.js";
+import { checkpointSharedWorktreeForStep } from "../worktree/coordinator-shared.js";
 import {
 	isDepartmentWorktree,
 	isScratchWorktree,
@@ -1315,7 +1316,9 @@ export function onWorkflowTaskDeliveredForHost(
 		? {
 				from: input.sender.name,
 				fromLabel: input.senderLabel,
-				summaryPrefix: `[${routed.wf.id}/${input.workflowNodeId}${routed.verdict ? ` ${routed.verdict.toUpperCase()}` : ""}] `,
+				summaryPrefix: routed.handoffTo
+					? `[${routed.wf.id}/${input.workflowNodeId} HANDOFF] `
+					: `[${routed.wf.id}/${input.workflowNodeId}${routed.verdict ? ` ${routed.verdict.toUpperCase()}` : ""}] `,
 			}
 		: undefined;
 	if (!hasDownstreamDispatch && !hasDownstreamRun) {
@@ -1366,17 +1369,66 @@ export function onWorkflowTaskFailedForHost(
 	if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.taskId !== input.taskId) {
 		return false;
 	}
+	const isPendingHandoff = node.pendingHandoff?.fromTaskId === input.taskId;
+	let preEndDigest: string | undefined;
+	if (isPendingHandoff) {
+		const sender = input.senderName ?? node.assignedMember ?? "member";
+		if (wf.worktreeId && !node.readOnly) {
+			checkpointSharedWorktreeForStep({
+				host,
+				worktreeId: wf.worktreeId,
+				workflowId: wf.id,
+				workflowNodeId: node.id,
+				workflowNodeKind: "work",
+				taskId: input.taskId,
+				senderName: sender,
+				readOnly: false,
+			});
+		}
+		if (workflowHasMutableContent(wf)) {
+			preEndDigest = sampleWorkflowLiveDigest(host, wf);
+		}
+	}
 	const fx = newEffects();
-	const blocked = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+	const failedOut = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const liveWf = ownWorkflow(ledger, input.workflowId);
 		if (!liveWf) return undefined;
-		const res = applyTaskFailedInLock(liveWf, input, fx, Date.now());
+		const sender = input.senderName ?? ownNode(liveWf, input.workflowNodeId)?.assignedMember;
+		const res = applyTaskFailedInLock(
+			liveWf,
+			{
+				...input,
+				...(sender ? { senderLabel: host.codenameOf(sender) } : {}),
+				...(preEndDigest ? { preEndDigest } : {}),
+			},
+			fx,
+			Date.now(),
+		);
 		if (!res) return undefined;
 		markDirty();
 		return res;
 	});
-	if (!blocked) return false;
-	emitAgentFailureViz(host, blocked.wf, input.workflowNodeId, blocked.senderName, input.taskId, input.reason);
+	if (!failedOut) return false;
+	if (failedOut.handoffTo) {
+		const fromName = failedOut.senderName ?? "system";
+		const fromLabel = fromName === "system" ? "⚙ steward" : host.codenameOf(fromName);
+		void executeEffects(host, hooks, input.workflowId, fx, {
+			vizSource: {
+				from: fromName,
+				fromLabel,
+				summaryPrefix: `[${failedOut.wf.id}/${input.workflowNodeId} HANDOFF] `,
+			},
+		}).catch((error) => {
+			appendCrashLog({
+				source: "workflow-handoff-fallback",
+				cwd: host.cwd,
+				summary: `workflow handoff fallback error for ${input.workflowId}: ${(error as Error).message}`,
+				error,
+			});
+		});
+		return true;
+	}
+	emitAgentFailureViz(host, failedOut.wf, input.workflowNodeId, failedOut.senderName, input.taskId, input.reason);
 	void executeEffects(host, hooks, input.workflowId, fx).catch((error) => {
 		appendCrashLog({
 			source: "workflow-failed",

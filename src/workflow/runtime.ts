@@ -224,7 +224,7 @@ export function isShapeReplayableMemberRpc(request: MemberRpcPayload): boolean {
 		case "create_wf":
 			return request.preview !== true && typeof request.wfId === "string" && request.wfId.trim().length > 0;
 		case "update_wf":
-			return request.extendCycles === undefined;
+			return request.extendCycles === undefined && request.target === undefined;
 		case "pool":
 			return request.action !== "list";
 		case "worktree":

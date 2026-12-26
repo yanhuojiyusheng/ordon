@@ -198,11 +198,32 @@ export type WfEdgeInput = Static<typeof wfEdgeInputSchema>;
 // update_wf / finish_wf / get_wf schemas
 // ---------------------------------------------------------------------------
 
+export const REBIND_EFFECTIVE_MODES = ["handoff", "next_attempt", "now"] as const;
+export type RebindEffectiveMode = (typeof REBIND_EFFECTIVE_MODES)[number];
+
 const commonUpdateWfProps = {
 	nodeId: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Agent node id to amend (auto-binds to sole running node, or sole unlocked loop target when extending a loop-blocked workflow)",
+			description: "Agent node id to amend or rebind (auto-binds to sole node / sole running node / sole unlocked loop target)",
+		}),
+	),
+	target: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description:
+				"Rebind this agent node to a new executor (member id/codename, in-scope pool, or department) without rebuilding the workflow. Works on waiting, running, done, failed, or blocked nodes (non-loop failure recovery included).",
+		}),
+	),
+	effective: Type.Optional(
+		Type.Enum([...REBIND_EFFECTIVE_MODES], {
+			description:
+				'When target rebinding takes effect on a running node (default "handoff"): "handoff" steers the current executor to wrap up and deliver partial progress then cuts over in place (auto-falls back to checkpoint cutover on failure); "next_attempt" lets the current attempt finish and switches on the next activation; "now" immediately stops the current attempt, checkpoints worktree edits, and transfers execution to the new target.',
+		}),
+	),
+	handoffNote: Type.Optional(
+		Type.String({
+			description: "Optional concise handoff note passed alongside target rebinding to guide the outgoing and incoming executors",
 		}),
 	),
 	title: Type.Optional(Type.String({ description: "New title <=20 chars (empty clears)" })),
@@ -490,13 +511,13 @@ export function updateWfToolDocs(scope: WfToolScope): { description: string; pro
 	return scope === "boss"
 		? {
 				description:
-					'[model-only] Amend running workflow node(s) (or Boss root) in-flight, edit future graph topology (add/patch/remove waiting nodes & rewire edges via nodes/edges/output/preview while keeping past/running nodes intact), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast context/refs/writeScope/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
-				promptSnippet: "Amend running node(s)/Boss root, edit future graph topology (nodes/edges), or extend loop cycles.",
+					'[model-only] Amend running workflow node(s) (or Boss root) in-flight, rebind an agent node to a new executor (target + effective: "handoff" | "next_attempt" | "now", preserving worktree & attempt history), edit future graph topology (nodes/edges/output/preview), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast patches/refs/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
+				promptSnippet: "Amend running node(s)/Boss root, rebind a node target (handoff/next_attempt/now), edit future topology, or extend loop cycles.",
 			}
 		: {
 				description:
-					'[model-only] Amend running workflow node(s) you own in-flight, edit future graph topology (add/patch/remove waiting nodes & rewire edges via nodes/edges/output/preview while keeping past/running nodes intact), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast context/refs/writeScope/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
-				promptSnippet: "Amend running node(s), edit future graph topology (nodes/edges), or extend loop cycles you own.",
+					'[model-only] Amend running workflow node(s) you own in-flight, rebind an agent node to a new executor (target + effective: "handoff" | "next_attempt" | "now", preserving worktree & attempt history), edit future graph topology (nodes/edges/output/preview), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast patches/refs/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
+				promptSnippet: "Amend running node(s), rebind a node target (handoff/next_attempt/now), edit future topology, or extend loop cycles you own.",
 			};
 }
 

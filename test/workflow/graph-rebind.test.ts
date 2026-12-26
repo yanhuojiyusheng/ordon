@@ -1,0 +1,535 @@
+/**
+ * Execution-binding rebind & attempt-history tests for `update_wf({ wfId, nodeId, target, effective })`:
+ * - `effective: "next_attempt"` (undisturbed running attempt, switches on next loop/re-entry activation)
+ * - `effective: "handoff"` (default: steers outgoing executor, intercepts deliver as in-place handover without
+ *   advancing downstream or burning loop counts, checkpoints worktree, and auto-falls back on outgoing error)
+ * - `effective: "now"` (immediate host cutover: stops outgoing task without cancelling the node, checkpoints
+ *   dirty worktree edits + plan progress, transfers execution to new target on the same `wt/<wfId>`)
+ * - Member-failure blocked recovery, atomic loop-blocked `target + extendCycles`, pool-queued unclaimed cutover,
+ *   and Boundary 3 fail-closed authorization & read-only capability guards.
+ */
+
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
+import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
+
+function initGitRepo(tag: string): string {
+	return freshTemplateRepo(tag, {
+		branch: "master",
+		files: {
+			"a.ts": "export const a = 1;\n",
+			"b.ts": "export const b = 1;\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	throw new Error(`Timed out waiting for: ${label}`);
+}
+
+interface RebindHarness {
+	dir: string;
+	paths: ReturnType<typeof stewardPaths>;
+	rt: StewardRuntime;
+	runPrompts: Array<{ member: string; prompt: string }>;
+	steers: Array<{ member: string; text: string; streaming?: string }>;
+	bossReceipts: string[];
+	deliverAs: (
+		memberName: string,
+		taskId: string,
+		summary: string,
+		opts?: { verdict?: DeliverableVerdict; onBeforeDeliver?: () => void },
+	) => { ok: boolean; text?: string; version?: number };
+	failMember: (memberName: string, errorText: string) => void;
+	waitForMemberRunning: (memberName: string) => Promise<void>;
+}
+
+function makeHarness(
+	tag: string,
+	members: Array<{
+		name: string;
+		codename: string;
+		role: "worker" | "reviewer" | "explorer" | "manager";
+		department?: string;
+	}>,
+): RebindHarness {
+	const dir = initGitRepo(tag);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		members.map((m) => ({
+			name: m.name,
+			codename: m.codename,
+			role: m.role,
+			department: m.department ?? "",
+		})),
+	);
+	saveTeam(paths, team);
+
+	const runPrompts: Array<{ member: string; prompt: string }> = [];
+	const steers: Array<{ member: string; text: string; streaming?: string }> = [];
+	const bossReceipts: string[] = [];
+	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: (text) => {
+			bossReceipts.push(text);
+			return true;
+		},
+		idleCoalesceMs: 0,
+		useConfigNotifyCoalesce: false,
+	});
+	trackRuntime(rt);
+
+	rt.pool.say = async () => {};
+	rt.pool.insert = async (member: string, text: string, _deliveryId?: string, streaming?: "steer" | "followUp") => {
+		steers.push({ member, text, ...(streaming ? { streaming } : {}) });
+		return "";
+	};
+	rt.pool.setContext = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.abort = async (member: string) => {
+		const gate = gates.get(member);
+		if (gate) {
+			gates.delete(member);
+			gate({ status: "failed", text: "aborted", error: "aborted" });
+		}
+	};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+	rt.pool.runTask = async (member: string, prompt: string, _timeoutMs?: number, signal?: AbortSignal) => {
+		runPrompts.push({ member, prompt });
+		return await new Promise<{ status: "done" | "failed"; text: string; error?: string }>((resolve) => {
+			const gate = (outcome: { status: "done" | "failed"; text: string; error?: string }) => {
+				if (gates.get(member) === gate) gates.delete(member);
+				resolve(outcome);
+			};
+			gates.set(member, gate);
+			const onAbort = () => gate({ status: "failed", text: "aborted", error: "aborted" });
+			if (signal?.aborted) onAbort();
+			else signal?.addEventListener("abort", onAbort, { once: true });
+		});
+	};
+
+	const deliverAs: RebindHarness["deliverAs"] = (memberName, taskId, summary, opts) => {
+		opts?.onBeforeDeliver?.();
+		const sender = rt.reload().members[memberName]!;
+		const nextVer = (rt.assignedTasks.get(taskId)?.deliverableVersion ?? 0) + 1;
+		const out = (
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (
+						m: typeof sender,
+						ev: {
+							kind: "deliver";
+							generation: number;
+							taskId: string;
+							expectedVersion?: number;
+							fields: { summary: string; verdict?: DeliverableVerdict };
+						},
+					) => { ok: boolean; version?: number; text?: string };
+				};
+			}
+		).delivery.deliverDeliverable(sender, {
+			kind: "deliver",
+			generation: sender.generation ?? 1,
+			taskId,
+			expectedVersion: nextVer,
+			fields: { summary, ...(opts?.verdict ? { verdict: opts.verdict } : {}) },
+		});
+		if (out.ok) {
+			const done = gates.get(memberName);
+			if (done) {
+				gates.delete(memberName);
+				done({ status: "done", text: summary });
+			}
+		}
+		return out;
+	};
+
+	const failMember = (memberName: string, errorText: string) => {
+		const gate = gates.get(memberName);
+		if (gate) {
+			gates.delete(memberName);
+			gate({ status: "failed", text: errorText, error: errorText });
+		}
+	};
+
+	const waitForMemberRunning = (memberName: string) =>
+		waitFor(() => gates.has(memberName), 10_000, `member ${memberName} running`);
+
+	return { dir, paths, rt, runPrompts, steers, bossReceipts, deliverAs, failMember, waitForMemberRunning };
+}
+
+describe("update_wf execution-binding rebind (next_attempt / handoff / now)", () => {
+	it('effective: "next_attempt" lets the current attempt finish undisturbed and switches target on loop re-entry with full attempt history', async () => {
+		const h = makeHarness("rebind-next-attempt", [
+			{ name: "w1", codename: "Min", role: "worker" },
+			{ name: "w2", codename: "Kai", role: "worker" },
+			{ name: "r1", codename: "Eva", role: "reviewer" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			name: "next-attempt-loop",
+			nodes: {
+				repair: { target: "w1", goal: "Fix bug" },
+				review: { target: "r1", goal: "Verify fix", readOnly: true },
+			},
+			edges: ["repair -> review", "review -> repair (fail, max=2)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		// Rebind `repair` to `w2` with `effective: "next_attempt"`: Min must keep running undisturbed.
+		const rebind = await h.rt.updateWf("boss", {
+			wfId,
+			nodeId: "repair",
+			target: "w2",
+			effective: "next_attempt",
+			handoffNote: "Use stricter validation on retry",
+		});
+		expect(rebind.ok, rebind.message).toBe(true);
+		expect(h.steers.length).toBe(0);
+
+		const wf1 = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wf1.nodes.repair!.target).toBe("w2");
+		expect(wf1.nodes.repair!.bindingVersion).toBe(2);
+		expect(wf1.nodes.repair!.assignedMember).toBe("w1");
+		const w1TaskId = wf1.nodes.repair!.taskId!;
+
+		// Min finishes attempt #1 -> advances to Eva (review).
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		expect(
+			h.deliverAs("w1", w1TaskId, "Min attempt 1", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 2;\n"),
+			}).ok,
+		).toBe(true);
+
+		await h.waitForMemberRunning("r1");
+		const r1TaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.review!.taskId!;
+		// Eva fails -> loop re-enters `repair`, which MUST now dispatch to `w2` (Kai), NOT `w1`!
+		expect(h.deliverAs("r1", r1TaskId, "Edge case still broken", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("w2");
+
+		const w2TaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.repair!.taskId!;
+		const kaiContext = h.rt.assignedTasks.get(w2TaskId)?.brief?.context ?? "";
+		expect(kaiContext).toContain("Use stricter validation on retry");
+		expect(
+			h.deliverAs("w2", w2TaskId, "Kai attempt 2 fixed", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 3;\n"),
+			}).ok,
+		).toBe(true);
+
+		await h.waitForMemberRunning("r1");
+		const r1Task2 = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.review!.taskId!;
+		expect(h.deliverAs("r1", r1Task2, "All green", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement");
+
+		// Attempt history faithfully preserves Min (#1, binding v1) and Kai (#2, binding v2).
+		const finalWf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		const attempts = finalWf.nodes.repair!.attempts ?? [];
+		expect(attempts.length).toBe(2);
+		expect(attempts[0]).toMatchObject({ attempt: 1, bindingVersion: 1, boundTarget: "w1", executor: "w1", status: "done" });
+		expect(attempts[1]).toMatchObject({ attempt: 2, bindingVersion: 2, boundTarget: "w2", executor: "w2", status: "done" });
+		expect(finalWf.contributors).toEqual(expect.arrayContaining(["w1", "w2"]));
+	});
+
+	it('effective: "handoff" (default) steers outgoing executor, intercepts deliver without advancing downstream, preserves worktree, and cuts over to new target', async () => {
+		const h = makeHarness("rebind-handoff", [
+			{ name: "w1", codename: "Min", role: "worker" },
+			{ name: "w2", codename: "Kai", role: "worker" },
+			{ name: "r1", codename: "Eva", role: "reviewer" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			name: "handoff-flow",
+			nodes: {
+				repair: { target: "w1", goal: "Fix parser" },
+				review: { target: "r1", goal: "Review parser", readOnly: true },
+			},
+			edges: ["repair -> review", "review -> repair (fail, max=2)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		const w1TaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.repair!.taskId!;
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+
+		// Default `effective` is `"handoff"`.
+		const rebind = await h.rt.updateWf("boss", {
+			wfId,
+			nodeId: "repair",
+			target: "w2",
+			handoffNote: "Take over remaining parser corner cases",
+		});
+		expect(rebind.ok, rebind.message).toBe(true);
+		expect(h.steers.some((s) => s.member === "w1" && s.streaming === "steer" && s.text.includes("HANDOFF REQUESTED"))).toBe(true);
+
+		const midWf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(midWf.nodes.repair!.pendingHandoff?.fromTaskId).toBe(w1TaskId);
+		expect(midWf.nodes.repair!.attempts?.[0]?.status).toBe("handing_off");
+
+		// Min writes partial file and calls deliver() -> MUST NOT trigger `review`, MUST dispatch `w2` with handoff context!
+		expect(
+			h.deliverAs("w1", w1TaskId, "Implemented part 1 in a.ts; b.ts remains", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 42;\n"),
+			}).ok,
+		).toBe(true);
+
+		await h.waitForMemberRunning("w2");
+		const afterHandoffWf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		// Downstream `review` was NOT prematurely triggered!
+		expect(afterHandoffWf.nodes.review!.state).toBe("waiting");
+		expect(afterHandoffWf.nodes.repair!.pendingHandoff).toBeUndefined();
+		expect(readFileSync(join(wtPath, "a.ts"), "utf8")).toBe("export const a = 42;\n");
+
+		const w2TaskId = afterHandoffWf.nodes.repair!.taskId!;
+		const kaiContext = h.rt.assignedTasks.get(w2TaskId)?.brief?.context ?? "";
+		expect(kaiContext).toContain("[HANDOFF FROM Min");
+		expect(kaiContext).toContain("Take over remaining parser corner cases");
+		expect(kaiContext).toContain("Implemented part 1 in a.ts; b.ts remains");
+
+		// Kai finishes part 2 -> NOW `review` runs seeing both a.ts and b.ts!
+		expect(
+			h.deliverAs("w2", w2TaskId, "Finished b.ts", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "b.ts"), "export const b = 99;\n"),
+			}).ok,
+		).toBe(true);
+
+		await h.waitForMemberRunning("r1");
+		const r1TaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.review!.taskId!;
+		expect(h.deliverAs("r1", r1TaskId, "Verified both files", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement");
+
+		const doneWf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(doneWf.nodes.repair!.attempts?.map((a) => ({ executor: a.executor, status: a.status }))).toEqual([
+			{ executor: "w1", status: "handed_off" },
+			{ executor: "w2", status: "done" },
+		]);
+		expect(readFileSync(join(wtPath, "a.ts"), "utf8")).toBe("export const a = 42;\n");
+		expect(readFileSync(join(wtPath, "b.ts"), "utf8")).toBe("export const b = 99;\n");
+	});
+
+	it('effective: "handoff" automatically falls back to checkpoint cutover when outgoing executor fails/aborts instead of deadlocking', async () => {
+		const h = makeHarness("rebind-handoff-fallback", [
+			{ name: "w1", codename: "Min", role: "worker" },
+			{ name: "w2", codename: "Kai", role: "worker" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			target: "w1",
+			goal: "Implement feature",
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		writeFileSync(join(wtPath, "a.ts"), "export const a = 777;\n");
+
+		const rebind = await h.rt.updateWf("boss", { wfId, target: "w2", effective: "handoff" });
+		expect(rebind.ok, rebind.message).toBe(true);
+
+		// Min errors out instead of calling deliver() -> fallback cutover MUST checkpoint a.ts and launch Kai!
+		h.failMember("w1", "context limit exceeded");
+		await h.waitForMemberRunning("w2");
+
+		const wf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wf.status).toBe("running");
+		expect(wf.nodes.step!.assignedMember).toBe("w2");
+		expect(wf.nodes.step!.attempts?.[0]?.status).toBe("handed_off");
+		expect(readFileSync(join(wtPath, "a.ts"), "utf8")).toBe("export const a = 777;\n");
+		const w2TaskId = wf.nodes.step!.taskId!;
+		const kaiContext = h.rt.assignedTasks.get(w2TaskId)?.brief?.context ?? "";
+		expect(kaiContext).toContain("fallback after abort/error");
+	});
+
+	it('effective: "now" immediately stops outgoing task without cancelling the node, checkpoints dirty worktree + plan progress, and cuts over to new target', async () => {
+		const h = makeHarness("rebind-now-cutover", [
+			{ name: "w1", codename: "Min", role: "worker" },
+			{ name: "w2", codename: "Kai", role: "worker" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			target: "w1",
+			goal: "Refactor billing",
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		const w1TaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+		// Min writes uncommitted work and updates plan checklist before being immediately cut over.
+		writeFileSync(join(wtPath, "partial.ts"), "export const partial = true;\n");
+		const planRes = h.rt.updatePlan("w1", {
+			taskId: w1TaskId,
+			steps: [
+				{ title: "Inspect ledger", status: "done" },
+				{ title: "Patch rounding", status: "in_progress" },
+			],
+		});
+		expect(planRes.ok, planRes.message).toBe(true);
+
+		const cut = await h.rt.updateWf("boss", {
+			wfId,
+			target: "w2",
+			effective: "now",
+			handoffNote: "Min hit rate limit; continue from partial.ts",
+		});
+		expect(cut.ok, cut.message).toBe(true);
+		await h.waitForMemberRunning("w2");
+
+		const wf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wf.status).toBe("running");
+		expect(wf.nodes.step!.state).toBe("running");
+		expect(wf.nodes.step!.assignedMember).toBe("w2");
+		expect(wf.nodes.step!.bindingVersion).toBe(2);
+		expect(wf.nodes.step!.attempts?.[0]).toMatchObject({ executor: "w1", status: "handed_off" });
+		expect(wf.nodes.step!.attempts?.[1]).toMatchObject({ executor: "w2", status: "running" });
+		// Uncommitted file survived on the exact same pipeline worktree!
+		expect(existsSync(join(wtPath, "partial.ts"))).toBe(true);
+		expect(readFileSync(join(wtPath, "partial.ts"), "utf8")).toBe("export const partial = true;\n");
+
+		const w2TaskId = wf.nodes.step!.taskId!;
+		const kaiContext = h.rt.assignedTasks.get(w2TaskId)?.brief?.context ?? "";
+		expect(kaiContext).toContain("immediate cutover");
+		expect(kaiContext).toContain("Inspect ledger");
+		expect(kaiContext).toContain("Patch rounding");
+		expect(kaiContext).toContain("Min hit rate limit; continue from partial.ts");
+	});
+
+	it("recovers a non-loop blocked node directly via target rebind AND supports atomic loop-blocked target + extendCycles", async () => {
+		const h = makeHarness("rebind-recovery", [
+			{ name: "w1", codename: "Min", role: "worker" },
+			{ name: "w2", codename: "Kai", role: "worker" },
+			{ name: "r1", codename: "Eva", role: "reviewer" },
+		]);
+		// 1) Member failure blocks the workflow -> rebind to Kai recovers cleanly without rebuilding the workflow.
+		const wfA = await h.rt.createWf("boss", { target: "w1", goal: "Fix crash" });
+		expect(wfA.ok, wfA.message).toBe(true);
+		await h.waitForMemberRunning("w1");
+		h.failMember("w1", "worker process crashed");
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfA.wfId!]?.status === "blocked");
+
+		const recovered = await h.rt.updateWf("boss", { wfId: wfA.wfId!, target: "w2" });
+		expect(recovered.ok, recovered.message).toBe(true);
+		await h.waitForMemberRunning("w2");
+		const wfASnap = readWorkflowLedger(h.paths).workflows[wfA.wfId!]!;
+		expect(wfASnap.status).toBe("running");
+		expect(wfASnap.nodes.step!.assignedMember).toBe("w2");
+		expect(h.deliverAs("w2", wfASnap.nodes.step!.taskId!, "Recovered cleanly").ok).toBe(true);
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfA.wfId!]?.status === "awaiting_settlement");
+
+		// 2) Loop-blocked workflow: rebind `repair` -> `w2` + `extendCycles: 1` in ONE atomic call.
+		const wfB = await h.rt.createWf("boss", {
+			name: "loop-rebind-extend",
+			nodes: {
+				repair: { target: "w1", goal: "Fix bug" },
+				review: { target: "r1", goal: "Check bug", readOnly: true },
+			},
+			edges: ["repair -> review", "review -> repair (fail, max=1)"],
+		});
+		expect(wfB.ok, wfB.message).toBe(true);
+		const wfBId = wfB.wfId!;
+		await h.waitForMemberRunning("w1");
+		expect(h.deliverAs("w1", readWorkflowLedger(h.paths).workflows[wfBId]!.nodes.repair!.taskId!, "try 1").ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+		expect(h.deliverAs("r1", readWorkflowLedger(h.paths).workflows[wfBId]!.nodes.review!.taskId!, "fail 1", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("w1");
+		expect(h.deliverAs("w1", readWorkflowLedger(h.paths).workflows[wfBId]!.nodes.repair!.taskId!, "try 2").ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+		expect(h.deliverAs("r1", readWorkflowLedger(h.paths).workflows[wfBId]!.nodes.review!.taskId!, "fail 2", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfBId]?.status === "blocked");
+
+		const resumed = await h.rt.updateWf("boss", {
+			wfId: wfBId,
+			nodeId: "repair",
+			target: "w2",
+			extendCycles: 1,
+		});
+		expect(resumed.ok, resumed.message).toBe(true);
+		await h.waitForMemberRunning("w2");
+		expect(readWorkflowLedger(h.paths).workflows[wfBId]!.nodes.repair!.assignedMember).toBe("w2");
+	});
+
+	it("enforces Boundary 3 fail-closed guards (read-only target on write node, Boss direct-command gate, run node, invalid arg combos) and cuts over unclaimed pool tickets immediately", async () => {
+		const h = makeHarness(
+			"rebind-boundary3",
+			[
+				{ name: "w1", codename: "Min", role: "worker" },
+				{ name: "w2", codename: "Kai", role: "worker" },
+				{ name: "r1", codename: "Eva", role: "reviewer" },
+				{ name: "m1", codename: "Lead", role: "manager", department: "eng" },
+				{ name: "dw1", codename: "Sub", role: "worker", department: "eng" },
+			],
+		);
+		const poolRes = await h.rt.handlePoolAction("boss", {
+			action: "create",
+			name: "fixers",
+			role: "worker",
+			members: ["w1"],
+		});
+		expect(poolRes.ok, poolRes.message).toBe(true);
+
+		const created = await h.rt.createWf("boss", {
+			name: "boundary-checks",
+			nodes: {
+				repair: { target: "w1", goal: "Fix code" },
+				check: { run: ["true"] },
+			},
+			edges: ["repair -> check"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		// 1) Write node cannot rebind to read-only reviewer.
+		const roRebind = await h.rt.updateWf("boss", { wfId, nodeId: "repair", target: "r1" });
+		expect(roRebind.ok).toBe(false);
+		expect(roRebind.message).toContain("read-only target");
+
+		// 2) Boss cannot skip over sitting manager `m1` to rebind directly to `dw1` without `overrideManager: true`.
+		const skipRebind = await h.rt.updateWf("boss", { wfId, nodeId: "repair", target: "dw1" });
+		expect(skipRebind.ok).toBe(false);
+
+		// 3) Cannot rebind a `{ run }` node.
+		const runRebind = await h.rt.updateWf("boss", { wfId, nodeId: "check", target: "w2" });
+		expect(runRebind.ok).toBe(false);
+		expect(runRebind.message).toContain("not an agent node");
+
+		// 4) Cannot pass `effective` / `handoffNote` without `target`.
+		const orphanEff = await h.rt.updateWf("boss", { wfId, nodeId: "repair", effective: "now" });
+		expect(orphanEff.ok).toBe(false);
+
+		// 5) Unclaimed pool-queued node: `effective: "handoff"` cuts over immediately without waiting for pool claim.
+		// (`w1` is currently busy on `wfId`, so a second workflow targeting `pool:fixers` sits queued in the pool.)
+		const queuedWf = await h.rt.createWf("boss", { target: "pool:fixers", goal: "Queued pool job" });
+		expect(queuedWf.ok, queuedWf.message).toBe(true);
+		const qTaskId = readWorkflowLedger(h.paths).workflows[queuedWf.wfId!]!.nodes.step!.taskId!;
+		expect(h.rt.assignedTasks.get(qTaskId)?.waitingPool).toBe(true);
+
+		const cutFromQueue = await h.rt.updateWf("boss", { wfId: queuedWf.wfId!, target: "w2", effective: "handoff" });
+		expect(cutFromQueue.ok, cutFromQueue.message).toBe(true);
+		expect(cutFromQueue.message).toContain("pool queue");
+		await h.waitForMemberRunning("w2");
+		expect(readWorkflowLedger(h.paths).workflows[queuedWf.wfId!]!.nodes.step!.assignedMember).toBe("w2");
+	});
+});

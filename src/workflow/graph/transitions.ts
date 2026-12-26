@@ -13,11 +13,13 @@ import {
 	edgeMatchesOutcome,
 	effectiveEdgeMax,
 	finalizeNodeAttempt,
+	formatContentRev,
 	isTerminalNodeState,
 	isVerdictNode,
 	isWorkflowQuiescent,
 	loopBody,
 	MAX_TOTAL_LOOP_RUNS,
+	nodeBindingVersion,
 	nodeRequiresExplicitVerdict,
 	recordWorkflowContentRevision,
 	workflowHasMutableContent,
@@ -1182,6 +1184,8 @@ export type TaskDeliveredTransitionResult =
 			status: "routed";
 			wf: { id: string; owner: string; ownerDepartment: string };
 			verdict?: "pass" | "fail";
+			/** Present when this delivery completed a cooperative `effective: "handoff"` and re-dispatched the same node to `handoffTo`. */
+			handoffTo?: string;
 	  };
 
 export function applyTaskDeliveredInLock(
@@ -1201,6 +1205,53 @@ export function applyTaskDeliveredInLock(
 	}
 	node.taskId ??= input.taskId;
 	node.assignedMember = input.senderName;
+	node.updatedAt = ctx.now;
+	if (!node.readOnly && !wf.contributors.includes(input.senderName)) {
+		wf.contributors.push(input.senderName);
+	}
+	// Cooperative handoff interception: when `pendingHandoff.fromTaskId === input.taskId`, treat this delivery as
+	// an in-place handover to the rebound target (do NOT advance downstream edges, burn loop counts, or demand a
+	// final pass/fail verdict from the outgoing executor).
+	if (node.state === "running" && node.pendingHandoff?.fromTaskId === input.taskId) {
+		const pending = node.pendingHandoff;
+		let rev: number | undefined;
+		if (workflowHasMutableContent(wf) && input.preEndDigest) {
+			rev = recordWorkflowContentRevision(wf, input.preEndDigest, ctx.now);
+		}
+		const prevAttempt =
+			node.attempts?.find((a) => a.taskId === input.taskId)?.attempt ?? Math.max(1, node.activations);
+		finalizeNodeAttempt(node, input.taskId, {
+			status: "handed_off",
+			finishedAt: ctx.now,
+			executor: input.senderName,
+			deliverablePath: input.deliverablePath,
+			...(rev !== undefined ? { artifactRev: rev } : {}),
+			...(pending.note ? { handoffNote: pending.note } : {}),
+		});
+		node.historyTaskIds = [...(node.historyTaskIds ?? []), input.taskId];
+		delete node.taskId;
+		delete node.assignedMember;
+		delete node.pendingHandoff;
+		clearRoundOutcome(node);
+		const revLabel = formatContentRev(rev);
+		const handoffLines = [
+			`[HANDOFF FROM ${input.senderLabel} (attempt #${prevAttempt} -> binding v${nodeBindingVersion(node)})]`,
+			...(pending.note ? [`Supervisor handoff note: ${clipText(redactCommandSecrets(pending.note), 400, "…")}`] : []),
+			...(revLabel ? [`Current worktree content revision: ${revLabel}`] : []),
+			...(input.deliverablePath ? [`Outgoing handover deliverable: ${input.deliverablePath}`] : []),
+			`Outgoing progress summary:\n${input.summaryLine}`,
+			"Continue this node from the checkpointed state above and call deliver() when finished.",
+		];
+		node.handoffContext = handoffLines.join("\n");
+		node.activations += 1;
+		wf.updatedAt = ctx.now;
+		fx.dispatch.push({ nodeId: node.id });
+		return {
+			status: "routed",
+			wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
+			handoffTo: node.target,
+		};
+	}
 	input.recordPoolRoute?.(wf, node, input.senderName);
 	node.outputSummary = input.summaryLine;
 	if (input.deliverablePath) node.outputPath = input.deliverablePath;
@@ -1217,10 +1268,6 @@ export function applyTaskDeliveredInLock(
 	if (input.safeBrief) node.deliverableBrief = input.safeBrief;
 	else delete node.deliverableBrief;
 	node.evaluatedVersion = input.deliverableVersion;
-	node.updatedAt = ctx.now;
-	if (!node.readOnly && !wf.contributors.includes(input.senderName)) {
-		wf.contributors.push(input.senderName);
-	}
 	if (workflowHasMutableContent(wf)) {
 		const endDigest = input.preEndDigest;
 		if (node.readOnly) {
@@ -1316,15 +1363,71 @@ export function applyTaskFailedInLock(
 		fallbackText?: string;
 		reportPath?: string;
 		senderName?: string;
+		senderLabel?: string;
+		preEndDigest?: string;
 	},
 	fx: Effects,
 	now: number,
-): { wf: { id: string; owner: string; ownerDepartment: string }; senderName?: string } | undefined {
+): { wf: { id: string; owner: string; ownerDepartment: string }; senderName?: string; handoffTo?: string } | undefined {
 	const cur = ownNodeEntry(wf, input.workflowNodeId);
 	if (!cur || wf.status !== "running" || cur.state !== "running" || cur.taskId !== input.taskId) {
 		return undefined;
 	}
-	if (input.senderName) cur.assignedMember = input.senderName;
+	const executor = input.senderName ?? cur.assignedMember;
+	if (executor) cur.assignedMember = executor;
+	// Cooperative handoff fallback: if the outgoing executor fails/times out/aborts while handing off,
+	// transfer execution to the rebound target cleanly from the checkpointed state instead of deadlocking.
+	if (cur.pendingHandoff?.fromTaskId === input.taskId) {
+		const pending = cur.pendingHandoff;
+		let rev: number | undefined;
+		if (workflowHasMutableContent(wf) && input.preEndDigest) {
+			rev = recordWorkflowContentRevision(wf, input.preEndDigest, now);
+		}
+		if (executor && !cur.readOnly && !wf.contributors.includes(executor)) {
+			wf.contributors.push(executor);
+		}
+		const prevAttempt =
+			cur.attempts?.find((a) => a.taskId === input.taskId)?.attempt ?? Math.max(1, cur.activations);
+		finalizeNodeAttempt(cur, input.taskId, {
+			status: "handed_off",
+			finishedAt: now,
+			executor,
+			deliverablePath: input.reportPath,
+			...(rev !== undefined ? { artifactRev: rev } : {}),
+			handoffNote: pending.note
+				? `${pending.note} (fallback after outgoing error)`
+				: "fallback after outgoing error",
+		});
+		cur.historyTaskIds = [...(cur.historyTaskIds ?? []), input.taskId];
+		delete cur.taskId;
+		delete cur.assignedMember;
+		delete cur.pendingHandoff;
+		clearRoundOutcome(cur);
+		const who = input.senderLabel || executor || "previous executor";
+		const revLabel = formatContentRev(rev);
+		const cleanReason = clipText(redactCommandSecrets(input.reason), 300, "…");
+		const cleanFallback = input.fallbackText
+			? clipText(redactCommandSecrets(input.fallbackText), 500, "…")
+			: undefined;
+		cur.handoffContext = [
+			`[HANDOFF FROM ${who} (attempt #${prevAttempt} · fallback after abort/error -> binding v${nodeBindingVersion(cur)})]`,
+			...(pending.note ? [`Supervisor handoff note: ${clipText(redactCommandSecrets(pending.note), 400, "…")}`] : []),
+			...(revLabel ? [`Current worktree content revision: ${revLabel}`] : []),
+			`Outgoing executor stopped before formal delivery: ${cleanReason}`,
+			...(cleanFallback ? [`Last captured output:\n${cleanFallback}`] : []),
+			...(input.reportPath ? [`Last report path: ${input.reportPath}`] : []),
+			"Continue this node from the checkpointed worktree state and call deliver() when finished.",
+		].join("\n");
+		cur.activations += 1;
+		cur.updatedAt = now;
+		wf.updatedAt = now;
+		fx.dispatch.push({ nodeId: cur.id });
+		return {
+			wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
+			senderName: executor,
+			handoffTo: cur.target,
+		};
+	}
 	if (input.fallbackText) cur.outputSummary = clipText(redactCommandSecrets(input.fallbackText), MAX_UPSTREAM_SUMMARY_CHARS, "…");
 	if (input.reportPath) cur.outputPath = input.reportPath;
 	cur.state = "blocked";
@@ -1333,13 +1436,13 @@ export function applyTaskFailedInLock(
 	finalizeNodeAttempt(cur, input.taskId, {
 		status: "failed",
 		finishedAt: now,
-		executor: input.senderName ?? cur.assignedMember,
+		executor,
 		deliverablePath: cur.outputPath,
 	});
 	fx.blocked.push({ nodeId: cur.id, reason: input.reason });
 	return {
 		wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
-		senderName: input.senderName ?? cur.assignedMember,
+		senderName: executor,
 	};
 }
 
@@ -1366,6 +1469,9 @@ export function applyTaskSettledInLock(
 	for (const node of Object.values(wf.nodes)) {
 		if (node.taskId !== taskId) continue;
 		if (outcome === "cancelled" && !isTerminalNodeState(node.state)) {
+			// When a host-driven `effective: "now"` cutover (or cooperative handoff) owns this cancellation,
+			// do not cancel the workflow node or skip outgoing edges — the handoff controller re-dispatches it.
+			if (node.pendingHandoff?.fromTaskId === taskId) continue;
 			node.state = "cancelled";
 			node.blockReason = `Cancelled: task ${taskId} was cancelled`;
 			node.updatedAt = ctx.now;
