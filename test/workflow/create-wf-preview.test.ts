@@ -554,6 +554,9 @@ it("reports topological levels without claiming parallel execution for mutually 
 	expect(text).toContain("2: yes, no");
 	expect(text).toContain("judge -> yes (pass, pipe=summary)");
 	expect(text).toContain("judge -> no (fail, pipe=summary)");
+	expect(text).toContain("Entry nodes: judge");
+	expect(text).toContain("Concurrent nodes: (none)");
+	expect(text).toContain("Failure destinations: judge -> no");
 	expect(text).not.toContain("Waves (parallel within wave)");
 	expect(text).not.toContain("[parallel]");
 
@@ -561,4 +564,151 @@ it("reports topological levels without claiming parallel execution for mutually 
 	expect(rt.assignedTasks.size).toBe(0);
 	expect(rt.worktreeList()).toHaveLength(0);
 	expect(runCalls).toHaveLength(0);
+});
+
+it("highlights entry nodes, genuine concurrency, back edges, shared loop budgets, failure destinations, shared workspace, and settlement owner in create_wf and update_wf previews", async () => {
+	const dir = freshGitRepo("wf-preview-predictability");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "lin", codename: "Lin", role: "worker", department: "" },
+		{ name: "r1", codename: "Mira", role: "reviewer", department: "" },
+		{ name: "r2", codename: "Felix", role: "reviewer", department: "" },
+		{ name: "e1", codename: "Nova", role: "explorer", department: "" },
+		{ name: "mgr", codename: "Lead", role: "manager", department: "eng" },
+		{ name: "ew1", codename: "Owen", role: "worker", department: "eng" },
+	]);
+	saveTeam(paths, team);
+
+	const { rt, runCalls } = makeRuntime(dir);
+	const bossTool = createCreateWfTool(() => rt);
+	const textOf = (res: { content: Array<{ type: string; text?: string }> }) =>
+		res.content[0]?.type === "text" ? (res.content[0].text ?? "") : "";
+
+	// 1) Complex cyclic graph with shared drain loopGroup + terminal verdict without fail edge -> BLOCK workflow
+	const complexRes = await bossTool.execute(
+		"tc-preview-predict-complex",
+		{
+			preview: true,
+			name: "Full Audit Loop",
+			nodes: {
+				fix: { target: "lin", goal: "Apply fix", writeScope: ["a.ts"] },
+				checks: { run: ["node -e 'process.exit(0)'"] },
+				revA: { target: "r1", goal: "Review A" },
+				revB: { target: "r2", goal: "Review B" },
+				finalEval: { target: "e1", goal: "Blind verify", independent: true },
+			},
+			edges: [
+				"fix -> checks -> {revA, revB} -> finalEval",
+				"{checks, revA, revB} -> fix (fail, max=2, drain)",
+			],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(complexRes.isError).toBeFalsy();
+	const complexText = textOf(complexRes);
+	expect(complexText).toContain("Entry nodes: fix");
+	expect(complexText).toContain("Concurrent nodes: level 3 (revA, revB)");
+	expect(complexText).toContain("Shared workspace: pipeline wt/<wfId> (shared across stages)");
+	expect(complexText).toContain("Settlement owner: boss · merge: finish_wf({ merge: true })");
+	expect(complexText).toContain(
+		"Back edges: checks -> fix (fail, max=2, drain, group=g1); revA -> fix (fail, max=2, drain, group=g1); revB -> fix (fail, max=2, drain, group=g1)",
+	);
+	expect(complexText).toContain("Loop budgets: g1 (shared max=2, drain): {checks, revA, revB} -> fix");
+	expect(complexText).toContain(
+		"Failure destinations: checks -> fix [loop, drain]; revA -> fix [loop, drain]; revB -> fix [loop, drain]; finalEval -> BLOCK workflow",
+	);
+
+	// 2) Standalone Manager delegation vs composite Manager pipeline node workspace & settlement owner contrast
+	const standaloneMgr = await bossTool.execute(
+		"tc-preview-predict-mgr-standalone",
+		{ preview: true, target: "eng", goal: "Deliver eng milestone" },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(standaloneMgr.isError).toBeFalsy();
+	const standaloneText = textOf(standaloneMgr);
+	expect(standaloneText).toContain("Shared workspace: standing dept:eng (dept-eng, lazy — separate from wt/<wfId>)");
+	expect(standaloneText).toContain('Settlement owner: boss · merge: worktree({ action: "merge", id: "dept-eng" }) then finish_wf');
+
+	const compositeMgr = await bossTool.execute(
+		"tc-preview-predict-mgr-composite",
+		{
+			preview: true,
+			nodes: {
+				produce: { target: "eng", goal: "Build and integrate inside pipeline" },
+				verify: { target: "e1", goal: "Blind verify", independent: true },
+			},
+			edges: ["produce -> verify", "verify -> produce (fail, max=2)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(compositeMgr.isError).toBeFalsy();
+	const compositeText = textOf(compositeMgr);
+	expect(compositeText).toContain("Shared workspace: pipeline wt/<wfId> (shared across stages; dept eng orchestrates inside wt/<wfId>)");
+	expect(compositeText).toContain("Settlement owner: boss · merge: finish_wf({ merge: true })");
+	expect(compositeText).toContain("Failure destinations: verify -> produce [loop]");
+
+	// 3) Manager-owned workflow preview names the manager settlement owner & target dept branch
+	const mgr = rt.reload().members.mgr!;
+	const mgrPreview = await rt.handleMemberRpc("mgr", {
+		kind: "create_wf",
+		requestId: "req-mgr-predict",
+		generation: mgr.generation ?? 1,
+		preview: true,
+		target: "ew1",
+		goal: "Department isolated edit",
+		writeScope: ["a.ts"],
+	});
+	expect(mgrPreview.ok, mgrPreview.text).toBe(true);
+	expect(mgrPreview.text).toContain("Settlement owner: Lead(mgr) [dept eng] · merge: finish_wf({ merge: true }) into dept-eng");
+
+	// Zero side effects before starting live workflow for `update_wf({ preview: true })`
+	expect(Object.keys(readWorkflowLedger(paths).workflows)).toHaveLength(0);
+	expect(runCalls).toHaveLength(0);
+
+	// 4) `update_wf({ preview: true })` surfaces the same predictability summary without mutating the running workflow
+	const holdGates: Array<() => void> = [];
+	rt.pool.runTask = async (member) => {
+		runCalls.push(member);
+		return await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+			holdGates.push(() => resolve({ status: "done", text: "done" }));
+		});
+	};
+	try {
+		const live = await rt.createWf("boss", {
+			nodes: { fix: { target: "lin", goal: "Fix a.ts", writeScope: ["a.ts"] } },
+		});
+		expect(live.ok, live.message).toBe(true);
+		const wfId = live.wfId!;
+
+		const updPreview = await rt.updateWf("boss", {
+			wfId,
+			preview: true,
+			nodes: {
+				revA: { target: "r1", goal: "Review A" },
+				revB: { target: "r2", goal: "Review B" },
+			},
+			addEdges: ["fix -> {revA, revB}", "{revA, revB} -> fix (fail, max=2, failFast)"],
+		});
+		expect(updPreview.ok, updPreview.message).toBe(true);
+		expect(updPreview.message).toContain(`[PREVIEW] ${wfId} topology v2`);
+		expect(updPreview.message).toContain("Entry nodes: fix");
+		expect(updPreview.message).toContain("Concurrent nodes: level 2 (revA, revB)");
+		expect(updPreview.message).toContain("Loop budgets: g1 (shared max=2, failFast): {revA, revB} -> fix");
+		expect(updPreview.message).toContain("Failure destinations: revA -> fix [loop, failFast]; revB -> fix [loop, failFast]");
+		expect(updPreview.message).toContain("Outputs: revA, revB [inferred]");
+		// Confirm live workflow topology remained untouched (v1, 1 node)
+		const after = readWorkflowLedger(paths).workflows[wfId]!;
+		expect(after.nodeOrder).toEqual(["fix"]);
+		expect(after.topologyVersion ?? 1).toBe(1);
+	} finally {
+		for (const fn of holdGates) fn();
+	}
 });

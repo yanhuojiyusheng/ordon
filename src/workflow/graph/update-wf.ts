@@ -61,6 +61,7 @@ import { computeActorReadScope } from "../wf-read-model.js";
 import { resolveWorkflowRefsBlock } from "../wf-refs.js";
 import { checkpointSharedWorktreeForStep } from "../worktree/coordinator-shared.js";
 import {
+	buildPreviewPredictabilitySummary,
 	buildTaskHistoryMap,
 	buildWfHistoryMap,
 	canonicalizeNodes,
@@ -1311,10 +1312,19 @@ export async function applyInFlightGraphPatchForHost(
 			edgeStates: prePlan.plan.nextEdgeStates,
 			isSingleShortcut: false,
 		};
+		const pred = buildPreviewPredictabilitySummary(previewWf);
+		const summaryLines = [
+			`  Entry nodes: ${pred.entryNodes}`,
+			`  Concurrent nodes: ${pred.concurrentNodes}`,
+			`  Back edges: ${pred.backEdges}`,
+			`  Loop budgets: ${pred.loopBudgets}`,
+			`  Failure destinations: ${pred.failureDestinations}`,
+			`  Outputs: ${previewWf.outputNodes.join(", ")} [${compiled.outputInferred ? "inferred" : "explicit"}]`,
+		];
 		return {
 			ok: true,
 			wfId: cleanId,
-			message: `[PREVIEW] ${cleanId} topology v${nextVersion} (${diffSummary}) · Side effects: none\n${renderGraph(host, previewWf)}`,
+			message: `[PREVIEW] ${cleanId} topology v${nextVersion} (${diffSummary}) · Side effects: none\n${summaryLines.join("\n")}\n${renderGraph(host, previewWf)}`,
 		};
 	}
 

@@ -41,12 +41,14 @@ import { collectWriteScopeOverlapWarningsForHost, resolveTaskLineageForHost } fr
 import { computeActorReadScope } from "../wf-read-model.js";
 import { resolveWorkflowRefsBlock } from "../wf-refs.js";
 import {
+	departmentWorktreeId,
 	isDepartmentWorktree,
 	isScratchWorktree,
 	isSnapshotWorktree,
 	repoRoot,
 } from "../worktree.js";
 import {
+	buildPreviewPredictabilitySummary,
 	buildTaskHistoryMap,
 	buildWfHistoryMap,
 	canonicalizeNodes,
@@ -81,51 +83,6 @@ import {
 	type CreateWfResult,
 	type WorkflowEngineHooks,
 } from "./types.js";
-
-/** Compute forward DAG topological levels (ignoring cycle back-edges). */
-function computePreviewTopologicalLevels(comp: CompiledComponent): string[][] {
-	const forwardIncoming = new Map<string, string[]>();
-	const forwardOutgoing = new Map<string, string[]>();
-	for (const id of comp.nodeOrder) {
-		forwardIncoming.set(id, []);
-		forwardOutgoing.set(id, []);
-	}
-	for (const e of comp.edges) {
-		if (e.back) continue;
-		if (!comp.nodes[e.from] || !comp.nodes[e.to]) continue;
-		forwardIncoming.get(e.to)!.push(e.from);
-		forwardOutgoing.get(e.from)!.push(e.to);
-	}
-	const depth = new Map<string, number>();
-	const inDegree = new Map<string, number>();
-	for (const id of comp.nodeOrder) {
-		inDegree.set(id, forwardIncoming.get(id)!.length);
-	}
-	const queue: string[] = comp.nodeOrder.filter((id) => (inDegree.get(id) ?? 0) === 0);
-	for (const id of queue) depth.set(id, 0);
-	let head = 0;
-	while (head < queue.length) {
-		const cur = queue[head++]!;
-		const curDepth = depth.get(cur) ?? 0;
-		for (const next of forwardOutgoing.get(cur) ?? []) {
-			const candidate = curDepth + 1;
-			if ((depth.get(next) ?? 0) < candidate) depth.set(next, candidate);
-			const rem = (inDegree.get(next) ?? 1) - 1;
-			inDegree.set(next, rem);
-			if (rem === 0) queue.push(next);
-		}
-	}
-	// Fallback if any node wasn't visited (defensive against unusual back-edge cycles).
-	for (const id of comp.nodeOrder) {
-		if (!depth.has(id)) depth.set(id, 0);
-	}
-	const maxLevel = Math.max(0, ...depth.values());
-	const levels: string[][] = Array.from({ length: maxLevel + 1 }, () => []);
-	for (const id of comp.nodeOrder) {
-		levels[depth.get(id) ?? 0]!.push(id);
-	}
-	return levels.filter((level) => level.length > 0);
-}
 
 /** Pure, read-only `writeScope` overlap check for `create_wf({ preview: true })` (live tasks + cross-component batch collisions). */
 function collectPreviewWriteScopeOverlaps(
@@ -351,6 +308,39 @@ function formatWorkflowPreview(
 				: "none";
 		const accessDesc = hasWritableAgent || hasWritableRun ? "writable" : "read-only";
 		const hasNonReadOnlyManager = comp.nodeOrder.some((id) => nodeIsNonReadOnlyManager(host, comp.nodes[id]));
+		const standingMgrDepts: string[] = [];
+		const compositeMgrDepts: string[] = [];
+		for (const id of comp.nodeOrder) {
+			const node = comp.nodes[id];
+			if (!node || !nodeIsNonReadOnlyManager(host, node)) continue;
+			const mgrDept = (findMember(team, node.target ?? "")?.department ?? "").trim();
+			if (!mgrDept) continue;
+			if (nodeUsesPipelineWorktree(host, node, tempWf)) {
+				if (!compositeMgrDepts.includes(mgrDept)) compositeMgrDepts.push(mgrDept);
+			} else if (!standingMgrDepts.includes(mgrDept)) {
+				standingMgrDepts.push(mgrDept);
+			}
+		}
+		const inGitRepo = Boolean(repoRoot(host.cwd));
+		const standingPrimaryDept = standingMgrDepts[0];
+		const standingDeptWtExisting = standingPrimaryDept ? host.departmentWorktreeOf(standingPrimaryDept) : undefined;
+		const standingDeptWtId = standingPrimaryDept
+			? (standingDeptWtExisting?.taskId ?? departmentWorktreeId(standingPrimaryDept))
+			: undefined;
+		const sharedWorkspaceDesc = reusesWt
+			? `pipeline wt/${options.reworkExisting!.worktreeId} (reused across stages)`
+			: needsWt
+				? compositeMgrDepts.length > 0
+					? `pipeline wt/<wfId> (shared across stages; dept ${compositeMgrDepts.join(", ")} orchestrates inside wt/<wfId>)`
+					: "pipeline wt/<wfId> (shared across stages)"
+				: standingPrimaryDept
+					? inGitRepo
+						? `standing dept:${standingPrimaryDept} (${standingDeptWtId}${standingDeptWtExisting ? "" : ", lazy"} — separate from wt/<wfId>)`
+						: `main directory (non-git; dept:${standingMgrDepts.join(", ")})`
+					: hasWritableAgent || hasWritableRun
+						? "root main directory (direct edits; no isolated worktree)"
+						: "none (read-only)";
+
 		const entryRequiresManual =
 			(needsWt && entryAllocatesWt) || comp.entryNodes.some((id) => nodeIsNonReadOnlyManager(host, comp.nodes[id]));
 		const settlementDesc =
@@ -364,18 +354,51 @@ function formatWorkflowPreview(
 							? "conditional (manual if a non-read-only manager step runs, otherwise automatic)"
 							: "automatic (auto-completes without finish_wf)";
 
+		const ownerLabel =
+			owner === "boss"
+				? "boss"
+				: `${host.codenameOf(owner)}(${owner})${ownerDepartment ? ` [dept ${ownerDepartment}]` : ""}`;
+		const ownerMergeDest =
+			owner !== "boss" && ownerDepartment
+				? ` into ${host.departmentWorktreeOf(ownerDepartment)?.taskId ?? departmentWorktreeId(ownerDepartment)}`
+				: "";
+		const settlementOwnerDesc =
+			!reusesWt && !entryRequiresManual && !needsWt && !hasNonReadOnlyManager
+				? "automatic (no finish_wf needed)"
+				: standingPrimaryDept && !needsWt
+					? inGitRepo
+						? `${ownerLabel} · merge: worktree({ action: "merge", id: "${standingDeptWtId}" }) then finish_wf`
+						: `${ownerLabel} · settle via finish_wf`
+					: needsWt || reusesWt
+						? entryRequiresManual || reusesWt
+							? `${ownerLabel} · merge: finish_wf({ merge: true })${ownerMergeDest}`
+							: `${ownerLabel} · merge: finish_wf({ merge: true })${ownerMergeDest} if worktree is created, otherwise automatic`
+						: `${ownerLabel} · settle via finish_wf${entryRequiresManual ? "" : " if manager step runs, otherwise automatic"}`;
+
+		const pred = buildPreviewPredictabilitySummary({
+			nodeOrder: comp.nodeOrder,
+			nodes: comp.nodes,
+			edges: comp.edges,
+			entryNodes: comp.entryNodes,
+			outputNodes: comp.outputNodes,
+			...(tempWf.worktreeId ? { worktreeId: tempWf.worktreeId } : {}),
+		});
+
 		lines.push(
 			"",
 			`Component ${i + 1}${compLabel ? ` (${redactCommandSecrets(compLabel)})` : ""}`,
+			`  Entry nodes: ${pred.entryNodes}`,
+			`  Concurrent nodes: ${pred.concurrentNodes}`,
 			`  Worktree: ${wtDesc}`,
+			`  Shared workspace: ${sharedWorkspaceDesc}`,
 			`  Access: ${accessDesc}`,
 			`  Settlement: ${settlementDesc}`,
+			`  Settlement owner: ${settlementOwnerDesc}`,
 		);
 
-		const levels = computePreviewTopologicalLevels(comp);
 		lines.push("  Topological levels (ignoring loop back-edges):");
-		for (let level = 0; level < levels.length; level += 1) {
-			lines.push(`    ${level + 1}: ${levels[level]!.join(", ")}`);
+		for (let level = 0; level < pred.levels.length; level += 1) {
+			lines.push(`    ${level + 1}: ${pred.levels[level]!.join(", ")}`);
 		}
 
 		const idWidth = Math.max(4, ...comp.nodeOrder.map((id) => id.length));
@@ -437,6 +460,9 @@ function formatWorkflowPreview(
 		}
 
 		lines.push(`  External deps: ${comp.externalRefs.length > 0 ? comp.externalRefs.join(", ") : "(none)"}`);
+		lines.push(`  Back edges: ${pred.backEdges}`);
+		lines.push(`  Loop budgets: ${pred.loopBudgets}`);
+		lines.push(`  Failure destinations: ${pred.failureDestinations}`);
 		const loops = comp.edges.filter((e) => e.max !== undefined || e.back);
 		lines.push(
 			`  Loops: ${

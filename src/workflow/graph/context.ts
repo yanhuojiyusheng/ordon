@@ -36,6 +36,7 @@ import {
 	computeWorkflowContentDigest,
 	evaluateNodeContentFreshness,
 	formatContentRev,
+	isVerdictNode,
 	isWorkflowQuiescent,
 	isWriteNode,
 	latestWorkflowContentRevision,
@@ -44,6 +45,7 @@ import {
 	validateNodeId,
 	workflowHasMutableContent,
 	workflowUsesDrainSnapshots,
+	type GraphEdge,
 	type GraphNodeInput,
 	type GraphNodeRecord,
 	type GraphWorkflowHistoryRecord,
@@ -1920,4 +1922,255 @@ export function hasActiveWorkflowForOwnerForHost(host: RuntimeHost, owner: strin
 		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) return true;
 	}
 	return false;
+}
+
+export interface PreviewTopologyGraph {
+	nodeOrder: readonly string[];
+	nodes: Readonly<Record<string, GraphNodeRecord>>;
+	edges: readonly GraphEdge[];
+	entryNodes: readonly string[];
+	outputNodes: readonly string[];
+	worktreeId?: string;
+}
+
+/** Compute forward DAG topological levels (ignoring cycle back-edges). */
+export function computePreviewTopologicalLevels(graph: PreviewTopologyGraph): string[][] {
+	const forwardIncoming = new Map<string, string[]>();
+	const forwardOutgoing = new Map<string, string[]>();
+	for (const id of graph.nodeOrder) {
+		forwardIncoming.set(id, []);
+		forwardOutgoing.set(id, []);
+	}
+	for (const e of graph.edges) {
+		if (e.back) continue;
+		if (!graph.nodes[e.from] || !graph.nodes[e.to]) continue;
+		forwardIncoming.get(e.to)!.push(e.from);
+		forwardOutgoing.get(e.from)!.push(e.to);
+	}
+	const depth = new Map<string, number>();
+	const inDegree = new Map<string, number>();
+	for (const id of graph.nodeOrder) {
+		inDegree.set(id, forwardIncoming.get(id)!.length);
+	}
+	const queue: string[] = graph.nodeOrder.filter((id) => (inDegree.get(id) ?? 0) === 0);
+	for (const id of queue) depth.set(id, 0);
+	let head = 0;
+	while (head < queue.length) {
+		const cur = queue[head++]!;
+		const curDepth = depth.get(cur) ?? 0;
+		for (const next of forwardOutgoing.get(cur) ?? []) {
+			const candidate = curDepth + 1;
+			if ((depth.get(next) ?? 0) < candidate) depth.set(next, candidate);
+			const rem = (inDegree.get(next) ?? 1) - 1;
+			inDegree.set(next, rem);
+			if (rem === 0) queue.push(next);
+		}
+	}
+	// Fallback if any node wasn't visited (defensive against unusual back-edge cycles).
+	for (const id of graph.nodeOrder) {
+		if (!depth.has(id)) depth.set(id, 0);
+	}
+	const maxLevel = Math.max(0, ...depth.values());
+	const levels: string[][] = Array.from({ length: maxLevel + 1 }, () => []);
+	for (const id of graph.nodeOrder) {
+		levels[depth.get(id) ?? 0]!.push(id);
+	}
+	return levels.filter((level) => level.length > 0);
+}
+
+/**
+ * Identify genuinely concurrent node groups within each topological level, excluding mutually exclusive
+ * opposite `pass`/`fail` conditional branches from the same upstream verdict node.
+ */
+export function computeConcurrentPreviewGroups(
+	graph: PreviewTopologyGraph,
+	levels: readonly (readonly string[])[],
+): Array<{ level: number; nodes: string[] }> {
+	const reqPass = new Map<string, Set<string>>();
+	const reqFail = new Map<string, Set<string>>();
+	for (const id of graph.nodeOrder) {
+		const node = graph.nodes[id];
+		const forwardIn = graph.edges.filter((e) => !e.back && e.to === id && Boolean(graph.nodes[e.from]));
+		const byFrom = new Map<string, Set<string>>();
+		for (const e of forwardIn) {
+			let set = byFrom.get(e.from);
+			if (!set) {
+				set = new Set<string>();
+				byFrom.set(e.from, set);
+			}
+			set.add(e.when);
+		}
+		// For `join: "any"` or partial quorum with multiple distinct parents, no single parent guard is mandatory;
+		// for default/all joins or single-parent branches, every parent's sole pass/fail guard is required.
+		const allParentsRequired =
+			byFrom.size <= 1 ||
+			node?.join === undefined ||
+			node.join === "all" ||
+			(typeof node.join === "number" && node.join >= byFrom.size);
+		const pSet = new Set<string>();
+		const fSet = new Set<string>();
+		if (allParentsRequired) {
+			for (const [src, whens] of byFrom.entries()) {
+				if (whens.size === 1 && whens.has("pass")) pSet.add(src);
+				else if (whens.size === 1 && whens.has("fail")) fSet.add(src);
+			}
+		}
+		reqPass.set(id, pSet);
+		reqFail.set(id, fSet);
+	}
+
+	const mutuallyExclusive = (u: string, v: string): boolean => {
+		const up = reqPass.get(u);
+		const uf = reqFail.get(u);
+		const vp = reqPass.get(v);
+		const vf = reqFail.get(v);
+		if (up && vf) {
+			for (const src of up) if (vf.has(src)) return true;
+		}
+		if (uf && vp) {
+			for (const src of uf) if (vp.has(src)) return true;
+		}
+		return false;
+	};
+
+	const groups: Array<{ level: number; nodes: string[] }> = [];
+	for (let idx = 0; idx < levels.length; idx += 1) {
+		const lvl = levels[idx]!;
+		if (lvl.length < 2) continue;
+		const buckets: string[][] = [];
+		for (const id of lvl) {
+			let placed = false;
+			for (const bucket of buckets) {
+				if (bucket.every((other) => !mutuallyExclusive(id, other))) {
+					bucket.push(id);
+					placed = true;
+					break;
+				}
+			}
+			if (!placed) buckets.push([id]);
+		}
+		for (const bucket of buckets) {
+			if (bucket.length >= 2) groups.push({ level: idx + 1, nodes: bucket });
+		}
+	}
+	return groups;
+}
+
+export interface PreviewPredictabilitySummary {
+	levels: string[][];
+	entryNodes: string;
+	concurrentNodes: string;
+	backEdges: string;
+	loopBudgets: string;
+	failureDestinations: string;
+}
+
+/**
+ * Pure predictability summary shared by `create_wf({ preview: true })` and `update_wf({ preview: true })`:
+ * makes entry nodes, genuine concurrency, back-edges, shared/independent loop budgets, and verdict failure
+ * destinations immediately visible before committing side effects.
+ */
+export function buildPreviewPredictabilitySummary(graph: PreviewTopologyGraph): PreviewPredictabilitySummary {
+	const levels = computePreviewTopologicalLevels(graph);
+	const concurrent = computeConcurrentPreviewGroups(graph, levels);
+	const entryNodes = graph.entryNodes.length > 0 ? graph.entryNodes.join(", ") : "(none)";
+	const concurrentNodes =
+		concurrent.length > 0
+			? concurrent.map((g) => `level ${g.level} (${g.nodes.join(", ")})`).join("; ")
+			: "(none)";
+
+	const backEdgesList = graph.edges.filter((e) => e.back);
+	const backEdges =
+		backEdgesList.length > 0
+			? backEdgesList
+					.map((e) => {
+						const opts: string[] = [e.when];
+						if (e.max !== undefined) opts.push(`max=${e.max}`);
+						if (e.failFast) opts.push("failFast");
+						else if (e.drain) opts.push("drain");
+						if (e.loopGroup) opts.push(`group=${e.loopGroup}`);
+						return `${e.from} -> ${e.to} (${opts.join(", ")})`;
+					})
+					.join("; ")
+			: "(none)";
+
+	const budgetUnits = new Map<string, GraphEdge[]>();
+	for (const e of graph.edges) {
+		if (e.max === undefined) continue;
+		const key = e.loopGroup ? `group:${e.loopGroup}` : `edge:${e.id}`;
+		let list = budgetUnits.get(key);
+		if (!list) {
+			list = [];
+			budgetUnits.set(key, list);
+		}
+		list.push(e);
+	}
+	const budgetEntries: string[] = [];
+	for (const [key, list] of budgetUnits.entries()) {
+		const first = list[0]!;
+		const max = Math.max(...list.map((e) => e.max ?? 0));
+		const mode = list.some((e) => e.failFast)
+			? ", failFast"
+			: list.some((e) => e.drain)
+				? ", drain"
+				: "";
+		if (key.startsWith("group:") && list.length > 1) {
+			const groupId = first.loopGroup!;
+			const froms = [...new Set(list.map((e) => e.from))];
+			const tos = [...new Set(list.map((e) => e.to))];
+			const fromText = froms.length > 1 ? `{${froms.join(", ")}}` : froms[0]!;
+			const toText = tos.length > 1 ? `{${tos.join(", ")}}` : tos[0]!;
+			budgetEntries.push(`${groupId} (shared max=${max}${mode}): ${fromText} -> ${toText}`);
+		} else {
+			budgetEntries.push(`${first.from} -> ${first.to} (max=${max}${mode})`);
+		}
+	}
+	const loopBudgets = budgetEntries.length > 0 ? budgetEntries.join("; ") : "(none)";
+
+	const failEntries: string[] = [];
+	for (const nid of graph.nodeOrder) {
+		const node = graph.nodes[nid];
+		if (!node) continue;
+		const outs = graph.edges.filter((e) => e.from === nid);
+		const failOuts = outs.filter((e) => e.when === "fail");
+		const alwaysOuts = outs.filter((e) => e.when === "always");
+		const tracksVerdict =
+			failOuts.length > 0 ||
+			node.kind === "run" ||
+			node.kind === "join" ||
+			(isVerdictNode(node) &&
+				nodeRequiresExplicitVerdict(
+					{
+						nodeOrder: [...graph.nodeOrder],
+						edges: [...graph.edges],
+						...(graph.worktreeId ? { worktreeId: graph.worktreeId } : {}),
+					},
+					node,
+				));
+		if (!tracksVerdict) continue;
+		if (failOuts.length > 0) {
+			const dests = failOuts.map((e) => {
+				const tags: string[] = [];
+				if (e.back) tags.push("loop");
+				if (e.failFast) tags.push("failFast");
+				else if (e.drain) tags.push("drain");
+				return tags.length > 0 ? `${e.to} [${tags.join(", ")}]` : e.to;
+			});
+			failEntries.push(`${nid} -> ${dests.join(", ")}`);
+		} else if (alwaysOuts.length > 0) {
+			failEntries.push(`${nid} -> ${alwaysOuts.map((e) => e.to).join(", ")} [always]`);
+		} else {
+			failEntries.push(`${nid} -> BLOCK workflow`);
+		}
+	}
+	const failureDestinations = failEntries.length > 0 ? failEntries.join("; ") : "(none — no verdict gates)";
+
+	return {
+		levels,
+		entryNodes,
+		concurrentNodes,
+		backEdges,
+		loopBudgets,
+		failureDestinations,
+	};
 }
