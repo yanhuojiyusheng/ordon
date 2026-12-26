@@ -1868,6 +1868,99 @@ function assertSerialWritesInComponent(
 
 type InternalCompilingEdge = GraphEdge & { autoLoopGroupKey?: string };
 
+/**
+ * Pick one entry node per uncovered source strongly connected component of the internal graph.
+ *
+ * A cycle-only component has no zero-in-degree node, so its entry must be chosen *inside* the source SCC instead of
+ * taking the earliest declared node of the whole component (which could be a downstream node declared first). Within a
+ * cyclic source SCC prefer the target of an explicit `drain`/`failFast` loop edge, then the target of a shared
+ * (`loopGroup`) failure back-edge, and finally the earliest declared node of that SCC. The rule is purely structural
+ * (independent of whether a default `when` was spelled out) so definition serialization / recompilation never flips it.
+ */
+function sourceComponentEntryNodes(
+	compNodeOrder: readonly string[],
+	internalEdges: readonly GraphEdge[],
+	fullAdj: ReadonlyMap<string, readonly string[]>,
+	externalRefs: readonly string[],
+	initialEntries: readonly string[],
+): string[] {
+	const orderIndex = new Map(compNodeOrder.map((id, i) => [id, i]));
+	const internal = internalEdges.filter((e) => orderIndex.has(e.from) && orderIndex.has(e.to));
+	const adj = buildAdjacency(internal, false);
+
+	// Tarjan SCC over the internal graph (members sorted by declaration order keeps the result deterministic).
+	const indexOf = new Map<string, number>();
+	const lowLink = new Map<string, number>();
+	const onStack = new Set<string>();
+	const stack: string[] = [];
+	const sccOf = new Map<string, number>();
+	const sccs: string[][] = [];
+	let nextIndex = 0;
+	const strongConnect = (v: string): void => {
+		indexOf.set(v, nextIndex);
+		lowLink.set(v, nextIndex);
+		nextIndex += 1;
+		stack.push(v);
+		onStack.add(v);
+		for (const w of adj.get(v) ?? []) {
+			if (!indexOf.has(w)) {
+				strongConnect(w);
+				lowLink.set(v, Math.min(lowLink.get(v)!, lowLink.get(w)!));
+			} else if (onStack.has(w)) {
+				lowLink.set(v, Math.min(lowLink.get(v)!, indexOf.get(w)!));
+			}
+		}
+		if (lowLink.get(v) !== indexOf.get(v)) return;
+		const members: string[] = [];
+		for (;;) {
+			const w = stack.pop()!;
+			onStack.delete(w);
+			sccOf.set(w, sccs.length);
+			members.push(w);
+			if (w === v) break;
+		}
+		members.sort((a, b) => orderIndex.get(a)! - orderIndex.get(b)!);
+		sccs.push(members);
+	};
+	for (const id of compNodeOrder) {
+		if (!indexOf.has(id)) strongConnect(id);
+	}
+
+	const sccHasIncoming = new Set<number>();
+	for (const e of internal) {
+		const from = sccOf.get(e.from);
+		const to = sccOf.get(e.to);
+		if (from !== undefined && to !== undefined && from !== to) sccHasIncoming.add(to);
+	}
+	const pickRepresentative = (members: readonly string[]): string => {
+		const memberSet = new Set(members);
+		const tiers: Array<(e: GraphEdge) => boolean> = [
+			(e) => (e.drain === true || e.failFast === true) && memberSet.has(e.to),
+			(e) => e.loopGroup !== undefined && e.when === "fail" && memberSet.has(e.to),
+		];
+		for (const accept of tiers) {
+			const hits = internal.filter(accept).map((e) => e.to);
+			if (hits.length > 0) {
+				return hits.reduce((best, id) => (orderIndex.get(id)! < orderIndex.get(best)! ? id : best));
+			}
+		}
+		return members[0]!;
+	};
+
+	// Source SCCs have no incoming internal edges, so reaching one entry cannot cover another source SCC: a single
+	// pass over the uncovered source SCCs is enough.
+	const reach = bfsReach([...initialEntries, ...externalRefs], fullAdj);
+	const uncoveredSourceSccs = sccs
+		.filter((members, idx) => !sccHasIncoming.has(idx) && members.some((id) => !reach.has(id)))
+		.sort((a, b) => orderIndex.get(a[0]!)! - orderIndex.get(b[0]!)!);
+	const entries: string[] = [];
+	for (const members of uncoveredSourceSccs) {
+		const pick = pickRepresentative(members);
+		if (!entries.includes(pick)) entries.push(pick);
+	}
+	return entries;
+}
+
 function compileSingleComponent(
 	compNodeOrder: string[],
 	allNodes: Readonly<Record<string, GraphNodeRecord>>,
@@ -1909,16 +2002,17 @@ function compileSingleComponent(
 	const internalEdges = compEdges.filter((e) => compSet.has(e.from) && compSet.has(e.to));
 	const externalRefs = [...new Set(compEdges.filter((e) => !compSet.has(e.from)).map((e) => e.from))];
 
-	// 1) Entry nodes: nodes with no incoming edges at all, plus cycle-entry fallbacks until every node is reachable.
+	// 1) Entry nodes: nodes with no incoming edges at all, plus one representative per uncovered source strongly
+	//    connected component (a cycle-only component has no zero-in-degree node, so its entry is picked inside the
+	//    source SCC — preferring explicit `drain`/`failFast` targets, then shared loop-group failure back-edge
+	//    targets — and never from a downstream SCC declared earlier).
 	const hasIn = new Set(compEdges.map((e) => e.to));
-	const entryNodes = compNodeOrder.filter((id) => !hasIn.has(id));
+	const sourceEntries = compNodeOrder.filter((id) => !hasIn.has(id));
 	const fullAdj = buildAdjacency(compEdges, false);
-	for (;;) {
-		const reach = bfsReach([...entryNodes, ...externalRefs], fullAdj);
-		const firstUnreachable = compNodeOrder.find((id) => !reach.has(id));
-		if (!firstUnreachable) break;
-		entryNodes.push(firstUnreachable);
-	}
+	const entryNodes = [
+		...sourceEntries,
+		...sourceComponentEntryNodes(compNodeOrder, internalEdges, fullAdj, externalRefs, sourceEntries),
+	];
 
 	// 2) Cycle validation:
 	//    (a) every edge carrying `max=N` / `failFast` / `loopGroup` must actually belong to a cycle;

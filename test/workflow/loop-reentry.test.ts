@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
+import type { GraphNodeInput } from "../../src/workflow/graph-model.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
@@ -340,6 +341,164 @@ describe("loop-reentry-branch-reset", () => {
 			await waitFor(() => wf().status === "blocked", 10_000, "blocked immediately on failFast exhaustion");
 			expect(cancelledR2).toBe(2);
 			expect(wf().nodes.reviewB!.state).toBe("skipped");
+		});
+
+		it("picks the loop header as entry node when reviewers are declared before the writer (order-independent back-edge classification)", async () => {
+			const h = makeHarness("steward-loop-entry-reviewers-first-", [
+				{ name: "w1", codename: "Ada", role: "worker" },
+				{ name: "r1", codename: "Mira", role: "reviewer" },
+				{ name: "r2", codename: "Felix", role: "reviewer" },
+			]);
+			let cancelledR2 = 0;
+			const realFinish = h.rt.finishTask.bind(h.rt);
+			h.rt.finishTask = async (actor, taskId, options) => {
+				if (options?.outcome === "cancelled" && h.rt.assignedTasks.get(taskId)?.target === "r2") {
+					cancelledR2 += 1;
+				}
+				return realFinish(actor, taskId, options);
+			};
+
+			const created = await h.rt.createWf("boss", {
+				// Same graph as the failFast test above, only the node declaration order differs (reviewers first).
+				nodes: {
+					reviewA: { target: "r1", goal: "Fast review A" },
+					reviewB: { target: "r2", goal: "Slow review B" },
+					repair: { target: "w1", goal: "Repair a.ts", writeScope: ["a.ts"] },
+				},
+				edges: [
+					"repair -> {reviewA, reviewB}",
+					"{reviewA, reviewB} -> repair (fail, max=2, failFast)",
+				],
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+			// The writer must be the entry node (not the first-declared reviewer), and both fail edges must be back-edges.
+			expect(wf().entryNodes).toEqual(["repair"]);
+			expect(
+				wf()
+					.edges.filter((e) => e.when === "fail")
+					.map((e) => e.back),
+			).toEqual([true, true]);
+			await h.waitForMemberRunning("w1");
+			expect(wf().nodes.reviewA!.activations).toBe(0);
+			expect(wf().nodes.reviewB!.activations).toBe(0);
+
+			// Round 1: both reviewers run in parallel; reviewA fails while reviewB is still running.
+			expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "repair 1").ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "fast fail", { verdict: "fail" }).ok).toBe(true);
+			await h.waitForMemberRunning("w1");
+			expect(cancelledR2).toBe(1);
+			expect(wf().nodes.repair!.activations).toBe(2);
+			expect(wf().nodes.reviewB!.state).toBe("waiting");
+			expect(wf().loopGroupStates?.g1?.runs).toBe(1);
+
+			// Round 2: both reviewers pass on the repaired work -> workflow settles.
+			expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "repair 2").ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "pass A", { verdict: "pass" }).ok).toBe(true);
+			expect(h.deliverAs("r2", wf().nodes.reviewB!.taskId!, "pass B", { verdict: "pass" }).ok).toBe(true);
+			await waitFor(() => wf().status === "awaiting_settlement", 10_000, "awaiting settlement");
+		});
+
+		it("never starts at a downstream node declared first inside a cycle-only component", async () => {
+			const h = makeHarness("steward-loop-entry-downstream-first-", [
+				{ name: "w1", codename: "Ada", role: "worker" },
+				{ name: "r1", codename: "Mira", role: "reviewer" },
+				{ name: "r2", codename: "Felix", role: "reviewer" },
+				{ name: "r3", codename: "Eve", role: "reviewer" },
+			]);
+			const created = await h.rt.createWf("boss", {
+				nodes: {
+					acceptance: { target: "r3", goal: "Accept the repaired work" },
+					reviewA: { target: "r1", goal: "Review A" },
+					reviewB: { target: "r2", goal: "Review B" },
+					repair: { target: "w1", goal: "Repair a.ts", writeScope: ["a.ts"] },
+				},
+				edges: [
+					"repair -> {reviewA, reviewB}",
+					"{reviewA, reviewB} -> acceptance",
+					"{reviewA, reviewB} -> repair (fail, max=2)",
+				],
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+			// The source SCC is {repair, reviewA, reviewB}; `acceptance` is downstream and must never be the entry.
+			expect(wf().entryNodes).toEqual(["repair"]);
+			await h.waitForMemberRunning("w1");
+			expect(wf().nodes.acceptance!.activations).toBe(0);
+			expect(wf().nodes.acceptance!.state).toBe("waiting");
+
+			// repair -> both reviewers pass -> the downstream acceptance node runs last and the workflow settles.
+			expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "repair 1").ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "pass A", { verdict: "pass" }).ok).toBe(true);
+			expect(h.deliverAs("r2", wf().nodes.reviewB!.taskId!, "pass B", { verdict: "pass" }).ok).toBe(true);
+			await h.waitForMemberRunning("r3");
+			expect(wf().nodes.acceptance!.activations).toBe(1);
+			expect(h.deliverAs("r3", wf().nodes.acceptance!.taskId!, "accepted", { verdict: "pass" }).ok).toBe(true);
+			await waitFor(() => wf().status === "awaiting_settlement", 10_000, "awaiting settlement");
+		});
+
+		it("keeps source-SCC entry stable across definition round-trip and preserves declaration order for unmarked loops", async () => {
+			const h = makeHarness("steward-loop-entry-roundtrip-", [
+				{ name: "w1", codename: "Ada", role: "worker" },
+				{ name: "r1", codename: "Mira", role: "reviewer" },
+				{ name: "r2", codename: "Felix", role: "reviewer" },
+			]);
+			const previewFromDefinition = async (wfId: string): Promise<string> => {
+				const parsed = JSON.parse(h.rt.getWfText("boss", { wfId, format: "definition" })) as {
+					definition: { nodes: Record<string, GraphNodeInput>; edges?: string[] };
+				};
+				const res = await h.rt.createWf("boss", {
+					preview: true,
+					nodes: parsed.definition.nodes,
+					edges: parsed.definition.edges,
+				});
+				expect(res.ok, res.message).toBe(true);
+				return res.message.replaceAll(" [default]", "");
+			};
+
+			// 1) Verdict-gate loop with an inferred `pass` edge: the entry stays inside the source SCC in declaration
+			// order, and serializing the live definition back through create_wf yields the same entry/back-edge classification.
+			const gateNodes = {
+				gate: { target: "r1", goal: "Review a.ts" },
+				accept: { target: "r2", goal: "Accept a.ts" },
+				fix: { target: "w1", goal: "Fix a.ts", writeScope: ["a.ts"] },
+			};
+			const gateEdges = ["fix -> gate", "gate -> accept", "accept -> fix (fail, max=2)"];
+			const gateRaw = await h.rt.createWf("boss", { preview: true, nodes: gateNodes, edges: gateEdges });
+			expect(gateRaw.ok, gateRaw.message).toBe(true);
+			const gateCreated = await h.rt.createWf("boss", { nodes: gateNodes, edges: gateEdges });
+			expect(gateCreated.ok, gateCreated.message).toBe(true);
+			const gateWf = readWorkflowLedger(h.paths).workflows[gateCreated.wfId!]!;
+			expect(gateWf.entryNodes).toEqual(["gate"]);
+			expect(gateWf.edges.find((e) => e.from === "fix" && e.to === "gate")?.back).toBe(true);
+			expect(await previewFromDefinition(gateCreated.wfId!)).toBe(gateRaw.message.replaceAll(" [default]", ""));
+
+			// 2) A plain unmarked bounded loop declared gate-first keeps declaration order as its entry, and the
+			// definition round-trip preserves the same entry/back-edge classification.
+			const plainNodes = {
+				gate: { target: "r1", goal: "Review a.ts" },
+				work: { target: "w1", goal: "Write a.ts", writeScope: ["a.ts"] },
+			};
+			const plainEdges = ["work -> gate", "gate -> work (fail, max=2)"];
+			const plainRaw = await h.rt.createWf("boss", { preview: true, nodes: plainNodes, edges: plainEdges });
+			expect(plainRaw.ok, plainRaw.message).toBe(true);
+			const plainCreated = await h.rt.createWf("boss", { nodes: plainNodes, edges: plainEdges });
+			expect(plainCreated.ok, plainCreated.message).toBe(true);
+			const plainWf = readWorkflowLedger(h.paths).workflows[plainCreated.wfId!]!;
+			expect(plainWf.entryNodes).toEqual(["gate"]);
+			expect(plainWf.edges.find((e) => e.from === "work" && e.to === "gate")?.back).toBe(true);
+			expect(plainWf.edges.find((e) => e.from === "gate" && e.to === "work")?.back).toBe(false);
+			expect(await previewFromDefinition(plainCreated.wfId!)).toBe(plainRaw.message.replaceAll(" [default]", ""));
 		});
 	});
 });
