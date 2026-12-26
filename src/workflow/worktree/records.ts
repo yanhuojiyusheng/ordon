@@ -114,7 +114,12 @@ function parseWorktreeIndexRecord(
 							(item): item is WorktreeSnapshotInput =>
 								Boolean(item && typeof item === "object" && typeof item.id === "string" && typeof item.commit === "string"),
 						)
-						.map((item) => ({ id: item.id, commit: item.commit }))
+						.map((item) => ({
+							id: item.id,
+							commit: item.commit,
+							...(typeof item.head === "string" && item.head ? { head: item.head } : {}),
+							...(typeof item.treeOid === "string" && item.treeOid ? { treeOid: item.treeOid } : {}),
+						}))
 				: [];
 			if (
 				typeof sm.treeSha === "string" &&

@@ -34,7 +34,17 @@ export const ROOT_WORKTREE_GIT_LOCK_ID = "__root__";
 
 export interface WorktreeSnapshotInput {
 	id: string;
+	/** Clean input: the input worktree HEAD commit OID; dirty input: the virtual (temporary-index) snapshot commit OID used only for merge simulation. */
 	commit: string;
+	/** Dirty inputs only: real HEAD commit OID of the input worktree when the snapshot was captured. */
+	head?: string;
+	/**
+	 * Dirty inputs only: tree OID actually captured from HEAD plus uncommitted PROJECT_PATHS content (the temporary-index
+	 * `git add -A` tree). The virtual commit above lives on no ref and never matches live HEAD, so drift inspection
+	 * compares this tree OID and `head` instead. Clean inputs omit both and keep commit-OID comparison; legacy records
+	 * without `treeOid` keep the old (fail-closed) rules.
+	 */
+	treeOid?: string;
 }
 
 export interface WorktreeSnapshotMeta {

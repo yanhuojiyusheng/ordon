@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -1173,5 +1173,168 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 		expect(fin.message).toContain("Verification:      1 passed · 1 failed");
 		expect(fin.message).toContain(`  PASS  ${passCmd}`);
 		expect(fin.message).toContain(`  FAIL  ${failCmd}`);
+	});
+
+	it("treats a freshly created snapshot of a dirty input as exact via its captured HEAD + tree OID, then drifts on any input content change", () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+
+		const wtA = createWorktree({ root: dir, taskId: "wf-a", owner: "alice" });
+		// Dirty input: one modified tracked file plus two untracked files.
+		writeFileSync(join(wtA.path, "base.txt"), "base-dirty\n");
+		writeFileSync(join(wtA.path, "a.txt"), "alpha\n");
+		writeFileSync(join(wtA.path, "new-a.txt"), "new-alpha\n");
+		const headBefore = git(wtA.path, ["rev-parse", "HEAD"]);
+
+		const rt = createRuntime(dir);
+		const snap = rt.createIntegrationSnapshot(["wf-a"], { owner: "boss" });
+		expect(snap.ok, snap.message).toBe(true);
+		const snapId = snap.record!.taskId;
+		const snapRec = rt.worktreeOf(snapId)!;
+		// The materialized snapshot contains the dirty content at snapshot time.
+		expect(readFileSync(join(snapRec.path, "base.txt"), "utf8")).toBe("base-dirty\n");
+		expect(readFileSync(join(snapRec.path, "a.txt"), "utf8")).toBe("alpha\n");
+		expect(readFileSync(join(snapRec.path, "new-a.txt"), "utf8")).toBe("new-alpha\n");
+		// A dirty input records the git-native identity actually captured: real HEAD + content tree OID (surviving the index whitelist round-trip).
+		const recordedInput = snapRec.snapshotMeta?.inputs[0];
+		expect(snapRec.snapshotMeta?.inputs.map((i) => i.id)).toEqual(["wf-a"]);
+		expect(recordedInput?.head).toBe(headBefore);
+		expect(recordedInput?.treeOid).toMatch(/^[0-9a-f]{40,64}$/);
+
+		/** Every drift inspection in this case must leave the repository object store untouched (no new git objects). */
+		const listObjects = (): string[] => {
+			const out: string[] = [];
+			const walk = (current: string, prefix: string): void => {
+				for (const entry of readdirSync(current, { withFileTypes: true })) {
+					const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+					if (entry.isDirectory()) walk(join(current, entry.name), rel);
+					else out.push(rel);
+				}
+			};
+			walk(join(dir, ".git", "objects"), "");
+			return out.sort();
+		};
+		const inspect = (record: typeof snapRec) => {
+			const objectsBefore = listObjects();
+			const drift = inspectSnapshotDrift(record, (id) => rt.worktreeOf(id));
+			expect(
+				listObjects(),
+				"snapshot drift inspection must be read-only and add no object to the repository object store",
+			).toEqual(objectsBefore);
+			return drift;
+		};
+
+		// 1) Freshly created snapshot already includes HEAD + uncommitted content -> exact, no drift.
+		const fresh = inspect(snapRec);
+		expect(fresh.exact, fresh.summary).toBe(true);
+		expect(fresh.driftedInputs).toEqual([]);
+		expect(fresh.unknownProbes).toEqual([]);
+
+		// 2) Editing tracked content in the input worktree drifts; restoring the same content is exact again.
+		writeFileSync(join(wtA.path, "base.txt"), "base-dirty-v2\n");
+		const trackedEdit = inspect(snapRec);
+		expect(trackedEdit.exact).toBe(false);
+		expect(trackedEdit.driftedInputs.some((d) => d.startsWith("wf-a (tree "))).toBe(true);
+		writeFileSync(join(wtA.path, "base.txt"), "base-dirty\n");
+		expect(inspect(snapRec).exact).toBe(true);
+
+		// 3) Editing an originally untracked file drifts too.
+		writeFileSync(join(wtA.path, "new-a.txt"), "new-alpha-edited\n");
+		const untrackedEdit = inspect(snapRec);
+		expect(untrackedEdit.exact).toBe(false);
+		expect(untrackedEdit.driftedInputs.some((d) => d.startsWith("wf-a (tree "))).toBe(true);
+		writeFileSync(join(wtA.path, "new-a.txt"), "new-alpha\n");
+
+		// 4) Changing only an untracked file's executable bit changes the captured tree OID and drifts; restoring the mode is exact again.
+		chmodSync(join(wtA.path, "a.txt"), 0o755);
+		const modeEdit = inspect(snapRec);
+		expect(modeEdit.exact).toBe(false);
+		expect(modeEdit.driftedInputs.some((d) => d.startsWith("wf-a (tree "))).toBe(true);
+		chmodSync(join(wtA.path, "a.txt"), 0o644);
+		expect(inspect(snapRec).exact).toBe(true);
+
+		// 5) Adding a new uncommitted file drifts; removing it is exact again.
+		writeFileSync(join(wtA.path, "extra-untracked.txt"), "extra\n");
+		const added = inspect(snapRec);
+		expect(added.exact).toBe(false);
+		expect(added.driftedInputs.some((d) => d.startsWith("wf-a (tree "))).toBe(true);
+		rmSync(join(wtA.path, "extra-untracked.txt"), { force: true });
+		expect(inspect(snapRec).exact).toBe(true);
+
+		// 6) Any failed Git probe on a dirty input fails closed (unknownProbes, never exact).
+		const nonGitDir = mkdtempSync(join(tmpdir(), "snapshot-dirty-probe-"));
+		try {
+			writeFileSync(join(nonGitDir, "placeholder.txt"), "not a repo\n");
+			const probeFailed = inspectSnapshotDrift(snapRec, (id) =>
+				id === "wf-a" ? { ...wtA, path: nonGitDir } : rt.worktreeOf(id),
+			);
+			expect(probeFailed.exact).toBe(false);
+			expect(probeFailed.unknownProbes.some((p) => p.startsWith("wf-a"))).toBe(true);
+		} finally {
+			rmSync(nonGitDir, { recursive: true, force: true });
+		}
+
+		// 7) A legacy record whose dirty input carries no treeOid keeps the old fail-closed rules (never exact).
+		const legacyRecord = {
+			...snapRec,
+			snapshotMeta: {
+				...snapRec.snapshotMeta!,
+				inputs: snapRec.snapshotMeta!.inputs.map((i) => ({ id: i.id, commit: i.commit })),
+			},
+		};
+		const legacyDrift = inspectSnapshotDrift(legacyRecord, (id) => rt.worktreeOf(id));
+		expect(legacyDrift.exact).toBe(false);
+		expect(legacyDrift.driftedInputs.some((d) => d.startsWith("wf-a"))).toBe(true);
+
+		// 8) Committing the dirty content moves the input HEAD and keeps the commit-transition drift reason.
+		git(wtA.path, ["add", "-A"]);
+		git(wtA.path, ["commit", "-m", "commit dirty input"]);
+		const movedHead = git(wtA.path, ["rev-parse", "HEAD"]);
+		const committed = inspect(snapRec);
+		expect(committed.exact).toBe(false);
+		expect(committed.driftedInputs).toContain(`wf-a (${headBefore.slice(0, 8)} → ${movedHead.slice(0, 8)})`);
+	});
+
+	it("keeps commit-OID drift identity for clean snapshot inputs without recording dirty head/treeOid identity", () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+
+		const wtB = createWorktree({ root: dir, taskId: "wf-b", owner: "alice" });
+		writeFileSync(join(wtB.path, "b.txt"), "beta\n");
+		git(wtB.path, ["add", "b.txt"]);
+		git(wtB.path, ["commit", "-m", "wf-b"]);
+		const cleanCommit = git(wtB.path, ["rev-parse", "HEAD"]);
+
+		const rt = createRuntime(dir);
+		const snap = rt.createIntegrationSnapshot(["wf-b"], { owner: "boss" });
+		expect(snap.ok, snap.message).toBe(true);
+		const snapRec = rt.worktreeOf(snap.record!.taskId)!;
+		const input = snapRec.snapshotMeta?.inputs[0];
+		expect(input?.commit).toBe(cleanCommit);
+		expect(input?.head).toBeUndefined();
+		expect(input?.treeOid).toBeUndefined();
+		const objectsBefore = readdirSync(join(dir, ".git", "objects"), { recursive: true }).map(String).sort();
+		expect(inspectSnapshotDrift(snapRec, (id) => rt.worktreeOf(id)).exact).toBe(true);
+		expect(
+			readdirSync(join(dir, ".git", "objects"), { recursive: true }).map(String).sort(),
+			"clean-input drift inspection must add no object to the repository object store",
+		).toEqual(objectsBefore);
+
+		// A new commit on the clean input drifts and keeps the commit-transition reason.
+		writeFileSync(join(wtB.path, "b.txt"), "beta-v2\n");
+		git(wtB.path, ["add", "b.txt"]);
+		git(wtB.path, ["commit", "-m", "wf-b v2"]);
+		const movedCommit = git(wtB.path, ["rev-parse", "HEAD"]);
+		const drift = inspectSnapshotDrift(snapRec, (id) => rt.worktreeOf(id));
+		expect(drift.exact).toBe(false);
+		expect(drift.driftedInputs).toContain(`wf-b (${cleanCommit.slice(0, 8)} → ${movedCommit.slice(0, 8)})`);
 	});
 });

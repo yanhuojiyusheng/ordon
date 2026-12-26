@@ -412,7 +412,12 @@ export function createSnapshotWorktree(options: {
 		snapshotMeta: {
 			treeSha: options.treeSha,
 			mode: options.mode,
-			inputs: options.inputs.map((item) => ({ id: item.id, commit: item.commit })),
+			inputs: options.inputs.map((item) => ({
+				id: item.id,
+				commit: item.commit,
+				...(item.head ? { head: item.head } : {}),
+				...(item.treeOid ? { treeOid: item.treeOid } : {}),
+			})),
 			...(options.subjectId ? { subjectId: options.subjectId } : {}),
 			...(options.subjectCommit ? { subjectCommit: options.subjectCommit } : {}),
 		},

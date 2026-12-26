@@ -14,9 +14,9 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import { markManagedTempDir } from "../project/tmp-owner.ts";
 import { redactCommandSecrets } from "./report.ts";
@@ -130,6 +130,10 @@ export function simulateGitMergeTree(
 export interface SequentialSimulationStepInput {
 	id: string;
 	commit?: string;
+	/** Dirty inputs: real HEAD commit OID of the input worktree at snapshot time (see `WorktreeSnapshotInput.head`). */
+	head?: string;
+	/** Dirty inputs: content tree OID captured from HEAD + uncommitted PROJECT_PATHS changes (see `WorktreeSnapshotInput.treeOid`). */
+	treeOid?: string;
 	/** Explicit three-way base for cherry-pick/linear replay (`--merge-base`). Omit for whole-branch merge. */
 	mergeBase?: string;
 	/** Optional pre-computed touched files for overlap reporting. */
@@ -347,6 +351,94 @@ export function simulateCommitSequence(options: {
 	};
 }
 
+export type ProjectContentTreeBuild =
+	| { ok: true; treeOid: string }
+	| { ok: false; error: string };
+
+/** Encode one entry of `GIT_ALTERNATE_OBJECT_DIRECTORIES` (path list separated by `path.delimiter`). */
+function encodeAlternatePath(path: string): string {
+	return path.includes(delimiter) || path.includes('"')
+		? `"${path.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`
+		: path;
+}
+
+/** Resolve the repository object directory through git itself (`--git-common-dir` resolves linked worktrees to the shared `.git`). */
+function resolveRepoObjectsDir(cwd: string): string | undefined {
+	const common = runGit(cwd, ["rev-parse", "--git-common-dir"]);
+	const raw = common.status === 0 ? common.stdout.trim() : "";
+	if (!raw) return undefined;
+	const objectsDir = join(resolve(cwd, raw), "objects");
+	return existsSync(objectsDir) ? objectsDir : undefined;
+}
+
+/** Repository objects directory plus any already-configured alternates, so the isolated object directory can still read existing objects. */
+function alternateObjectDirs(objectsDir: string): string[] {
+	const dirs = [objectsDir];
+	try {
+		const text = readFileSync(join(objectsDir, "info", "alternates"), "utf8");
+		for (const line of text.split(/\r?\n/)) {
+			const entry = line.trim();
+			if (!entry || entry.startsWith("#")) continue;
+			dirs.push(resolve(objectsDir, entry));
+		}
+	} catch {
+		// No alternates file: the repository's own object directory is enough.
+	}
+	return dirs;
+}
+
+/**
+ * Build the exact content tree OID of a worktree's live state (committed HEAD plus uncommitted tracked/untracked
+ * changes inside PROJECT_PATHS) through a temporary index: `read-tree <head>` → `add -A -- ...PROJECT_PATHS` → `write-tree`.
+ *
+ * Shared by dirty-input snapshot capture and snapshot drift inspection so both sides use one scope and one algorithm
+ * (executable bits, symlinks and added/removed files all change the tree OID; ignored files are skipped and special
+ * entries such as FIFOs are never read). The real index and the working tree are never modified.
+ *
+ * With `isolatedObjects: true` all object writes are redirected into a throwaway `GIT_OBJECT_DIRECTORY` while the
+ * repository object directory (plus its alternates) stays readable through `GIT_ALTERNATE_OBJECT_DIRECTORIES`, so a
+ * read-only drift check never adds any object to the repository object store.
+ */
+export function buildProjectContentTree(
+	cwd: string,
+	head: string,
+	options: { isolatedObjects?: boolean } = {},
+): ProjectContentTreeBuild {
+	if (!head) return { ok: false, error: "head commit missing" };
+	const tmpDir = mkdtempSync(join(tmpdir(), "steward-preview-idx-"));
+	// Stamp the ownership marker right after creation so a crash/SIGKILL leftover is reclaimable by
+	// `sweepStaleTempDirs` once idle; an unmarked same-prefix directory is never swept. Best-effort:
+	// a marker failure must not break the snapshot (the unmarked leftover is kept, never mis-deleted).
+	try {
+		markManagedTempDir(tmpDir);
+	} catch {
+		// Only automatic reclaim is forfeited.
+	}
+	const extraEnv: Record<string, string> = { GIT_INDEX_FILE: join(tmpDir, "index") };
+	try {
+		if (options.isolatedObjects) {
+			const objectsDir = resolveRepoObjectsDir(cwd);
+			if (!objectsDir) return { ok: false, error: "cannot resolve repository object directory" };
+			const scratchObjects = join(tmpDir, "objects");
+			mkdirSync(scratchObjects, { recursive: true });
+			extraEnv.GIT_OBJECT_DIRECTORY = scratchObjects;
+			extraEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES = alternateObjectDirs(objectsDir).map(encodeAlternatePath).join(delimiter);
+		}
+		const readTree = runGit(cwd, ["read-tree", head], extraEnv);
+		if (readTree.status !== 0) return { ok: false, error: readTree.stderr.trim() || "git read-tree failed" };
+		const addAll = runGit(cwd, ["add", "-A", "--", ...PROJECT_PATHS], extraEnv);
+		if (addAll.status !== 0) return { ok: false, error: addAll.stderr.trim() || "git add -A failed on temp index" };
+		const writeTree = runGit(cwd, ["write-tree"], extraEnv);
+		const treeOid = writeTree.stdout.trim();
+		if (writeTree.status !== 0 || !treeOid) {
+			return { ok: false, error: writeTree.stderr.trim() || "git write-tree failed on temp index" };
+		}
+		return { ok: true, treeOid };
+	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+}
+
 /**
  * Resolve a commit SHA representing the live state of `record` (committed history plus any
  * uncommitted tracked/untracked edits in `record.path`), without mutating `record.path` or any ref.
@@ -354,7 +446,7 @@ export function simulateCommitSequence(options: {
 function snapshotWorktreeCommit(
 	targetDir: string,
 	record: WorktreeRecord,
-): { ok: true; commit: string; dirty: boolean } | { ok: false; error: string } {
+): { ok: true; commit: string; dirty: boolean; head?: string; treeOid?: string } | { ok: false; error: string } {
 	if (existsSync(record.path)) {
 		const head = gitTrim(record.path, ["rev-parse", "--verify", "HEAD^{commit}"]);
 		if (!head) {
@@ -367,45 +459,22 @@ function snapshotWorktreeCommit(
 		if (statusRes.stdout.length === 0) {
 			return { ok: true, commit: head, dirty: false };
 		}
-		// Build a virtual tree from a temporary index file so the real worktree index stays untouched.
-		const tmpDir = mkdtempSync(join(tmpdir(), "steward-preview-idx-"));
-		// Stamp the ownership marker right after creation so a crash/SIGKILL leftover is reclaimable by
-		// `sweepStaleTempDirs` once idle; an unmarked same-prefix directory is never swept. Best-effort:
-		// a marker failure must not break the snapshot (the unmarked leftover is kept, never mis-deleted).
-		try {
-			markManagedTempDir(tmpDir);
-		} catch {
-			// Only automatic reclaim is forfeited.
+		// Dirty input: capture the exact content tree (HEAD + uncommitted PROJECT_PATHS changes) from a temporary index and
+		// record it together with the real HEAD as the dirty identity; the virtual commit below is used only for merge simulation.
+		const built = buildProjectContentTree(record.path, head);
+		if (!built.ok) return { ok: false, error: built.error };
+		const virtualCommit = gitTrim(record.path, [
+			"commit-tree",
+			built.treeOid,
+			"-p",
+			head,
+			"-m",
+			`steward-preview-snapshot:${record.taskId}`,
+		]);
+		if (!virtualCommit) {
+			return { ok: false, error: "git commit-tree failed for dirty worktree snapshot" };
 		}
-		const tmpIndex = join(tmpDir, "index");
-		try {
-			const readTree = runGit(record.path, ["read-tree", head], { GIT_INDEX_FILE: tmpIndex });
-			if (readTree.status !== 0) {
-				return { ok: false, error: readTree.stderr.trim() || "git read-tree failed" };
-			}
-			const addAll = runGit(record.path, ["add", "-A", "--", ...PROJECT_PATHS], { GIT_INDEX_FILE: tmpIndex });
-			if (addAll.status !== 0) {
-				return { ok: false, error: addAll.stderr.trim() || "git add -A failed on temp index" };
-			}
-			const treeSha = gitTrim(record.path, ["write-tree"], { GIT_INDEX_FILE: tmpIndex });
-			if (!treeSha) {
-				return { ok: false, error: "git write-tree failed on temp index" };
-			}
-			const virtualCommit = gitTrim(record.path, [
-				"commit-tree",
-				treeSha,
-				"-p",
-				head,
-				"-m",
-				`steward-preview-snapshot:${record.taskId}`,
-			]);
-			if (!virtualCommit) {
-				return { ok: false, error: "git commit-tree failed for dirty worktree snapshot" };
-			}
-			return { ok: true, commit: virtualCommit, dirty: true };
-		} finally {
-			rmSync(tmpDir, { recursive: true, force: true });
-		}
+		return { ok: true, commit: virtualCommit, dirty: true, head, treeOid: built.treeOid };
 	}
 
 	if (record.branch) {
@@ -510,8 +579,8 @@ export interface IntegrationPreviewResult {
 	heldBack: string[];
 	/** Combined Git tree SHA when `verdict === "clean"` and at least one input was simulated (used by `worktree snapshot`). */
 	finalTreeSha?: string;
-	/** Exact resolved input commits used during simulation (`id` + snapshot commit SHA). */
-	resolvedInputs?: Array<{ id: string; commit: string }>;
+	/** Exact resolved input commits used during simulation (`id` + snapshot commit SHA, plus the captured `head` and `treeOid` for dirty inputs). */
+	resolvedInputs?: Array<{ id: string; commit: string; head?: string; treeOid?: string }>;
 	error?: string;
 	text: string;
 }
@@ -599,6 +668,8 @@ export function previewWorktreeIntegration(options: {
 			seqInputs.push({
 				id: item.id,
 				commit: snap.commit,
+				...(snap.head ? { head: snap.head } : {}),
+				...(snap.treeOid ? { treeOid: snap.treeOid } : {}),
 				touchedFiles: wtFiles,
 				precomputedOnBase: { verdict: "unknown", overlappingFiles, error: attempt.error },
 			});
@@ -615,6 +686,8 @@ export function previewWorktreeIntegration(options: {
 		seqInputs.push({
 			id: item.id,
 			commit: snap.commit,
+			...(snap.head ? { head: snap.head } : {}),
+			...(snap.treeOid ? { treeOid: snap.treeOid } : {}),
 			touchedFiles: wtFiles,
 			precomputedOnBase: {
 				verdict: attempt.verdict,
@@ -671,7 +744,12 @@ export function previewWorktreeIntegration(options: {
 
 	const resolvedInputs = seqInputs
 		.filter((s): s is SequentialSimulationStepInput & { commit: string } => typeof s.commit === "string" && s.commit.length > 0)
-		.map((s) => ({ id: s.id, commit: s.commit }));
+		.map((s) => ({
+			id: s.id,
+			commit: s.commit,
+			...(s.head ? { head: s.head } : {}),
+			...(s.treeOid ? { treeOid: s.treeOid } : {}),
+		}));
 
 	const result: IntegrationPreviewResult = {
 		ok: verdict !== "unknown",

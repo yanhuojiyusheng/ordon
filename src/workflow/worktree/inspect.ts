@@ -17,6 +17,7 @@ import {
 	shouldKeepWorktree,
 } from "./git-ops.js";
 import { isSnapshotWorktree } from "./paths.js";
+import { buildProjectContentTree } from "../worktree-integration-preview.js";
 import type {
 	SnapshotBaseState,
 	SnapshotDriftReport,
@@ -94,6 +95,29 @@ export function inspectSnapshotDrift(
 				continue;
 			}
 			const liveHead = headCommitOf(live.path);
+			if (input.treeOid) {
+				// Dirty input captured at snapshot time: the recorded virtual commit lives on no ref and the input was uncommitted by design,
+				// so compare the real HEAD and the content tree OID rebuilt with the same temporary-index logic used at capture time.
+				// Rebuilding is read-only: object writes go to a temporary object directory, never the repository object store.
+				if (!liveHead) {
+					unknownProbes.push(`${input.id} (head commit unknown)`);
+				} else {
+					if (!input.head) {
+						unknownProbes.push(`${input.id} (recorded head commit missing)`);
+					} else if (liveHead !== input.head) {
+						driftedInputs.push(`${input.id} (${input.head.slice(0, 8)} → ${liveHead.slice(0, 8)})`);
+					}
+					const rebuilt = buildProjectContentTree(live.path, liveHead, { isolatedObjects: true });
+					if (!rebuilt.ok) {
+						unknownProbes.push(`${input.id} (content tree unknown)`);
+					} else if (rebuilt.treeOid !== input.treeOid) {
+						driftedInputs.push(
+							`${input.id} (tree ${input.treeOid.slice(0, 8)} → ${rebuilt.treeOid.slice(0, 8)})`,
+						);
+					}
+				}
+				continue;
+			}
 			const dirty = dirtyProjectFiles(live.path);
 			if (!liveHead) {
 				unknownProbes.push(`${input.id} (head commit unknown)`);
