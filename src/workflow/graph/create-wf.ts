@@ -246,6 +246,7 @@ function formatWorkflowPreview(
 	options: {
 		topName?: string;
 		reworkExisting?: GraphWorkflowRecord;
+		parentWorktreeId?: string;
 		paused?: boolean;
 	} = {},
 ): string {
@@ -279,6 +280,7 @@ function formatWorkflowPreview(
 			...(compLabel ? { name: compLabel } : {}),
 			owner,
 			ownerDepartment,
+			...(options.parentWorktreeId ? { parentWorktreeId: options.parentWorktreeId } : {}),
 			now,
 		});
 		if (options.reworkExisting?.worktreeId) tempWf.worktreeId = options.reworkExisting.worktreeId;
@@ -356,8 +358,9 @@ function formatWorkflowPreview(
 			owner === "boss"
 				? "boss"
 				: `${host.codenameOf(owner)}(${owner})${ownerDepartment ? ` [dept ${ownerDepartment}]` : ""}`;
-		const ownerMergeDest =
-			owner !== "boss" && ownerDepartment
+		const ownerMergeDest = options.parentWorktreeId
+			? ` into wt/${options.parentWorktreeId}`
+			: owner !== "boss" && ownerDepartment
 				? ` into ${host.departmentWorktreeOf(ownerDepartment)?.taskId ?? departmentWorktreeId(ownerDepartment)}`
 				: "";
 		const settlementOwnerDesc =
@@ -1015,6 +1018,7 @@ export async function createWfForHost(
 			const baseMsg = formatWorkflowPreview(host, team, existing.owner, existing.ownerDepartment, [component], req.nodes, {
 				topName: req.name ?? existing.name,
 				reworkExisting: existing,
+				...(existing.parentWorktreeId ? { parentWorktreeId: existing.parentWorktreeId } : {}),
 				paused: host.isPaused,
 			});
 			return {
@@ -1158,6 +1162,7 @@ export async function createWfForHost(
 		);
 		const baseMsg = formatWorkflowPreview(host, team, scope.owner, scope.ownerDepartment, components, req.nodes, {
 			topName: req.name,
+			...(inheritedParentWorktreeId ? { parentWorktreeId: inheritedParentWorktreeId } : {}),
 			paused: host.isPaused,
 		});
 		return {

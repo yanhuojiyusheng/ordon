@@ -1042,3 +1042,158 @@ it("accurately previews omitted-join concurrency, explicit join:all failure reme
 		"Failure destinations: gate -> fix [loop] (loop priority; blocks on budget exhaustion — forward always -> record not run on fail); record -> BLOCK workflow",
 	);
 });
+
+function waitUntilPreview(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const started = Date.now();
+		const tick = () => {
+			if (predicate()) return resolve();
+			if (Date.now() - started > timeoutMs) return reject(new Error(`Timed out waiting for ${label}`));
+			setTimeout(tick, 10);
+		};
+		tick();
+	});
+}
+
+it("previews the inherited parent pipeline worktree for Manager child workflows (create + rework) so preview matches real creation", async () => {
+	const dir = freshGitRepo("wf-preview-inherited-parent-wt");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "mgr", codename: "Lead", role: "manager", department: "eng" },
+		{ name: "smgr", codename: "Sub", role: "manager", department: "sub-eng", parentDepartment: "eng" },
+		{ name: "rev1", codename: "Rev", role: "reviewer", department: "eng" },
+	]);
+	saveTeam(paths, team);
+
+	const { rt } = makeRuntime(dir);
+	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
+	rt.pool.runTask = async (member) =>
+		await new Promise<{ status: "done" | "failed"; text: string; error?: string }>((resolve) => {
+			const gate = (outcome: { status: "done" | "failed"; text: string; error?: string }) => {
+				if (gates.get(member) === gate) gates.delete(member);
+				resolve(outcome);
+			};
+			gates.set(member, gate);
+		});
+	const deliverAs = (memberName: string, taskId: string, summary: string, verdict?: "pass" | "fail") => {
+		const sender = rt.reload().members[memberName]!;
+		const nextVer = (rt.assignedTasks.get(taskId)?.deliverableVersion ?? 0) + 1;
+		const out = (
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (
+						m: typeof sender,
+						ev: {
+							kind: "deliver";
+							generation: number;
+							taskId: string;
+							expectedVersion?: number;
+							fields: { summary: string; verdict?: "pass" | "fail" };
+						},
+					) => { ok: boolean; version?: number; text?: string };
+				};
+			}
+		).delivery.deliverDeliverable(sender, {
+			kind: "deliver",
+			generation: sender.generation ?? 1,
+			taskId,
+			expectedVersion: nextVer,
+			fields: { summary, ...(verdict ? { verdict } : {}) },
+		});
+		if (out.ok) {
+			const done = gates.get(memberName);
+			if (done) {
+				gates.delete(memberName);
+				done({ status: "done", text: summary });
+			}
+		}
+		return out;
+	};
+
+	try {
+		// 1) Boss launches a multi-node pipeline whose first node is a Department Manager -> Manager runs inside wt/<parentWfId>.
+		const parent = await rt.createWf("boss", {
+			name: "parent-pipeline",
+			nodes: {
+				repair: { target: "mgr", goal: "Lead parent pipeline work" },
+				gate: { run: "true" },
+			},
+			edges: ["repair -> gate"],
+		});
+		expect(parent.ok, parent.message).toBe(true);
+		const parentWfId = parent.wfId!;
+		expect(rt.worktreeOf(parentWfId)).toBeDefined();
+		await waitUntilPreview(() => gates.has("mgr"), 10_000, "mgr running");
+
+		// 2) Manager previews a single-node child delegation to its direct sub-department Manager:
+		//    the preview must inherit wt/<parentWfId>, exactly like real creation does.
+		const childReq = { nodes: { delegate: { target: "smgr", goal: "Sub-dept manager takes the follow-up" } } };
+		const preview = await rt.createWf("mgr", { ...childReq, preview: true });
+		expect(preview.ok, preview.message).toBe(true);
+		expect(preview.preview).toBe(true);
+		expect(preview.message).toContain("Worktree: lazy wt/<wfId> (shared writers: delegate)");
+		expect(preview.message).toContain(
+			"Shared workspace: pipeline wt/<wfId> (shared across stages; dept sub-eng orchestrates inside wt/<wfId>)",
+		);
+		expect(preview.message).toContain("Settlement: manual (requires finish_wf)");
+		expect(preview.message).toContain(
+			`Settlement owner: Lead(mgr) [dept eng] · merge: finish_wf({ merge: true }) into wt/${parentWfId}`,
+		);
+		expect(preview.message).not.toContain("into dept-eng");
+		expect(preview.message).toContain("Sub(smgr) (writer)");
+		expect(preview.message).not.toContain("Worktree: none");
+		expect(preview.message).not.toContain("standing dept:");
+
+		// 3) Real creation inherits the parent pipeline worktree and never touches the standing `dept-*` branch.
+		const created = await rt.createWf("mgr", childReq);
+		expect(created.ok, created.message).toBe(true);
+		const childWfId = created.wfId!;
+		expect(readWorkflowLedger(paths).workflows[childWfId]!.parentWorktreeId).toBe(parentWfId);
+		expect(rt.departmentWorktreeOf("eng")).toBeUndefined();
+
+		// 4) A blocked child workflow that inherited the parent worktree but owns no wt yet (`worktreeId` unset)
+		//    must also preview its rework round against the inherited parent pipeline worktree.
+		const roChild = await rt.createWf("mgr", {
+			nodes: {
+				review: { target: "rev1", goal: "Review the parent pipeline work", readOnly: true },
+				record: { run: "true" },
+			},
+			edges: ["review -> record (pass)"],
+		});
+		expect(roChild.ok, roChild.message).toBe(true);
+		const roWfId = roChild.wfId!;
+		await waitUntilPreview(() => gates.has("rev1"), 10_000, "rev1 running");
+		const roRecord = readWorkflowLedger(paths).workflows[roWfId]!;
+		expect(roRecord.parentWorktreeId).toBe(parentWfId);
+		expect(roRecord.worktreeId).toBeUndefined();
+		const revTaskId = roRecord.nodes.review!.taskId!;
+		expect(deliverAs("rev1", revTaskId, "Rejected: needs a real fix", "fail").ok).toBe(true);
+		await waitUntilPreview(
+			() => readWorkflowLedger(paths).workflows[roWfId]?.status === "blocked",
+			10_000,
+			"read-only child blocked",
+		);
+
+		const reworkPreview = await rt.createWf("mgr", {
+			wfId: roWfId,
+			preview: true,
+			nodes: { delegate: { target: "smgr", goal: "Rework the review into a fix" } },
+		});
+		expect(reworkPreview.ok, reworkPreview.message).toBe(true);
+		expect(reworkPreview.message).toContain(`Mode: rework round #2 on ${roWfId}`);
+		expect(reworkPreview.message).toContain("Worktree: lazy wt/<wfId> (shared writers: delegate)");
+		expect(reworkPreview.message).toContain(
+			"Shared workspace: pipeline wt/<wfId> (shared across stages; dept sub-eng orchestrates inside wt/<wfId>)",
+		);
+		expect(reworkPreview.message).toContain("Settlement: manual (requires finish_wf)");
+		expect(reworkPreview.message).toContain(
+			`Settlement owner: Lead(mgr) [dept eng] · merge: finish_wf({ merge: true }) into wt/${parentWfId}`,
+		);
+		expect(reworkPreview.message).not.toContain("into dept-eng");
+		expect(reworkPreview.message).not.toContain("Worktree: none");
+	} finally {
+		for (const done of [...gates.values()]) done({ status: "done", text: "done" });
+	}
+});
