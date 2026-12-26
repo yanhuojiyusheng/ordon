@@ -16,7 +16,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
@@ -1263,4 +1263,162 @@ it("resolves get_wf integration previews against each worktree's real merge targ
 	const realMerge = rt.mergeWorktree("wf-eng-x");
 	expect(realMerge.ok, `real merge should hit the previewed conflict: ${realMerge.message}`).toBe(false);
 	expect(realMerge.message).toContain("conflict");
+});
+
+it("manager RPC worktree show integration and snapshot resolve each record's real merge target (inherited pipeline worktree, root worktree, dept worktree, authorization)", async () => {
+	const dir = freshGitRepo("manager-rpc-integration-targets");
+	writeFileSync(join(dir, "shared.txt"), ["line-1", "line-2", "line-3", ""].join("\n"));
+	gitIn(dir, "add", "shared.txt");
+	gitIn(dir, "commit", "-m", "shared fixture");
+	const masterHead = gitIn(dir, "rev-parse", "HEAD");
+
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "M1", role: "manager", department: "eng" },
+		{ name: "m2", codename: "M2", role: "manager", department: "ops" },
+		{ name: "w1", codename: "W1", role: "worker", department: "eng" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, sessionId: "[REDACTED]", deliverToBoss: () => true });
+	trackRuntime(rt);
+	const m1 = rt.reload().members.m1!;
+	const m1Gen = m1.generation ?? 1;
+	let rpcSeq = 0;
+	const rpc = (actor: string, generation: number, action: "show" | "snapshot", extra: Record<string, unknown>) =>
+		rt.handleMemberRpc(actor, {
+			kind: "worktree",
+			requestId: `req-rpc-${++rpcSeq}`,
+			generation,
+			action,
+			...extra,
+		} as never);
+
+	// dept-eng exists (cut from master); wf-parent is a root-based pipeline worktree owned by m1/eng; wf-child was cut from wf-parent.
+	const engInit = rt.ensureDepartmentWorktree("eng", { owner: "m1", assigner: "boss" });
+	expect(engInit.ok).toBe(true);
+	const engDept = engInit.ok ? engInit.record! : undefined;
+	const engBranch = gitIn(engDept!.path, "rev-parse", "--abbrev-ref", "HEAD");
+
+	const wtParent = createWorktree({ root: dir, taskId: "wf-parent", owner: "w1", department: "eng", assigner: "m1" });
+	writeFileSync(join(wtParent.path, "p.txt"), "from-parent\n");
+	gitIn(wtParent.path, "add", "p.txt");
+	gitIn(wtParent.path, "commit", "-m", "wf-parent adds p");
+	const parentBranch = gitIn(wtParent.path, "rev-parse", "--abbrev-ref", "HEAD");
+	const wtChild = createWorktree({
+		root: dir,
+		taskId: "wf-child",
+		owner: "w1",
+		department: "eng",
+		assigner: "m1",
+		baseDir: wtParent.path,
+		parentTaskId: "wf-parent",
+	});
+	// wf-parent advances shared.txt line 2 AFTER the child was cut; the child edits the same line -> conflict against the parent
+	// pipeline branch, yet clean against master and dept-eng (the old forced sender-dept target reported CLEAN).
+	writeFileSync(join(wtParent.path, "shared.txt"), ["line-1", "parent-line-2", "line-3", ""].join("\n"));
+	gitIn(wtParent.path, "add", "shared.txt");
+	gitIn(wtParent.path, "commit", "-m", "wf-parent edits shared line 2");
+	const parentHead = gitIn(wtParent.path, "rev-parse", "HEAD");
+	writeFileSync(join(wtChild.path, "shared.txt"), ["line-1", "child-line-2", "line-3", ""].join("\n"));
+	gitIn(wtChild.path, "add", "shared.txt");
+	gitIn(wtChild.path, "commit", "-m", "wf-child edits shared line 2");
+	// Nested dept-eng worktree (clean against dept-eng) for branch/linear preview + snapshot consistency.
+	const wtEngChild = createWorktree({
+		root: dir,
+		taskId: "wf-eng-y",
+		owner: "w1",
+		department: "eng",
+		assigner: "m1",
+		baseDir: engDept!.path,
+	});
+	writeFileSync(join(wtEngChild.path, "y.txt"), "from-y\n");
+	gitIn(wtEngChild.path, "add", "y.txt");
+	gitIn(wtEngChild.path, "commit", "-m", "wf-eng-y adds y");
+
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		for (const [id, owner, ownerDepartment, status] of [
+			["wf-parent", "m1", "eng", "awaiting_settlement"],
+			["wf-child", "m1", "eng", "awaiting_settlement"],
+			["wf-eng-y", "m1", "eng", "awaiting_settlement"],
+		] as const) {
+			ledger.workflows[id] = makeWf({ id, owner, ownerDepartment, status, worktreeId: id });
+		}
+		markDirty();
+	});
+
+	// 1) Inherited parent pipeline worktree: manager RPC show integration matches manager get_wf and the real merge target (conflict/no-ff/wf-parent).
+	const childShow = await rpc("m1", m1Gen, "show", { taskId: "wf-child", integration: true });
+	expect(childShow.ok, childShow.text).toBe(true);
+	expect(childShow.details).toMatchObject({ verdict: "conflict", mode: "no-ff", baseBranch: parentBranch, baseHead: parentHead });
+	expect(childShow.text).toContain("Preview: branch (no-ff)");
+	expect(childShow.text).toContain(`Base: ${parentBranch}@${parentHead.slice(0, 8)}`);
+	expect(childShow.text).toContain("Result: CONFLICT");
+	expect(childShow.text).toContain("shared.txt");
+	const mgrGetChild = JSON.parse(rt.getWfText("m1", { wfId: "wf-child", format: "json", include: ["integration"] })) as GetWfJsonSnapshot;
+	expect(mgrGetChild.integration).toMatchObject({ verdict: "conflict", mode: "no-ff", baseBranch: parentBranch, baseHead: parentHead });
+	const bossPreviewChild = rt.previewWorktreeIntegration(["wf-child"]);
+	expect(bossPreviewChild).toMatchObject({ verdict: "conflict", mode: "no-ff", baseBranch: parentBranch, baseHead: parentHead });
+	const realChildMerge = rt.mergeWorktree("wf-child");
+	expect(realChildMerge.ok, `real merge should hit the previewed conflict: ${realChildMerge.message}`).toBe(false);
+	expect(realChildMerge.message).toContain("conflict");
+
+	// 2) The conflicting child snapshot is refused and never materializes a snapshot on the wrong (dept-eng/master) baseline.
+	const snapsBefore = rt.worktreeList().filter((w) => w.kind === "snapshot").length;
+	const childSnap = await rpc("m1", m1Gen, "snapshot", { taskId: "wf-child" });
+	expect(childSnap.ok).toBe(false);
+	expect(childSnap.text).toContain("conflict");
+	expect(childSnap.details).toMatchObject({ verdict: "conflict", mode: "no-ff", baseBranch: parentBranch });
+	expect(rt.worktreeList().filter((w) => w.kind === "snapshot").length).toBe(snapsBefore);
+
+	// 3) Root-based wf-parent: show integration uses the real root target (master/squash, no-ff not forced) and snapshots on master@.
+	const parentShow = await rpc("m1", m1Gen, "show", { taskId: "wf-parent", integration: true });
+	expect(parentShow.ok, parentShow.text).toBe(true);
+	expect(parentShow.details).toMatchObject({ verdict: "clean", mode: "squash", baseBranch: "master", baseHead: masterHead });
+	expect(parentShow.text).toContain("Preview: branch (squash)");
+	expect(parentShow.text).toContain(`Base: master@${masterHead.slice(0, 8)}`);
+	const parentSnap = await rpc("m1", m1Gen, "snapshot", { taskId: "wf-parent" });
+	expect(parentSnap.ok, parentSnap.text).toBe(true);
+	expect(parentSnap.details).toMatchObject({ verdict: "clean", mode: "squash", baseBranch: "master", baseHead: masterHead });
+	const parentSnapPath = String(parentSnap.details?.path ?? "");
+	expect(existsSync(parentSnapPath), "snapshot checkout must exist").toBe(true);
+	expect(readFileSync(join(parentSnapPath, "p.txt"), "utf8")).toContain("from-parent");
+	expect(readFileSync(join(parentSnapPath, "shared.txt"), "utf8")).toContain("parent-line-2");
+	const parentSnapRecord = rt.worktreeList().find((w) => w.taskId === parentSnap.details?.snapshotId);
+	expect(parentSnapRecord?.parentPath, "root-baseline snapshot must not record a nested parent path").toBeUndefined();
+
+	// 4) Nested dept-eng worktree: branch preview/snapshot target dept-eng with no-ff, matching the real merge target.
+	const engChildShow = await rpc("m1", m1Gen, "show", { taskId: "wf-eng-y", integration: true });
+	expect(engChildShow.ok, engChildShow.text).toBe(true);
+	expect(engChildShow.details).toMatchObject({ verdict: "clean", mode: "no-ff", baseBranch: engBranch });
+	const engChildSnap = await rpc("m1", m1Gen, "snapshot", { taskId: "wf-eng-y" });
+	expect(engChildSnap.ok, engChildSnap.text).toBe(true);
+	expect(engChildSnap.details).toMatchObject({ verdict: "clean", mode: "no-ff", baseBranch: engBranch });
+	const engChildSnapPath = String(engChildSnap.details?.path ?? "");
+	expect(readFileSync(join(engChildSnapPath, "y.txt"), "utf8")).toContain("from-y");
+
+	// 5) dept-eng's own linear preview targets its real settlement destination (the root master branch), not the department worktree itself.
+	const engLinear = await rpc("m1", m1Gen, "show", { taskId: "dept-eng", integration: true, strategy: "linear" });
+	expect(engLinear.ok, engLinear.text).toBe(true);
+	expect(engLinear.details).toMatchObject({ mode: "linear", baseBranch: "master" });
+	expect(engLinear.text).toContain("Preview: linear");
+	// units + no-ff stays refused with the linear hint.
+	const unitsNoFf = await rpc("m1", m1Gen, "show", { taskId: "dept-eng", integration: true, units: [], strategy: "no-ff" });
+	expect(unitsNoFf.ok).toBe(false);
+	expect(unitsNoFf.text).toContain('requires strategy: "linear"');
+
+	// 6) Authorization is unchanged: workers cannot run integration previews, cross-department managers get fail-closed UNKNOWN, missing ids stay unknown.
+	const w1 = rt.reload().members.w1!;
+	const workerShow = await rpc("w1", w1.generation ?? 1, "show", { taskId: "wf-child", integration: true });
+	expect(workerShow.ok).toBe(false);
+	expect(workerShow.text).toContain("only available to Boss and department managers");
+	const m2 = rt.reload().members.m2!;
+	const crossDept = await rpc("m2", m2.generation ?? 1, "show", { taskId: "wf-child", integration: true });
+	expect(crossDept.ok).toBe(false);
+	expect(crossDept.text).toContain("Result: UNKNOWN");
+	const missingSnap = await rpc("m1", m1Gen, "snapshot", { taskId: "wf-does-not-exist" });
+	expect(missingSnap.ok).toBe(false);
+	expect(missingSnap.text).toContain("Snapshot not created");
 });

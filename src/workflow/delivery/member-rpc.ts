@@ -955,15 +955,13 @@ export async function executeMemberWorktree(
 				text: 'Refused: worktree snapshot with units requires strategy: "linear" (or omit strategy).',
 			};
 		}
-		const deptWt = sender.department ? host.departmentWorktreeOf(sender.department) : undefined;
-		const hasDeptWt = Boolean(deptWt && existsSync(deptWt.path));
-		const snapshotStrategy =
-			event.strategy ?? (event.units !== undefined ? "linear" : hasDeptWt ? "no-ff" : "squash");
+		// No forced targetDir/strategy: the coordinator resolves each input record's real merge target
+		// (parentPath → nested parent department/pipeline worktree with --no-ff, otherwise root with squash),
+		// exactly as the real merge does; mixed targets fail closed and nested explicit squash is refused.
 		const snap = host.createIntegrationSnapshot(ids, {
 			owner: actor.name,
 			department: dept,
-			targetDir: hasDeptWt && deptWt ? deptWt.path : host.cwd,
-			strategy: snapshotStrategy,
+			...(event.strategy ? { strategy: event.strategy } : {}),
 			...(event.units !== undefined ? { units: event.units } : {}),
 			...(errors.size > 0 ? { errors } : {}),
 		});
@@ -1039,19 +1037,16 @@ export async function executeMemberWorktree(
 					errors.set(id, targetVerdict.reason ?? "worktree refused");
 				}
 			}
-			const deptWt = sender.department ? host.departmentWorktreeOf(sender.department) : undefined;
-			const hasDeptWt = Boolean(deptWt && existsSync(deptWt.path));
 			if (event.units !== undefined && event.strategy === "no-ff") {
 				return {
 					ok: false,
 					text: 'Refused: worktree show integration preview with units requires strategy: "linear" (or omit strategy).',
 				};
 			}
-			const previewStrategy =
-				event.strategy ?? (event.units !== undefined ? "linear" : hasDeptWt ? "no-ff" : "squash");
+			// Same source of truth as snapshot/real merge: no forced sender-department targetDir or derived strategy;
+			// the coordinator resolves each record's parentPath/root target and nested no-ff rule.
 			const preview = host.previewWorktreeIntegration(ids, {
-				targetDir: hasDeptWt && deptWt ? deptWt.path : host.cwd,
-				strategy: previewStrategy,
+				...(event.strategy ? { strategy: event.strategy } : {}),
 				...(event.units !== undefined ? { units: event.units } : {}),
 				...(errors.size > 0 ? { errors } : {}),
 			});
