@@ -181,7 +181,9 @@ export async function releaseTemporaryParticipantsForWorkflow(
 	wf: GraphWorkflowRecord,
 	actor: string,
 ): Promise<string[]> {
-	if (host.stopped || host.closing || host.isPaused) return [];
+	// Paused teams must still run the release entries so their durable `autoReleasePending` holds are persisted for the
+	// resume sweep (`autoRelease*` defers instead of releasing while paused); only a stopped/closing runtime skips them.
+	if (host.stopped || host.closing) return [];
 	const notes: string[] = [];
 	const seenNotes = new Set<string>();
 	const pools = workflowParticipantPools(host, wf);

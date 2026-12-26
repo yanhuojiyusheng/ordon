@@ -1876,13 +1876,14 @@ export async function executeTaskBodyForHost(
 			wasAutoClosedMemberTask &&
 			!host.stopped &&
 			!host.closing &&
-			!host.isPaused &&
 			!cancellation.signal.aborted
 		) {
+			// A paused team still enters the release hook: it persists the durable `autoReleasePending` hold and defers to
+			// the resume sweep instead of releasing, while the explorer context reset below stays frozen during the pause.
 			const tempRelease = await host
 				.releaseTemporaryAfterTask(target, { actor: pending.assigner ?? "boss", triggeredByTaskId: taskId })
 				.catch(() => ({ released: false as const }));
-			if (!tempRelease.released && memberRole === "explorer") {
+			if (!tempRelease.released && memberRole === "explorer" && !host.isPaused) {
 				const usageBeforeReset = host.usageOf(target);
 				const resetRes = await host.pool.resetExplorerContext?.(target).catch(() => undefined);
 				if (resetRes && resetRes.ok && !resetRes.skipped) {

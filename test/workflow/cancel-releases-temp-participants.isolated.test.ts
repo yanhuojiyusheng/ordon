@@ -10,6 +10,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { departmentBy } from "../../src/team/department.ts";
+import { poolBy } from "../../src/team/pool.ts";
 import { loadTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
@@ -349,5 +350,193 @@ describe("archive-failure recovery still releases temporary participants", () =>
 		expect(finalTeam.members.r2, "once the last referencing workflow is archived, r2 releases").toBeUndefined();
 		expect(finalTeam.archived?.r2).toBeGreaterThan(0);
 		expect(finalTeam.recalls ?? []).toEqual([]);
+	});
+});
+
+describe("paused workflow closeout persists temporary holds for the resume sweep", () => {
+	/** Keep one unrelated worker running so `pauseWork` genuinely pauses, then return the hold-task cleanup handle. */
+	async function pauseWithHoldTask(rt: StewardRuntime): Promise<{ holdTaskId: string; releaseHold: () => void }> {
+		let releaseHold: (() => void) | undefined;
+		const previousRunTask = rt.pool.runTask.bind(rt.pool);
+		rt.pool.runTask = async (member, prompt, timeoutMs, signal) => {
+			if (member !== "w_hold") return await previousRunTask(member, prompt, timeoutMs, signal);
+			await new Promise<void>((resolve) => {
+				releaseHold = resolve;
+				signal?.addEventListener("abort", () => resolve(), { once: true });
+			});
+			return { status: "done", text: "done" };
+		};
+		const holdTask = await rt.createTask("w_hold", "Keep team active for pause", "boss", undefined, { readOnly: true });
+		await waitFor(() => releaseHold !== undefined, 10_000, "hold task running");
+		const paused = await rt.pauseWork("maintenance window");
+		expect(paused.ok, paused.message).toBe(true);
+		expect(rt.isPaused).toBe(true);
+		return { holdTaskId: holdTask.taskId, releaseHold: () => releaseHold?.() };
+	}
+
+	it("keeps a standalone temporary participant on hold while paused and releases it on resume", async () => {
+		const dir = freshGitRepo("paused-standalone");
+		const { rt, waitRunning } = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "r1", codename: "Rhea1", role: "reviewer", temporary: true },
+			{ name: "w_hold", codename: "Hold", role: "worker" },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		const created = await rt.createWf("boss", { target: "r1", goal: "Review the authz module" });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await waitRunning("r1");
+
+		const { holdTaskId, releaseHold } = await pauseWithHoldTask(rt);
+		const cancelled = await rt.finishWf("boss", { wfId, outcome: "cancelled" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+		expect(cancelled.message).toContain("[temp hold]");
+		// The workflow itself is archived, but the paused closeout must only persist the release hold.
+		expect(readWorkflowLedger(rt.paths).workflows[wfId]).toBeUndefined();
+		expect(readWorkflowHistory(rt.paths).find((r) => r.id === wfId)?.status).toBe("cancelled");
+
+		const pausedTeam = loadTeam(rt.paths);
+		expect(pausedTeam.members.r1, "paused closeout must not release the temporary participant").toBeDefined();
+		expect(pausedTeam.members.r1?.autoReleasePending, "paused closeout must persist the durable hold").toBe(true);
+		expect(pausedTeam.archived?.r1).toBeUndefined();
+
+		rt.pool.runTask = async () => ({ status: "done", text: "done" });
+		const resumed = await rt.resumeWork();
+		expect(resumed.ok, resumed.message).toBe(true);
+		releaseHold();
+		const releasedTeam = loadTeam(rt.paths);
+		expect(releasedTeam.members.r1, "resume must release the held temporary participant").toBeUndefined();
+		expect(releasedTeam.archived?.r1).toBeGreaterThan(0);
+		await rt.settlePending(5_000);
+		await rt.finishTask("boss", holdTaskId, { outcome: "done" });
+	});
+
+	it("keeps a temporary department on hold while paused and dissolves it on resume (done closeout)", async () => {
+		const dir = freshGitRepo("paused-dept-done");
+		const { rt, waitRunning, deliverAs } = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "tm_lead", codename: "TempLead", role: "manager", department: "paused-squad", temporary: true, departmentTemporary: true },
+			{ name: "tm_staff", codename: "TempStaff", role: "reviewer", department: "paused-squad", temporary: true, departmentTemporary: true },
+			{ name: "w_hold", codename: "Hold", role: "worker" },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		const created = await rt.createWf("boss", { target: "tm_lead", goal: "Coordinate the temp audit" });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await waitRunning("tm_lead");
+		const stepTask = readWorkflowLedger(rt.paths).workflows[wfId]!.nodes[Object.keys(readWorkflowLedger(rt.paths).workflows[wfId]!.nodes)[0]!]!.taskId!;
+		expect(deliverAs("tm_lead", stepTask, "Audit complete").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(rt.paths).workflows[wfId]?.status === "awaiting_settlement",
+			10_000,
+			"workflow awaiting settlement",
+		);
+
+		const { holdTaskId, releaseHold } = await pauseWithHoldTask(rt);
+		const finished = await rt.finishWf("boss", { wfId });
+		expect(finished.ok, finished.message).toBe(true);
+		expect(finished.message).toContain("[temp hold]");
+
+		const pausedTeam = loadTeam(rt.paths);
+		expect(departmentBy(pausedTeam, "paused-squad"), "paused closeout must not dissolve the temporary department").toBeDefined();
+		expect(departmentBy(pausedTeam, "paused-squad")?.autoReleasePending, "paused closeout must persist the department hold").toBe(true);
+		expect(pausedTeam.members.tm_lead?.autoReleasePending).toBe(true);
+		expect(pausedTeam.members.tm_lead).toBeDefined();
+		expect(pausedTeam.members.tm_staff).toBeDefined();
+		expect(pausedTeam.archived?.tm_lead).toBeUndefined();
+
+		rt.pool.runTask = async () => ({ status: "done", text: "done" });
+		const resumed = await rt.resumeWork();
+		expect(resumed.ok, resumed.message).toBe(true);
+		releaseHold();
+		const releasedTeam = loadTeam(rt.paths);
+		expect(departmentBy(releasedTeam, "paused-squad"), "resume must dissolve the held temporary department").toBeUndefined();
+		expect(releasedTeam.members.tm_lead).toBeUndefined();
+		expect(releasedTeam.members.tm_staff).toBeUndefined();
+		await rt.settlePending(5_000);
+		await rt.finishTask("boss", holdTaskId, { outcome: "done" });
+	});
+
+	it("keeps a temporary pool on hold while a paused workflow closes and dissolves it on resume", async () => {
+		const dir = freshGitRepo("paused-pool");
+		const { rt, waitRunning } = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "w_prep", codename: "Prep", role: "worker" },
+			{ name: "tpw", codename: "TempPooler", role: "reviewer", temporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		const pool = await rt.handlePoolAction("boss", {
+			action: "create",
+			name: "paused_pool",
+			role: "reviewer",
+			temporary: true,
+			members: ["tpw"],
+		});
+		expect(pool.ok, pool.message).toBe(true);
+
+		// `review` targets the temporary pool but is still waiting behind the running `prep` step: no pool task exists yet,
+		// so only the workflow closeout itself can persist the pool hold.
+		const created = await rt.createWf("boss", {
+			nodes: {
+				prep: { target: "w_prep", goal: "Prepare the review input", readOnly: true },
+				review: { target: "pool:paused_pool", goal: "Review the authz module", readOnly: true },
+			},
+			edges: ["prep -> review"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await waitRunning("w_prep");
+
+		const paused = await rt.pauseWork("maintenance window");
+		expect(paused.ok, paused.message).toBe(true);
+		expect(rt.isPaused).toBe(true);
+
+		const cancelled = await rt.finishWf("boss", { wfId, outcome: "cancelled" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+
+		const pausedTeam = loadTeam(rt.paths);
+		expect(poolBy(pausedTeam, "paused_pool"), "paused closeout must not dissolve the temporary pool").toBeDefined();
+		expect(poolBy(pausedTeam, "paused_pool")?.autoReleasePending, "paused closeout must persist the pool hold").toBe(true);
+		expect(pausedTeam.members.tpw).toBeDefined();
+		expect(pausedTeam.archived?.tpw).toBeUndefined();
+
+		rt.pool.runTask = async () => ({ status: "done", text: "done" });
+		const resumed = await rt.resumeWork();
+		expect(resumed.ok, resumed.message).toBe(true);
+		const releasedTeam = loadTeam(rt.paths);
+		expect(poolBy(releasedTeam, "paused_pool"), "resume must dissolve the held temporary pool").toBeUndefined();
+		expect(releasedTeam.members.tpw).toBeUndefined();
+		expect(releasedTeam.archived?.tpw).toBeGreaterThan(0);
+	});
+
+	it("control: an unpaused workflow closeout still dissolves a temporary pool immediately", async () => {
+		const dir = freshGitRepo("active-pool");
+		const { rt, waitRunning } = makeRuntime(dir);
+		const seed = await rt.hire([{ name: "apw", codename: "ActivePooler", role: "reviewer", temporary: true }]);
+		expect(seed.ok, seed.message).toBe(true);
+		const pool = await rt.handlePoolAction("boss", {
+			action: "create",
+			name: "active_pool",
+			role: "reviewer",
+			temporary: true,
+			members: ["apw"],
+		});
+		expect(pool.ok, pool.message).toBe(true);
+
+		const created = await rt.createWf("boss", {
+			nodes: { review: { target: "pool:active_pool", goal: "Review the authz module", readOnly: true } },
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await waitRunning("apw");
+
+		const cancelled = await rt.finishWf("boss", { wfId, outcome: "cancelled" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+		const team = loadTeam(rt.paths);
+		expect(poolBy(team, "active_pool"), "unpaused closeout must still dissolve the temporary pool").toBeUndefined();
+		expect(team.members.apw).toBeUndefined();
+		expect(team.archived?.apw).toBeGreaterThan(0);
 	});
 });
