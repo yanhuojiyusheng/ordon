@@ -44,7 +44,9 @@ import {
 	type GetWfJsonDepartment,
 	type GetWfJsonIntegrationPreview,
 	type GetWfJsonIntegrationSkippedItem,
+	type GetWfJsonMember,
 	type GetWfJsonMissingWorkflow,
+	type GetWfJsonPool,
 	type GetWfJsonSnapshot,
 	type GetWfJsonWorkflow,
 } from "./wf-snapshot.ts";
@@ -452,6 +454,8 @@ export function renderCompactOverviewText(input: {
 	workflows: readonly GetWfJsonWorkflow[];
 	departments?: readonly GetWfJsonDepartment[];
 	capacity?: GetWfJsonSnapshot["capacity"];
+	/** Surface a compact 1-line-per-dept `[DEPTS]` capacity summary (used in general `detail: "compact"` overviews). */
+	showDepartmentsCapacity?: boolean;
 }): string {
 	const actionable = input.workflows.filter((w) => w.status === "awaiting_settlement" || w.status === "blocked");
 	const inFlight = input.workflows.filter((w) => w.status === "running");
@@ -493,9 +497,43 @@ export function renderCompactOverviewText(input: {
 		sections.push(lines.join("\n"));
 	}
 
+	if (input.showDepartmentsCapacity && (input.departments ?? []).length > 0) {
+		const deptLines = [`[DEPTS (${input.departments!.length})]`];
+		for (const d of input.departments!) {
+			const mgrLabel = d.manager
+				? `mgr ${d.managerCodename?.trim() || d.manager}(${d.managerPaused ? "paused" : d.managerActive ? "active" : "idle"})`
+				: "vacant";
+			const staffPart =
+				d.totalStaff === 0
+					? "0 staff"
+					: d.activeStaff > 0 && d.availableStaff > 0
+						? `${d.activeStaff} active · ${d.availableStaff} idle`
+						: d.activeStaff > 0
+							? `${d.activeStaff} active`
+							: `${d.availableStaff} idle`;
+			const extras: string[] = [mgrLabel, `${d.totalStaff} staff (${staffPart})`];
+			if (d.queuedPoolTasks > 0) extras.push(`${d.queuedPoolTasks} queued`);
+			if (d.readyOutputs > 0) extras.push(`${d.readyOutputs} ready`);
+			deptLines.push(`  ${d.name}${d.temporary ? "[temp]" : ""}  ${extras.join(" · ")}`);
+		}
+		sections.push(deptLines.join("\n"));
+	}
+
 	if (inFlight.length > 0 || input.capacity) {
-		const cap = input.capacity
-			? `  [W ${input.capacity.workersBusy}/${input.capacity.workersTotal} · Q ${input.capacity.poolQueued} · BG ${input.capacity.bgRunning}]`
+		const c = input.capacity;
+		const loadParts: string[] = [];
+		if (c) {
+			if (c.ownedWorkflows > 0) {
+				const sub: string[] = [];
+				if (c.awaitingDecision > 0) sub.push(`${c.awaitingDecision} dec`);
+				if (c.reworkingWorkflows > 0) sub.push(`${c.reworkingWorkflows} rw`);
+				loadParts.push(`WF ${c.ownedWorkflows}${sub.length ? ` (${sub.join(", ")})` : ""}`);
+			}
+			if (c.ownedWorktrees > 0) loadParts.push(`WT ${c.ownedWorktrees}`);
+			if (c.managersTotal > 0) loadParts.push(`M ${c.managersActive}/${c.managersTotal}`);
+		}
+		const cap = c
+			? `  [W ${c.workersBusy}/${c.workersTotal} · Q ${c.poolQueued} · BG ${c.bgRunning}]${loadParts.length ? ` [${loadParts.join(" · ")}]` : ""}`
 			: "";
 		if (inFlight.length > 0) {
 			const lines = [`[IN FLIGHT (${inFlight.length})]${cap}`];
@@ -517,6 +555,98 @@ export function renderCompactOverviewText(input: {
 		return "No actionable or in-flight workflows.";
 	}
 	return sections.join("\n\n");
+}
+
+/**
+ * Render a compact `[ORG]` tree for a Manager's disk-side `get_wf()` text overview, matching the Host
+ * `formatOrgOverviewTree` coordination-load header, manager active/idle state, and explicit idle capacity.
+ */
+export function renderDiskManagerOrgOverviewText(input: {
+	department: string;
+	managerCodename: string;
+	departments: readonly GetWfJsonDepartment[];
+	pools: readonly GetWfJsonPool[];
+	members: readonly GetWfJsonMember[];
+	capacity?: GetWfJsonSnapshot["capacity"];
+	readyWorkflows: number;
+	blockedWorkflows: number;
+}): string {
+	const rows: Array<{ label: string; detail: string }> = [];
+	for (const d of input.departments) {
+		const label = `${d.name}${d.temporary ? "[temp]" : ""}`;
+		const parts: string[] = [];
+		if (d.manager) {
+			const mgrLabel = d.managerCodename?.trim() || d.manager;
+			parts.push(`mgr ${mgrLabel}(${d.managerPaused ? "paused" : d.managerActive ? "active" : "idle"})`);
+		} else {
+			parts.push("vacant");
+		}
+		parts.push(`${d.totalStaff} staff`);
+		if (d.totalStaff > 0) {
+			if (d.activeStaff > 0 && d.availableStaff > 0) parts.push(`${d.activeStaff} active`, `${d.availableStaff} idle`);
+			else if (d.activeStaff > 0) parts.push(`${d.activeStaff} active`);
+			else parts.push("idle");
+		}
+		if (d.queuedPoolTasks > 0) parts.push(`${d.queuedPoolTasks} queued`);
+		if (d.readyOutputs > 0) parts.push(`${d.readyOutputs} ready ${d.readyOutputs === 1 ? "output" : "outputs"}`);
+		rows.push({ label, detail: parts.join(" · ") });
+	}
+	for (const p of input.pools) {
+		const label = `pool:${p.name}${p.temporary ? "[temp]" : ""}`;
+		const roleWord = p.total === 1 ? p.role : `${p.role}s`;
+		const parts: string[] = [`${p.total} ${roleWord}`];
+		if (p.total > 0) {
+			if (p.active > 0 && p.available > 0) parts.push(`${p.active} active`, `${p.available} idle`);
+			else if (p.active > 0) parts.push(`${p.active} active`);
+			else parts.push("idle");
+		}
+		if (p.queued > 0) parts.push(`${p.queued} queued`);
+		rows.push({ label, detail: parts.join(" · ") });
+	}
+	const directUnpooled = input.members.filter(
+		(m) => m.role !== "manager" && !m.pool && m.department === input.department && !m.paused,
+	);
+	if (directUnpooled.length > 0) {
+		const busy = directUnpooled.filter((m) => m.allocation === "assigned");
+		const idle = directUnpooled.filter((m) => m.allocation === "available");
+		const roleCounts = new Map<string, number>();
+		for (const m of directUnpooled) roleCounts.set(m.role, (roleCounts.get(m.role) ?? 0) + 1);
+		const roleText = (["worker", "reviewer", "explorer"] as const)
+			.filter((r) => (roleCounts.get(r) ?? 0) > 0)
+			.map((r) => {
+				const n = roleCounts.get(r)!;
+				return `${n} ${n === 1 ? r : `${r}s`}`;
+			})
+			.join(", ");
+		const parts: string[] = [roleText || `${directUnpooled.length} staff`];
+		if (busy.length > 0) parts.push(`${busy.length} active`);
+		if (idle.length > 0) {
+			const sample = idle.length <= 4 ? ` (${idle.map((m) => m.name).join(", ")})` : "";
+			parts.push(`${idle.length} idle${sample}`);
+		}
+		rows.push({ label: "Direct", detail: parts.join(" · ") });
+	}
+
+	const c = input.capacity;
+	const attentionParts: string[] = [];
+	if (c && c.ownedWorkflows > 0) attentionParts.push(`${c.ownedWorkflows} ${c.ownedWorkflows === 1 ? "wf" : "wfs"}`);
+	if (input.readyWorkflows > 0) attentionParts.push(`${input.readyWorkflows} ready`);
+	if (input.blockedWorkflows > 0) attentionParts.push(`${input.blockedWorkflows} blocked`);
+	if (c && c.reworkingWorkflows > 0) attentionParts.push(`${c.reworkingWorkflows} rework`);
+	if (c && c.ownedWorktrees > 0) attentionParts.push(`${c.ownedWorktrees} ${c.ownedWorktrees === 1 ? "wt" : "wts"}`);
+	if (c && c.managersTotal > 0) {
+		attentionParts.push(`${c.managersActive}/${c.managersTotal} ${c.managersTotal === 1 ? "mgr" : "mgrs"} active`);
+	}
+	if (rows.length === 0 && attentionParts.length === 0) return "";
+	const attentionTag = attentionParts.length > 0 ? ` (${attentionParts.join(" · ")})` : "";
+	const rootLabel = `Dept ${input.department} (mgr ${input.managerCodename})${attentionTag}`;
+	if (rows.length === 0) return `[ORG]\n${rootLabel}`;
+	const labelWidth = Math.max(...rows.map((r) => r.label.length));
+	const treeLines = rows.map((row, idx) => {
+		const branch = idx === rows.length - 1 ? " └─ " : " ├─ ";
+		return `${branch}${row.label.padEnd(labelWidth)} · ${row.detail}`;
+	});
+	return `[ORG]\n${rootLabel}\n${treeLines.join("\n")}`;
 }
 
 function textBlockPriority(block: string): number {

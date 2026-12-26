@@ -1056,7 +1056,18 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		) as GetWfJsonSnapshot;
 		expect(readyStd.members).toBeUndefined();
 		expect(readyStd.pools).toBeUndefined();
-		expect(readyStd.capacity).toEqual({ workersBusy: 0, workersTotal: 2, bgRunning: 0, poolQueued: 0 });
+		expect(readyStd.capacity).toEqual({
+			workersBusy: 0,
+			workersTotal: 2,
+			bgRunning: 0,
+			poolQueued: 0,
+			ownedWorkflows: 2,
+			awaitingDecision: 2,
+			reworkingWorkflows: 1,
+			ownedWorktrees: 1,
+			managersActive: 0,
+			managersTotal: 0,
+		});
 		expect(readyStd.integration?.individual).toBeUndefined();
 		const wfDoneStd = readyStd.workflows?.find((w) => w.id === "wf-done1")!;
 		expect(wfDoneStd.integration?.status).toBe("clean");

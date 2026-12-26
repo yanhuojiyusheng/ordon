@@ -318,6 +318,8 @@ export interface GetWfJsonDepartment {
 	manager?: string;
 	managerCodename?: string;
 	managerPaused?: boolean;
+	/** Whether the sitting non-paused manager currently has an active task or owns a live workflow. */
+	managerActive?: boolean;
 	temporary: boolean;
 	totalStaff: number;
 	activeStaff: number;
@@ -375,6 +377,34 @@ export interface GetWfJsonMissingWorkflow {
 	code: "NOT_FOUND" | "OUT_OF_SCOPE";
 }
 
+export interface GetWfJsonCapacity {
+	workersBusy: number;
+	workersTotal: number;
+	bgRunning: number;
+	poolQueued: number;
+	/** Live workflows directly owned by the caller. */
+	ownedWorkflows: number;
+	/** Owned live workflows currently waiting on the caller (`awaiting_settlement` + `blocked`). */
+	awaitingDecision: number;
+	/** Owned live workflows currently in rework (`round > 1`, `reworkCount > 0`, or at least one fired loop back-edge). */
+	reworkingWorkflows: number;
+	/** Distinct live isolated pipeline worktrees held by the caller's owned workflows. */
+	ownedWorktrees: number;
+	/** Direct subordinate managers currently active (assigned a task or owning a live workflow). */
+	managersActive: number;
+	/** Direct subordinate managers currently seated and not paused. */
+	managersTotal: number;
+}
+
+export interface OwnedWorkflowLoad {
+	ownedWorkflows: number;
+	readyWorkflows: number;
+	blockedWorkflows: number;
+	awaitingDecision: number;
+	reworkingWorkflows: number;
+	ownedWorktrees: number;
+}
+
 export interface GetWfJsonSnapshot {
 	schemaVersion: 1;
 	scope: { actor: string; role: string; department: string };
@@ -397,13 +427,8 @@ export interface GetWfJsonSnapshot {
 	workflows?: GetWfJsonWorkflow[];
 	/** Missing or out-of-scope IDs reported on non-integration `wfIds` batch reads (omitted when empty). */
 	missing?: GetWfJsonMissingWorkflow[];
-	/** Compact capacity rollup (populated on lean `ready`/`decisions` or `detail: "compact"` snapshots instead of full member/pool rosters). */
-	capacity?: {
-		workersBusy: number;
-		workersTotal: number;
-		bgRunning: number;
-		poolQueued: number;
-	};
+	/** Compact capacity & objective coordination-load rollup (populated on lean `ready`/`decisions` or `detail: "compact"` snapshots). */
+	capacity?: GetWfJsonCapacity;
 	/** Visible pools in scope (direct-tier for Boss; own department for Manager; omitted in lean `ready`/`decisions`). */
 	pools?: GetWfJsonPool[];
 	/** Direct child departments in scope (hierarchically folded). */
@@ -1946,4 +1971,51 @@ export function serializeArchivedWorkflowForJson(
 		...(reason ? { reason } : {}),
 	};
 	return detail === "compact" ? toCompactJsonWorkflow(fullRecord) : fullRecord;
+}
+
+/** Whether a live workflow is currently in rework (rework round 2+ or already traversed a loop back-edge). */
+export function isWorkflowReworking(wf: GraphWorkflowRecord): boolean {
+	if (wf.reworkCount > 0 || wf.round > 1) return true;
+	return wf.edges.some((e) => e.back === true && (wf.edgeStates[e.id]?.runs ?? 0) > 0);
+}
+
+/** Compute objective direct coordination-load counts from a caller's owned live workflows. */
+export function computeOwnedWorkflowLoad(ownedWorkflows: readonly GraphWorkflowRecord[]): OwnedWorkflowLoad {
+	let liveCount = 0;
+	let readyWorkflows = 0;
+	let blockedWorkflows = 0;
+	let reworkingWorkflows = 0;
+	const worktrees = new Set<string>();
+	for (const wf of ownedWorkflows) {
+		if (wf.status === "completed" || wf.status === "cancelled") continue;
+		liveCount += 1;
+		if (wf.status === "awaiting_settlement") readyWorkflows += 1;
+		else if (wf.status === "blocked") blockedWorkflows += 1;
+		if (isWorkflowReworking(wf)) reworkingWorkflows += 1;
+		if (wf.worktreeId?.trim()) worktrees.add(wf.worktreeId.trim());
+	}
+	return {
+		ownedWorkflows: liveCount,
+		readyWorkflows,
+		blockedWorkflows,
+		awaitingDecision: readyWorkflows + blockedWorkflows,
+		reworkingWorkflows,
+		ownedWorktrees: worktrees.size,
+	};
+}
+
+/** Collect owners and owning non-boss departments that currently hold at least one live workflow. */
+export function collectActiveWorkflowOwners(workflows: Iterable<GraphWorkflowRecord>): {
+	owners: Set<string>;
+	departments: Set<string>;
+} {
+	const owners = new Set<string>();
+	const departments = new Set<string>();
+	for (const wf of workflows) {
+		if (wf.status === "completed" || wf.status === "cancelled") continue;
+		if (wf.owner) owners.add(wf.owner);
+		const dept = wf.ownerDepartment?.trim();
+		if (dept && wf.owner !== "boss") departments.add(dept);
+	}
+	return { owners, departments };
 }

@@ -11,8 +11,11 @@
  */
 
 import {
+	actingSuperiorOfDepartmentLike,
 	actingVacantDeptsOfActor,
+	activeManagerOfDepartmentLike,
 	childDepartmentsLike,
+	normalizeDepts,
 	type CanonicalDept,
 	type TeamLike,
 } from "../team/dept-tree.ts";
@@ -44,6 +47,8 @@ export interface ActorReadScope {
 	directChildDepts: CanonicalDept[];
 	memberPools: Set<string>;
 	canOwnWorkflow(wf: WorkflowOwnerLike): boolean;
+	/** Whether this actor directly coordinates `wf` (excludes sub-workflows owned by a sitting subordinate manager). */
+	isDirectlyOwnedWorkflow(wf: WorkflowOwnerLike): boolean;
 	canViewWorkflow(wf: WorkflowVisibilityLike): boolean;
 	canViewArchivedWorkflow(wf: ArchivedWorkflowVisibilityLike): boolean;
 }
@@ -102,12 +107,23 @@ export function computeActorReadScope(team: TeamLike, actor: string, explicitRol
 			: [];
 	const memberPools = isBoss ? new Set<string>() : poolsOfMemberLike(team, actor);
 
+	const knownDeptNames = new Set(normalizeDepts(team).map((d) => d.name));
+
 	const canOwnWorkflow = (wf: WorkflowOwnerLike): boolean => {
 		if (isBoss) return true;
 		if (!isManager) return false;
 		if (wf.owner === actor) return true;
 		const dept = (wf.ownerDepartment ?? "").trim();
 		return Boolean(dept && (dept === ownerDept || actingVacantDepts.has(dept)));
+	};
+
+	const isDirectlyOwnedWorkflow = (wf: WorkflowOwnerLike): boolean => {
+		if (!isBoss) return canOwnWorkflow(wf);
+		if (wf.owner === "boss") return true;
+		const dept = (wf.ownerDepartment ?? "").trim();
+		if (!dept) return true;
+		if (activeManagerOfDepartmentLike(team, dept)) return false;
+		return !knownDeptNames.has(dept) || actingSuperiorOfDepartmentLike(team, dept) === "boss";
 	};
 
 	const canViewWorkflow = (wf: WorkflowVisibilityLike): boolean => {
@@ -130,6 +146,7 @@ export function computeActorReadScope(team: TeamLike, actor: string, explicitRol
 		directChildDepts,
 		memberPools,
 		canOwnWorkflow,
+		isDirectlyOwnedWorkflow,
 		canViewWorkflow,
 		canViewArchivedWorkflow,
 	};

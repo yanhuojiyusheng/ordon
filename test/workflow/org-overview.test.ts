@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
+import { createDepartment } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import {
 	buildCapacityFooter,
@@ -12,7 +13,10 @@ import {
 	stripCapacityFooter,
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.js";
+import { mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { writeTaskLedger } from "../../src/workflow/task-store.js";
+import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.js";
 
 const tempDirs: string[] = [];
@@ -103,9 +107,9 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 			now,
 		});
 
-		expect(bossOrg).toContain("[ORG]\nBoss (1 ready · 1 blocked)");
-		expect(bossOrg).toContain("├─ runtime  · mgr Alpha · 4 workers · 3 active · 2 ready outputs");
-		expect(bossOrg).toContain("├─ ux       · mgr Beta · 3 workers · 2 active");
+		expect(bossOrg).toContain("[ORG]\nBoss (1 ready · 1 blocked · 0/2 mgrs active)");
+		expect(bossOrg).toContain("├─ runtime  · mgr Alpha(idle) · 4 workers · 3 active · 1 idle · 2 ready outputs");
+		expect(bossOrg).toContain("├─ ux       · mgr Beta(idle) · 3 workers · 2 active · 1 idle");
 		expect(bossOrg).toContain("├─ pool:fix · 3 workers · 3 active · 8 queued");
 		expect(bossOrg).toContain("└─ Direct   · 2 reviewers · 1 active · 1 idle (rev2)");
 
@@ -185,7 +189,7 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 
 		const wfOverview = rt.getWfText("boss");
 		expect(wfOverview.startsWith("[ORG]\nBoss")).toBe(true);
-		expect(wfOverview).toContain("├─ runtime · mgr Alpha · 1 worker · idle · 1 ready output");
+		expect(wfOverview).toContain("├─ runtime · mgr Alpha(idle) · 1 worker · idle · 1 ready output");
 		expect(wfOverview).toContain("└─ Direct  · 2 workers · 2 idle (w1, w2)");
 		expect(wfOverview).not.toContain("rt1");
 	});
@@ -356,5 +360,292 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 		} finally {
 			for (const fn of holdGates) fn();
 		}
+	});
+
+	it("surfaces objective coordination load (owned workflows, awaiting decision, reworking, worktrees, dept idle capacity, active managers) across Host and Rack", () => {
+		const dir = freshTeamDir();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			// L1 Dept alpha: active manager (owns a live sub-workflow) + 3 workers (1 busy, 2 idle) + L2 sub-dept sub_a
+			{ name: "m_alpha", codename: "Alpha", role: "manager", department: "alpha" },
+			{ name: "a1", codename: "A1", role: "worker", department: "alpha" },
+			{ name: "a2", codename: "A2", role: "worker", department: "alpha" },
+			{ name: "a3", codename: "A3", role: "worker", department: "alpha" },
+			// L1 Dept beta: idle manager + 2 idle workers
+			{ name: "m_beta", codename: "Beta", role: "manager", department: "beta" },
+			{ name: "b1", codename: "B1", role: "worker", department: "beta" },
+			{ name: "b2", codename: "B2", role: "worker", department: "beta" },
+			// Boss direct workers
+			{ name: "dw1", codename: "DW1", role: "worker", department: "" },
+			{ name: "dw2", codename: "DW2", role: "worker", department: "" },
+			// Sub-department manager & staff under alpha (for Manager Host/Rack parity)
+			{ name: "m_sub", codename: "SubLead", role: "worker", department: "alpha" },
+			{ name: "s1", codename: "S1", role: "worker", department: "alpha" },
+		]);
+		createDepartment(team, paths, { name: "sub_a", manager: "m_sub", parent: "alpha" });
+		team.members.s1!.department = "sub_a";
+		team.departments.find((d) => d.name === "alpha")!.members = ["m_alpha", "a1", "a2", "a3"];
+		team.departments.find((d) => d.name === "sub_a")!.members = ["m_sub", "s1"];
+		saveTeam(paths, team);
+
+		const now = Date.now();
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			// Boss wf 1: running, loop back-edge ran once (reworking!), holds wt/wf-boss-loop
+			ledger.workflows["wf-boss-loop"] = {
+				version: 3,
+				id: "wf-boss-loop",
+				name: "Boss loop rework",
+				owner: "boss",
+				ownerDepartment: "",
+				status: "running",
+				round: 1,
+				reworkCount: 0,
+				activitySeq: 1,
+				notifiedSeq: 0,
+				edgeSeq: 2,
+				roundStartedAt: now - 5_000,
+				worktreeId: "wf-boss-loop",
+				entryNodes: ["work"],
+				outputNodes: ["review"],
+				nodeOrder: ["work", "review"],
+				nodes: {
+					work: { id: "work", kind: "agent", target: "dw1", assignedMember: "dw1", goal: "Fix", pipe: "summary", state: "running", activations: 2, updatedAt: now },
+					review: { id: "review", kind: "agent", target: "dw2", readOnly: true, goal: "Check", pipe: "summary", state: "waiting", activations: 1, updatedAt: now },
+				},
+				edges: [
+					{ id: "e1", from: "work", to: "review", when: "always", pipe: "summary", back: false },
+					{ id: "e2", from: "review", to: "work", when: "fail", max: 3, pipe: "full", back: true },
+				],
+				edgeStates: {
+					e1: { token: "fired", runs: 1 },
+					e2: { token: "fired", runs: 1 },
+				},
+				contributors: ["dw1"],
+				createdAt: now - 5_000,
+				updatedAt: now,
+			};
+			// Boss wf 2: awaiting_settlement, round 2 (reworking!), holds wt/wf-boss-ready
+			ledger.workflows["wf-boss-ready"] = {
+				version: 3,
+				id: "wf-boss-ready",
+				name: "Boss ready r2",
+				owner: "boss",
+				ownerDepartment: "",
+				status: "awaiting_settlement",
+				round: 2,
+				reworkCount: 1,
+				activitySeq: 1,
+				notifiedSeq: 0,
+				edgeSeq: 0,
+				roundStartedAt: now - 4_000,
+				worktreeId: "wf-boss-ready",
+				entryNodes: ["impl"],
+				outputNodes: ["impl"],
+				nodeOrder: ["impl"],
+				nodes: {
+					impl: { id: "impl", kind: "agent", target: "dw2", assignedMember: "dw2", goal: "Build", pipe: "summary", state: "done", activations: 2, updatedAt: now },
+				},
+				edges: [],
+				edgeStates: {},
+				contributors: ["dw2"],
+				createdAt: now - 4_000,
+				updatedAt: now,
+			};
+			// Boss wf 3: blocked read-only probe (no worktree, not reworking)
+			ledger.workflows["wf-boss-blk"] = {
+				version: 3,
+				id: "wf-boss-blk",
+				name: "Boss blocked",
+				owner: "boss",
+				ownerDepartment: "",
+				status: "blocked",
+				round: 1,
+				reworkCount: 0,
+				activitySeq: 1,
+				notifiedSeq: 0,
+				edgeSeq: 0,
+				roundStartedAt: now - 3_000,
+				entryNodes: ["probe"],
+				outputNodes: ["probe"],
+				nodeOrder: ["probe"],
+				nodes: {
+					probe: { id: "probe", kind: "agent", target: "dw2", readOnly: true, goal: "Probe", pipe: "summary", state: "blocked", blockReason: "failed", activations: 1, updatedAt: now },
+				},
+				edges: [],
+				edgeStates: {},
+				contributors: [],
+				createdAt: now - 3_000,
+				updatedAt: now,
+			};
+			// Alpha manager owns a live sub-workflow (making m_alpha active!) with 1 worktree
+			ledger.workflows["wf-alpha-1"] = {
+				version: 3,
+				id: "wf-alpha-1",
+				name: "Alpha stream",
+				owner: "m_alpha",
+				ownerDepartment: "alpha",
+				status: "running",
+				round: 1,
+				reworkCount: 0,
+				activitySeq: 1,
+				notifiedSeq: 0,
+				edgeSeq: 0,
+				roundStartedAt: now - 2_000,
+				worktreeId: "wf-alpha-1",
+				entryNodes: ["step"],
+				outputNodes: ["step"],
+				nodeOrder: ["step"],
+				nodes: {
+					step: { id: "step", kind: "agent", target: "a1", assignedMember: "a1", goal: "Work", pipe: "summary", state: "running", activations: 1, updatedAt: now },
+				},
+				edges: [],
+				edgeStates: {},
+				contributors: ["a1"],
+				createdAt: now - 2_000,
+				updatedAt: now,
+			};
+			markDirty();
+		});
+
+		writeTaskLedger(
+			paths,
+			new Map([
+				[
+					"t-a1",
+					{
+						taskId: "t-a1",
+						workflowId: "wf-alpha-1",
+						workflowNodeId: "step",
+						target: "a1",
+						assigner: "m_alpha",
+						assignerLabel: "Alpha",
+						assignerDepartment: "alpha",
+						text: "Work",
+						state: "active",
+						reportPath: "",
+						createdAt: now - 2_000,
+					},
+				],
+				[
+					"t-dw1",
+					{
+						taskId: "t-dw1",
+						workflowId: "wf-boss-loop",
+						workflowNodeId: "work",
+						target: "dw1",
+						assigner: "boss",
+						assignerLabel: "boss",
+						text: "Fix",
+						state: "active",
+						reportPath: "",
+						createdAt: now - 5_000,
+					},
+				],
+			]),
+		);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		runtimes.push(rt);
+
+		// 1) Boss JSON overview (`detail: "compact"`): all 6 objective metrics + idle department visibility
+		const bossJson = JSON.parse(
+			rt.getWfText("boss", { format: "json", detail: "compact" }),
+		) as GetWfJsonSnapshot;
+		expect(bossJson.capacity).toEqual({
+			workersBusy: 2, // dw1 + a1
+			workersTotal: 8, // dw1, dw2 + a1, a2, a3, s1 + b1, b2
+			bgRunning: 0,
+			poolQueued: 0,
+			ownedWorkflows: 3,
+			awaitingDecision: 2, // wf-boss-ready + wf-boss-blk
+			reworkingWorkflows: 2, // wf-boss-loop (back-edge run) + wf-boss-ready (round 2)
+			ownedWorktrees: 2, // wf-boss-loop + wf-boss-ready
+			managersActive: 1, // m_alpha active via wf-alpha-1; m_beta idle
+			managersTotal: 2,
+		});
+		const alphaDept = bossJson.departments?.find((d) => d.name === "alpha");
+		const betaDept = bossJson.departments?.find((d) => d.name === "beta");
+		expect(alphaDept?.managerActive).toBe(true);
+		expect(alphaDept?.activeStaff).toBe(1);
+		expect(alphaDept?.availableStaff).toBe(3); // a2, a3, s1
+		expect(betaDept?.managerActive).toBe(false);
+		expect(betaDept?.availableStaff).toBe(2); // b1, b2
+
+		// 2) Boss text `[ORG]` & compact text overview
+		const bossText = rt.getWfText("boss");
+		expect(bossText).toContain("[ORG]\nBoss (3 wfs · 1 ready · 1 blocked · 2 rework · 2 wts · 1/2 mgrs active)");
+		expect(bossText).toContain("├─ alpha  · mgr Alpha(active) · 4 workers · 1 active · 3 idle");
+		expect(bossText).toContain("├─ beta   · mgr Beta(idle) · 2 workers · idle");
+
+		const bossCompact = rt.getWfText("boss", { detail: "compact" });
+		expect(bossCompact).toContain("[DEPTS (2)]");
+		expect(bossCompact).toContain("alpha  mgr Alpha(active) · 4 staff (1 active · 3 idle)");
+		expect(bossCompact).toContain("beta  mgr Beta(idle) · 2 staff (2 idle)");
+		expect(bossCompact).toContain("[WF 3 (2 dec, 2 rw) · WT 2 · M 1/2]");
+
+		// 3) Manager Host vs Rack parity (JSON, compact text, and default `[ORG]` text overview)
+		const hostMgrJson = JSON.parse(
+			rt.getWfText("m_alpha", { format: "json", detail: "compact" }),
+		) as GetWfJsonSnapshot;
+		const rackMgrJson = JSON.parse(
+			readMemberTasksFromDisk(
+				paths.root,
+				"m_alpha",
+				"manager",
+				undefined,
+				1,
+				"all",
+				undefined,
+				undefined,
+				"json",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				"compact",
+			),
+		) as GetWfJsonSnapshot;
+		expect(rackMgrJson.capacity).toEqual(hostMgrJson.capacity);
+		expect(hostMgrJson.capacity).toEqual({
+			workersBusy: 1,
+			workersTotal: 4, // a1, a2, a3 + s1
+			bgRunning: 0,
+			poolQueued: 0,
+			ownedWorkflows: 1,
+			awaitingDecision: 0,
+			reworkingWorkflows: 0,
+			ownedWorktrees: 1,
+			managersActive: 0,
+			managersTotal: 1, // m_sub seated & idle
+		});
+		expect(rackMgrJson.departments).toEqual(hostMgrJson.departments);
+
+		const hostMgrCompact = rt.getWfText("m_alpha", { detail: "compact" });
+		const rackMgrCompact = readMemberTasksFromDisk(
+			paths.root,
+			"m_alpha",
+			"manager",
+			undefined,
+			1,
+			"all",
+			undefined,
+			undefined,
+			"text",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"compact",
+		);
+		expect(rackMgrCompact).toBe(hostMgrCompact);
+		expect(rackMgrCompact).toContain("sub_a  mgr SubLead(idle) · 1 staff (1 idle)");
+		expect(rackMgrCompact).toContain("[WF 1 · WT 1 · M 0/1]");
+
+		const rackMgrText = readMemberTasksFromDisk(paths.root, "m_alpha", "manager");
+		expect(rackMgrText).toContain("[ORG]\nDept alpha (mgr Alpha) (1 wf · 1 wt · 0/1 mgr active)");
+		expect(rackMgrText).toContain("├─ sub_a  · mgr SubLead(idle) · 1 staff · idle");
+		expect(rackMgrText).toContain("└─ Direct · 3 workers · 1 active · 2 idle (a2, a3)");
 	});
 });

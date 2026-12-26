@@ -80,6 +80,8 @@ import {
 } from "./wf-query-core.js";
 import {
 	buildCapabilitiesSnapshot,
+	collectActiveWorkflowOwners,
+	computeOwnedWorkflowLoad,
 	formatCapabilitiesText,
 	serializeIntegrationPreviewForJson,
 	serializeLiveWorkflowForJson,
@@ -528,7 +530,11 @@ function buildHostOverviewJsonSnapshot(
 	const isUnavailable = (name: string): boolean => host.stoppingMembers.has(name) || host.pausedTarget(name);
 
 	// 2) Visible workflows
-	const visibleWfs = Object.values(ledger.workflows).filter((wf) => actorScope.canViewWorkflow(wf));
+	const allLiveWorkflows = Object.values(ledger.workflows);
+	const visibleWfs = allLiveWorkflows.filter((wf) => actorScope.canViewWorkflow(wf));
+	const directlyOwnedLiveWfs = allLiveWorkflows.filter((wf) => actorScope.isDirectlyOwnedWorkflow(wf));
+	const wfLoad = computeOwnedWorkflowLoad(directlyOwnedLiveWfs);
+	const activeWfOwners = collectActiveWorkflowOwners(allLiveWorkflows);
 	const filteredWfs =
 		section === "ready" || section === "decisions"
 			? visibleWfs.filter((wf) => actorScope.canOwnWorkflow(wf) && (wf.status === "awaiting_settlement" || wf.status === "blocked"))
@@ -610,13 +616,19 @@ function buildHostOverviewJsonSnapshot(
 		).length;
 		const mgrName = d.manager?.trim() || undefined;
 		const mgrMember = mgrName ? team.members[mgrName] : undefined;
+		const mgrPaused = Boolean(mgrName && isUnavailable(mgrName));
+		const mgrActive =
+			mgrName && mgrMember && !mgrPaused
+				? allocatedTaskByMember.has(mgrName) || activeWfOwners.owners.has(mgrName) || activeWfOwners.departments.has(d.name)
+				: undefined;
 		const rep = reportByDept.get(d.name);
 		return {
 			name: d.name,
 			parent: d.parent ?? "",
 			...(mgrName ? { manager: mgrName } : {}),
 			...(mgrMember?.codename ? { managerCodename: mgrMember.codename } : {}),
-			...(mgrName && isUnavailable(mgrName) ? { managerPaused: true } : {}),
+			...(mgrPaused ? { managerPaused: true } : {}),
+			...(mgrActive !== undefined ? { managerActive: mgrActive } : {}),
 			temporary: d.temporary === true,
 			totalStaff: subtreeStaff.length,
 			activeStaff,
@@ -639,7 +651,7 @@ function buildHostOverviewJsonSnapshot(
 		};
 	});
 	const filteredDepartments =
-		section === "ready" || section === "decisions" || detail === "compact"
+		section === "ready" || section === "decisions"
 			? departments.filter((d) => d.readyOutputs > 0 || d.dirtyWorkingTree === true)
 			: departments;
 
@@ -666,11 +678,19 @@ function buildHostOverviewJsonSnapshot(
 	const poolQueued =
 		pools.reduce((sum, p) => sum + p.queued, 0) +
 		departments.reduce((sum, d) => sum + d.queuedPoolTasks, 0);
+	const managersTotal = departments.filter((d) => d.managerActive !== undefined).length;
+	const managersActive = departments.filter((d) => d.managerActive === true).length;
 	const capacity = {
 		workersBusy: directBusy + deptBusy,
 		workersTotal: directStaff.length + deptTotal,
 		bgRunning: host.runningBgTaskIdsOf(actor).length,
 		poolQueued,
+		ownedWorkflows: wfLoad.ownedWorkflows,
+		awaitingDecision: wfLoad.awaitingDecision,
+		reworkingWorkflows: wfLoad.reworkingWorkflows,
+		ownedWorktrees: wfLoad.ownedWorktrees,
+		managersActive,
+		managersTotal,
 	};
 
 	const omitRoster = detail === "compact" || ((section === "ready" || section === "decisions") && detail !== "full");
@@ -1423,6 +1443,7 @@ export function getWfTextForHost(
 			workflows: compactSnap.workflows ?? [],
 			departments: compactSnap.departments,
 			capacity: compactSnap.capacity,
+			showDepartmentsCapacity: true,
 		});
 		return applyTextMaxCharsBudget(baselineResetBanner ? `${baselineResetBanner}${rendered}` : rendered, maxChars);
 	}
@@ -1457,14 +1478,22 @@ export function getWfTextForHost(
 				? host.listDepartmentDeliveryReports({ ownerDepartment: actorMember.department })
 				: [];
 	const readyOutputsByDept = new Map(deptReports.map((r) => [r.department, r.readyUnits.length] as const));
+	const directlyOwnedWfs = visibleWfs.filter((wf) => actorScope.isDirectlyOwnedWorkflow(wf));
+	const wfLoad = computeOwnedWorkflowLoad(directlyOwnedWfs);
+	const activeWfOwners = collectActiveWorkflowOwners(Object.values(ledger.workflows));
 	const orgOverview = formatOrgOverviewTree({
 		owner: actor,
 		team,
 		tasks: [...host.assignedTasks.values()],
 		pending: host.pending,
 		readyOutputsByDept,
-		awaitingWorkflows: awaiting.length,
-		blockedWorkflows: blocked.length,
+		awaitingWorkflows: wfLoad.readyWorkflows,
+		blockedWorkflows: wfLoad.blockedWorkflows,
+		ownedWorkflows: wfLoad.ownedWorkflows,
+		reworkingWorkflows: wfLoad.reworkingWorkflows,
+		ownedWorktrees: wfLoad.ownedWorktrees,
+		activeWorkflowOwners: activeWfOwners.owners,
+		activeWorkflowDepartments: activeWfOwners.departments,
 	});
 	// Tier-2 overview renders 1-line workflow summaries (full ASCII topology stays in Tier-3 `get_wf({ wfId })`).
 	const wfSection =

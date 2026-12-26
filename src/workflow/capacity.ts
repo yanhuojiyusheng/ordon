@@ -244,6 +244,16 @@ export interface CapacityInput {
 	awaitingWorkflows?: number;
 	/** Optional count of owner-level blocked workflows (surfaced on `[ORG]` root header). */
 	blockedWorkflows?: number;
+	/** Optional count of live workflows directly owned by this actor (surfaced on `[ORG]` root header). */
+	ownedWorkflows?: number;
+	/** Optional count of owned live workflows currently in rework (`round > 1` / `reworkCount > 0` / loop back-edge run). */
+	reworkingWorkflows?: number;
+	/** Optional count of distinct live isolated worktrees held by this actor's owned workflows. */
+	ownedWorktrees?: number;
+	/** Optional set of member names currently owning a live workflow (for subordinate manager active/idle visibility). */
+	activeWorkflowOwners?: ReadonlySet<string>;
+	/** Optional set of non-boss owning department names currently holding a live workflow. */
+	activeWorkflowDepartments?: ReadonlySet<string>;
 }
 
 /**
@@ -580,6 +590,8 @@ interface DeptSummary {
 	dept: Department;
 	managerName?: string;
 	managerUnavailable?: boolean;
+	/** Whether the sitting non-paused manager is actively handling a task or owning a live workflow. */
+	managerActive?: boolean;
 	buckets: RoleBuckets;
 	/** Direct members of `dept` itself when `dept` has no sitting manager (`vacant`), eligible for direct superior dispatch. */
 	directVacantBuckets: RoleBuckets;
@@ -620,6 +632,8 @@ function summarizeChildDepartment(
 	activeTargets: ReadonlySet<string>,
 	allTasks: readonly CapacityTaskView[],
 	isUnavailable?: (name: string) => boolean,
+	activeWorkflowOwners?: ReadonlySet<string>,
+	activeWorkflowDepartments?: ReadonlySet<string>,
 ): DeptSummary {
 	const subtree = collectSubtreeDeptNames(team, dept.name);
 	const lead = activeDepartmentLead(team, dept);
@@ -676,13 +690,21 @@ function summarizeChildDepartment(
 	const totalBusyStaff = buckets.worker.busy.length + buckets.reviewer.busy.length + buckets.explorer.busy.length;
 	const totalStaff =
 		totalBusyStaff + buckets.worker.idle.length + buckets.reviewer.idle.length + buckets.explorer.idle.length;
+	const managerUnavailable = Boolean(lead && isUnavailable?.(lead.name));
+	const managerActive = Boolean(
+		lead &&
+			!managerUnavailable &&
+			(busyMembers.has(lead.name) ||
+				activeWorkflowOwners?.has(lead.name) ||
+				activeWorkflowDepartments?.has(dept.name)),
+	);
 
 	return {
 		dept,
 		...(lead
 			? {
 					managerName: lead.name,
-					...(isUnavailable?.(lead.name) ? { managerUnavailable: true } : {}),
+					...(managerUnavailable ? { managerUnavailable: true } : { managerActive }),
 				}
 			: {}),
 		buckets,
@@ -1525,7 +1547,16 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		? team.departments.filter((d) => !(d.parent ?? "").trim())
 		: childDepartments(team, mgrDept);
 	const childSummaries = directChildDepts.map((d) =>
-		summarizeChildDepartment(team, d, busyMembers, activeTargets, taskList, isUnavailable),
+		summarizeChildDepartment(
+			team,
+			d,
+			busyMembers,
+			activeTargets,
+			taskList,
+			isUnavailable,
+			input.activeWorkflowOwners,
+			input.activeWorkflowDepartments,
+		),
 	);
 
 	const directStaffTotal =
@@ -1640,6 +1671,9 @@ function renderOrgOverviewFromComputation(
 		readyOutputsByDept?: ReadonlyMap<string, number>;
 		awaitingWorkflows?: number;
 		blockedWorkflows?: number;
+		ownedWorkflows?: number;
+		reworkingWorkflows?: number;
+		ownedWorktrees?: number;
 	},
 ): string {
 	const { team, owner } = options;
@@ -1653,13 +1687,21 @@ function renderOrgOverviewFromComputation(
 		if (s.managerName) {
 			const mgrMember = team.members[s.managerName];
 			const mgrDisplay = mgrMember?.codename?.trim() || s.managerName;
-			parts.push(`mgr ${mgrDisplay}${s.managerUnavailable ? "(paused)" : ""}`);
+			const mgrState = s.managerUnavailable ? "paused" : s.managerActive ? "active" : "idle";
+			parts.push(`mgr ${mgrDisplay}(${mgrState})`);
 		} else {
 			parts.push("vacant");
 		}
 		parts.push(formatRoleCountList(s.buckets));
 		if (s.totalStaff > 0) {
-			parts.push(s.totalBusyStaff > 0 ? `${s.totalBusyStaff} active` : "idle");
+			const idleStaff = Math.max(0, s.totalStaff - s.totalBusyStaff);
+			if (s.totalBusyStaff > 0 && idleStaff > 0) {
+				parts.push(`${s.totalBusyStaff} active`, `${idleStaff} idle`);
+			} else if (s.totalBusyStaff > 0) {
+				parts.push(`${s.totalBusyStaff} active`);
+			} else {
+				parts.push("idle");
+			}
 		}
 		if (s.queuedPoolCount > 0) parts.push(`${s.queuedPoolCount} queued`);
 		if (s.pendingReviewCount > 0) parts.push(`${s.pendingReviewCount} review`);
@@ -1675,7 +1717,14 @@ function renderOrgOverviewFromComputation(
 		const label = `pool:${p.name}${p.temporary ? "[temp]" : ""}`;
 		const parts: string[] = [`${p.total} ${pluralRoleWord(p.role, p.total)}`];
 		if (p.total > 0) {
-			parts.push(p.busy > 0 ? `${p.busy} active` : "idle");
+			const poolIdle = Math.max(0, p.total - p.busy);
+			if (p.busy > 0 && poolIdle > 0) {
+				parts.push(`${p.busy} active`, `${poolIdle} idle`);
+			} else if (p.busy > 0) {
+				parts.push(`${p.busy} active`);
+			} else {
+				parts.push("idle");
+			}
 		}
 		if (p.queued > 0) parts.push(`${p.queued} queued`);
 		rows.push({ label, detail: parts.join(" · ") });
@@ -1712,6 +1761,10 @@ function renderOrgOverviewFromComputation(
 	if (rows.length === 0) return "";
 
 	const attentionParts: string[] = [];
+	if ((options.ownedWorkflows ?? 0) > 0) {
+		const n = options.ownedWorkflows!;
+		attentionParts.push(`${n} ${n === 1 ? "wf" : "wfs"}`);
+	}
 	const totalReady = (options.awaitingWorkflows ?? 0) + comp.awaitingAcceptance.length;
 	const blockedTasks = comp.taskList.filter(
 		(t) =>
@@ -1722,6 +1775,16 @@ function renderOrgOverviewFromComputation(
 	const totalBlocked = (options.blockedWorkflows ?? 0) + blockedTasks;
 	if (totalReady > 0) attentionParts.push(`${totalReady} ready`);
 	if (totalBlocked > 0) attentionParts.push(`${totalBlocked} blocked`);
+	if ((options.reworkingWorkflows ?? 0) > 0) attentionParts.push(`${options.reworkingWorkflows} rework`);
+	if ((options.ownedWorktrees ?? 0) > 0) {
+		const wtCount = options.ownedWorktrees!;
+		attentionParts.push(`${wtCount} ${wtCount === 1 ? "wt" : "wts"}`);
+	}
+	const managersTotal = comp.childSummaries.filter((s) => Boolean(s.managerName) && !s.managerUnavailable).length;
+	if (managersTotal > 0) {
+		const managersActive = comp.childSummaries.filter((s) => s.managerActive === true).length;
+		attentionParts.push(`${managersActive}/${managersTotal} ${managersTotal === 1 ? "mgr" : "mgrs"} active`);
+	}
 	const attentionTag = attentionParts.length > 0 ? ` (${attentionParts.join(" · ")})` : "";
 
 	const ownerMember = comp.isBoss ? undefined : team.members[owner];
@@ -1753,6 +1816,9 @@ export function formatOrgOverviewTree(
 		...(input.readyOutputsByDept ? { readyOutputsByDept: input.readyOutputsByDept } : {}),
 		...(input.awaitingWorkflows !== undefined ? { awaitingWorkflows: input.awaitingWorkflows } : {}),
 		...(input.blockedWorkflows !== undefined ? { blockedWorkflows: input.blockedWorkflows } : {}),
+		...(input.ownedWorkflows !== undefined ? { ownedWorkflows: input.ownedWorkflows } : {}),
+		...(input.reworkingWorkflows !== undefined ? { reworkingWorkflows: input.reworkingWorkflows } : {}),
+		...(input.ownedWorktrees !== undefined ? { ownedWorktrees: input.ownedWorktrees } : {}),
 	});
 }
 
