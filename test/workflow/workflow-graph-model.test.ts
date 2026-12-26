@@ -15,6 +15,7 @@ import {
 import {
 	compileWorkflowComponents,
 	nodeRequiresExplicitVerdict,
+	type GraphNodeInput,
 	type GraphWorkflowRecord,
 } from "../../src/workflow/graph-model.ts";
 import { renderWorkflowGraph } from "../../src/workflow/graph-render.ts";
@@ -24,6 +25,18 @@ const compileOpts = () => ({
 	now: 1_700_000_000_000,
 	isReadOnlyTarget: (t: string) => READ_ONLY_TARGETS.has(t),
 });
+
+/** All declaration orders of `ids` (deterministic, used to pin declaration-order-independent entry rules). */
+function permutations(ids: readonly string[]): string[][] {
+	if (ids.length <= 1) return [[...ids]];
+	const out: string[][] = [];
+	ids.forEach((id, index) => {
+		for (const rest of permutations([...ids.slice(0, index), ...ids.slice(index + 1)])) {
+			out.push([id, ...rest]);
+		}
+	});
+	return out;
+}
 
 describe("v3.1 workflow schema & forbidden parameter guards", () => {
 	it("rejects all retired legacy keys (including items & options) and forbidden owner/boss fields fail-closed", () => {
@@ -466,6 +479,141 @@ describe("v3 edge parser & connected component compiler", () => {
 		expect(comp.edges.find((e) => e.from === "audit" && e.to === "fix")?.max).toBe(2);
 		expect(comp.edges.find((e) => e.from === "check" && e.to === "fix")?.max).toBe(2);
 		expect(comp.edges.find((e) => e.from === "check" && e.to === "audit")?.back).toBe(true);
+	});
+
+	it("keeps the outer entry of a nested loop when an inner loop edge carries failFast/drain or a shared loop group", () => {
+		const compileNested = (inner: string) =>
+			compileWorkflowComponents(
+				{
+					nodes: {
+						audit: { target: "r1", goal: "Audit codebase" },
+						fix: { target: "w1", goal: "Fix issues" },
+						check: { run: ["echo test"] },
+					},
+					edges: ["audit -> fix (fail, max=2)", "fix -> check", inner, "check -> audit (pass)"],
+				},
+				compileOpts(),
+			)[0]!;
+		// An inner loop marker must never pull the entry into the inner rework node or flip the outer entry edge to back.
+		for (const inner of ["check -> fix (fail, max=2, failFast)", "check -> fix (fail, max=2, drain)"]) {
+			const comp = compileNested(inner);
+			expect(comp.entryNodes, inner).toEqual(["audit"]);
+			expect(comp.edges.find((e) => e.from === "audit" && e.to === "fix")?.back, inner).toBe(false);
+			expect(comp.edges.find((e) => e.from === "check" && e.to === "audit")?.back, inner).toBe(true);
+		}
+		// Same for a set-arrow inner loop (auto shared loop group) nested inside the outer audit loop.
+		const setArrow = compileWorkflowComponents(
+			{
+				nodes: {
+					audit: { target: "r1", goal: "Audit codebase" },
+					fix: { target: "w1", goal: "Fix issues" },
+					revA: { target: "r2", goal: "Review A" },
+					revB: { target: "r2", goal: "Review B" },
+				},
+				edges: [
+					"audit -> fix (fail, max=2)",
+					"fix -> {revA, revB}",
+					"{revA, revB} -> fix (fail, max=2)",
+					"revA -> audit (pass)",
+					"revB -> audit (pass)",
+				],
+			},
+			compileOpts(),
+		)[0]!;
+		expect(setArrow.entryNodes).toEqual(["audit"]);
+		expect(setArrow.edges.find((e) => e.from === "audit" && e.to === "fix")?.back).toBe(false);
+	});
+
+	it("keeps the marked loop target as entry for the prompt-documented gate loop in every declaration order", () => {
+		const gateNodes = {
+			work: { target: "w1", goal: "Work", writeScope: ["a.ts"] },
+			check: { target: "r1", goal: "Check" },
+			eval: { target: "r2", goal: "Eval" },
+		};
+		for (const suffix of ["failFast", "drain", ""]) {
+			const annot = suffix ? `, ${suffix}` : "";
+			for (const order of permutations(["work", "check", "eval"])) {
+				const nodes = Object.fromEntries(order.map((id) => [id, gateNodes[id as keyof typeof gateNodes]]));
+				const comp = compileWorkflowComponents(
+					{
+						nodes,
+						edges: ["work -> check", "check -> eval", `{check, eval} -> work (fail, max=2${annot})`],
+					},
+					compileOpts(),
+				)[0]!;
+				const label = `${order.join(",")}${annot}`;
+				expect(comp.entryNodes, label).toEqual(["work"]);
+				expect(comp.edges.find((e) => e.from === "work" && e.to === "check")?.back, label).toBe(false);
+				expect(comp.edges.find((e) => e.from === "check" && e.to === "work")?.back, label).toBe(true);
+				expect(comp.edges.find((e) => e.from === "eval" && e.to === "work")?.back, label).toBe(true);
+			}
+		}
+	});
+
+	it("pins source-SCC entries across every declaration permutation (flat marked loops vs nested audit loops)", () => {
+		const lib: Record<string, GraphNodeInput> = {
+			audit: { target: "r1", goal: "Audit codebase" },
+			fix: { target: "w1", goal: "Fix issues", writeScope: ["a.ts"] },
+			checkRun: { run: ["echo test"] },
+			check: { target: "r1", goal: "Check" },
+			eval: { target: "r2", goal: "Eval" },
+			work: { target: "w1", goal: "Work", writeScope: ["a.ts"] },
+			revA: { target: "r1", goal: "Rev A" },
+			revB: { target: "r2", goal: "Rev B" },
+			repair: { target: "w1", goal: "Repair", writeScope: ["a.ts"] },
+		};
+		const entryFor = (ids: string[], edges: string[]) => {
+			const rows: Record<string, string> = {};
+			for (const order of permutations(ids)) {
+				const nodes = Object.fromEntries(order.map((id) => [id, lib[id]!]));
+				rows[order.join(",")] = compileWorkflowComponents({ nodes, edges }, compileOpts())[0]!.entryNodes.join("+");
+			}
+			return rows;
+		};
+		// 1) Flat split-fail gate loop (only `check -> work` is marked): the loop header wins in every order.
+		for (const mark of ["failFast", "drain"]) {
+			const rows = entryFor(
+				["eval", "check", "work"],
+				["work -> check", "check -> eval", `check -> work (fail, max=2, ${mark})`, "eval -> work (fail, max=2)"],
+			);
+			for (const [order, entry] of Object.entries(rows)) expect(entry, `${mark}:${order}`).toBe("work");
+		}
+		// 2) Two-stage serial review loop: the rework header wins in every order.
+		{
+			const rows = entryFor(
+				["revB", "revA", "repair"],
+				["repair -> revA", "revA -> repair (fail, max=2, failFast)", "revA -> revB (pass)", "revB -> repair (fail, max=2)"],
+			);
+			for (const [order, entry] of Object.entries(rows)) expect(entry, order).toBe("repair");
+		}
+		// 3) Nested audit loop with a run-gate inner marker: the declared-first outer head stays the entry; any other
+		//    order falls back to the inner rework target (same as before the marker rule).
+		for (const mark of ["failFast", "drain"]) {
+			const rows = entryFor(
+				["audit", "fix", "checkRun"],
+				["audit -> fix (fail, max=2)", "fix -> checkRun", `checkRun -> fix (fail, max=2, ${mark})`, "checkRun -> audit (pass)"],
+			);
+			for (const [order, entry] of Object.entries(rows)) {
+				expect(entry, `${mark}:${order}`).toBe(order.split(",")[0] === "audit" ? "audit" : "fix");
+			}
+		}
+		// 4) Nested set-arrow inner loop (auto shared loop group): same table across all 24 orders.
+		{
+			const rows = entryFor(
+				["audit", "fix", "revA", "revB"],
+				[
+					"audit -> fix (fail, max=2)",
+					"fix -> {revA, revB}",
+					"{revA, revB} -> fix (fail, max=2)",
+					"revA -> audit (pass)",
+					"revB -> audit (pass)",
+				],
+			);
+			expect(Object.keys(rows)).toHaveLength(24);
+			for (const [order, entry] of Object.entries(rows)) {
+				expect(entry, order).toBe(order.split(",")[0] === "audit" ? "audit" : "fix");
+			}
+		}
 	});
 
 	it("enforces exact arbitrary-edge cycle bounds: rejects unbounded cycles, missing inner bounds, and non-cycle max", () => {

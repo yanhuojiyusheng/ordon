@@ -1872,13 +1872,17 @@ type InternalCompilingEdge = GraphEdge & { autoLoopGroupKey?: string };
  * Pick one entry node per uncovered source strongly connected component of the internal graph.
  *
  * A cycle-only component has no zero-in-degree node, so its entry must be chosen *inside* the source SCC instead of
- * taking the earliest declared node of the whole component (which could be a downstream node declared first). Within a
- * cyclic source SCC prefer the target of an explicit `drain`/`failFast` loop edge, then the target of a shared
- * (`loopGroup`) failure back-edge, and finally the earliest declared node of that SCC. The rule is purely structural
- * (independent of whether a default `when` was spelled out) so definition serialization / recompilation never flips it.
+ * taking the earliest declared node of the whole component (which could be a downstream node declared first). When the
+ * source SCC carries marked loop edges (`drain` / `failFast` / shared `loopGroup` failure edges) the entry must be a
+ * root that classifies every one of them as a back-edge (only back-edges honor those flags). A lone agent rework
+ * marker names the loop header directly, so its target wins; shared loop groups and run-gate markers can belong to a
+ * nested loop, where the declared-order head already classifies every marker as back and keeps the outer entry. An SCC
+ * without marked loop edges keeps its declared-order head. The rule is purely structural (independent of whether a
+ * default `when` was spelled out) so definition serialization / recompilation never flips it.
  */
 function sourceComponentEntryNodes(
 	compNodeOrder: readonly string[],
+	nodes: Readonly<Record<string, GraphNodeRecord>>,
 	internalEdges: readonly GraphEdge[],
 	fullAdj: ReadonlyMap<string, readonly string[]>,
 	externalRefs: readonly string[],
@@ -1934,15 +1938,27 @@ function sourceComponentEntryNodes(
 	}
 	const pickRepresentative = (members: readonly string[]): string => {
 		const memberSet = new Set(members);
-		const tiers: Array<(e: GraphEdge) => boolean> = [
-			(e) => (e.drain === true || e.failFast === true) && memberSet.has(e.to),
-			(e) => e.loopGroup !== undefined && e.when === "fail" && memberSet.has(e.to),
-		];
-		for (const accept of tiers) {
-			const hits = internal.filter(accept).map((e) => e.to);
-			if (hits.length > 0) {
-				return hits.reduce((best, id) => (orderIndex.get(id)! < orderIndex.get(best)! ? id : best));
-			}
+		const inScc = internal.filter((e) => memberSet.has(e.from) && memberSet.has(e.to));
+		const isMarkedLoopEdge = (e: GraphEdge): boolean =>
+			e.drain === true || e.failFast === true || (e.loopGroup !== undefined && e.when === "fail");
+		const marked = inScc.filter(isMarkedLoopEdge);
+		if (marked.length === 0) return members[0]!;
+		// `routeCompletion` honors `drain`/`failFast` only on edges classified `back`, so the entry must be a DFS root that
+		// turns every marked loop edge of the SCC into a back-edge.
+		const qualifies = (root: string): boolean => {
+			const flags = classifyBackEdges(members, inScc, [root]);
+			return inScc.every((e, i) => !isMarkedLoopEdge(e) || flags[i] === true);
+		};
+		// A single agent rework marker (`reviewA -> fix (fail, max=2, failFast)`) names the loop header directly, so its
+		// target wins even when a downstream sink was declared first. Markers that are a shared loop group (fan-in from
+		// parallel reviewers) or that leave a 0-token run gate (inner verification bound) may belong to a nested loop,
+		// where the declared-order head already classifies every marker as back (`audit` in `audit -> fix -> check ->
+		// audit`) and must keep the outer entry.
+		const headCanStayOuter = marked.some((e) => e.loopGroup !== undefined || nodes[e.from]?.kind === "run");
+		if (headCanStayOuter && qualifies(members[0]!)) return members[0]!;
+		const targets = [...new Set(marked.map((e) => e.to))].sort((a, b) => orderIndex.get(a)! - orderIndex.get(b)!);
+		for (const target of targets) {
+			if (qualifies(target)) return target;
 		}
 		return members[0]!;
 	};
@@ -2011,7 +2027,7 @@ function compileSingleComponent(
 	const fullAdj = buildAdjacency(compEdges, false);
 	const entryNodes = [
 		...sourceEntries,
-		...sourceComponentEntryNodes(compNodeOrder, internalEdges, fullAdj, externalRefs, sourceEntries),
+		...sourceComponentEntryNodes(compNodeOrder, nodes, internalEdges, fullAdj, externalRefs, sourceEntries),
 	];
 
 	// 2) Cycle validation:
