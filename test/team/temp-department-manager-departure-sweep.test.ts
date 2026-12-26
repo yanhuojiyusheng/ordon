@@ -68,6 +68,18 @@ async function sweepDeferred(rt: StewardRuntime): Promise<string[]> {
 	return internalRoster(rt).sweepDeferredTemporaryReleases({ actor: "boss" });
 }
 
+function installGatedRunner(rt: StewardRuntime, gatedMembers: ReadonlySet<string>): Map<string, () => void> {
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		if (!gatedMembers.has(member)) return { status: "done", text: "done" };
+		await new Promise<void>((resolve) => {
+			gates.set(member, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+	return gates;
+}
+
 describe("temporary department manager departure resolves in the live session", () => {
 	it("firing the sole manager dissolves the orphan temporary department without a restart or extra sweep", async () => {
 		const dir = freshGitRepo("fire-sole");
@@ -314,5 +326,143 @@ describe("temporary department manager departure resolves in the live session", 
 		expect(released.members.lp, "appointed manager is released after task completion").toBeUndefined();
 		expect(released.members.lps, "child staff is released after task completion").toBeUndefined();
 		expect(released.members.lps2, "parent staff is released after task completion").toBeUndefined();
+	});
+
+	it("releases a deferred temporary child and its now-unshielded parent in the same live staff-settlement retry", async () => {
+		const dir = freshGitRepo("deferred-child-live");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "dpm", codename: "DeferLead", role: "manager", department: "dparent-tf", temporary: true, departmentTemporary: true },
+			{ name: "dps", codename: "DeferParentStaff", role: "worker", department: "dparent-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+		expect((await rt.createDepartment("dsub-tf", "dpm", { parent: "dparent-tf", temporary: true })).ok).toBe(true);
+		const childHire = await rt.hire([
+			{ name: "dcw", codename: "DeferChildWorker", role: "worker", department: "dsub-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(childHire.ok, childHire.message).toBe(true);
+
+		const gates = installGatedRunner(rt, new Set(["dcw"]));
+		const childTask = await rt.createTask("dcw", "Child subordinate work", "boss");
+		expect(childTask.taskId).toBeTruthy();
+		await waitFor(() => gates.has("dcw"));
+
+		// The child manager's task finishes while a child subordinate task is still open: release is deferred.
+		const deferred = await internalRoster(rt).releaseTemporaryAfterTask("dpm", { actor: "boss" });
+		expect(deferred.released).toBe(false);
+		expect(deferred.deferred, "child release is deferred by the open subordinate task").toBe(true);
+		const mid = rt.reload();
+		expect(departmentBy(mid, "dsub-tf"), "child stays while deferred").toBeDefined();
+		expect(departmentBy(mid, "dparent-tf"), "parent stays while deferred").toBeDefined();
+
+		// Settling the child subordinate task must release the child and re-evaluate/release the parent in the same live retry.
+		gates.get("dcw")?.();
+		await rt.settlePending(5_000);
+		const settled = await rt.finishTask("boss", childTask.taskId, { outcome: "done" });
+		expect(settled.ok, settled.message).toBe(true);
+		await waitFor(
+			() => {
+				const team = rt.reload();
+				return departmentBy(team, "dsub-tf") === undefined && departmentBy(team, "dparent-tf") === undefined;
+			},
+			3_000,
+			"child and parent released in the same staff-settlement retry",
+		);
+		const after = rt.reload();
+		expect(after.members.dpm).toBeUndefined();
+		expect(after.members.dps).toBeUndefined();
+		expect(after.members.dcw).toBeUndefined();
+	});
+
+	it("releases child and now-unshielded parent in a single deferred-release sweep after the blocker clears", async () => {
+		const dir = freshGitRepo("deferred-child-sweep");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "spm", codename: "SweepLead", role: "manager", department: "sparent-tf", temporary: true, departmentTemporary: true },
+			{ name: "sps", codename: "SweepParentStaff", role: "worker", department: "sparent-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+		expect((await rt.createDepartment("ssub-tf", "spm", { parent: "sparent-tf", temporary: true })).ok).toBe(true);
+		const childHire = await rt.hire([
+			{ name: "scw", codename: "SweepChildWorker", role: "worker", department: "ssub-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(childHire.ok, childHire.message).toBe(true);
+
+		const gates = installGatedRunner(rt, new Set(["scw"]));
+		const childTask = await rt.createTask("scw", "Child subordinate work", "boss");
+		await waitFor(() => gates.has("scw"));
+
+		const deferred = await internalRoster(rt).releaseTemporaryAfterTask("spm", { actor: "boss" });
+		expect(deferred.released).toBe(false);
+		expect(deferred.deferred).toBe(true);
+
+		// Clear the blocker without a done-settlement release hook, then run ONE sweep: child and parent must both release.
+		gates.get("scw")?.();
+		await rt.settlePending(5_000);
+		expect((await rt.finishTask("boss", childTask.taskId, { outcome: "cancelled" })).ok).toBe(true);
+		const mid = rt.reload();
+		expect(departmentBy(mid, "ssub-tf"), "child still exists before the sweep").toBeDefined();
+		expect(departmentBy(mid, "sparent-tf"), "parent still exists before the sweep").toBeDefined();
+
+		await sweepDeferred(rt);
+		const after = rt.reload();
+		expect(departmentBy(after, "ssub-tf"), "child released in the single sweep").toBeUndefined();
+		expect(departmentBy(after, "sparent-tf"), "parent re-evaluated and released in the same sweep").toBeUndefined();
+		expect(after.members.spm).toBeUndefined();
+		expect(after.members.sps).toBeUndefined();
+		expect(after.members.scw).toBeUndefined();
+	});
+
+	it("finishing one temporary child manager leaves a shielded parent and active sibling child manager intact, releasing the parent only after the sibling completes", async () => {
+		const dir = freshGitRepo("sibling-child-shield");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "bpm", codename: "SibLead1", role: "manager", department: "bparent-tf", temporary: true, departmentTemporary: true },
+			{ name: "bps", codename: "SibLead2", role: "worker", department: "bparent-tf", temporary: true, departmentTemporary: true },
+			{ name: "bsp", codename: "SibParentStaff", role: "worker", department: "bparent-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+		expect((await rt.createDepartment("bsub1-tf", "bpm", { parent: "bparent-tf", temporary: true })).ok).toBe(true);
+		expect((await rt.createDepartment("bsub2-tf", "bps", { parent: "bparent-tf", temporary: true })).ok).toBe(true);
+
+		// First child manager finishes: the sibling child still has an active manager, so the shielded parent must stay.
+		await internalRoster(rt).releaseTemporaryAfterTask("bpm", { actor: "boss" });
+		const mid = rt.reload();
+		expect(departmentBy(mid, "bsub1-tf"), "completed child releases").toBeUndefined();
+		expect(departmentBy(mid, "bsub2-tf"), "active sibling child temporary department is NOT dissolved").toBeDefined();
+		expect(departmentBy(mid, "bsub2-tf")?.manager, "active sibling manager keeps its seat").toBe("bps");
+		expect(departmentBy(mid, "bparent-tf"), "shielded parent stays while sibling manager is active").toBeDefined();
+		expect(mid.members.bps, "active sibling manager is not fired").toBeDefined();
+		expect(mid.members.bps?.department).toBe("bsub2-tf");
+		expect(mid.members.bsp, "parent staff is not fired").toBeDefined();
+
+		// After the second child manager completes, the parent is no longer shielded and releases too.
+		await internalRoster(rt).releaseTemporaryAfterTask("bps", { actor: "boss" });
+		const after = rt.reload();
+		expect(departmentBy(after, "bsub2-tf"), "second child releases after its manager completes").toBeUndefined();
+		expect(departmentBy(after, "bparent-tf"), "parent releases once no active descendant manager remains").toBeUndefined();
+		expect(after.members.bpm).toBeUndefined();
+		expect(after.members.bps).toBeUndefined();
+		expect(after.members.bsp).toBeUndefined();
+	});
+	it("keeps original whole-subtree release semantics when the active parent temporary manager finishes", async () => {
+		const dir = freshGitRepo("parent-manager-finish");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hire([
+			{ name: "ppm", codename: "ParentMgr", role: "manager", department: "ppar-tf", temporary: true, departmentTemporary: true },
+			{ name: "pps", codename: "ChildMgr", role: "worker", department: "ppar-tf", temporary: true, departmentTemporary: true },
+		]);
+		expect(hired.ok, hired.message).toBe(true);
+		expect((await rt.createDepartment("pchild-tf", "pps", { parent: "ppar-tf", temporary: true })).ok).toBe(true);
+		const mid = rt.reload();
+		expect(departmentBy(mid, "ppar-tf")?.manager).toBe("ppm");
+		expect(departmentBy(mid, "pchild-tf")?.manager).toBe("pps");
+
+		await internalRoster(rt).releaseTemporaryAfterTask("ppm", { actor: "boss" });
+		const after = rt.reload();
+		expect(departmentBy(after, "ppar-tf"), "parent releases when its own manager finishes").toBeUndefined();
+		expect(departmentBy(after, "pchild-tf"), "whole temporary subtree releases with the parent").toBeUndefined();
+		expect(after.members.ppm).toBeUndefined();
+		expect(after.members.pps).toBeUndefined();
 	});
 });

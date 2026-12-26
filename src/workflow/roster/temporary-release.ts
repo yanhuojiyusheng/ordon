@@ -5,7 +5,9 @@ import {
 	departmentAncestors,
 	departmentBy,
 	departmentDepth,
+	departmentHasActiveManager,
 	departmentOf,
+	isTemporaryDepartmentShieldedByActiveDescendant,
 	membersOf,
 } from "../../team/department.js";
 import { poolBy, stripPoolPrefix } from "../../team/pool.js";
@@ -230,11 +232,6 @@ function setMemberAutoReleasePending(
 	}
 }
 
-function departmentHasActiveManager(team: Team, dept: Department): boolean {
-	const manager = dept.manager ? team.members[dept.manager] : undefined;
-	return Boolean(manager && manager.role === "manager" && departmentOf(manager) === dept.name);
-}
-
 function setDepartmentAutoReleasePending(
 	host: RuntimeHost,
 	hooks: Pick<TemporaryReleaseHooks, "commitRosterChange">,
@@ -282,6 +279,9 @@ function setDepartmentAutoReleasePending(
  */
 function temporaryDepartmentNeedsRelease(team: Team, dept: Department): boolean {
 	if (dept.temporary !== true) return false;
+	// A managerless temporary parent whose active manager lives in a descendant temporary department is shielded:
+	// releasing it would also dissolve that descendant subtree and fire its in-charge manager.
+	if (isTemporaryDepartmentShieldedByActiveDescendant(team, dept)) return false;
 	if (departmentHasActiveManager(team, dept)) {
 		// The hold belongs to the manager who settled: after a replacement appointment the new manager carries no
 		// hold marker, so a stale department flag must not dissolve the department and fire the replacement.
@@ -613,6 +613,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 		host.reloadAssignedTasks();
 		const rootDept = departmentBy(host.team, deptName);
 		if (!rootDept || !rootDept.temporary) return { released: false };
+		if (isTemporaryDepartmentShieldedByActiveDescendant(host.team, rootDept)) return { released: false };
 
 		const subtreeDepts = collectTemporarySubtreePostOrder(host.team, deptName);
 		if (subtreeDepts.some((d) => !d.temporary)) return { released: false };
@@ -790,6 +791,9 @@ export async function autoDissolveTemporaryDepartmentForHost(
 					if (!liveRoot || !liveRoot.temporary) {
 						throw new Error(`temporary department "${deptName}" no longer exists`);
 					}
+					if (isTemporaryDepartmentShieldedByActiveDescendant(disk, liveRoot)) {
+						throw new Error(`temporary department "${deptName}" is shielded by an active descendant manager; auto-dissolve skipped`);
+					}
 					for (const d of subtreeDepts) {
 						if (membersOf(disk, d.name).length > 0) {
 							throw new Error(`temporary department "${d.name}" received members concurrently`);
@@ -835,6 +839,9 @@ export async function autoDissolveTemporaryDepartmentForHost(
 				const liveRoot = departmentBy(disk, deptName);
 				if (!liveRoot || !liveRoot.temporary) {
 					throw new Error(`temporary department "${deptName}" changed concurrently; auto-dissolve skipped`);
+				}
+				if (isTemporaryDepartmentShieldedByActiveDescendant(disk, liveRoot)) {
+					throw new Error(`temporary department "${deptName}" is shielded by an active descendant manager; auto-dissolve skipped`);
 				}
 				const liveSubtree = collectTemporarySubtreePostOrder(disk, deptName);
 				const liveSubtreeNames = new Set(liveSubtree.map((d) => d.name));
@@ -932,14 +939,16 @@ export async function releaseTemporaryAfterTaskForHost(
 	if (dept?.temporary) {
 		const managerFinished = member.role === "manager" && dept.manager === member.name;
 		if (managerFinished || temporaryDepartmentNeedsRelease(host.team, dept)) {
-			const parentTempPending = departmentAncestors(host.team, dept.name)
-				.filter((d) => temporaryDepartmentNeedsRelease(host.team, d))
+			const ancestorTempNames = departmentAncestors(host.team, dept.name)
+				.filter((d) => d.temporary === true)
 				.map((d) => d.name);
 			const res = await autoDissolveTemporaryDepartmentForHost(host, hooks, dept.name, options);
-			if (res.released && parentTempPending.length > 0) {
+			// After the child releases, re-evaluate the ancestor chain in the same trigger so a now-unshielded
+			// managerless temporary parent releases immediately instead of waiting for a second sweep/restart.
+			if (res.released && ancestorTempNames.length > 0) {
 				const extraNotes = await sweepDeferredTemporaryReleasesForHost(host, hooks, {
 					actor: options.actor,
-					departments: parentTempPending,
+					departments: ancestorTempNames,
 				});
 				if (extraNotes.length > 0) {
 					return {
@@ -951,15 +960,15 @@ export async function releaseTemporaryAfterTaskForHost(
 			return res;
 		}
 		// Non-manager staff inside a temporary department stay warm until the temporary department's manager finishes,
-		// or until a manager departure left the department due for release. If this temporary department (or a temporary
-		// ancestor) was already waiting for subordinate tasks to settle, re-check it now.
-		const pendingDepts = [dept, ...departmentAncestors(host.team, dept.name)].filter((d) =>
-			temporaryDepartmentNeedsRelease(host.team, d),
-		);
-		if (pendingDepts.length > 0) {
+		// or until a manager departure left the department due for release. Re-evaluate the lineage; the sweep itself
+		// skips shielded ancestors and re-checks ancestors once a descendant releases in the same pass loop.
+		const lineageTempNames = [dept, ...departmentAncestors(host.team, dept.name)]
+			.filter((d) => d.temporary === true)
+			.map((d) => d.name);
+		if (lineageTempNames.length > 0) {
 			const notes = await sweepDeferredTemporaryReleasesForHost(host, hooks, {
 				actor: options.actor,
-				departments: pendingDepts.map((d) => d.name),
+				departments: lineageTempNames,
 			});
 			if (notes.length > 0) {
 				return { released: true, note: notes.join("\n") };
@@ -1004,12 +1013,24 @@ export async function sweepDeferredTemporaryReleasesForHost(
 	const notes: string[] = [];
 	const deptFilter = options.departments ? new Set(options.departments) : undefined;
 	const memberFilter = options.members ? new Set(options.members) : undefined;
-	const pendingDepts = host.team.departments
-		.filter((d) => temporaryDepartmentNeedsRelease(host.team, d) && (!deptFilter || deptFilter.has(d.name)))
-		.sort((a, b) => departmentDepth(host.team, b.name) - departmentDepth(host.team, a.name));
-	for (const dept of pendingDepts) {
-		const res = await autoDissolveTemporaryDepartmentForHost(host, hooks, dept.name, { actor: options.actor });
-		if (res.released && res.note) notes.push(res.note);
+	// Re-evaluate until stable: releasing a shielded child can unshield its temporary parent, which must release in
+	// the same sweep/retry instead of waiting for a second event.
+	const maxPasses = Math.max(1, host.team.departments.length + 2);
+	for (let pass = 0; pass < maxPasses; pass += 1) {
+		host.reload();
+		const pendingDepts = host.team.departments
+			.filter((d) => temporaryDepartmentNeedsRelease(host.team, d) && (!deptFilter || deptFilter.has(d.name)))
+			.sort((a, b) => departmentDepth(host.team, b.name) - departmentDepth(host.team, a.name));
+		if (pendingDepts.length === 0) break;
+		let releasedAny = false;
+		for (const dept of pendingDepts) {
+			const res = await autoDissolveTemporaryDepartmentForHost(host, hooks, dept.name, { actor: options.actor });
+			if (res.released) {
+				releasedAny = true;
+				if (res.note) notes.push(res.note);
+			}
+		}
+		if (!releasedAny) break;
 	}
 	host.reload();
 	const pendingMembers = Object.values(host.team.members).filter(

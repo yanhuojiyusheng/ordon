@@ -22,7 +22,6 @@ import {
 	departmentOf,
 	isDescendantDepartment,
 	isSameOrDirectChildDepartment,
-	isTemporaryDepartmentShieldedByActiveDescendant,
 	membersOf,
 	moveInto,
 	moveMemberToDirect,
@@ -2132,11 +2131,6 @@ export class RosterController {
 		deptName: string,
 		options: { actor?: string; triggeredByTaskId?: string } = {},
 	): Promise<{ released: boolean; deferred?: boolean; note?: string }> {
-		this.host.reload();
-		const dept = departmentBy(this.host.team, deptName);
-		if (dept && isTemporaryDepartmentShieldedByActiveDescendant(this.host.team, dept)) {
-			return Promise.resolve({ released: false });
-		}
 		return autoDissolveTemporaryDepartmentForHost(this.host, this.temporaryReleaseHooks(), deptName, options);
 	}
 
@@ -2144,41 +2138,12 @@ export class RosterController {
 		target: string,
 		options: { actor?: string; triggeredByTaskId?: string } = {},
 	): Promise<{ released: boolean; deferred?: boolean; note?: string }> {
-		this.host.reload();
-		const team = this.host.team;
-		const member = team.members[target];
-		if (member) {
-			const deptName = departmentOf(member);
-			const dept = deptName ? departmentBy(team, deptName) : undefined;
-			const managerFinished = Boolean(dept && member.role === "manager" && dept.manager === member.name);
-			if (dept?.temporary && !managerFinished) {
-				// A non-manager staff settlement must not release an ancestor temporary subtree whose active manager
-				// lives in a descendant department (e.g. parent's manager moved into its own sub-department).
-				const lineage = [dept, ...departmentAncestors(team, dept.name)];
-				if (lineage.some((d) => isTemporaryDepartmentShieldedByActiveDescendant(team, d))) {
-					return Promise.resolve({ released: false });
-				}
-			}
-		}
 		return releaseTemporaryAfterTaskForHost(this.host, this.temporaryReleaseHooks(), target, options);
 	}
 
 	sweepDeferredTemporaryReleases(
 		options: { actor?: string; members?: readonly string[]; departments?: readonly string[] } = {},
 	): Promise<string[]> {
-		this.host.reload();
-		const team = this.host.team;
-		const shielded = new Set(
-			team.departments
-				.filter((dept) => isTemporaryDepartmentShieldedByActiveDescendant(team, dept))
-				.map((dept) => dept.name),
-		);
-		if (shielded.size === 0) {
-			return sweepDeferredTemporaryReleasesForHost(this.host, this.temporaryReleaseHooks(), options);
-		}
-		const departments = options.departments
-			? options.departments.filter((name) => !shielded.has(name))
-			: team.departments.map((dept) => dept.name).filter((name) => !shielded.has(name));
-		return sweepDeferredTemporaryReleasesForHost(this.host, this.temporaryReleaseHooks(), { ...options, departments });
+		return sweepDeferredTemporaryReleasesForHost(this.host, this.temporaryReleaseHooks(), options);
 	}
 }
