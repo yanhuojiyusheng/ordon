@@ -7,10 +7,10 @@ import * as __load1 from "../../src/team/authz.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as __load2 from "../../src/tools/member/worktree.ts";
 import * as wt from "../../src/workflow/worktree.ts";
-import { claimPath, freshRepo, hasMkfifo, spawnPruneProbe, TOOL_CTX } from "./_worktree-fixture.ts";
+import { ackSeize, claimPath, freshRepo, SEIZE_GATE_BUDGET_MS, spawnPruneProbe, TOOL_CTX, waitForChildFile } from "./_worktree-fixture.ts";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import { execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 
@@ -299,62 +299,74 @@ interface PrunePayload {
 /** The result file the probe writes (JSON): the parent asserts on the payload instead of guessing from the exit code. */
 const readJSON = <T>(file: string): T => JSON.parse(readFileSync(file, "utf8")) as T;
 
-it("worktree: prune reclaims only the very claim it judged, and a live claim swapped in after the judgement must not be deleted (R-30)", async (ctx) => {
-	// Use a FIFO as the placeholder: prune's read blocks on open/read, which pins the "decided to acted" window exactly, without guessing timing from a sleep.
-	// Flow: the child blocks in open/read(FIFO) -> the parent swaps the placeholder path for a live placeholder -> then feeds stale content to let the read return.
-	if (!hasMkfifo()) ctx.skip("no mkfifo, so no pausable claim can be constructed");
+/** A genuinely dead pid: spawn an empty node and wait for it to exit, leaving a real stale placeholder behind. */
+const deadPid = async (): Promise<number> => {
+	const dying = spawn(process.execPath, ["-e", ""]);
+	const pid = dying.pid;
+	if (pid === undefined) throw new Error("cannot construct a dead-pid placeholder");
+	await new Promise<void>((resolve) => dying.on("close", () => resolve()));
+	return pid;
+};
+
+/** Prune handshake env: the child signals once it has judged stale, waits for the parent's ack, and the delay is only the hard cap. */
+const pruneHandshakeEnv = (signalFile: string, ackFile: string): Record<string, string> => ({
+	PI_STEWARD_TEST_PRUNE_DELAY_MS: String(SEIZE_GATE_BUDGET_MS),
+	PI_STEWARD_TEST_PRUNE_SIGNAL_FILE: signalFile,
+	PI_STEWARD_TEST_PRUNE_ACK_FILE: ackFile,
+});
+
+it("worktree: prune reclaims only the very claim it judged, and a live claim swapped in after the judgement must not be deleted (R-30)", async () => {
+	// Handshake pause point: prune writes its signal file once it has judged the placeholder stale and before it seizes it,
+	// so the parent swaps in a live claim strictly inside the "judged to acted" window, without any FIFO blocking or fixed sleep.
 	const dir = freshRepo("wt-prune-seize");
 	const claim = claimPath(dir, "t-prune-seize");
 	const outFile = join(dir, "pruned.json");
-	mkdirSync(dirname(claim), { recursive: true });
-	execFileSync("mkfifo", [claim]);
-	const probe = spawnPruneProbe(dir, outFile);
-	const closed = probe.done;
-	let writer: number | undefined;
+	const signalFile = join(dir, "prune-signal");
+	const ackFile = join(dir, "prune-ack");
 	try {
-		// Give the child time to get stuck in read; at this point the placeholder is still a FIFO nobody has written to.
-		await new Promise<void>((resolve) => setTimeout(() => resolve(), 600));
-		writer = openSync(claim, "w");
-		// The read is still blocked: atomically swap the path for this process's live placeholder (content carries a live pid) while the child still holds the FIFO inode.
+		mkdirSync(dirname(claim), { recursive: true });
+		writeFileSync(claim, String(await deadPid()));
+		const probe = spawnPruneProbe(dir, outFile, pruneHandshakeEnv(signalFile, ackFile));
+		await waitForChildFile(signalFile, probe.child, { timeoutMs: SEIZE_GATE_BUDGET_MS, label: "prune judged window signal" });
+		// The child is parked after judging this placeholder stale and before renaming it: swap the path for this process's live placeholder.
 		rmSync(claim, { force: true });
 		writeFileSync(claim, String(process.pid));
-		// Feed stale content again: the verdict is still "stale", but the path now holds someone else's live placeholder.
-		writeSync(writer, "999999" + String.fromCharCode(10));
-		closeSync(writer);
-		writer = undefined;
-		await closed;
+		ackSeize(ackFile);
+		await probe.done;
 		const payload = readJSON<PrunePayload>(outFile);
 		expect(payload.ok, `prune should not throw: ${JSON.stringify(payload)}`).toBeTruthy();
 		expect(existsSync(claim), "a live claim swapped in between the judgement and the action must not be deleted by prune (R-30)").toBeTruthy();
 		expect(lstatSync(claim).isFile() && readFileSync(claim, "utf8").trim() === String(process.pid), "a live claim must be left exactly where it is").toBeTruthy();
+		expect(payload.pruned, `the swapped live claim must not be counted as pruned: ${JSON.stringify(payload)}`).toBe(0);
 	} finally {
-		if (writer !== undefined) closeSync(writer);
 		rmSync(claim, { force: true });
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("worktree: after pruning seized a claim it finds it is not the one it judged, and must hand it back unchanged and skip it (R-30)", async () => {
+	// Same handshake pause point: the live placeholder is created strictly between the judgement and the rename,
+	// so what prune seizes is not the placeholder it judged and it must hard-link it back and concede.
 	const dir = freshRepo("wt-prune-restore");
 	const claim = claimPath(dir, "t-prune-restore");
 	const outFile = join(dir, "pruned.json");
+	const signalFile = join(dir, "prune-signal");
+	const ackFile = join(dir, "prune-ack");
 	try {
 		mkdirSync(dirname(claim), { recursive: true });
-		const dying = spawn(process.execPath, ["-e", ""]);
-		const deadPid = dying.pid;
-		await new Promise((resolve) => dying.on("close", resolve));
-		writeFileSync(claim, String(deadPid));
-		// Widen the window from "decided" to "rename takeover" so the next hand-off lands firmly inside it.
-		const probe = spawnPruneProbe(dir, outFile, { PI_STEWARD_TEST_PRUNE_DELAY_MS: "1200" });
-		const closed = probe.done;
-		await new Promise<void>((resolve) => setTimeout(() => resolve(), 500));
+		writeFileSync(claim, String(await deadPid()));
+		const probe = spawnPruneProbe(dir, outFile, pruneHandshakeEnv(signalFile, ackFile));
+		await waitForChildFile(signalFile, probe.child, { timeoutMs: SEIZE_GATE_BUDGET_MS, label: "prune judged window signal" });
+		rmSync(claim, { force: true });
 		writeFileSync(claim, String(process.pid));
-		await closed;
+		ackSeize(ackFile);
+		await probe.done;
 		const payload = readJSON<PrunePayload>(outFile);
 		expect(payload.ok, `prune should not throw: ${JSON.stringify(payload)}`).toBeTruthy();
 		expect(existsSync(claim) && readFileSync(claim, "utf8").trim() === String(process.pid), "when what was seized is not the judged one, it must be hard-linked back and concede").toBeTruthy();
 		const leftovers = readdirSync(dirname(claim)).filter((entry) => entry.includes(".pruned."));
 		expect(leftovers.length, `after the hand-back no seize leftovers should remain: ${leftovers.join(",")}`).toBe(0);
+		expect(payload.pruned, `the swapped live claim must be skipped, not counted as pruned: ${JSON.stringify(payload)}`).toBe(0);
 	} finally {
 		rmSync(claim, { force: true });
 		rmSync(dir, { recursive: true, force: true });

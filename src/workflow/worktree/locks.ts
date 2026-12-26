@@ -270,7 +270,7 @@ export function sleepSync(ms: number): void {
  * Now it is a two-way handshake: write signalFile meaning "I am parked in the window", then wait for ackFile to continue;
  * both sides have explicit bounds (delayMs is a hard cap, never unbounded). Production behavior is unchanged without these two env vars.
  */
-function pauseAtTestGate(signalFileEnv: string, ackFileEnv: string, delayMs: number): void {
+export function pauseAtTestGate(signalFileEnv: string, ackFileEnv: string, delayMs: number): void {
 	const signalFile = process.env[signalFileEnv];
 	const ackFile = process.env[ackFileEnv];
 	const deadline = Date.now() + delayMs;

@@ -10,9 +10,9 @@ import {
 	claimIdentity,
 	claimIsNonRegular,
 	claimVerdict,
+	pauseAtTestGate,
 	removeHeldLockFile,
 	sameClaim,
-	sleepSync,
 } from "./locks.js";
 import {
 	hasCheckoutInState,
@@ -235,8 +235,17 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 					if (verdict === "live") continue;
 					const seized = `${target}.pruned.${process.pid}`;
 					// Unit tests use it to widen the "judged to act" window so a third party can rebuild a live placeholder meanwhile (see worktree.mjs).
+					// Handshake (same pattern as the claim seize in locks.ts): signal "judged stale, not yet seized", then wait for the parent's confirmation.
+					// `PI_STEWARD_TEST_PRUNE_DELAY_MS` is the hard upper bound of the pause; without PI_STEWARD_TEST_PRUNE_ACK_FILE the old fixed-window behavior is kept.
+					// Production paths are unaffected because it only runs when the delay env var is set.
 					const delayMs = Number(process.env.PI_STEWARD_TEST_PRUNE_DELAY_MS ?? 0);
-					if (delayMs > 0) sleepSync(delayMs);
+					if (delayMs > 0) {
+						pauseAtTestGate(
+							"PI_STEWARD_TEST_PRUNE_SIGNAL_FILE",
+							"PI_STEWARD_TEST_PRUNE_ACK_FILE",
+							delayMs,
+						);
+					}
 					try {
 						renameSync(target, seized);
 					} catch {
