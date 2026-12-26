@@ -29,6 +29,7 @@ import {
 	buildWfChangeSnapshot,
 	buildWfChangesJsonPayload,
 	diffWfChangeSnapshots,
+	type GetWfChangesJsonSnapshot,
 	type WfChangeSnapshot,
 } from "./wf-changes.ts";
 import { resolveVisibleWorkflow, type ActorReadScope } from "./wf-read-model.ts";
@@ -588,15 +589,15 @@ export function applyTextMaxCharsBudget(text: string, maxChars: number | undefin
 	return trimmedBody ? `${trimmedBody}\n${hint}` : hint.slice(0, maxChars);
 }
 
-/**
- * Enforce `maxChars` on JSON output via **structural progressive degradation** (NEVER slices a JSON
- * string), guaranteeing 100% valid `JSON.parse`-able output with `truncated: true` and `omitted: [...]`.
- */
-export function applyJsonMaxCharsBudget(snapshot: GetWfJsonSnapshot, maxChars: number | undefined): string {
-	const raw = JSON.stringify(snapshot);
-	if (!maxChars || raw.length <= maxChars) return raw;
-
-	const work = structuredClone(snapshot);
+/** Shared emit/omitted bookkeeping for JSON `maxChars` structural degradation (never slices JSON). */
+function createJsonBudgetEmitter<T extends { truncated?: boolean; omitted?: string[] }>(payload: T): {
+	work: T;
+	omitted: string[];
+	markOmitted: (tag: string) => void;
+	emit: () => string;
+	clearTags: (predicate: (tag: string) => boolean) => void;
+} {
+	const work = structuredClone(payload);
 	const omitted: string[] = [];
 	const markOmitted = (tag: string): void => {
 		if (!omitted.includes(tag)) omitted.push(tag);
@@ -606,6 +607,23 @@ export function applyJsonMaxCharsBudget(snapshot: GetWfJsonSnapshot, maxChars: n
 		work.omitted = [...omitted];
 		return JSON.stringify(work);
 	};
+	const clearTags = (predicate: (tag: string) => boolean): void => {
+		for (let i = omitted.length - 1; i >= 0; i--) {
+			if (predicate(omitted[i]!)) omitted.splice(i, 1);
+		}
+	};
+	return { work, omitted, markOmitted, emit, clearTags };
+}
+
+/**
+ * Enforce `maxChars` on JSON output via **structural progressive degradation** (NEVER slices a JSON
+ * string), guaranteeing 100% valid `JSON.parse`-able output with `truncated: true` and `omitted: [...]`.
+ */
+export function applyJsonMaxCharsBudget(snapshot: GetWfJsonSnapshot, maxChars: number | undefined): string {
+	const raw = JSON.stringify(snapshot);
+	if (!maxChars || raw.length <= maxChars) return raw;
+
+	const { work, omitted, markOmitted, emit } = createJsonBudgetEmitter(snapshot);
 
 	// Stage 1: Strip full deliverable bodies (paths remain on `outputPath` / `output.path`).
 	let strippedBodies = false;
@@ -735,6 +753,145 @@ export function applyJsonMaxCharsBudget(snapshot: GetWfJsonSnapshot, maxChars: n
 		truncated: true,
 		omitted: [...omitted],
 	};
+	return JSON.stringify(minimal);
+}
+
+/**
+ * Enforce `maxChars` on `section: "changes"` JSON output via structural progressive degradation (same contract
+ * as `applyJsonMaxCharsBudget`): never slices JSON, keeps every required envelope field (`scope`, `generatedAt`),
+ * and marks any dropped content with `truncated: true` + non-empty `omitted: [...]`.
+ */
+export function applyWfChangesJsonMaxCharsBudget(
+	payload: GetWfChangesJsonSnapshot,
+	maxChars: number | undefined,
+): string {
+	const raw = JSON.stringify(payload);
+	if (!maxChars || raw.length <= maxChars) return raw;
+
+	const { work, omitted, markOmitted, emit, clearTags } = createJsonBudgetEmitter(payload);
+	const clearSnapshotTags = (): void => clearTags((tag) => tag === "snapshot" || tag.startsWith("snapshot."));
+
+	// Baseline-reset payloads embed a full overview snapshot: reserve the envelope overhead once (using the
+	// snapshot's maximal omission-tag set) and budget the nested snapshot in a single pass.
+	if (work.baselineReset && payload.snapshot) {
+		const fullSnapshot = payload.snapshot;
+		const minimalNested = JSON.parse(applyJsonMaxCharsBudget(fullSnapshot, 1)) as GetWfJsonSnapshot;
+		const minimalNestedRaw = JSON.stringify(minimalNested);
+		work.snapshot = minimalNested;
+		markOmitted("snapshot");
+		for (const tag of minimalNested.omitted ?? []) markOmitted(`snapshot.${tag}`);
+		const maxEnvelopeLen = emit().length;
+		const maxOverhead = maxEnvelopeLen - minimalNestedRaw.length;
+		clearSnapshotTags();
+		if (maxEnvelopeLen <= maxChars) {
+			const nested = JSON.parse(applyJsonMaxCharsBudget(fullSnapshot, maxChars - maxOverhead)) as GetWfJsonSnapshot;
+			work.snapshot = nested;
+			if (nested.truncated) {
+				for (const tag of nested.omitted ?? []) markOmitted(`snapshot.${tag}`);
+				if (omitted.length === 0) markOmitted("snapshot");
+			}
+			const candidate = emit();
+			if (candidate.length <= maxChars && omitted.length > 0) return candidate;
+		}
+		// Even the minimal nested snapshot cannot fit alongside the changes envelope: drop it explicitly.
+		delete work.snapshot;
+		clearSnapshotTags();
+		markOmitted("snapshot");
+		const withoutSnapshot = emit();
+		if (withoutSnapshot.length <= maxChars) return withoutSnapshot;
+	}
+
+	// Incremental payloads: first drop the duplicated per-entry `current` state (entries keep id/kind/changes;
+	// marked `changeStates`), then trim each changed/removed bucket by binary search over its prefix length.
+	if (work.changed) {
+		let strippedCurrent = false;
+		for (const list of [
+			work.changed.workflows,
+			work.changed.members,
+			work.changed.tasks,
+			work.changed.departments,
+			work.changed.pools,
+		]) {
+			for (const entry of list) {
+				if (entry.current !== undefined) {
+					delete entry.current;
+					strippedCurrent = true;
+				}
+			}
+		}
+		if (strippedCurrent) {
+			markOmitted("changeStates");
+			const s = emit();
+			if (s.length <= maxChars) return s;
+		}
+	}
+	const buckets: Array<{ key: string; items: unknown[] }> = [];
+	if (work.changed) {
+		buckets.push(
+			{ key: "changed.pools", items: work.changed.pools },
+			{ key: "changed.departments", items: work.changed.departments },
+			{ key: "changed.tasks", items: work.changed.tasks },
+			{ key: "changed.members", items: work.changed.members },
+			{ key: "changed.workflows", items: work.changed.workflows },
+		);
+	}
+	if (work.removed) {
+		buckets.push(
+			{ key: "removed.pools", items: work.removed.pools },
+			{ key: "removed.departments", items: work.removed.departments },
+			{ key: "removed.tasks", items: work.removed.tasks },
+			{ key: "removed.members", items: work.removed.members },
+			{ key: "removed.workflows", items: work.removed.workflows },
+		);
+	}
+	for (const bucket of buckets) {
+		if (bucket.items.length === 0 || emit().length <= maxChars) continue;
+		const originalLen = bucket.items.length;
+		const fitsKeep = (keep: number): boolean => {
+			const savedOmitted = [...omitted];
+			const removed = bucket.items.splice(keep);
+			markOmitted(keep === 0 ? bucket.key : `${bucket.key}Tail`);
+			const fits = emit().length <= maxChars;
+			bucket.items.push(...removed);
+			omitted.splice(0, omitted.length, ...savedOmitted);
+			return fits;
+		};
+		let keep = 0;
+		if (fitsKeep(0)) {
+			let lo = 0;
+			let hi = originalLen - 1;
+			while (lo < hi) {
+				const mid = Math.ceil((lo + hi) / 2);
+				if (fitsKeep(mid)) lo = mid;
+				else hi = mid - 1;
+			}
+			keep = lo;
+		}
+		bucket.items.splice(keep);
+		markOmitted(keep === 0 ? bucket.key : `${bucket.key}Tail`);
+	}
+	if (omitted.length > 0) {
+		const trimmed = emit();
+		if (trimmed.length <= maxChars) return trimmed;
+	}
+
+	// Final fallback: keep the required envelope fields intact and drop only the change bodies.
+	const minimal: GetWfChangesJsonSnapshot = {
+		schemaVersion: 1,
+		scope: work.scope,
+		section: "changes",
+		generatedAt: work.generatedAt,
+		baselineReset: work.baselineReset,
+		hasChanges: work.hasChanges,
+		truncated: true,
+		omitted: omitted.length > 0 ? [...omitted] : ["changed", "removed"],
+	};
+	let minimalRaw = JSON.stringify(minimal);
+	if (minimalRaw.length <= maxChars) return minimalRaw;
+	minimal.omitted = ["changed", "removed"];
+	minimalRaw = JSON.stringify(minimal);
+	if (minimalRaw.length <= maxChars) return minimalRaw;
+	minimal.omitted = ["all"];
 	return JSON.stringify(minimal);
 }
 
@@ -1142,17 +1299,12 @@ export function executeWfChangesJsonQuery(input: {
 			baselineReset: true,
 			fullSnapshot: fullSnap,
 		});
-		const raw = JSON.stringify(payload);
-		if (!input.maxChars || raw.length <= input.maxChars) return raw;
-		const budgetedFull = JSON.parse(applyJsonMaxCharsBudget(fullSnap, Math.max(400, input.maxChars - 160))) as GetWfJsonSnapshot;
-		return JSON.stringify({
-			...payload,
-			snapshot: budgetedFull,
-			truncated: true,
-			omitted: budgetedFull.omitted ?? ["snapshot"],
-		});
+		return applyWfChangesJsonMaxCharsBudget(payload, input.maxChars);
 	}
 	const removedWfIds = Object.keys(prev.workflows).filter((id) => !Object.hasOwn(currChange.workflows, id));
 	const diff = diffWfChangeSnapshots(prev, currChange, input.lookupArchivedStatuses(removedWfIds));
-	return JSON.stringify(buildWfChangesJsonPayload({ scope: input.scope, now: input.now, baselineReset: false, diff }));
+	return applyWfChangesJsonMaxCharsBudget(
+		buildWfChangesJsonPayload({ scope: input.scope, now: input.now, baselineReset: false, diff }),
+		input.maxChars,
+	);
 }

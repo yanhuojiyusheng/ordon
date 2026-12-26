@@ -223,6 +223,188 @@ describe("get_wf({ section: 'changes' }) incremental queries", () => {
 		expect(afterCompact.snapshot).toBeDefined();
 	});
 
+	it("budgets JSON changes payloads (baseline reset and incremental) within maxChars at the 400 minimum", async () => {
+		const dir = freshRepo("get-wf-changes-json-maxchars");
+		const { runtime, paths } = setupTeamRuntime(dir);
+		resetDiskMemberWfChangesBaseline();
+		const bossGetWf = createGetWfTool(() => runtime);
+
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			for (let i = 1; i <= 20; i++) {
+				ledger.workflows[`wf-base-${i}`] = makeWf({
+					id: `wf-base-${i}`,
+					name: `Baseline workflow ${i}`,
+					owner: "boss",
+					ownerDepartment: "",
+				});
+				ledger.workflows[`wf-eng-${i}`] = makeWf({
+					id: `wf-eng-${i}`,
+					name: `Eng workflow ${i}`,
+					owner: "m1",
+					ownerDepartment: "eng",
+					nodes: {
+						work: {
+							id: "work",
+							kind: "agent",
+							target: "w3",
+							assignedMember: "w3",
+							pipe: "summary",
+							state: "running",
+							activations: 1,
+							updatedAt: Date.now(),
+						},
+					},
+				});
+			}
+			markDirty();
+		});
+
+		// Baseline reset payload embeds the full overview snapshot; at the 400-char schema minimum it must still
+		// fit the budget, stay valid JSON, and carry explicit truncation markers.
+		const initRes = await bossGetWf.execute(
+			"mc1",
+			{ section: "changes", format: "json", maxChars: 400 },
+			undefined,
+			undefined,
+			TOOL_CTX,
+		);
+		const initRaw = contentText(initRes);
+		expect(initRaw.length).toBeLessThanOrEqual(400);
+		const initJson = JSON.parse(initRaw) as GetWfChangesJsonSnapshot;
+		expect(initJson.schemaVersion).toBe(1);
+		expect(initJson.section).toBe("changes");
+		expect(initJson.scope).toBeDefined();
+		expect(typeof initJson.generatedAt).toBe("number");
+		expect(initJson.baselineReset).toBe(true);
+		expect(initJson.hasChanges).toBe(false);
+		expect(initJson.truncated).toBe(true);
+		expect(initJson.omitted?.length).toBeGreaterThan(0);
+
+		// Truncating the output must not damage the untruncated baseline: an idle follow-up reports no changes.
+		const idleRes = await bossGetWf.execute("mc2", { section: "changes", format: "json" }, undefined, undefined, TOOL_CTX);
+		const idleJson = JSON.parse(contentText(idleRes)) as GetWfChangesJsonSnapshot;
+		expect(idleJson.baselineReset).toBe(false);
+		expect(idleJson.hasChanges).toBe(false);
+
+		// Large incremental diff: 20 added workflows + 20 changed workflows.
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			for (let i = 1; i <= 20; i++) {
+				ledger.workflows[`wf-base-${i}`]!.status = "awaiting_settlement";
+				ledger.workflows[`wf-base-${i}`]!.nodes.work!.state = "done";
+				ledger.workflows[`wf-new-${i}`] = makeWf({
+					id: `wf-new-${i}`,
+					name: `New workflow ${i}`,
+					owner: "boss",
+					ownerDepartment: "",
+				});
+			}
+			markDirty();
+		});
+		const diffRes = await bossGetWf.execute(
+			"mc3",
+			{ section: "changes", format: "json", maxChars: 400 },
+			undefined,
+			undefined,
+			TOOL_CTX,
+		);
+		const diffRaw = contentText(diffRes);
+		expect(diffRaw.length).toBeLessThanOrEqual(400);
+		const diffJson = JSON.parse(diffRaw) as GetWfChangesJsonSnapshot;
+		expect(diffJson.schemaVersion).toBe(1);
+		expect(diffJson.section).toBe("changes");
+		expect(diffJson.scope).toBeDefined();
+		expect(typeof diffJson.generatedAt).toBe("number");
+		expect(diffJson.baselineReset).toBe(false);
+		expect(diffJson.hasChanges).toBe(true);
+		expect(diffJson.truncated).toBe(true);
+		expect(diffJson.omitted?.length).toBeGreaterThan(0);
+		if (diffJson.changed) {
+			for (const key of ["workflows", "members", "tasks", "departments", "pools"] as const) {
+				expect(Array.isArray(diffJson.changed[key])).toBe(true);
+			}
+			for (const entry of [
+				...diffJson.changed.workflows,
+				...diffJson.changed.members,
+				...diffJson.changed.tasks,
+				...diffJson.changed.departments,
+				...diffJson.changed.pools,
+			]) {
+				expect(typeof entry.id).toBe("string");
+				expect(Array.isArray(entry.changes)).toBe(true);
+				if (entry.current === undefined) expect(diffJson.omitted).toContain("changeStates");
+			}
+		}
+		if (diffJson.removed) {
+			for (const key of ["workflows", "members", "tasks", "departments", "pools"] as const) {
+				expect(Array.isArray(diffJson.removed[key])).toBe(true);
+			}
+		}
+
+		// Mid-size budget: stripping the duplicated per-entry `current` state keeps the semantic entries and marks
+		// `changeStates` while preserving the required envelope fields.
+		runtime.resetFooterDelta("boss");
+		const midBase = await bossGetWf.execute("mc4", { section: "changes", format: "json" }, undefined, undefined, TOOL_CTX);
+		expect((JSON.parse(contentText(midBase)) as GetWfChangesJsonSnapshot).baselineReset).toBe(true);
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			for (let i = 1; i <= 6; i++) {
+				ledger.workflows[`wf-mid-${i}`] = makeWf({
+					id: `wf-mid-${i}`,
+					name: `Mid workflow ${i}`,
+					owner: "boss",
+					ownerDepartment: "",
+				});
+			}
+			markDirty();
+		});
+		const midRes = await bossGetWf.execute(
+			"mc5",
+			{ section: "changes", format: "json", maxChars: 1200 },
+			undefined,
+			undefined,
+			TOOL_CTX,
+		);
+		const midRaw = contentText(midRes);
+		expect(midRaw.length).toBeLessThanOrEqual(1200);
+		const midJson = JSON.parse(midRaw) as GetWfChangesJsonSnapshot;
+		expect(midJson.schemaVersion).toBe(1);
+		expect(midJson.section).toBe("changes");
+		expect(midJson.scope).toBeDefined();
+		expect(typeof midJson.generatedAt).toBe("number");
+		expect(midJson.truncated).toBe(true);
+		expect(midJson.omitted).toContain("changeStates");
+		const keptMid = midJson.changed?.workflows ?? [];
+		expect(keptMid.length).toBeGreaterThan(0);
+		for (const entry of keptMid) {
+			expect(typeof entry.id).toBe("string");
+			expect(entry.kind).toBe("added");
+			expect(Array.isArray(entry.changes)).toBe(true);
+			expect(entry.current).toBeUndefined();
+		}
+
+		// Rack path shares the same budget enforcement.
+		const rackInitRaw = readMemberTasksFromDisk(
+			paths.root,
+			"m1",
+			"manager",
+			undefined,
+			1,
+			"changes",
+			undefined,
+			undefined,
+			"json",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			400,
+		);
+		expect(rackInitRaw.length).toBeLessThanOrEqual(400);
+		const rackInit = JSON.parse(rackInitRaw) as GetWfChangesJsonSnapshot;
+		expect(rackInit.baselineReset).toBe(true);
+		expect(rackInit.truncated).toBe(true);
+	});
+
 	it("supports Rack-side manager incremental get_wf({ section: 'changes' }) scoped to own department with compaction reset", () => {
 		const dir = freshRepo("get-wf-changes-manager-rack");
 		const { runtime, paths } = setupTeamRuntime(dir);

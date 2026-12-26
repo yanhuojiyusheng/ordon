@@ -138,11 +138,11 @@ export interface GetWfChangesJsonSnapshot {
 	baselineReset: boolean;
 	hasChanges: boolean;
 	changed?: {
-		workflows: Array<{ id: string; kind: "added" | "changed"; changes: string[]; current: WfChangeWorkflowState }>;
-		members: Array<{ id: string; kind: "added" | "changed"; changes: string[]; current: WfChangeMemberState }>;
-		tasks: Array<{ id: string; kind: "added" | "changed"; changes: string[]; current: WfChangeTaskState }>;
-		departments: Array<{ id: string; kind: "added" | "changed"; changes: string[]; current: WfChangeDepartmentState }>;
-		pools: Array<{ id: string; kind: "added" | "changed"; changes: string[]; current: WfChangePoolState }>;
+		workflows: Array<{ id: string; kind: "added" | "changed"; changes: string[]; current?: WfChangeWorkflowState }>;
+		members: Array<{ id: string; kind: "added" | "changed"; changes: string[]; current?: WfChangeMemberState }>;
+		tasks: Array<{ id: string; kind: "added" | "changed"; changes: string[]; current?: WfChangeTaskState }>;
+		departments: Array<{ id: string; kind: "added" | "changed"; changes: string[]; current?: WfChangeDepartmentState }>;
+		pools: Array<{ id: string; kind: "added" | "changed"; changes: string[]; current?: WfChangePoolState }>;
 	};
 	removed?: {
 		workflows: Array<{ id: string; previousStatus: string; archivedStatus?: "completed" | "cancelled" }>;
@@ -153,6 +153,10 @@ export interface GetWfChangesJsonSnapshot {
 	};
 	/** Populated when `baselineReset === true` so the caller gets a full snapshot immediately without a second call. */
 	snapshot?: GetWfJsonSnapshot;
+	/** True when `maxChars` triggered structural degradation to stay within budget while preserving valid JSON. */
+	truncated?: boolean;
+	/** Sections/fields progressively omitted when `truncated === true` (e.g. `changeStates` when `changed.*[].current` was stripped). */
+	omitted?: string[];
 }
 
 function emptyDict<T>(): Record<string, T> {
