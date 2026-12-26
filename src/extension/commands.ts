@@ -13,6 +13,7 @@ import {
 	deleteTeamState,
 	listTeamNames,
 	normalizeTeamName,
+	projectSandboxCacheDir,
 	projectTmpDir,
 	stewardPaths,
 	teamExists,
@@ -22,7 +23,7 @@ import {
 } from "../project/paths.js";
 import { withFileLock } from "../project/lock.js";
 import { readRegularFileDetailedSync } from "../workflow/safe-read-file.js";
-import { clearProjectTmpDir } from "../project/tmp-cleanup.js";
+import { clearProjectSandboxCacheDir, clearProjectTmpDir } from "../project/tmp-cleanup.js";
 import { pickLang, type StewardLanguage } from "../i18n/index.js";
 import { departmentLabel, numberedRoster } from "../team/department.js";
 import { loadTeam, writeJsonAtomic } from "../team/team.js";
@@ -1300,46 +1301,119 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 }
 
 function formatBytesCompact(bytes: number): string {
+	if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 	if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 	if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
 	return `${bytes} B`;
 }
 
 /**
- * `/steward clear`: a pure scratch-file cleanup tool (empties `.pi/steward/tmp/` only and touches no team data).
+ * `/steward clear`: scratch-file & optional sandbox toolchain-cache cleanup (touches no team state).
+ * - default / `--tmp` / `tmp`: empties `.pi/steward/tmp/` only (preserves warm build caches).
+ * - `--cache` / `cache`: empties `.pi/steward/sandbox-cache/` (Cargo/Gradle/Go/uv/mypy/pip/npm caches).
+ * - `--all` / `all` (or `--tmp --cache`): empties both `.pi/steward/tmp/` and `.pi/steward/sandbox-cache/`.
  * Clearing team state is owned by `/steward team clear [name] [--force]`.
  */
 export function handleClearCommand(rest: string[], deps: StewardCommandDeps): void {
 	const { ctx } = deps;
 	const lang = langOf(deps);
-	const extra = rest.filter((arg) => arg !== "tmp" && arg !== "--tmp");
+	let cleanTmp = false;
+	let cleanCache = false;
+	const extra: string[] = [];
+	for (const arg of rest) {
+		if (arg === "tmp" || arg === "--tmp") cleanTmp = true;
+		else if (arg === "cache" || arg === "--cache") cleanCache = true;
+		else if (arg === "all" || arg === "--all") {
+			cleanTmp = true;
+			cleanCache = true;
+		} else {
+			extra.push(arg);
+		}
+	}
 	if (extra.length > 0) {
 		notify(ctx,
 			tr(
 				lang,
-				"/steward clear only cleans the project temp directory .pi/steward/tmp/ (no team data is touched); to wipe a team use /steward team clear [name] [--force]",
-				"/steward clear 仅用于清理项目临时目录 .pi/steward/tmp/（不碰任何团队数据）；如需清空团队请用 /steward team clear [名称] [--force]",
+				"/steward clear only cleans .pi/steward/tmp/ (default/--tmp) or .pi/steward/sandbox-cache/ (--cache / --all), touching no team data; to wipe a team use /steward team clear [name] [--force]",
+				"/steward clear 仅用于清理 .pi/steward/tmp/（默认/--tmp）或 .pi/steward/sandbox-cache/（--cache / --all），不碰任何团队数据；如需清空团队请用 /steward team clear [名称] [--force]",
 			),
 			"warning",
 		);
 		return;
 	}
+	if (!cleanTmp && !cleanCache) cleanTmp = true;
+
 	const tmpDir = projectTmpDir(ctx.cwd);
-	const result = clearProjectTmpDir(tmpDir);
-	if (result.removed.length === 0 && result.errors === 0) {
-		notify(ctx, tr(lang, `Temp directory ${tmpDir} is already empty; nothing to clean`, `临时目录 ${tmpDir} 已是空的，无需清理`), "info");
+	const cacheDir = projectSandboxCacheDir(ctx.cwd);
+
+	if (cleanTmp && !cleanCache) {
+		const result = clearProjectTmpDir(tmpDir);
+		if (result.removed.length === 0 && result.errors === 0) {
+			notify(ctx, tr(lang, `Temp directory ${tmpDir} is already empty; nothing to clean`, `临时目录 ${tmpDir} 已是空的，无需清理`), "info");
+			return;
+		}
+		const errNote = result.errors > 0
+			? tr(lang, ` (${result.errors} item(s) failed to clean)`, `（另有 ${result.errors} 项清理失败）`)
+			: "";
+		notify(ctx,
+			tr(
+				lang,
+				`Cleaned temp directory ${tmpDir}: removed ${result.removed.length} item(s), freed ${formatBytesCompact(result.freedBytes)}${errNote}`,
+				`已清理临时目录 ${tmpDir}：删除 ${result.removed.length} 项，释放 ${formatBytesCompact(result.freedBytes)}${errNote}`,
+			),
+			result.errors > 0 ? "warning" : "info",
+		);
 		return;
 	}
-	const errNote = result.errors > 0
-		? tr(lang, ` (${result.errors} item(s) failed to clean)`, `（另有 ${result.errors} 项清理失败）`)
+
+	if (!cleanTmp && cleanCache) {
+		const result = clearProjectSandboxCacheDir(cacheDir);
+		if (result.removed.length === 0 && result.errors === 0) {
+			notify(ctx, tr(lang, `Sandbox cache directory ${cacheDir} is already empty; nothing to clean`, `沙箱缓存目录 ${cacheDir} 已是空的，无需清理`), "info");
+			return;
+		}
+		const errNote = result.errors > 0
+			? tr(lang, ` (${result.errors} item(s) failed to clean)`, `（另有 ${result.errors} 项清理失败）`)
+			: "";
+		notify(ctx,
+			tr(
+				lang,
+				`Cleaned sandbox cache ${cacheDir}: removed ${result.removed.length} item(s), freed ${formatBytesCompact(result.freedBytes)}${errNote}`,
+				`已清理沙箱缓存 ${cacheDir}：删除 ${result.removed.length} 项，释放 ${formatBytesCompact(result.freedBytes)}${errNote}`,
+			),
+			result.errors > 0 ? "warning" : "info",
+		);
+		return;
+	}
+
+	const tmpRes = clearProjectTmpDir(tmpDir);
+	const cacheRes = clearProjectSandboxCacheDir(cacheDir);
+	const totalRemoved = tmpRes.removed.length + cacheRes.removed.length;
+	const totalFreed = tmpRes.freedBytes + cacheRes.freedBytes;
+	const totalErrors = tmpRes.errors + cacheRes.errors;
+	if (totalRemoved === 0 && totalErrors === 0) {
+		notify(
+			ctx,
+			tr(
+				lang,
+				`Temp directory ${tmpDir} and sandbox cache ${cacheDir} are already empty; nothing to clean`,
+				`临时目录 ${tmpDir} 与沙箱缓存 ${cacheDir} 均已是空的，无需清理`,
+			),
+			"info",
+		);
+		return;
+	}
+	const errNote = totalErrors > 0
+		? tr(lang, ` (${totalErrors} item(s) failed to clean)`, `（另有 ${totalErrors} 项清理失败）`)
 		: "";
-	notify(ctx,
+	notify(
+		ctx,
 		tr(
 			lang,
-			`Cleaned temp directory ${tmpDir}: removed ${result.removed.length} item(s), freed ${formatBytesCompact(result.freedBytes)}${errNote}`,
-			`已清理临时目录 ${tmpDir}：删除 ${result.removed.length} 项，释放 ${formatBytesCompact(result.freedBytes)}${errNote}`,
+			`Cleaned temp (${tmpRes.removed.length} item(s), ${formatBytesCompact(tmpRes.freedBytes)}) and sandbox cache (${cacheRes.removed.length} item(s), ${formatBytesCompact(cacheRes.freedBytes)}): freed ${formatBytesCompact(totalFreed)} total${errNote}`,
+			`已清理临时目录（${tmpRes.removed.length} 项，${formatBytesCompact(tmpRes.freedBytes)}）与沙箱缓存（${cacheRes.removed.length} 项，${formatBytesCompact(cacheRes.freedBytes)}）：共释放 ${formatBytesCompact(totalFreed)}${errNote}`,
 		),
-		result.errors > 0 ? "warning" : "info",
+		totalErrors > 0 ? "warning" : "info",
 	);
 }
 

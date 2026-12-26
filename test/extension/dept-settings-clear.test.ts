@@ -697,3 +697,111 @@ it("dept: quoted space-bearing member codenames work and ambiguous unquoted span
 		`the zh ambiguity refusal must follow the configured language: ${JSON.stringify(notices)}`,
 	).toBeTruthy();
 });
+
+it("/steward clear --cache and --all clean .pi/steward/sandbox-cache/ selectively, and /steward team clear reclaims only that team's sandbox cache", async () => {
+	const { createTeamDir, projectSandboxCacheDir, stewardPaths } = __load11;
+	const { ensureDirs } = __load10;
+	const { runStewardCommand } = __load6;
+	const { readdirSync, symlinkSync } = await import("node:fs");
+	const dir = mkdtempSync(join(tmpdir(), "steward-clear-cache-"));
+	const outside = join(dir, "outside-cache-secret.txt");
+	writeFileSync(outside, "KEEP_OUTSIDE_CACHE", "utf8");
+
+	try {
+		const defPaths = stewardPaths(dir, "default");
+		ensureDirs(defPaths);
+		writeFileSync(defPaths.team, JSON.stringify({ members: { w1: { name: "w1", role: "worker" } } }));
+		const alphaPaths = createTeamDir(dir, "alpha");
+		ensureDirs(alphaPaths);
+		writeFileSync(alphaPaths.team, JSON.stringify({ members: { w1: { name: "w1", role: "worker" } } }));
+
+		const cacheRoot = projectSandboxCacheDir(dir);
+		mkdirSync(join(cacheRoot, "default", "w1", "go-build"), { recursive: true });
+		writeFileSync(join(cacheRoot, "default", "w1", "go-build", "a.obj"), "x".repeat(4096));
+		mkdirSync(join(cacheRoot, "alpha", "w1", "cargo-target"), { recursive: true });
+		writeFileSync(join(cacheRoot, "alpha", "w1", "cargo-target", "b.rlib"), "y".repeat(4096));
+		symlinkSync(outside, join(cacheRoot, "ext-link"));
+		writeFileSync(join(defPaths.tmp, "scratch.log"), "tmp-data");
+
+		const notes: Array<{ text: string; level?: string }> = [];
+		const deps = {
+			runtime: {
+				members: () => ["w1"],
+				lines: () => [],
+				costReport: () => [],
+				focus: undefined,
+				focusOn: () => ({ ok: true, who: "boss" }),
+				config: { bossDelivery: "auto", language: "en" },
+				paths: defPaths,
+				blockedByDraft: () => undefined,
+				hireBlock: () => undefined,
+				setTask: () => {},
+				hire: async () => ({ ok: true, message: "" }),
+				fire: async () => ({ ok: true, message: "" }),
+				stopWork: async () => ({ ok: true, message: "" }),
+				pendingApproval: () => undefined,
+				createDepartment: async () => ({ ok: true, message: "" }),
+				appointManager: async () => ({ ok: true, message: "" }),
+				departmentLines: () => [],
+				suspendDepartment: async () => ({ ok: true, message: "" }),
+				recall: async () => ({ ok: true, message: "" }),
+				recalls: () => [],
+				directMembers: () => [],
+				codenameOf: (n: string) => n,
+				stopAndWait: async () => {},
+				worktreeList: () => [],
+				inspectWorktree: () => ({ ok: true, message: "" }),
+				mergeWorktree: () => ({ ok: true, message: "" }),
+				discardWorktree: () => ({ ok: true, message: "" }),
+				discardAllWorktrees: () => ({ ok: true, dropped: 0, droppedIds: [], failed: [], message: "" }),
+			},
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: {
+				cwd: dir,
+				ui: {
+					notify: (text: string, level?: string) => notes.push({ text, level }),
+					confirm: async () => true,
+				},
+			},
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+			currentTeam: () => "default",
+		};
+
+		// 1) Bare `/steward clear` cleans only `tmp/` and preserves warm `sandbox-cache/`.
+		await runStewardCommand("clear", deps as unknown as CommandDeps);
+		expect(readdirSync(defPaths.tmp).length).toBe(0);
+		expect(existsSync(join(cacheRoot, "default", "w1", "go-build", "a.obj"))).toBe(true);
+		expect(existsSync(join(cacheRoot, "alpha", "w1", "cargo-target", "b.rlib"))).toBe(true);
+
+		// 2) `/steward team clear alpha` reclaims `sandbox-cache/alpha` automatically while keeping `sandbox-cache/default`.
+		await runStewardCommand("team clear alpha", deps as unknown as CommandDeps);
+		expect(existsSync(join(cacheRoot, "alpha"))).toBe(false);
+		expect(existsSync(join(cacheRoot, "default", "w1", "go-build", "a.obj"))).toBe(true);
+
+		// 3) `/steward clear --cache` clears `sandbox-cache/` without touching `tmp/` or following symlinks.
+		writeFileSync(join(defPaths.tmp, "keep-tmp.log"), "stay");
+		await runStewardCommand("clear --cache", deps as unknown as CommandDeps);
+		expect(readdirSync(cacheRoot).length).toBe(0);
+		expect(notes.at(-1)?.text).toContain("Cleaned sandbox cache");
+		expect(existsSync(join(defPaths.tmp, "keep-tmp.log"))).toBe(true);
+		expect(readFileSync(outside, "utf8")).toBe("KEEP_OUTSIDE_CACHE");
+		expect(existsSync(defPaths.team)).toBe(true);
+
+		// Repeat `--cache` when empty gives friendly empty message.
+		await runStewardCommand("clear --cache", deps as unknown as CommandDeps);
+		expect(notes.at(-1)?.text).toContain("is already empty");
+
+		// 4) `/steward clear --all` cleans both `tmp/` and `sandbox-cache/` in one command.
+		mkdirSync(join(cacheRoot, "default", "boss"), { recursive: true });
+		writeFileSync(join(cacheRoot, "default", "boss", "c.bin"), "z".repeat(2048));
+		await runStewardCommand("clear --all", deps as unknown as CommandDeps);
+		expect(readdirSync(defPaths.tmp).length).toBe(0);
+		expect(readdirSync(cacheRoot).length).toBe(0);
+		expect(notes.at(-1)?.text).toContain("Cleaned temp");
+		expect(notes.at(-1)?.text).toContain("sandbox cache");
+		await new Promise((r) => setTimeout(r, 40));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -557,11 +557,19 @@ const HELP_ENTRIES = {
 	clear: {
 		group: "cleanup",
 		summary: h("Clear the project temp directory .pi/steward/tmp/ (pure temp-file cleanup, no team data touched)", "清空项目临时目录 .pi/steward/tmp/（纯粹临时文件清理，不动任何团队数据）"),
-		usage: [h("/steward clear", "/steward clear")],
+		usage: [
+			h("/steward clear [--tmp]", "/steward clear [--tmp]"),
+			h("/steward clear --cache", "/steward clear --cache"),
+			h("/steward clear --all", "/steward clear --all"),
+		],
 		details: [
 			h(
-				"Immediately deletes every temp log, verification script and intermediate artifact under `.pi/steward/tmp/` (the empty `tmp/` directory itself is kept).",
-				"立刻删除 `.pi/steward/tmp/` 内的全部临时日志、验证脚本与中间产物（保留空 `tmp/` 目录本身）。",
+				"Default (`/steward clear` / `--tmp`): immediately deletes every temp log, verification script and intermediate artifact under `.pi/steward/tmp/` (the empty `tmp/` directory itself is kept).",
+				"默认（`/steward clear` / `--tmp`）：立刻删除 `.pi/steward/tmp/` 内的全部临时日志、验证脚本与中间产物（保留空 `tmp/` 目录本身）。",
+			),
+			h(
+				"`--cache` (or `cache`): clears the per-team/per-member Linux sandbox toolchain caches under `.pi/steward/sandbox-cache/` (Go, Cargo, Gradle, mypy, uv, pip, npm); `--all` (or `all`) clears both `tmp/` and `sandbox-cache/`. Departed temporary members and wiped/deleted teams also reclaim their own cache automatically.",
+				"`--cache`（或 `cache`）：清空 `.pi/steward/sandbox-cache/` 下按团队/成员隔离的 Linux 沙箱构建缓存（Go、Cargo、Gradle、mypy、uv、pip、npm）；`--all`（或 `all`）同时清理 `tmp/` 与 `sandbox-cache/`。临时成员自动离职以及清空/删除团队时也会自动回收对应的沙箱缓存。",
 			),
 			h(
 				"Background sweeps also clear entries untouched for over 24 hours periodically (oldest first once total size passes 200 MiB; entries active within the last hour are kept).",

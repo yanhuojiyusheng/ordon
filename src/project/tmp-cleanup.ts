@@ -730,25 +730,24 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 	return result;
 }
 
-/** Manually empty all entries in the project-shared temp directory `.pi/steward/tmp/` (keeps the empty `tmp/` directory itself, never follows symlinks). Lock protection is deliberately absent: this is the user's explicit destructive `/steward clear --tmp`, unlike the silent background sweep. */
-export function clearProjectTmpDir(tmpDir: string): { removed: string[]; freedBytes: number; errors: number } {
+function clearManagedDirEntries(dir: string): { removed: string[]; freedBytes: number; errors: number } {
 	const out = { removed: [] as string[], freedBytes: 0, errors: 0 };
 	let dirStat: ReturnType<typeof lstatSync>;
 	try {
-		dirStat = lstatSync(tmpDir);
+		dirStat = lstatSync(dir);
 	} catch {
 		return out;
 	}
 	if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return out;
 	let names: string[];
 	try {
-		names = readdirSync(tmpDir);
+		names = readdirSync(dir);
 	} catch {
 		out.errors += 1;
 		return out;
 	}
 	for (const name of names) {
-		const fullPath = join(tmpDir, name);
+		const fullPath = join(dir, name);
 		const meta = inspectProjectTmpEntry(fullPath);
 		try {
 			rmSync(fullPath, { recursive: true, force: true });
@@ -759,4 +758,14 @@ export function clearProjectTmpDir(tmpDir: string): { removed: string[]; freedBy
 		}
 	}
 	return out;
+}
+
+/** Manually empty all entries in the project-shared temp directory `.pi/steward/tmp/` (keeps the empty `tmp/` directory itself, never follows symlinks). Lock protection is deliberately absent: this is the user's explicit destructive `/steward clear --tmp`, unlike the silent background sweep. */
+export function clearProjectTmpDir(tmpDir: string): { removed: string[]; freedBytes: number; errors: number } {
+	return clearManagedDirEntries(tmpDir);
+}
+
+/** Manually empty all entries in the project sandbox toolchain cache directory `.pi/steward/sandbox-cache/` (keeps the empty directory itself, never follows symlinks). Used by `/steward clear --cache` / `--all`. */
+export function clearProjectSandboxCacheDir(cacheDir: string): { removed: string[]; freedBytes: number; errors: number } {
+	return clearManagedDirEntries(cacheDir);
 }

@@ -387,6 +387,7 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
   active-team                     # 当前激活团队指针（默认 default）
   roster-version/<name>.json      # 各团队单调递增花名册版本戳：跨 `team clear` 保留，防止清空前的旧会话把过期花名册写回
   tmp/                            # 项目共享临时目录（临时日志/验证产物；后台按 24h TTL 与 200 MiB 上限自动清扫并保护活锁条目，也可用 /steward clear 手动清空）
+  sandbox-cache/<team-name>/<member>/  # 按团队/成员隔离的 Linux bwrap 工具链构建缓存（Cargo/Gradle/Go/uv/mypy/pip/npm；临时成员离职与团队清空/删除时自动回收，也可用 /steward clear --cache / --all 手动清理）
   teams/<name>/                   # 所有团队统一存放于此（未取名的默认团队即 teams/default/）
     agents/                       # boss.md、角色覆盖 <role>.md 与成员专属人设 <name>.md（可改）
     board.md                      # 根共享看板：boss 写，直属成员与一级部长看（超 800 字截断）
@@ -421,7 +422,7 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 .pi/steward-locks/teams/<name>/   # 跨进程状态锁与 checkout 锁（进程退出自动释放，clear 保留）
 ```
 
-一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。支持多团队并行维护：所有团队统一隔离在 `.pi/steward/teams/<name>/`（未取名的默认团队在 `.pi/steward/teams/default/`，各自独立保存 `team.json`、会话、任务账本、worktree 及 `logs/` 下的 `metrics.jsonl`、`token-trace.jsonl`、`timeline.jsonl`、`task-history.jsonl`；锁目录统一隔离在 `.pi/steward-locks/teams/<name>/`）。配置支持三层继承（全局 `~/.pi/steward/config.json` → 项目 `.pi/steward/config.json` → 团队专属 `teams/<name>/config.json`）。只有用户可通过 `/steward team` 或环境变量 `PI_STEWARD_TEAM=<name>` 切换团队（多终端可各自绑定不同团队，切走时自动 `pause` 原团队运行中任务、切回可 `resume`），对 boss 完全透明；`/steward clear` 仅清理 `.pi/steward/tmp/` 临时文件，清空指定或当前团队状态请使用 `/steward team clear [名称] [--force]`（绝不误删项目级配置或其他团队数据与日志）。
+一个项目目录一套 `.pi/steward/`；两个 boss 之间不共享状态。支持多团队并行维护：所有团队统一隔离在 `.pi/steward/teams/<name>/`（未取名的默认团队在 `.pi/steward/teams/default/`，各自独立保存 `team.json`、会话、任务账本、worktree 及 `logs/` 下的 `metrics.jsonl`、`token-trace.jsonl`、`timeline.jsonl`、`task-history.jsonl`；锁目录统一隔离在 `.pi/steward-locks/teams/<name>/`）。配置支持三层继承（全局 `~/.pi/steward/config.json` → 项目 `.pi/steward/config.json` → 团队专属 `teams/<name>/config.json`）。只有用户可通过 `/steward team` 或环境变量 `PI_STEWARD_TEAM=<name>` 切换团队（多终端可各自绑定不同团队，切走时自动 `pause` 原团队运行中任务、切回可 `resume`），对 boss 完全透明；`/steward clear` 默认清理 `.pi/steward/tmp/` 临时文件（`--cache` 清理 `.pi/steward/sandbox-cache/`，`--all` 同时清理两者，不碰任何团队数据），清空指定或当前团队状态请使用 `/steward team clear [名称] [--force]`（绝不误删项目级配置或其他团队数据与日志）。
 
 ## 默认配置
 
