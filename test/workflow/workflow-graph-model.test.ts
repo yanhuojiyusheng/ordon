@@ -1250,4 +1250,242 @@ describe("v3 edge parser & connected component compiler", () => {
 			),
 		).toThrow(/cannot combine cancelRest: true with onFail: "collect"/);
 	});
+
+	it("expands named presets via nodes[id].use at compile time without contaminating writer, run, join, or collector nodes", () => {
+		const payload = {
+			presets: {
+				blind: {
+					target: "review-pool",
+					independent: true,
+					instructions: "Report only reproducible findings with exact file:line evidence.",
+					context: "Check against baseline spec.",
+					files: ["docs/spec.md", "docs/rubric.md"],
+				},
+				review: {
+					target: "r1",
+					readOnly: true,
+					refs: ["wf-spec:brief"],
+					files: ["docs/spec.md"],
+				},
+			},
+			nodes: {
+				fix: { target: "w1", goal: "Implement fix", writeScope: ["src/a.ts"] },
+				checks: { run: ["node -e 'process.exit(0)'"] },
+				graph: { use: "blind", goal: "Audit graph engine", files: ["docs/spec.md", "src/graph.ts"], context: "Focus on lock timeout." },
+				rack: { use: "blind", goal: "Audit rack", files: [] },
+				style: { use: "review", goal: "Review style", refs: ["wf-spec:brief", "wf-notes:risks"], target: "r2" },
+				barrier: { join: "all" as const },
+				collect: { target: "r1", goal: "Synthesize findings" },
+			},
+			edges: ["fix -> checks -> {graph, rack, style} -> barrier -> collect"],
+		};
+
+		expect(Value.Check(bossCreateWfParametersSchema, payload)).toBe(true);
+		expect(Value.Check(memberCreateWfParametersSchema, payload)).toBe(true);
+
+		const norm = normalizeCreateWfRequest(payload, { allowBossRoot: true });
+		expect(norm.mode).toBe("graph");
+		if (norm.mode !== "graph") return;
+
+		// Preset-backed nodes get expanded cleanly; unreferenced nodes stay completely untouched.
+		expect(norm.nodes.fix).toEqual({ target: "w1", goal: "Implement fix", writeScope: ["src/a.ts"] });
+		expect(norm.nodes.checks).toEqual({ run: ["node -e 'process.exit(0)'"] });
+		expect(norm.nodes.barrier).toEqual({ join: "all" });
+		expect(norm.nodes.collect).toEqual({ target: "r1", goal: "Synthesize findings" });
+
+		expect(norm.nodes.graph).toEqual({
+			target: "review-pool",
+			goal: "Audit graph engine",
+			independent: true,
+			files: ["docs/spec.md", "docs/rubric.md", "src/graph.ts"],
+			context:
+				"[SHARED REQUIREMENTS]\nReport only reproducible findings with exact file:line evidence.\n\nCheck against baseline spec.\n\nFocus on lock timeout.",
+		});
+		// Explicit `files: []` clears preset files cleanly.
+		expect(norm.nodes.rack?.files).toEqual([]);
+		expect(norm.nodes.rack?.target).toBe("review-pool");
+		expect(norm.nodes.rack?.independent).toBe(true);
+		// Node scalar `target` overrides preset `target`; `refs` merge & deduplicate.
+		expect(norm.nodes.style?.target).toBe("r2");
+		expect(norm.nodes.style?.readOnly).toBe(true);
+		expect(norm.nodes.style?.refs).toEqual(["wf-spec:brief", "wf-notes:risks"]);
+
+		const [comp] = compileWorkflowComponents({ nodes: norm.nodes, edges: norm.edges }, compileOpts());
+		expect(comp?.nodes.graph?.independent).toBe(true);
+		expect(comp?.nodes.graph?.pipe).toBe("none");
+		expect(comp?.nodes.collect?.independent).toBeUndefined();
+		expect(comp?.nodes.collect?.pipe).toBe("summary");
+		expect(comp?.nodes.checks?.kind).toBe("run");
+		expect(comp?.nodes.barrier?.kind).toBe("join");
+	});
+
+	it("fails closed on forbidden preset fields, unused/unknown presets, non-agent preset use, and clean-room independent violations", () => {
+		// Forbidden fields inside presets
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { w: { target: "w1", writeScope: ["src/a.ts"] } as never },
+					nodes: { a: { use: "w", goal: "Edit" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/cannot declare writeScope/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { w: { target: "w1", goal: "Fixed" } as never },
+					nodes: { a: { use: "w", goal: "Edit" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/cannot declare goal/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { w: { target: "w1", instruction: "typo" } as never },
+					nodes: { a: { use: "w", goal: "Edit" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/unknown field "instruction"/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { w: { target: "boss" } },
+					nodes: { a: { use: "w", goal: "Edit" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/forbidden inside presets/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { a: { target: "r1" }, b: { use: "a" } as never },
+					nodes: { n: { use: "b", goal: "Run" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/cannot nest "use"/);
+
+		// Unused preset, unknown preset with typo suggestion, and missing top-level presets
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { blind: { target: "e1", independent: true } },
+					nodes: { a: { target: "r1", goal: "Forgot use" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/Unused preset.*"blind"/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { blind: { target: "e1", independent: true } },
+					nodes: { a: { use: "blnd", goal: "Typo" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/unknown preset "blnd".*did you mean "blind"/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{ nodes: { a: { use: "blind", goal: "No presets" } } },
+				{ allowBossRoot: true },
+			),
+		).toThrow(/requires top-level presets/);
+
+		// Non-agent nodes cannot use presets
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { blind: { target: "e1", independent: true } },
+					nodes: { c: { use: "blind", run: ["echo ok"] } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/cannot combine run with use/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { shared: { instructions: "Common rule" } },
+					nodes: { j: { use: "shared", join: "all" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/requires an Agent target.*pure 0-token join nodes cannot use presets/);
+
+		// Clean-room `independent: true` guards (preset-level, node+preset merge, and direct compileNode)
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { bad: { target: "e1", independent: true, refs: ["wf-1"] } },
+					nodes: { a: { use: "bad", goal: "Check" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/independent: true clean-room presets cannot declare refs/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { bad: { target: "e1", independent: true, pipe: "full" } },
+					nodes: { a: { use: "bad", goal: "Check" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/independent: true clean-room presets require pipe="none"/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { rev: { target: "r1", refs: ["wf-1"], pipe: "full" } },
+					nodes: { a: { use: "rev", independent: true, goal: "Check" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/cannot inherit pipe="full" from preset "rev"/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{
+					presets: { rev: { target: "r1", refs: ["wf-1"] } },
+					nodes: { a: { use: "rev", independent: true, goal: "Check" } },
+				},
+				{ allowBossRoot: true },
+			),
+		).toThrow(/cannot inherit refs from preset "rev"/);
+		// Explicit `refs: []` opts out of preset refs cleanly.
+		const clearedRefs = normalizeCreateWfRequest(
+			{
+				presets: { rev: { target: "e1", refs: ["wf-1"], instructions: "Stay factual." } },
+				nodes: { a: { use: "rev", independent: true, refs: [], goal: "Check" } },
+			},
+			{ allowBossRoot: true },
+		);
+		expect(clearedRefs.mode).toBe("graph");
+		if (clearedRefs.mode === "graph") expect(clearedRefs.nodes.a?.refs).toEqual([]);
+
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { a: { target: "e1", independent: true, pipe: "full" } } },
+				compileOpts(),
+			),
+		).toThrow(/independent: true clean-room nodes require pipe="none"/);
+
+		// Presets forbidden without nodes (single shortcut, boss root, fromWfId/wfId without nodes)
+		expect(() =>
+			normalizeCreateWfRequest(
+				{ target: "w1", goal: "One", presets: { p: { instructions: "Rule" } } },
+				{ allowBossRoot: true },
+			),
+		).toThrow(/only supported with nodes/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{ fromWfId: "wf-old", presets: { p: { instructions: "Rule" } } },
+				{ allowBossRoot: true },
+			),
+		).toThrow(/requires nodes/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{ wfId: "wf-old", presets: { p: { instructions: "Rule" } } },
+				{ allowBossRoot: true },
+			),
+		).toThrow(/requires nodes/);
+	});
 });

@@ -1502,6 +1502,9 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 	if (independent && input.contextMode === "continue") {
 		throw new Error(`Agent node "${id}": independent: true cannot be combined with contextMode: "continue".`);
 	}
+	if (independent && input.pipe !== undefined && input.pipe !== "none") {
+		throw new Error(`Agent node "${id}": independent: true clean-room nodes require pipe="none" (got "${input.pipe}").`);
+	}
 	if (!goal && !independent) throw new Error(`Agent node "${id}" requires goal (unless independent: true).`);
 	if (input.integration !== undefined) throw new Error(`Agent node "${id}" cannot set integration (run nodes only).`);
 	const readOnly =

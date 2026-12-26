@@ -9,6 +9,7 @@ import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../../team/pool.js"
 import { findMember } from "../../team/team.js";
 import type { Team } from "../../team/types.js";
 import {
+	expandNodesWithPresets,
 	normalizeCreateWfRequest,
 	type BossCreateWfParams,
 	type MemberCreateWfParams,
@@ -744,7 +745,11 @@ export async function createWfForHost(
 					};
 				}
 			}
-			finalNodes = mergePartialWorkflowNodes(baseNodes, req.nodes);
+			try {
+				finalNodes = mergePartialWorkflowNodes(baseNodes, req.nodes, req.presets, req.nodeUses);
+			} catch (error) {
+				return { ok: false, message: `Refused: ${(error as Error).message}` };
+			}
 		} else {
 			finalNodes = baseNodes;
 			const overrideKeys: string[] = [];
@@ -812,6 +817,7 @@ export async function createWfForHost(
 			...(finalEdges?.length ? { edges: finalEdges } : {}),
 			...(finalOutput?.length ? { output: finalOutput } : {}),
 			...(req.overrideManager ? { overrideManager: true } : {}),
+			...(req.includeDeptChanges !== undefined ? { includeDeptChanges: req.includeDeptChanges } : {}),
 			...(req.preview ? { preview: true } : {}),
 		};
 	}
@@ -823,6 +829,7 @@ export async function createWfForHost(
 
 	// Partial-patch rework: when `wfId` is given with `nodes` whose keys all exist in `reworkExisting` and
 	// `edges`/`output` are omitted, merge patched fields onto the existing nodes and inherit all unmentioned nodes + edges!
+	let mergedReworkPartialPatch = false;
 	if (
 		reworkExisting &&
 		!req.isSingleShortcut &&
@@ -834,14 +841,33 @@ export async function createWfForHost(
 		const actorReadScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : findMember(team, actor)?.role);
 		if (actorReadScope.canOwnWorkflow(reworkExisting)) {
 			const base = cloneLiveWorkflowDefinitionNodes(reworkExisting);
-			const mergedNodes = mergePartialWorkflowNodes(base.nodes, req.nodes);
+			try {
+				const mergedNodes = mergePartialWorkflowNodes(base.nodes, req.nodes, req.presets, req.nodeUses);
+				req = {
+					...req,
+					...(req.name ? {} : base.name ? { name: base.name } : {}),
+					nodes: mergedNodes,
+					presets: undefined,
+					nodeUses: undefined,
+					...(base.edges?.length ? { edges: base.edges } : {}),
+					...(base.output?.length ? { output: base.output } : {}),
+				};
+				mergedReworkPartialPatch = true;
+			} catch (error) {
+				return { ok: false, message: `Refused: ${(error as Error).message}` };
+			}
+		}
+	}
+	if (!mergedReworkPartialPatch && req.presets && req.nodeUses) {
+		try {
 			req = {
 				...req,
-				...(req.name ? {} : base.name ? { name: base.name } : {}),
-				nodes: mergedNodes,
-				...(base.edges?.length ? { edges: base.edges } : {}),
-				...(base.output?.length ? { output: base.output } : {}),
+				nodes: expandNodesWithPresets(req.nodes, req.presets, req.nodeUses),
+				presets: undefined,
+				nodeUses: undefined,
 			};
+		} catch (error) {
+			return { ok: false, message: `Refused: ${(error as Error).message}` };
 		}
 	}
 	const canon = canonicalizeNodes(

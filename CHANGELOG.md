@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **Named Compile-Time Workflow Presets (`create_wf({ presets, nodes: { id: { use } } })`)**: Added reusable named Agent step `presets` referenced explicitly by nodes via `use: "<presetName>"` across fresh graphs, same-`wfId` partial-patch/reshape rework, and live/archived `fromWfId` template clones (`src/tools/wf-schema.ts`, `src/workflow/graph/context.ts`, `src/workflow/graph/create-wf.ts`, `src/workflow/graph-model.ts`):
+  - Expands cleanly at compile time with zero runtime state-machine overhead and zero contamination of `{ run }`, `{ join }`, or unreferenced nodes in mixed workflows (e.g., `fix -> checks -> {g1..g6}(use: "blind") -> collect`);
+  - Merges with `node > preset > cloned base` scalar precedence, prepends dispatcher-authored creation-time `instructions` as `[SHARED REQUIREMENTS]` before `context` (safe for `independent: true` clean-room nodes without leaking `[BOARD]`/`[FACTS]` or upstream outputs), and merges/deduplicates `files` and `refs` (supporting explicit `files: []`/`refs: []` and `context: ""` clears);
+  - Enforces fail-closed safety guards forbidding `writeScope`/`goal`/`title`/`run`/`join`/nested `use` in presets, rejecting unused or unknown presets (with Levenshtein typo hints), and enforcing `independent: true` clean-room isolation (including rejecting `pipe !== "none"` in `compileNode` while cleanly dropping stale template `pipe`/`contextMode` when upgrading a cloned node to `independent: true`).
+
 ### Changed
 
 - Restructured the shared `org-axioms.md` prompt partial around a scannable pre-dispatch decision checklist (`Independent work → parallel branches`, `Known handoffs → workflow edges`, `Interchangeable executors → pools`, `Recurring local decisions → managers`, `Repeated capabilities → standing teams`, `One-off bursts → temporary: true`), emphasizing independent ongoing decision loops as the primary department criterion while keeping `directSpanRemindThreshold` as a secondary span guardrail.

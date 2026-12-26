@@ -29,6 +29,7 @@ import {
 import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../../team/pool.js";
 import { findMember } from "../../team/team.js";
 import type { Role, Team } from "../../team/types.js";
+import { applyPresetToNode, type NormalizedWfPreset } from "../../tools/wf-schema.js";
 import type { AcceptanceCheckResult } from "../acceptance.js";
 import { computeIntegrationDrift } from "../acceptance-runner.js";
 import {
@@ -216,18 +217,28 @@ export function cloneLiveWorkflowDefinitionNodes(existing: GraphWorkflowRecord):
 export function mergePartialWorkflowNodes(
 	baseNodes: Record<string, GraphNodeInput>,
 	patchNodes: Record<string, GraphNodeInput>,
+	presets?: Record<string, NormalizedWfPreset>,
+	nodeUses?: Record<string, string>,
 ): Record<string, GraphNodeInput> {
 	const merged: Record<string, GraphNodeInput> = Object.create(null);
 	for (const [nid, base] of Object.entries(baseNodes)) {
 		merged[nid] = {
 			...base,
 			...(base.files ? { files: [...base.files] } : {}),
+			...(base.refs ? { refs: [...base.refs] } : {}),
 			...(base.writeScope ? { writeScope: [...base.writeScope] } : {}),
 			...(Array.isArray(base.run) ? { run: [...base.run] } : {}),
 		};
 	}
 	for (const [nid, patch] of Object.entries(patchNodes)) {
 		const base = merged[nid];
+		const useName = nodeUses && Object.hasOwn(nodeUses, nid) ? nodeUses[nid] : undefined;
+		if (useName) {
+			const preset = presets && Object.hasOwn(presets, useName) ? presets[useName] : undefined;
+			if (!preset) throw new Error(`Node "${nid}": unknown preset "${useName}".`);
+			merged[nid] = applyPresetToNode(nid, patch, useName, preset, base);
+			continue;
+		}
 		if (!base) {
 			merged[nid] = { ...patch };
 			continue;
@@ -267,7 +278,13 @@ export function mergePartialWorkflowNodes(
 		if (patch.readOnly !== undefined) next.readOnly = patch.readOnly;
 		if (patch.isolate !== undefined) next.isolate = patch.isolate;
 		if (patch.contextMode !== undefined) next.contextMode = patch.contextMode;
-		if (patch.independent !== undefined) next.independent = patch.independent;
+		if (patch.independent !== undefined) {
+			next.independent = patch.independent;
+			if (patch.independent === true && base.independent !== true) {
+				if (patch.pipe === undefined && next.pipe && next.pipe !== "none") delete next.pipe;
+				if (patch.contextMode === undefined && next.contextMode === "continue") delete next.contextMode;
+			}
+		}
 		if (patch.pipe !== undefined) next.pipe = patch.pipe;
 		if (patch.integration !== undefined) next.integration = patch.integration;
 		if (patch.join !== undefined) next.join = patch.join;

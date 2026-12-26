@@ -13,6 +13,7 @@ import {
 	MAX_LOOP_BOUND,
 	MAX_RUN_COMMANDS,
 	MAX_WORKFLOW_REFS,
+	levenshtein,
 	type GraphEdgeInput,
 	type GraphJoinOnFailMode,
 	type GraphJoinPolicy,
@@ -21,6 +22,9 @@ import {
 } from "../workflow/graph-model.ts";
 
 export { parseWriteScopeShorthand };
+
+export const MAX_GRAPH_PRESETS = 32;
+export const PRESET_NAME_RE = /^[A-Za-z0-9._-]{1,48}$/;
 
 /** Compact string-shorthand writeScope schema shared by `create_wf` and `update_wf`. */
 export const writeScopeShorthandSchema = Type.Array(Type.String({ minLength: 1 }), {
@@ -99,36 +103,100 @@ const joinPolicySchema = Type.Union(
 	},
 );
 
-export const wfNodeInputSchema = Type.Object(
+const wfNodeInputProps = {
+	...makeAgentStepProps(
+		true,
+		'Member, in-scope pool, or department (first-class composite node: its manager can plan, run internal sub-workflows, and integrate inside shared wt/<wfId>; no "owner"/"boss")',
+	),
+	run: Type.Optional(runCommandsSchema),
+	integration: Type.Optional(
+		Type.Enum(["on-overlap", "always", "never"], {
+			description: "[run] Trial-merge check if base branch advanced",
+		}),
+	),
+	join: Type.Optional(joinPolicySchema),
+	cancelRest: Type.Optional(
+		Type.Boolean({
+			description:
+				"With join: cancel remaining in-flight upstream branches as soon as join passes (race/quorum) or fails (fail-fast)",
+		}),
+	),
+	onFail: Type.Optional(
+		Type.Enum(["collect", "cancel", "drain"], {
+			description:
+				'With join: failure handling while siblings are still running — "collect" (wait for all), "cancel" (abort remaining), or "drain" (re-enter rework immediately while remaining finish on pinned @cN snapshot and steer late findings)',
+		}),
+	),
+	pipe: Type.Optional(pipeSchema),
+};
+
+export const wfNodeInputSchema = Type.Object(wfNodeInputProps, {
+	description:
+		'An Agent step ({ target, goal, ... }), a host 0-token shell gate ({ run: string | string[], integration? }), or a 0-token barrier/quorum/race gate ({ join: "all" | "any" | K, cancelRest? }).',
+});
+
+export const wfPresetSchema = Type.Object(
 	{
-		...makeAgentStepProps(
-			true,
-			'Member, in-scope pool, or department (first-class composite node: its manager can plan, run internal sub-workflows, and integrate inside shared wt/<wfId>; no "owner"/"boss")',
-		),
-		run: Type.Optional(runCommandsSchema),
-		integration: Type.Optional(
-			Type.Enum(["on-overlap", "always", "never"], {
-				description: "[run] Trial-merge check if base branch advanced",
+		target: Type.Optional(
+			Type.String({
+				minLength: 1,
+				description: 'Default executor (member, in-scope pool, or department; no "boss"/"owner")',
 			}),
 		),
-		join: Type.Optional(joinPolicySchema),
-		cancelRest: Type.Optional(
+		instructions: Type.Optional(
+			Type.String({
+				minLength: 1,
+				description:
+					"Static creation-time shared requirements prepended to referencing nodes' context as [SHARED REQUIREMENTS] (dispatcher-authored only; safe with independent: true, never pulls [BOARD]/[FACTS] or upstream outputs)",
+			}),
+		),
+		context: Type.Optional(
+			Type.String({
+				description: "Additional static shared facts prepended before referencing nodes' own context",
+			}),
+		),
+		files: Type.Optional(
+			Type.Array(Type.String(), {
+				description: "Shared read-only reference paths merged and deduplicated before node.files",
+			}),
+		),
+		refs: Type.Optional(
+			Type.Array(Type.String({ minLength: 1 }), {
+				maxItems: MAX_WORKFLOW_REFS,
+				description:
+					'Shared cross-workflow deliverable refs merged and deduplicated before node.refs (forbidden if preset or referencing node has independent: true)',
+			}),
+		),
+		readOnly: Type.Optional(Type.Boolean({ description: "Default readOnly flag" })),
+		independent: Type.Optional(
 			Type.Boolean({
-				description:
-					"With join: cancel remaining in-flight upstream branches as soon as join passes (race/quorum) or fails (fail-fast)",
+				description: 'Default clean-room independent flag (forces pipe="none" and strips [BOARD]/[FACTS])',
 			}),
 		),
-		onFail: Type.Optional(
-			Type.Enum(["collect", "cancel", "drain"], {
-				description:
-					'With join: failure handling while siblings are still running — "collect" (wait for all), "cancel" (abort remaining), or "drain" (re-enter rework immediately while remaining finish on pinned @cN snapshot and steer late findings)',
-			}),
-		),
+		contextMode: Type.Optional(contextModeSchema),
 		pipe: Type.Optional(pipeSchema),
+		isolate: Type.Optional(Type.Boolean({ description: "Default worktree isolation flag" })),
 	},
 	{
 		description:
-			'An Agent step ({ target, goal, ... }), a host 0-token shell gate ({ run: string | string[], integration? }), or a 0-token barrier/quorum/race gate ({ join: "all" | "any" | K, cancelRest? }).',
+			'Named reusable Agent step preset referenced by nodes via use: "<presetName>". Compile-time expanded into each referencing node; never accepts writeScope, goal, title, run, join, or nested use.',
+	},
+);
+
+export const wfCreateNodeInputSchema = Type.Object(
+	{
+		use: Type.Optional(
+			Type.String({
+				minLength: 1,
+				description:
+					'Preset name from top-level presets to inherit Agent defaults, shared instructions, and files from (Agent steps only; node fields override scalars, instructions prepend to context, files/refs merge and deduplicate; pass files:[]/refs:[] or context:"" to clear)',
+			}),
+		),
+		...wfNodeInputProps,
+	},
+	{
+		description:
+			'An Agent step ({ target, goal, use?, ... }), a host 0-token shell gate ({ run: string | string[], integration? }), or a 0-token barrier/quorum/race gate ({ join: "all" | "any" | K, cancelRest? }).',
 	},
 );
 
@@ -184,7 +252,7 @@ const outputSchema = Type.Union(
 
 const commonCreateWfProps = {
 	nodes: Type.Optional(
-		Type.Record(Type.String(), wfNodeInputSchema, {
+		Type.Record(Type.String(), wfCreateNodeInputSchema, {
 			description:
 				"[graph] Map of nodeId -> Agent step | { run } gate. Disconnected subgraphs launch parallel independent workflows; connected read-only branches run in parallel, while connected writers share one wt/<wfId> serially or on opposite pass/fail branches.",
 		}),
@@ -196,6 +264,12 @@ const commonCreateWfProps = {
 		}),
 	),
 	output: Type.Optional(outputSchema),
+	presets: Type.Optional(
+		Type.Record(Type.String(), wfPresetSchema, {
+			description:
+				'[graph] Named reusable Agent step presets referenced explicitly via nodes[id].use (compile-time expanded; works in fresh graphs, rework, and fromWfId clones; skips unreferenced { run }/{ join }/other nodes cleanly; forbids writeScope/goal/title/run/join).',
+		}),
+	),
 	wfId: Type.Optional(
 		Type.String({
 			minLength: 1,
@@ -247,8 +321,24 @@ export const memberCreateWfParametersSchema = Type.Object({
 export type BossCreateWfParams = Static<typeof bossCreateWfParametersSchema>;
 export type MemberCreateWfParams = Static<typeof memberCreateWfParametersSchema>;
 export type WfNodeInput = Static<typeof wfNodeInputSchema>;
+export type WfCreateNodeInput = Static<typeof wfCreateNodeInputSchema>;
+export type WfPresetInput = Static<typeof wfPresetSchema>;
 export type WfEdgeObjectInput = Static<typeof wfEdgeObjectSchema>;
 export type WfEdgeInput = Static<typeof wfEdgeInputSchema>;
+
+/** Validated, compile-time Agent preset ready to expand into referencing nodes. */
+export interface NormalizedWfPreset {
+	target?: string;
+	instructions?: string;
+	context?: string;
+	files?: string[];
+	refs?: string[];
+	readOnly?: boolean;
+	independent?: boolean;
+	contextMode?: ContextMode;
+	pipe?: GraphPipeMode;
+	isolate?: boolean;
+}
 
 // ---------------------------------------------------------------------------
 // update_wf / finish_wf / get_wf schemas
@@ -570,8 +660,8 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 	const snippetPrefix = scope === "boss" ? "Launch/rework workflows" : "Launch/rework department workflows";
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {
-		description: `[model-only] Launch ${noun} or rework/reshape a returned wfId (round N+1 on its wt/<wfId>). Two exclusive forms: (1) graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes) — disconnected subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>; use disconnected nodes for parallel write departments), while connected graphs (serial stages, multi-input joins, pass/fail branches, 0-token { run } gates, and max=1..5 bounded cycles) share one wt/<wfId> with 0 superior wake-ups. Any node target may be a member, pool, or whole department whose manager sub-orchestrates inside wt/<wfId>, e.g. { nodes: { produce: { target: "department-a", goal: "Produce and integrate the requested result." }, evaluate: { target: "evaluation-pool", goal: "Independently evaluate the result.", independent: true } }, edges: ["produce -> evaluate", "evaluate -> produce (fail, max=2)"] }; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}.`,
-		promptSnippet: `${snippetPrefix}: { nodes, edges } graph (parallel subgraphs, composite dept nodes, joins, branches, { run } gates & bounded loops) or { target, goal } shortcut${snippetTail}.`,
+		description: `[model-only] Launch ${noun} or rework/reshape a returned wfId (round N+1 on its wt/<wfId>). Two exclusive forms: (1) graph workspace { nodes, edges?, output?, presets? } (no "owner"/"boss" nodes) — disconnected subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>; use disconnected nodes for parallel write departments), while connected graphs (serial stages, multi-input joins, pass/fail branches, 0-token { run } gates, and max=1..5 bounded cycles) share one wt/<wfId> with 0 superior wake-ups. Reuse repeated Agent defaults/shared instructions via presets + nodes[id].use (works with fresh graphs, rework, and fromWfId clones without affecting { run }/{ join } or other nodes). Any node target may be a member, pool, or whole department whose manager sub-orchestrates inside wt/<wfId>, e.g. { nodes: { produce: { target: "department-a", goal: "Produce and integrate the requested result." }, evaluate: { target: "evaluation-pool", goal: "Independently evaluate the result.", independent: true } }, edges: ["produce -> evaluate", "evaluate -> produce (fail, max=2)"] }; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}.`,
+		promptSnippet: `${snippetPrefix}: { nodes, edges, presets? } graph (parallel subgraphs, composite dept nodes, joins, branches, { run } gates & bounded loops) or { target, goal } shortcut${snippetTail}.`,
 	};
 }
 
@@ -654,12 +744,530 @@ const TOP_SINGLE_ONLY_KEYS = [
 ] as const;
 
 const BOSS_SELF_TARGETS = new Set(["boss", "self", "me"]);
+const RESERVED_PRESET_NAMES = new Set(["__proto__", "constructor", "prototype"]);
+const ALLOWED_PRESET_KEYS = new Set([
+	"target",
+	"instructions",
+	"context",
+	"files",
+	"refs",
+	"readOnly",
+	"independent",
+	"contextMode",
+	"pipe",
+	"isolate",
+]);
+const VALID_CONTEXT_MODES = new Set<string>(["continue", "fresh", "distilled"]);
+const VALID_PIPE_MODES = new Set<string>(["summary", "full", "none"]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
-/** Fail-closed guard rejecting legacy/unknown keys in `create_wf` input (top-level and `nodes{}`). */
+function dedupeTrimmedStrings(items: readonly string[]): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of items) {
+		const clean = String(raw).trim();
+		if (!clean || seen.has(clean)) continue;
+		seen.add(clean);
+		out.push(clean);
+	}
+	return out;
+}
+
+function mergePresetStringList(
+	presetList: readonly string[] | undefined,
+	patchList: readonly string[] | undefined,
+	baseList: readonly string[] | undefined,
+): string[] | undefined {
+	if (patchList !== undefined) {
+		if (patchList.length === 0) return [];
+		return dedupeTrimmedStrings([...(presetList ?? []), ...patchList]);
+	}
+	if (presetList !== undefined || baseList !== undefined) {
+		return dedupeTrimmedStrings([...(presetList ?? []), ...(baseList ?? [])]);
+	}
+	return undefined;
+}
+
+function validateAndNormalizePresets(rawPresets: unknown): Record<string, NormalizedWfPreset> {
+	if (!isPlainObject(rawPresets)) {
+		throw new Error("create_wf presets must be a plain object mapping presetName -> Agent preset.");
+	}
+	const entries = Object.entries(rawPresets);
+	if (entries.length === 0) {
+		throw new Error("create_wf presets must define at least one preset when provided.");
+	}
+	if (entries.length > MAX_GRAPH_PRESETS) {
+		throw new Error(`create_wf presets supports at most ${MAX_GRAPH_PRESETS} presets (got ${entries.length}).`);
+	}
+	const out: Record<string, NormalizedWfPreset> = Object.create(null);
+	for (const [rawName, def] of entries) {
+		const name = rawName.trim();
+		if (RESERVED_PRESET_NAMES.has(name) || !PRESET_NAME_RE.test(name)) {
+			throw new Error(`Invalid preset name "${rawName}": use 1..48 chars of [A-Za-z0-9._-].`);
+		}
+		if (Object.hasOwn(out, name)) {
+			throw new Error(`Duplicate preset name "${name}" after trimming.`);
+		}
+		if (!isPlainObject(def)) {
+			throw new Error(`Preset "${name}" must be an object.`);
+		}
+		const keys = Object.keys(def);
+		if (keys.length === 0) {
+			throw new Error(`Preset "${name}" must define at least one allowed field.`);
+		}
+		for (const key of keys) {
+			if (key === "writeScope") {
+				throw new Error(
+					`Preset "${name}" cannot declare writeScope; declare disjoint writeScope per writer node to avoid overlapping edits.`,
+				);
+			}
+			if (key === "goal" || key === "title") {
+				throw new Error(`Preset "${name}" cannot declare ${key}; specify ${key} per node.`);
+			}
+			if (key === "use") {
+				throw new Error(`Preset "${name}" cannot nest "use"; keep presets flat.`);
+			}
+			if (
+				key === "run" ||
+				key === "integration" ||
+				key === "join" ||
+				key === "cancelRest" ||
+				key === "onFail"
+			) {
+				throw new Error(`Preset "${name}" is for Agent steps only and cannot declare ${key}.`);
+			}
+			const legacyHint = FORBIDDEN_CREATE_WF_KEYS[key];
+			if (legacyHint) {
+				throw new Error(`Invalid create_wf presets.${name}.${key}: ${legacyHint}`);
+			}
+			if (!ALLOWED_PRESET_KEYS.has(key)) {
+				throw new Error(
+					`Preset "${name}": unknown field "${key}" (allowed: target, instructions, context, files, refs, readOnly, independent, contextMode, pipe, isolate).`,
+				);
+			}
+		}
+
+		const preset: NormalizedWfPreset = {};
+		if (def.target !== undefined) {
+			if (typeof def.target !== "string" || !def.target.trim()) {
+				throw new Error(`Preset "${name}": target must be a non-empty string.`);
+			}
+			const target = def.target.trim();
+			const lower = target.toLowerCase();
+			if (BOSS_SELF_TARGETS.has(lower) || lower === "owner") {
+				throw new Error(
+					`Preset "${name}": target "${target}" is forbidden inside presets; use a member, pool, or department.`,
+				);
+			}
+			preset.target = target;
+		}
+		if (def.instructions !== undefined) {
+			if (typeof def.instructions !== "string" || !def.instructions.trim()) {
+				throw new Error(`Preset "${name}": instructions must be a non-empty string.`);
+			}
+			preset.instructions = def.instructions.trim();
+		}
+		if (def.context !== undefined) {
+			if (typeof def.context !== "string") {
+				throw new Error(`Preset "${name}": context must be a string.`);
+			}
+			const cleanContext = def.context.trim();
+			if (cleanContext) preset.context = cleanContext;
+		}
+		if (def.files !== undefined) {
+			if (!Array.isArray(def.files) || def.files.some((f) => typeof f !== "string")) {
+				throw new Error(`Preset "${name}": files must be an array of strings.`);
+			}
+			preset.files = dedupeTrimmedStrings(def.files);
+		}
+		if (def.refs !== undefined) {
+			if (!Array.isArray(def.refs) || def.refs.some((r) => typeof r !== "string" || !r.trim())) {
+				throw new Error(`Preset "${name}": refs must be an array of non-empty strings.`);
+			}
+			const refs = dedupeTrimmedStrings(def.refs);
+			if (refs.length > MAX_WORKFLOW_REFS) {
+				throw new Error(`Preset "${name}": refs exceeds limit of ${MAX_WORKFLOW_REFS} (got ${refs.length}).`);
+			}
+			preset.refs = refs;
+		}
+		if (def.readOnly !== undefined) {
+			if (typeof def.readOnly !== "boolean") throw new Error(`Preset "${name}": readOnly must be a boolean.`);
+			preset.readOnly = def.readOnly;
+		}
+		if (def.independent !== undefined) {
+			if (typeof def.independent !== "boolean") throw new Error(`Preset "${name}": independent must be a boolean.`);
+			preset.independent = def.independent;
+		}
+		if (def.isolate !== undefined) {
+			if (typeof def.isolate !== "boolean") throw new Error(`Preset "${name}": isolate must be a boolean.`);
+			preset.isolate = def.isolate;
+		}
+		if (def.contextMode !== undefined) {
+			if (typeof def.contextMode !== "string" || !VALID_CONTEXT_MODES.has(def.contextMode)) {
+				throw new Error(`Preset "${name}": contextMode must be "continue", "fresh", or "distilled".`);
+			}
+			preset.contextMode = def.contextMode as ContextMode;
+		}
+		if (def.pipe !== undefined) {
+			if (typeof def.pipe !== "string" || !VALID_PIPE_MODES.has(def.pipe)) {
+				throw new Error(`Preset "${name}": pipe must be "summary", "full", or "none".`);
+			}
+			preset.pipe = def.pipe as GraphPipeMode;
+		}
+
+		if (preset.independent === true) {
+			if (preset.contextMode === "continue") {
+				throw new Error(`Preset "${name}": independent: true cannot be combined with contextMode: "continue".`);
+			}
+			if (preset.refs?.length) {
+				throw new Error(`Preset "${name}": independent: true clean-room presets cannot declare refs.`);
+			}
+			if (preset.pipe !== undefined && preset.pipe !== "none") {
+				throw new Error(
+					`Preset "${name}": independent: true clean-room presets require pipe="none" (got "${preset.pipe}").`,
+				);
+			}
+			if (preset.isolate === true) {
+				throw new Error(`Preset "${name}": independent: true presets are read-only and cannot set isolate: true.`);
+			}
+		}
+		if (preset.readOnly === true && preset.isolate === true) {
+			throw new Error(`Preset "${name}": readOnly: true presets cannot set isolate: true.`);
+		}
+
+		out[name] = preset;
+	}
+	return out;
+}
+
+/**
+ * Compile-time expansion of a named Agent preset into a node input, optionally layered over an inherited
+ * template/rework `base` node with precedence `patch > preset > base` for scalars and clean additive merging
+ * for `instructions`/`context` and `files`/`refs`.
+ */
+export function applyPresetToNode(
+	nodeId: string,
+	patch: GraphNodeInput,
+	presetName: string,
+	preset: NormalizedWfPreset,
+	base?: GraphNodeInput,
+): GraphNodeInput {
+	if (patch.run !== undefined) {
+		throw new Error(`Node "${nodeId}": cannot combine run with use: "${presetName}" (presets apply to Agent steps only).`);
+	}
+	const baseIsNonAgent = Boolean(
+		base && (base.run !== undefined || (base.target === undefined && base.join !== undefined)),
+	);
+	let effectiveBase = base;
+	if (baseIsNonAgent) {
+		const explicitTarget = patch.target?.trim() || preset.target?.trim() || undefined;
+		if (!explicitTarget) {
+			throw new Error(
+				`Node "${nodeId}": cannot apply Agent preset "${presetName}" to non-agent template node "${nodeId}" (pass target explicitly to convert it to an Agent step).`,
+			);
+		}
+		effectiveBase = undefined;
+	}
+
+	const target = patch.target?.trim() || preset.target?.trim() || effectiveBase?.target?.trim() || undefined;
+	if (!target) {
+		throw new Error(
+			`Node "${nodeId}": use: "${presetName}" requires an Agent target (set target in preset "${presetName}" or on node "${nodeId}"; pure 0-token join nodes cannot use presets).`,
+		);
+	}
+
+	const independent =
+		patch.independent !== undefined
+			? patch.independent
+			: preset.independent !== undefined
+				? preset.independent
+				: effectiveBase?.independent;
+	const readOnly =
+		patch.readOnly !== undefined
+			? patch.readOnly
+			: preset.readOnly !== undefined
+				? preset.readOnly
+				: effectiveBase?.readOnly;
+	let isolate =
+		patch.isolate !== undefined
+			? patch.isolate
+			: preset.isolate !== undefined
+				? preset.isolate
+				: effectiveBase?.isolate;
+	let contextMode =
+		patch.contextMode !== undefined
+			? patch.contextMode
+			: preset.contextMode !== undefined
+				? preset.contextMode
+				: effectiveBase?.contextMode;
+	let pipe =
+		patch.pipe !== undefined
+			? patch.pipe
+			: preset.pipe !== undefined
+				? preset.pipe
+				: effectiveBase?.pipe;
+
+	const effectiveIndependent = independent === true;
+	const effectiveReadOnly = readOnly === true || effectiveIndependent;
+
+	if (effectiveIndependent) {
+		if (patch.pipe !== undefined && patch.pipe !== "none") {
+			throw new Error(
+				`Node "${nodeId}": independent: true clean-room nodes require pipe="none" (got "${patch.pipe}").`,
+			);
+		}
+		if (patch.pipe === undefined && preset.pipe !== undefined && preset.pipe !== "none") {
+			throw new Error(
+				`Node "${nodeId}": independent: true clean-room nodes cannot inherit pipe="${preset.pipe}" from preset "${presetName}" (set pipe: "none" or use a clean-room preset).`,
+			);
+		}
+		if (patch.contextMode === "continue") {
+			throw new Error(`Node "${nodeId}": independent: true cannot be combined with contextMode: "continue".`);
+		}
+		if (patch.contextMode === undefined && preset.contextMode === "continue") {
+			throw new Error(
+				`Node "${nodeId}": independent: true cannot inherit contextMode: "continue" from preset "${presetName}".`,
+			);
+		}
+		// When upgrading a non-independent cloned template node to `independent: true` without explicit pipe/contextMode,
+		// clear stale template defaults that conflict with clean-room execution.
+		if (patch.pipe === undefined && preset.pipe === undefined && effectiveBase?.independent !== true && pipe && pipe !== "none") {
+			pipe = "none";
+		}
+		if (
+			patch.contextMode === undefined &&
+			preset.contextMode === undefined &&
+			effectiveBase?.independent !== true &&
+			contextMode === "continue"
+		) {
+			contextMode = undefined;
+		}
+	}
+	if (
+		effectiveReadOnly &&
+		patch.isolate === undefined &&
+		preset.isolate === undefined &&
+		effectiveBase?.readOnly !== true &&
+		effectiveBase?.independent !== true &&
+		isolate === true
+	) {
+		isolate = undefined;
+	}
+
+	const files = mergePresetStringList(preset.files, patch.files, effectiveBase?.files);
+	const refs = mergePresetStringList(preset.refs, patch.refs, effectiveBase?.refs);
+	if (refs && refs.length > MAX_WORKFLOW_REFS) {
+		throw new Error(`Node "${nodeId}": merged refs exceed limit of ${MAX_WORKFLOW_REFS} (got ${refs.length}).`);
+	}
+	if (effectiveIndependent && refs?.length) {
+		if (preset.refs?.length && patch.refs === undefined) {
+			throw new Error(
+				`Node "${nodeId}": independent: true clean-room nodes cannot inherit refs from preset "${presetName}" (pass refs: [] or use a clean-room preset).`,
+			);
+		}
+		throw new Error(
+			`Node "${nodeId}": independent: true clean-room nodes cannot declare refs (pass refs: [] to clear inherited refs).`,
+		);
+	}
+
+	const ownContext = patch.context !== undefined ? patch.context.trim() : (effectiveBase?.context?.trim() ?? "");
+	const contextSegments: string[] = [];
+	if (preset.instructions) contextSegments.push(`[SHARED REQUIREMENTS]\n${preset.instructions}`);
+	if (preset.context) contextSegments.push(preset.context);
+	if (ownContext) contextSegments.push(ownContext);
+	const mergedContext = contextSegments.join("\n\n") || undefined;
+
+	const goal = patch.goal !== undefined ? patch.goal : effectiveBase?.goal;
+	const title =
+		patch.title !== undefined
+			? patch.title.trim() || undefined
+			: effectiveBase?.title;
+	const writeScope =
+		patch.writeScope !== undefined
+			? [...patch.writeScope]
+			: effectiveBase?.writeScope
+				? [...effectiveBase.writeScope]
+				: undefined;
+	const join = patch.join !== undefined ? patch.join : effectiveBase?.join;
+	const cancelRest = patch.cancelRest !== undefined ? patch.cancelRest : effectiveBase?.cancelRest;
+	const onFail = patch.onFail !== undefined ? patch.onFail : effectiveBase?.onFail;
+
+	return {
+		target,
+		...(goal !== undefined ? { goal } : {}),
+		...(title !== undefined ? { title } : {}),
+		...(mergedContext !== undefined ? { context: mergedContext } : {}),
+		...(files !== undefined ? { files } : {}),
+		...(refs !== undefined ? { refs } : {}),
+		...(writeScope !== undefined ? { writeScope } : {}),
+		...(readOnly !== undefined ? { readOnly } : {}),
+		...(isolate !== undefined ? { isolate } : {}),
+		...(contextMode !== undefined ? { contextMode } : {}),
+		...(independent !== undefined ? { independent } : {}),
+		...(pipe !== undefined ? { pipe } : {}),
+		...(join !== undefined ? { join } : {}),
+		...(cancelRest !== undefined ? { cancelRest } : {}),
+		...(onFail !== undefined ? { onFail } : {}),
+	};
+}
+
+/** Expand all preset references on a fresh (non-partial-patch) node map. */
+export function expandNodesWithPresets(
+	nodes: Record<string, GraphNodeInput>,
+	presets: Record<string, NormalizedWfPreset> | undefined,
+	nodeUses: Record<string, string> | undefined,
+): Record<string, GraphNodeInput> {
+	if (!presets || !nodeUses || Object.keys(nodeUses).length === 0) return nodes;
+	const expanded: Record<string, GraphNodeInput> = Object.create(null);
+	for (const [nid, def] of Object.entries(nodes)) {
+		const useName = Object.hasOwn(nodeUses, nid) ? nodeUses[nid] : undefined;
+		if (useName) {
+			const preset = Object.hasOwn(presets, useName) ? presets[useName] : undefined;
+			if (!preset) throw new Error(`Node "${nid}": unknown preset "${useName}".`);
+			expanded[nid] = applyPresetToNode(nid, def, useName, preset);
+		} else {
+			expanded[nid] = def;
+		}
+	}
+	return expanded;
+}
+
+function closestPresetHint(unknown: string, available: readonly string[]): string {
+	let best: string | undefined;
+	let bestDist = 3;
+	for (const cand of available) {
+		const d = levenshtein(unknown.toLowerCase(), cand.toLowerCase());
+		if (d < bestDist) {
+			bestDist = d;
+			best = cand;
+		}
+	}
+	return best ? ` — did you mean "${best}"?` : "";
+}
+
+function parseCreateNodesWithPresets(
+	rawNodes: Record<string, WfCreateNodeInput>,
+	presets: Record<string, NormalizedWfPreset> | undefined,
+	deferExpansion: boolean,
+): {
+	nodes: Record<string, GraphNodeInput>;
+	presets?: Record<string, NormalizedWfPreset>;
+	nodeUses?: Record<string, string>;
+} {
+	const nodes: Record<string, GraphNodeInput> = Object.create(null);
+	const nodeUses: Record<string, string> = Object.create(null);
+	const usedPresets = new Set<string>();
+	const presetNames = presets ? Object.keys(presets) : [];
+
+	for (const [id, def] of Object.entries(rawNodes)) {
+		const nodeTarget = def.target?.trim();
+		if (nodeTarget && BOSS_SELF_TARGETS.has(nodeTarget.toLowerCase())) {
+			throw new Error(
+				`Node "${id}": Target "boss" is only valid as a top-level root objective: create_wf({ target: "boss", goal }); never include "boss" inside nodes.`,
+			);
+		}
+		const coercedRun = typeof def.run === "string" ? [def.run] : def.run;
+		const nodeInput: GraphNodeInput = {
+			...(def.target !== undefined ? { target: def.target } : {}),
+			...(def.goal !== undefined ? { goal: def.goal } : {}),
+			...(coercedRun !== undefined ? { run: coercedRun } : {}),
+			...(def.title !== undefined ? { title: def.title } : {}),
+			...(def.context !== undefined ? { context: def.context } : {}),
+			...(def.refs !== undefined ? { refs: def.refs } : {}),
+			...(def.files !== undefined ? { files: def.files } : {}),
+			...(def.writeScope !== undefined ? { writeScope: def.writeScope } : {}),
+			...(def.readOnly !== undefined ? { readOnly: def.readOnly } : {}),
+			...(def.isolate !== undefined ? { isolate: def.isolate } : {}),
+			...(def.contextMode !== undefined ? { contextMode: def.contextMode } : {}),
+			...(def.independent !== undefined ? { independent: def.independent } : {}),
+			...(def.pipe !== undefined ? { pipe: def.pipe as GraphPipeMode } : {}),
+			...(def.integration !== undefined ? { integration: def.integration } : {}),
+			...(def.join !== undefined ? { join: def.join as GraphJoinPolicy } : {}),
+			...(def.cancelRest !== undefined ? { cancelRest: def.cancelRest } : {}),
+			...(def.onFail !== undefined ? { onFail: def.onFail as GraphJoinOnFailMode } : {}),
+		};
+
+		if (def.use !== undefined) {
+			if (typeof def.use !== "string" || !def.use.trim()) {
+				throw new Error(`Node "${id}": use must name a non-empty preset from top-level presets.`);
+			}
+			const useName = def.use.trim();
+			if (!presets) {
+				throw new Error(
+					`Node "${id}": use: "${useName}" requires top-level presets: { "${useName}": { ... } }.`,
+				);
+			}
+			if (!Object.hasOwn(presets, useName)) {
+				throw new Error(
+					`Node "${id}": unknown preset "${useName}" (available: ${presetNames.join(", ")})${closestPresetHint(useName, presetNames)}.`,
+				);
+			}
+			const preset = presets[useName]!;
+			usedPresets.add(useName);
+			if (nodeInput.run !== undefined) {
+				throw new Error(
+					`Node "${id}": cannot combine run with use: "${useName}" (presets apply to Agent steps only).`,
+				);
+			}
+			if (!deferExpansion) {
+				nodes[id] = applyPresetToNode(id, nodeInput, useName, preset);
+			} else {
+				// Early fail-closed checks on direct node + preset clean-room conflicts before template base lookup.
+				const explicitIndependent =
+					nodeInput.independent !== undefined ? nodeInput.independent : preset.independent;
+				if (explicitIndependent === true) {
+					if (nodeInput.pipe !== undefined && nodeInput.pipe !== "none") {
+						throw new Error(
+							`Node "${id}": independent: true clean-room nodes require pipe="none" (got "${nodeInput.pipe}").`,
+						);
+					}
+					if (nodeInput.pipe === undefined && preset.pipe !== undefined && preset.pipe !== "none") {
+						throw new Error(
+							`Node "${id}": independent: true clean-room nodes cannot inherit pipe="${preset.pipe}" from preset "${useName}" (set pipe: "none" or use a clean-room preset).`,
+						);
+					}
+					if (nodeInput.contextMode === "continue") {
+						throw new Error(`Node "${id}": independent: true cannot be combined with contextMode: "continue".`);
+					}
+					if (nodeInput.contextMode === undefined && preset.contextMode === "continue") {
+						throw new Error(
+							`Node "${id}": independent: true cannot inherit contextMode: "continue" from preset "${useName}".`,
+						);
+					}
+					const directRefs = mergePresetStringList(preset.refs, nodeInput.refs, undefined);
+					if (directRefs?.length) {
+						throw new Error(
+							`Node "${id}": independent: true clean-room nodes cannot inherit refs from preset "${useName}" (pass refs: [] or use a clean-room preset).`,
+						);
+					}
+				}
+				nodes[id] = nodeInput;
+				nodeUses[id] = useName;
+			}
+		} else {
+			nodes[id] = nodeInput;
+		}
+	}
+
+	if (presets) {
+		const unused = presetNames.filter((p) => !usedPresets.has(p));
+		if (unused.length > 0) {
+			throw new Error(
+				`Unused preset(s) in create_wf presets: ${unused.map((p) => `"${p}"`).join(", ")}. Reference each preset from at least one node via use: "<presetName>", or remove unused presets.`,
+			);
+		}
+	}
+
+	return {
+		nodes,
+		...(deferExpansion && presets && Object.keys(nodeUses).length > 0 ? { presets, nodeUses } : {}),
+	};
+}
+
+/** Fail-closed guard rejecting legacy/unknown keys in `create_wf` input (top-level, `presets{}`, and `nodes{}`). */
 export function assertNoForbiddenCreateWfParams(raw: unknown): void {
 	if (!isPlainObject(raw)) return;
 	for (const key of Object.keys(raw)) {
@@ -700,6 +1308,8 @@ export type NormalizedCreateWfRequest =
 			name?: string;
 			parentWfId?: string;
 			nodes: Record<string, GraphNodeInput>;
+			presets?: Record<string, NormalizedWfPreset>;
+			nodeUses?: Record<string, string>;
 			edges?: GraphEdgeInput[];
 			output?: string[];
 			overrideManager?: boolean;
@@ -730,6 +1340,8 @@ export type NormalizedCreateWfRequest =
 			name?: string;
 			parentWfId?: string;
 			nodes?: Record<string, GraphNodeInput>;
+			presets?: Record<string, NormalizedWfPreset>;
+			nodeUses?: Record<string, string>;
 			edges?: GraphEdgeInput[];
 			hasExplicitEdges?: boolean;
 			output?: string[];
@@ -759,6 +1371,7 @@ export function normalizeCreateWfRequest(
 	const parentWfId = raw.parentWfId?.trim() || undefined;
 	const hasNodes = raw.nodes !== undefined;
 	const hasTargetField = raw.target !== undefined;
+	const hasPresets = raw.presets !== undefined;
 
 	if (wfId && fromWfId) {
 		throw new Error(
@@ -793,35 +1406,8 @@ export function normalizeCreateWfRequest(
 			if (raw.output !== undefined && (!output || output.length === 0)) {
 				throw new Error("create_wf output must name at least one node id.");
 			}
-			const nodes: Record<string, GraphNodeInput> = {};
-			for (const [id, def] of Object.entries(rawNodes)) {
-				const nodeTarget = def.target?.trim();
-				if (nodeTarget && BOSS_SELF_TARGETS.has(nodeTarget.toLowerCase())) {
-					throw new Error(
-						`Node "${id}": Target "boss" is only valid as a top-level root objective: create_wf({ target: "boss", goal }); never include "boss" inside nodes.`,
-					);
-				}
-				const coercedRun = typeof def.run === "string" ? [def.run] : def.run;
-				nodes[id] = {
-					...(def.target !== undefined ? { target: def.target } : {}),
-					...(def.goal !== undefined ? { goal: def.goal } : {}),
-					...(coercedRun !== undefined ? { run: coercedRun } : {}),
-					...(def.title !== undefined ? { title: def.title } : {}),
-					...(def.context !== undefined ? { context: def.context } : {}),
-					...(def.refs !== undefined ? { refs: def.refs } : {}),
-					...(def.files !== undefined ? { files: def.files } : {}),
-					...(def.writeScope !== undefined ? { writeScope: def.writeScope } : {}),
-					...(def.readOnly !== undefined ? { readOnly: def.readOnly } : {}),
-					...(def.isolate !== undefined ? { isolate: def.isolate } : {}),
-					...(def.contextMode !== undefined ? { contextMode: def.contextMode } : {}),
-					...(def.independent !== undefined ? { independent: def.independent } : {}),
-					...(def.pipe !== undefined ? { pipe: def.pipe as GraphPipeMode } : {}),
-					...(def.integration !== undefined ? { integration: def.integration } : {}),
-					...(def.join !== undefined ? { join: def.join as GraphJoinPolicy } : {}),
-					...(def.cancelRest !== undefined ? { cancelRest: def.cancelRest } : {}),
-					...(def.onFail !== undefined ? { onFail: def.onFail as GraphJoinOnFailMode } : {}),
-				};
-			}
+			const normalizedPresets = hasPresets ? validateAndNormalizePresets(raw.presets) : undefined;
+			const parsed = parseCreateNodesWithPresets(rawNodes, normalizedPresets, true);
 			const coercedEdges: GraphEdgeInput[] =
 				typeof raw.edges === "string"
 					? raw.edges.trim()
@@ -835,13 +1421,21 @@ export function normalizeCreateWfRequest(
 				fromWfId,
 				...(name ? { name } : {}),
 				...(parentWfId ? { parentWfId } : {}),
-				nodes,
+				nodes: parsed.nodes,
+				...(parsed.presets ? { presets: parsed.presets } : {}),
+				...(parsed.nodeUses ? { nodeUses: parsed.nodeUses } : {}),
 				...(coercedEdges.length ? { edges: coercedEdges } : {}),
 				...(raw.edges !== undefined ? { hasExplicitEdges: true } : {}),
 				...(output?.length ? { output } : {}),
 				...(topOverride ? { overrideManager: true } : {}),
+				...(raw.includeDeptChanges !== undefined ? { includeDeptChanges: raw.includeDeptChanges } : {}),
 				...(raw.preview === true ? { preview: true } : {}),
 			};
+		}
+		if (hasPresets) {
+			throw new Error(
+				'create_wf({ fromWfId, presets }) requires nodes with at least one node referencing a preset via use: "<presetName>".',
+			);
 		}
 		if (raw.edges !== undefined || raw.output !== undefined) {
 			throw new Error(
@@ -896,35 +1490,11 @@ export function normalizeCreateWfRequest(
 			throw new Error("create_wf output must name at least one node id.");
 		}
 		const topOverride = (raw as BossCreateWfParams).overrideManager === true;
-		const nodes: Record<string, GraphNodeInput> = {};
-		for (const [id, def] of Object.entries(rawNodes)) {
-			const nodeTarget = def.target?.trim();
-			if (nodeTarget && BOSS_SELF_TARGETS.has(nodeTarget.toLowerCase())) {
-				throw new Error(
-					`Node "${id}": Target "boss" is only valid as a top-level root objective: create_wf({ target: "boss", goal }); never include "boss" inside nodes.`,
-				);
-			}
-			const coercedRun = typeof def.run === "string" ? [def.run] : def.run;
-			nodes[id] = {
-				...(def.target !== undefined ? { target: def.target } : {}),
-				...(def.goal !== undefined ? { goal: def.goal } : {}),
-				...(coercedRun !== undefined ? { run: coercedRun } : {}),
-				...(def.title !== undefined ? { title: def.title } : {}),
-				...(def.context !== undefined ? { context: def.context } : {}),
-				...(def.refs !== undefined ? { refs: def.refs } : {}),
-				...(def.files !== undefined ? { files: def.files } : {}),
-				...(def.writeScope !== undefined ? { writeScope: def.writeScope } : {}),
-				...(def.readOnly !== undefined ? { readOnly: def.readOnly } : {}),
-				...(def.isolate !== undefined ? { isolate: def.isolate } : {}),
-				...(def.contextMode !== undefined ? { contextMode: def.contextMode } : {}),
-				...(def.independent !== undefined ? { independent: def.independent } : {}),
-				...(def.pipe !== undefined ? { pipe: def.pipe as GraphPipeMode } : {}),
-				...(def.integration !== undefined ? { integration: def.integration } : {}),
-				...(def.join !== undefined ? { join: def.join as GraphJoinPolicy } : {}),
-				...(def.cancelRest !== undefined ? { cancelRest: def.cancelRest } : {}),
-				...(def.onFail !== undefined ? { onFail: def.onFail as GraphJoinOnFailMode } : {}),
-			};
-		}
+		const normalizedPresets = hasPresets ? validateAndNormalizePresets(raw.presets) : undefined;
+		// Defer expansion only for `wfId` partial-patch candidates (where `edges` and `output` are omitted so existing
+		// node fields can serve as base); fresh graphs and full-reshape reworks expand immediately here.
+		const deferForReworkPartialPatch = Boolean(wfId && raw.edges === undefined && raw.output === undefined);
+		const parsed = parseCreateNodesWithPresets(rawNodes, normalizedPresets, deferForReworkPartialPatch);
 		const coercedEdges: GraphEdgeInput[] =
 			typeof raw.edges === "string"
 				? raw.edges.trim()
@@ -938,7 +1508,9 @@ export function normalizeCreateWfRequest(
 			...(wfId ? { wfId } : {}),
 			...(name ? { name } : {}),
 			...(parentWfId ? { parentWfId } : {}),
-			nodes,
+			nodes: parsed.nodes,
+			...(parsed.presets ? { presets: parsed.presets } : {}),
+			...(parsed.nodeUses ? { nodeUses: parsed.nodeUses } : {}),
 			...(coercedEdges.length ? { edges: coercedEdges } : {}),
 			...(raw.edges !== undefined ? { hasExplicitEdges: true } : {}),
 			...(output?.length ? { output } : {}),
@@ -950,6 +1522,11 @@ export function normalizeCreateWfRequest(
 
 	if (!hasTargetField) {
 		if (wfId) {
+			if (hasPresets) {
+				throw new Error(
+					'create_wf({ wfId, presets }) requires nodes with at least one node referencing a preset via use: "<presetName>".',
+				);
+			}
 			if (raw.edges !== undefined || raw.output !== undefined) {
 				throw new Error(
 					"create_wf cannot pass edges or output without nodes when cloning an existing wfId; omit edges/output to re-run the existing topology, or pass nodes + edges to reshape it.",
@@ -982,8 +1559,18 @@ export function normalizeCreateWfRequest(
 				...(raw.preview === true ? { preview: true } : {}),
 			};
 		}
+		if (hasPresets) {
+			throw new Error(
+				'create_wf presets requires nodes with at least one node referencing a preset via use: "<presetName>".',
+			);
+		}
 		throw new Error(
 			"create_wf requires either { nodes, edges?, output? } (graph workspace) or { target, goal, ... } (1-node shortcut).",
+		);
+	}
+	if (hasPresets) {
+		throw new Error(
+			"create_wf presets is only supported with nodes (graph mode or fromWfId + nodes); omit presets on single-node shortcuts.",
 		);
 	}
 	const target = raw.target?.trim() ?? "";

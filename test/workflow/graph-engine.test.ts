@@ -3961,4 +3961,244 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect(evicted.ok, `eviction should work again once the ledger is readable: ${evicted.message}`).toBe(true);
 		expect(evicted.evictedSnapshotId).toBe(snapshots[0]);
 	});
+
+	it("supports named presets + nodes[id].use across fresh graphs, clean-room explorer pools, fromWfId live/archived clones, rework partial patches, and manager scope", async () => {
+		const h = makeHarness("steward-graph-presets-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "e1", codename: "Bea", role: "explorer" },
+			{ name: "e2", codename: "Cal", role: "explorer" },
+			{ name: "r1", codename: "Dan", role: "reviewer" },
+			{ name: "m1", codename: "Mgr", role: "manager", department: "qa" },
+			{ name: "qe1", codename: "QExp", role: "explorer", department: "qa" },
+		]);
+		const createdPool = await h.rt.handlePoolAction("boss", {
+			action: "create",
+			name: "blind",
+			role: "explorer",
+			members: ["e1", "e2"],
+		});
+		expect(createdPool.ok, createdPool.message).toBe(true);
+		// Put something on the root board to verify `independent: true` preset nodes never inherit `[BOARD]`.
+		h.rt.writeBoard("SECRET_BOARD_BIAS_DO_NOT_LEAK");
+
+		// 1) Preview + launch a mixed graph: writer + { run } gate + 2 clean-room explorer pool nodes via `presets` + collector.
+		const mixedInput = {
+			name: "Preset Mixed Audit",
+			presets: {
+				blind: {
+					target: "blind",
+					independent: true,
+					instructions: "Verify live files from scratch and report only reproducible defects with file:line evidence.",
+					files: ["README.md"],
+				},
+			},
+			nodes: {
+				fix: { target: "w1", goal: "Update a.ts", writeScope: ["a.ts"] },
+				checks: { run: ["node -e 'process.exit(0)'"] },
+				graph: { use: "blind", goal: "Audit graph module", files: ["a.ts"], context: "Focus on edges." },
+				rack: { use: "blind", goal: "Audit rack module" },
+				collect: { target: "r1", goal: "Synthesize audit results" },
+			},
+			edges: ["fix -> checks -> {graph, rack} -> collect"],
+		};
+
+		const preview = await h.rt.createWf("boss", { ...mixedInput, preview: true });
+		expect(preview.ok, preview.message).toBe(true);
+		expect(preview.preview).toBe(true);
+		expect(Object.keys(readWorkflowLedger(h.paths).workflows)).toHaveLength(0);
+
+		const created = await h.rt.createWf("boss", mixedInput);
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf0 = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wf0.nodes.fix?.independent).toBeUndefined();
+		expect(wf0.nodes.fix?.context).toBeUndefined();
+		expect(wf0.nodes.checks?.kind).toBe("run");
+		expect(wf0.nodes.collect?.independent).toBeUndefined();
+		expect(wf0.nodes.collect?.context).toBeUndefined();
+		expect(wf0.nodes.graph?.independent).toBe(true);
+		expect(wf0.nodes.graph?.pipe).toBe("none");
+		expect(wf0.nodes.graph?.files).toEqual(["README.md", "a.ts"]);
+		expect(wf0.nodes.graph?.context).toContain("[SHARED REQUIREMENTS]");
+		expect(wf0.nodes.graph?.context).toContain("Focus on edges.");
+
+		// Complete `fix` -> `checks` passes automatically -> both `graph` and `rack` dispatch on the `blind` explorer pool.
+		await h.waitForMemberRunning("w1");
+		const fixTaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.fix!.taskId!;
+		expect(h.deliverAs("w1", fixTaskId, "Updated a.ts with SECRET_FIX_BIAS").ok).toBe(true);
+		await waitFor(
+			() => {
+				const live = readWorkflowLedger(h.paths).workflows[wfId];
+				return live?.nodes.graph?.state === "running" && live?.nodes.rack?.state === "running";
+			},
+			10_000,
+			"both preset-backed blind nodes running",
+		);
+		const liveWf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		const graphTask = h.rt.assignedTasks.get(liveWf.nodes.graph!.taskId!);
+		const rackTask = h.rt.assignedTasks.get(liveWf.nodes.rack!.taskId!);
+		expect(graphTask?.independent).toBe(true);
+		expect(graphTask?.brief?.context).toContain("[Independent acceptance mode");
+		expect(graphTask?.brief?.context).toContain("[SHARED REQUIREMENTS]");
+		expect(graphTask?.brief?.context).toContain("Verify live files from scratch");
+		expect(graphTask?.brief?.context).toContain("Focus on edges.");
+		expect(graphTask?.brief?.context).not.toContain("SECRET_BOARD_BIAS_DO_NOT_LEAK");
+		expect(graphTask?.brief?.context).not.toContain("SECRET_FIX_BIAS");
+		expect(rackTask?.brief?.context).toContain("[SHARED REQUIREMENTS]");
+
+		// 2) Live `fromWfId` clone + `presets`: overlay new preset onto `graph` and `rack` (preserving inherited goal, files, context),
+		//    upgrade `collect` (which had default pipe) to `independent: true`, and add a new preset-backed node when passing edges.
+		const liveClone = await h.rt.createWf("boss", {
+			fromWfId: wfId,
+			name: "Preset Live Clone",
+			presets: {
+				r2: {
+					instructions: "Round 2 regression audit.",
+					files: ["package.json"],
+				},
+			},
+			nodes: {
+				graph: { use: "r2" },
+				rack: { use: "r2", context: "", files: [] },
+			},
+		});
+		expect(liveClone.ok, liveClone.message).toBe(true);
+		const liveCloneWf = readWorkflowLedger(h.paths).workflows[liveClone.wfId!]!;
+		expect(liveCloneWf.nodeOrder).toEqual(["fix", "checks", "graph", "rack", "collect"]);
+		expect(liveCloneWf.nodes.graph?.goal).toBe("Audit graph module");
+		expect(liveCloneWf.nodes.graph?.target).toBe("blind");
+		expect(liveCloneWf.nodes.graph?.independent).toBe(true);
+		// Preserved inherited files (`README.md`, `a.ts`) merged after `r2.files` (`package.json`)!
+		expect(liveCloneWf.nodes.graph?.files).toEqual(["package.json", "README.md", "a.ts"]);
+		// Preserved inherited context after new `[SHARED REQUIREMENTS]`!
+		expect(liveCloneWf.nodes.graph?.context).toContain("[SHARED REQUIREMENTS]\nRound 2 regression audit.");
+		expect(liveCloneWf.nodes.graph?.context).toContain("Focus on edges.");
+		// Explicit `context: ""` & `files: []` cleared old template context/files while keeping `r2.instructions`!
+		expect(liveCloneWf.nodes.rack?.files).toBeUndefined();
+		expect(liveCloneWf.nodes.rack?.context).toBe("[SHARED REQUIREMENTS]\nRound 2 regression audit.");
+		expect((await h.rt.finishWf("boss", { wfId: liveClone.wfId!, outcome: "cancelled" })).ok).toBe(true);
+
+		// Reject applying an agent preset without `target` onto a `{ run }` template node.
+		const badRunPreset = await h.rt.createWf("boss", {
+			fromWfId: wfId,
+			presets: { r2: { instructions: "Should fail on run node" } },
+			nodes: { checks: { use: "r2" } },
+		});
+		expect(badRunPreset.ok).toBe(false);
+		expect(badRunPreset.message).toMatch(/non-agent template node "checks"/i);
+
+		// 3) Upgrade a non-independent `pipe: "full"` template node to `independent: true` via `fromWfId` + `presets`,
+		//    and also verify archived `fromWfId` cloning + adding a new preset-backed node!
+		const revTpl = await h.rt.createWf("boss", {
+			name: "Reviewer Template",
+			nodes: {
+				scan: { target: "r1", goal: "Initial scan", readOnly: true, pipe: "full", files: ["a.ts"] },
+				check: { run: ["node -e 'process.exit(0)'"] },
+			},
+			edges: ["scan -> check"],
+		});
+		expect(revTpl.ok, revTpl.message).toBe(true);
+		const revTplId = revTpl.wfId!;
+		await h.waitForMemberRunning("r1");
+		expect(
+			h.deliverAs("r1", readWorkflowLedger(h.paths).workflows[revTplId]!.nodes.scan!.taskId!, "Clean", { verdict: "pass" }).ok,
+		).toBe(true);
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[revTplId], 10_000, "revTpl archived");
+
+		const archivedClone = await h.rt.createWf("boss", {
+			fromWfId: revTplId,
+			name: "Upgraded Archived Clone",
+			presets: {
+				cleanBlind: {
+					target: "blind",
+					independent: true,
+					instructions: "Archived clone blind check.",
+					files: ["README.md"],
+				},
+			},
+			nodes: {
+				scan: { use: "cleanBlind" },
+				extra: { use: "cleanBlind", goal: "Extra shard" },
+			},
+			edges: ["{scan, extra} -> check"],
+		});
+		expect(archivedClone.ok, archivedClone.message).toBe(true);
+		const archWf = readWorkflowLedger(h.paths).workflows[archivedClone.wfId!]!;
+		expect(archWf.nodes.scan?.independent).toBe(true);
+		expect(archWf.nodes.scan?.pipe).toBe("none");
+		expect(archWf.nodes.scan?.goal).toBe("Initial scan");
+		expect(archWf.nodes.scan?.files).toEqual(["README.md", "a.ts"]);
+		expect(archWf.nodes.extra?.goal).toBe("Extra shard");
+		expect(archWf.nodes.extra?.target).toBe("blind");
+		expect((await h.rt.finishWf("boss", { wfId: archivedClone.wfId!, outcome: "cancelled" })).ok).toBe(true);
+
+		// 4) Same-`wfId` partial-patch rework using `presets` + `use` (inherits unmentioned nodes & edges).
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+		const reworkSrc = await h.rt.createWf("boss", {
+			name: "Rework Preset Source",
+			nodes: {
+				work: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] },
+				eval1: { target: "e1", goal: "Eval part 1", independent: true },
+			},
+			edges: ["work -> eval1"],
+		});
+		expect(reworkSrc.ok, reworkSrc.message).toBe(true);
+		const rwId = reworkSrc.wfId!;
+		await h.waitForMemberRunning("w1");
+		expect(h.deliverAs("w1", readWorkflowLedger(h.paths).workflows[rwId]!.nodes.work!.taskId!, "Done").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[rwId]?.nodes.eval1?.state === "running",
+			10_000,
+			"eval1 running",
+		);
+		expect(
+			h.deliverAs("e1", readWorkflowLedger(h.paths).workflows[rwId]!.nodes.eval1!.taskId!, "Pass", { verdict: "pass" }).ok,
+		).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[rwId]?.status === "awaiting_settlement",
+			10_000,
+			"reworkSrc awaiting settlement",
+		);
+
+		const reworked = await h.rt.createWf("boss", {
+			wfId: rwId,
+			presets: {
+				strict: { target: "blind", independent: true, instructions: "Rework round 2 strict check." },
+			},
+			nodes: {
+				eval1: { use: "strict" },
+			},
+		});
+		expect(reworked.ok, reworked.message).toBe(true);
+		const rwWf = readWorkflowLedger(h.paths).workflows[rwId]!;
+		expect(rwWf.round).toBe(2);
+		expect(rwWf.nodeOrder).toEqual(["work", "eval1"]);
+		expect(rwWf.nodes.eval1?.target).toBe("blind");
+		expect(rwWf.nodes.eval1?.goal).toBe("Eval part 1");
+		expect(rwWf.nodes.eval1?.context).toContain("[SHARED REQUIREMENTS]\nRework round 2 strict check.");
+		expect((await h.rt.finishWf("boss", { wfId: rwId, outcome: "cancelled" })).ok).toBe(true);
+
+		// 5) Sitting Manager isomorphic support (`presets` + `use` + `fromWfId` inside department scope).
+		const mgrCreated = await h.rt.createWf("m1", {
+			name: "Dept Preset Fan-out",
+			presets: {
+				deptBlind: {
+					target: "qe1",
+					independent: true,
+					instructions: "Department-scoped clean-room check.",
+				},
+			},
+			nodes: {
+				a: { use: "deptBlind", goal: "Check A" },
+				b: { use: "deptBlind", goal: "Check B" },
+			},
+		});
+		expect(mgrCreated.ok, mgrCreated.message).toBe(true);
+		expect(mgrCreated.wfIds?.length).toBe(2);
+		const mgrWfA = readWorkflowLedger(h.paths).workflows[mgrCreated.wfIds![0]!]!;
+		expect(mgrWfA.nodes.a?.context).toContain("[SHARED REQUIREMENTS]\nDepartment-scoped clean-room check.");
+		for (const id of mgrCreated.wfIds ?? []) {
+			await h.rt.finishWf("m1", { wfId: id, outcome: "cancelled" });
+		}
+	});
 });
