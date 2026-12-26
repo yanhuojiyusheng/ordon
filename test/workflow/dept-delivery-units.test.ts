@@ -11,6 +11,7 @@ import {
 	type DepartmentDeliveryReport,
 } from "../../src/workflow/dept-delivery-units.js";
 import { parseDiffSections } from "../../src/workflow/dept-unit-inspect.js";
+import type { GraphWorkflowHistoryRecord } from "../../src/workflow/graph-model.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { simulateGitMergeTree } from "../../src/workflow/worktree-integration-preview.js";
 import {
@@ -2780,5 +2781,140 @@ describe("department delivery units, dependency inference, and linear/selective 
 		// No duplicate delivery: the target file is byte-identical and the relocated block appears only once.
 		expect(readFileSync(join(dir, "relocate.ts"), "utf8")).toBe(baseContentBefore);
 		expect(baseContentBefore.split("export const reloc0 = 0;").length - 1).toBe(1);
+	});
+
+	it("keeps observed workflow dependencies for a mixed unknown unit while still blocking auto replay", async () => {
+		const head = ["export const top = 0;"];
+		const version1 = "export const version = 1;";
+		const middle = Array.from({ length: 12 }, (_, i) => `export const mid${i} = ${i};`);
+		const sentinel = "export const sentinel = 1;";
+		const movedBlock = Array.from({ length: 4 }, (_, i) => `export const spare${i} = ${i};`);
+		const { dir, rt, deptWt } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, "direct.ts"), `${[...head, version1, ...middle, sentinel].join("\n")}\n`);
+			git(repo, ["add", "direct.ts"]);
+			git(repo, ["commit", "-m", "Add dependency mixed fixture"]);
+		});
+		const bossTool = createWorktreeTool(() => rt);
+		// Upstream unit wf-u1111111 bumps params.ts (ready, clean on base).
+		writeFileSync(join(deptWt.path, "params.ts"), "export const params = 2;\n");
+		git(deptWt.path, ["add", "params.ts"]);
+		git(deptWt.path, ["commit", "-m", "Upstream param bump\n\nSteward-Unit: wf-u1111111"]);
+		// Mixed unit wf-m2222222: inserts the spare block and bumps version in direct.ts.
+		writeFileSync(
+			join(deptWt.path, "direct.ts"),
+			`${[...head, ...movedBlock, "export const version = 2;", ...middle, sentinel].join("\n")}\n`,
+		);
+		git(deptWt.path, ["add", "direct.ts"]);
+		git(deptWt.path, ["commit", "-m", "Mixed direct change\n\nSteward-Unit: wf-m2222222"]);
+		// Base lands wf-m patch-id only (no trailer), then moves the spare block and reverts the version bump.
+		writeFileSync(
+			join(dir, "direct.ts"),
+			`${[...head, ...movedBlock, "export const version = 2;", ...middle, sentinel].join("\n")}\n`,
+		);
+		git(dir, ["add", "direct.ts"]);
+		git(dir, ["commit", "-m", "Land mixed direct change"]);
+		writeFileSync(
+			join(dir, "direct.ts"),
+			`${[...head, "export const version = 2;", ...middle, sentinel, ...movedBlock].join("\n")}\n`,
+		);
+		git(dir, ["add", "direct.ts"]);
+		git(dir, ["commit", "-m", "Move spare block"]);
+		writeFileSync(
+			join(dir, "direct.ts"),
+			`${[...head, version1, ...middle, sentinel, ...movedBlock].join("\n")}\n`,
+		);
+		git(dir, ["add", "direct.ts"]);
+		git(dir, ["commit", "-m", "Revert version bump"]);
+		const baseHeadBefore = git(dir, ["rev-parse", "HEAD"]);
+
+		const wfHistory = new Map<string, GraphWorkflowHistoryRecord>([
+			[
+				"wf-u1111111",
+				{
+					version: 3,
+					id: "wf-u1111111",
+					name: "Upstream unit",
+					owner: "boss",
+					ownerDepartment: "runtime",
+					round: 1,
+					reworkCount: 0,
+					contributors: [],
+					status: "completed",
+					nodeCount: 1,
+					edgeCount: 0,
+					createdAt: 1,
+					finishedAt: 2,
+					nodeSummary: [],
+				},
+			],
+			[
+				"wf-m2222222",
+				{
+					version: 3,
+					id: "wf-m2222222",
+					name: "Mixed unit",
+					owner: "boss",
+					ownerDepartment: "runtime",
+					round: 1,
+					reworkCount: 0,
+					contributors: [],
+					status: "completed",
+					nodeCount: 1,
+					edgeCount: 1,
+					createdAt: 1,
+					finishedAt: 2,
+					nodeSummary: [],
+					topology: {
+						entryNodes: ["up"],
+						outputNodes: ["mixed"],
+						nodes: {},
+						edges: [{ from: "wf-u1111111", to: "wf-m2222222", when: "always", back: false }],
+					},
+				},
+			],
+		]);
+
+		const report = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: deptWt,
+			departmentName: "runtime",
+			wfHistory,
+		});
+		expect(report.ok, report.error).toBe(true);
+		expect(report.landedUnits).toEqual([]);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual(["wf-u1111111", "wf-m2222222"]);
+		const mixedUnit = report.readyUnits.find((u) => u.unitId === "wf-m2222222")!;
+		expect(mixedUnit.baseCheckStatus).toBe("unknown");
+		expect(mixedUnit.baseCheckError ?? "").toContain("partially moved");
+		// The guard must not skip observed workflow dependency registration for the blocked unit.
+		expect(mixedUnit.requires).toContain("wf-u1111111");
+		expect(report.dependencies).toContainEqual({
+			from: "wf-u1111111",
+			to: "wf-m2222222",
+			reason: "workflow",
+			provenance: "observed",
+		});
+		expect(report.unknownUnits).toEqual(["wf-m2222222"]);
+
+		const preview = await bossTool.execute(
+			"tc-dep-mixed-preview",
+			{ action: "show", id: deptWt.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const previewText = preview.content[0]?.type === "text" ? preview.content[0].text : "";
+		expect(previewText).toContain("Result: UNKNOWN");
+		expect(previewText).not.toContain("Result: CLEAN");
+		expect(previewText).toContain("cannot be auto-replayed");
+		const merge = await bossTool.execute(
+			"tc-dep-mixed-merge",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(merge.isError).toBe(true);
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(baseHeadBefore);
 	});
 });

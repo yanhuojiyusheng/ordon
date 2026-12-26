@@ -785,8 +785,6 @@ export function inspectDepartmentDeliveryUnits(options: {
 
 	for (let k = 0; k < readyUnits.length; k += 1) {
 		const u = readyUnits[k]!;
-		// Units blocked by a mixed/failed move assessment stay UNKNOWN: never downgrade them to a clean, auto-replayable unit.
-		if (u.baseCheckStatus === "unknown" && u.baseCheckError) continue;
 		const hist = u.wfId ? wfHistory?.get(u.wfId) : undefined;
 		if (hist?.topology?.edges) {
 			for (const edge of hist.topology.edges) {
@@ -797,6 +795,9 @@ export function inspectDepartmentDeliveryUnits(options: {
 				}
 			}
 		}
+		// Observed workflow dependencies are still recorded above for units blocked by a mixed/failed move assessment;
+		// only the base verification below is skipped so their unknown status is never downgraded to clean/conflict.
+		if (u.baseCheckStatus === "unknown" && u.baseCheckError) continue;
 
 		const solo = simulateGitMergeTree(targetDir, baseHead, u.sha, u.parent1);
 		if (solo.verdict === "unknown") {
