@@ -546,7 +546,10 @@ function buildHostOverviewJsonSnapshot(
 			: visibleWfs;
 	const settlementCtx = createHostSettlementQueryContext(host);
 	const workflows = filteredWfs.map((wf) => {
-		const deptWtId = wf.status === "awaiting_settlement" ? resolveDepartmentWorktreeIdForWorkflow(host, wf) : undefined;
+		const deptWtId =
+			wf.status === "awaiting_settlement" || includeDiff
+				? resolveDepartmentWorktreeIdForWorkflow(host, wf)
+				: undefined;
 		return serializeLiveWorkflowForJson(wf, {
 			now,
 			projectRoot: host.paths.projectRoot,

@@ -2923,7 +2923,7 @@ function buildDiskOverviewJsonSnapshot(input: {
 	const diskSettlementCtx = createDiskSettlementQueryContext();
 	const workflows = filteredWfs.map((wf) => {
 		const deptWtId =
-			wf.status === "awaiting_settlement"
+			wf.status === "awaiting_settlement" || includeDiff
 				? resolveDiskDepartmentWorktreeIdForWorkflow(stewardRoot, diskTeam, wf)
 				: undefined;
 		return serializeLiveWorkflowForJson(wf, {

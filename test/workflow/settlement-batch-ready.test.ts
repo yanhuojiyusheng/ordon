@@ -844,9 +844,10 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		const plainWf = makeWorkflowRecord({ id: "wf-plain1", status: "awaiting_settlement" });
 		const completedWf = makeWorkflowRecord({ id: "wf-auto1", status: "completed" });
 
-		// 1) Pure mechanical descriptor covers all 4 cases accurately
+		// 1) Pure mechanical descriptor covers awaiting_settlement, terminal, running (read-only & writable), and blocked workflows accurately
 		expect(describeWorkflowSettlementMechanics(pipelineWf)).toEqual({
 			automatic: false,
+			readyToSettle: true,
 			mergeMode: "finish_wf",
 			mergeTool: "finish_wf",
 			mergeId: "wf-pipe1",
@@ -855,6 +856,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		});
 		expect(describeWorkflowSettlementMechanics(deptWf)).toEqual({
 			automatic: false,
+			readyToSettle: true,
 			mergeMode: "worktree_then_finish_wf",
 			mergeTool: "worktree",
 			mergeId: deptId,
@@ -863,19 +865,126 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		});
 		expect(describeWorkflowSettlementMechanics(plainWf)).toEqual({
 			automatic: false,
+			readyToSettle: true,
 			mergeMode: "none",
 			settleTool: "finish_wf",
 			settleId: "wf-plain1",
 		});
 		expect(describeWorkflowSettlementMechanics(completedWf)).toEqual({
 			automatic: true,
+			readyToSettle: false,
 			mergeMode: "none",
+		});
+
+		// Running read-only workflow: auto-completes on clean delivery, NOT readyToSettle, NO settleTool/mergeTool!
+		const runningReadOnlyWf: GraphWorkflowRecord = {
+			...makeWorkflowRecord({ id: "wf-ro-run", status: "running" }),
+			nodeOrder: ["probe"],
+			entryNodes: ["probe"],
+			outputNodes: ["probe"],
+			nodes: {
+				probe: {
+					id: "probe",
+					kind: "agent",
+					state: "running",
+					target: "e1",
+					readOnly: true,
+					independent: true,
+					pipe: "none",
+					activations: 1,
+					updatedAt: now,
+				},
+			},
+		};
+		expect(describeWorkflowSettlementMechanics(runningReadOnlyWf)).toEqual({
+			automatic: true,
+			readyToSettle: false,
+			mergeMode: "none",
+		});
+		// Even when `include: ["diff"]` supplies `settlementInput` on a running read-only workflow, JSON must never advertise `finish_wf`.
+		const runningRoWithDiff = serializeLiveWorkflowForJson(runningReadOnlyWf, {
+			now,
+			settlementInput: { wf: runningReadOnlyWf },
+		});
+		expect(runningRoWithDiff.settlement).toMatchObject({
+			automatic: true,
+			readyToSettle: false,
+			mergeMode: "none",
+		});
+		expect(runningRoWithDiff.settlement?.settleTool).toBeUndefined();
+		expect(runningRoWithDiff.settlement?.settleId).toBeUndefined();
+		expect(runningRoWithDiff.settlement?.mergeTool).toBeUndefined();
+
+		// Running write workflow (with wt/<wfId>): automatic=false, readyToSettle=false, mergeMode="finish_wf", NO executable tool hints yet!
+		const runningWriteWf = makeWorkflowRecord({ id: "wf-w-run", status: "running", worktreeId: "wf-w-run" });
+		expect(describeWorkflowSettlementMechanics(runningWriteWf)).toEqual({
+			automatic: false,
+			readyToSettle: false,
+			mergeMode: "finish_wf",
+		});
+		const runningWriteWithDiff = serializeLiveWorkflowForJson(runningWriteWf, {
+			now,
+			settlementInput: {
+				wf: runningWriteWf,
+				diff: { files: 1, added: 5, deleted: 1, binary: 0, touchedFiles: ["a.ts"] },
+			},
+		});
+		expect(runningWriteWithDiff.settlement).toMatchObject({
+			automatic: false,
+			readyToSettle: false,
+			mergeMode: "finish_wf",
+			diff: { files: 1, added: 5, deleted: 1, touchedFiles: ["a.ts"], provenance: "observed" },
+		});
+		expect(runningWriteWithDiff.settlement?.settleTool).toBeUndefined();
+		expect(runningWriteWithDiff.settlement?.mergeTool).toBeUndefined();
+
+		// Running workflow with lazy writer (no worktree allocated yet): automatic=false, readyToSettle=false, NO executable tool hints!
+		const runningLazyWriteWf: GraphWorkflowRecord = {
+			...makeWorkflowRecord({ id: "wf-lazy-run", status: "running" }),
+			nodeOrder: ["review", "fix"],
+			entryNodes: ["review"],
+			outputNodes: ["fix"],
+			nodes: {
+				review: {
+					id: "review",
+					kind: "agent",
+					state: "running",
+					target: "r1",
+					readOnly: true,
+					pipe: "summary",
+					activations: 1,
+					updatedAt: now,
+				},
+				fix: {
+					id: "fix",
+					kind: "agent",
+					state: "waiting",
+					target: "w1",
+					pipe: "summary",
+					activations: 0,
+					updatedAt: now,
+				},
+			},
+		};
+		expect(describeWorkflowSettlementMechanics(runningLazyWriteWf)).toEqual({
+			automatic: false,
+			readyToSettle: false,
+			mergeMode: "none",
+		});
+
+		// Blocked workflow (even with worktree): readyToSettle=false, NO executable mergeTool/settleTool!
+		const blockedWriteWf = makeWorkflowRecord({ id: "wf-blk1", status: "blocked", worktreeId: "wf-blk1" });
+		expect(describeWorkflowSettlementMechanics(blockedWriteWf)).toEqual({
+			automatic: false,
+			readyToSettle: false,
+			mergeMode: "finish_wf",
 		});
 
 		// 2) JSON serialization (both standard and compact) exposes settlement mechanics automatically
 		const deptStdJson = serializeLiveWorkflowForJson(deptWf, { now });
 		expect(deptStdJson.settlement).toEqual({
 			automatic: false,
+			readyToSettle: true,
 			mergeMode: "worktree_then_finish_wf",
 			mergeTool: "worktree",
 			mergeId: deptId,
@@ -888,6 +997,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		const pipeCompactJson = serializeLiveWorkflowForJson(pipelineWf, { now, detail: "compact" });
 		expect(pipeCompactJson.settlement).toEqual({
 			automatic: false,
+			readyToSettle: true,
 			mergeMode: "finish_wf",
 			mergeTool: "finish_wf",
 			mergeId: "wf-pipe1",

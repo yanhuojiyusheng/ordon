@@ -20,6 +20,7 @@ import {
 	evaluateNodeContentFreshness,
 	formatContentRev,
 	isWorkflowVerificationStaleAfterSync,
+	isWriteNode,
 	latestWorkflowContentRevision,
 	lookupWorkflowContentRev,
 	nodeRequiresExplicitVerdict,
@@ -185,23 +186,26 @@ export interface GetWfJsonOutput {
 }
 
 export interface GetWfJsonSettlementMechanics {
-	/** True when the workflow auto-completes without calling `finish_wf`. */
+	/** True when clean completion auto-completes/archives without calling `finish_wf`. */
 	automatic: boolean;
+	/** True only when the workflow is currently in `awaiting_settlement` and ready for executable merge/settle tool calls. */
+	readyToSettle: boolean;
 	/** Mechanical merge path when accepting changes: `"finish_wf"` (`wt/<wfId>`), `"worktree_then_finish_wf"` (`dept-*`), or `"none"`. */
 	mergeMode: "finish_wf" | "worktree_then_finish_wf" | "none";
-	/** Exact tool name that performs the merge (omitted when `mergeMode === "none"`). */
+	/** Exact tool name that performs the merge (populated ONLY when `readyToSettle === true` and `mergeMode !== "none"`). */
 	mergeTool?: "finish_wf" | "worktree";
-	/** Exact target ID for `mergeTool` (`wf.id` for `finish_wf`, or `dept-*` worktreeId for `worktree({ action: "merge", id })`). */
+	/** Exact target ID for `mergeTool` (populated ONLY when `readyToSettle === true` and `mergeMode !== "none"`). */
 	mergeId?: string;
-	/** Exact tool required to settle/close the workflow (omitted when `automatic === true`). */
+	/** Exact tool required to settle/close the workflow (populated ONLY when `readyToSettle === true`). */
 	settleTool?: "finish_wf";
-	/** Exact workflow ID for `settleTool`. */
+	/** Exact workflow ID for `settleTool` (populated ONLY when `readyToSettle === true`). */
 	settleId?: string;
 }
 
 export interface GetWfJsonSettlement {
 	/** Objective settlement/merge mechanics for this workflow (never a prescriptive recommendation to merge). */
 	automatic?: boolean;
+	readyToSettle?: boolean;
 	mergeMode?: "finish_wf" | "worktree_then_finish_wf" | "none";
 	mergeTool?: "finish_wf" | "worktree";
 	mergeId?: string;
@@ -1361,6 +1365,7 @@ export function toCompactJsonWorkflow(wf: GetWfJsonWorkflow, options?: { keepSli
 			? {
 					settlement: {
 						...(wf.settlement.automatic !== undefined ? { automatic: wf.settlement.automatic } : {}),
+						...(wf.settlement.readyToSettle !== undefined ? { readyToSettle: wf.settlement.readyToSettle } : {}),
 						mergeMode: wf.settlement.mergeMode,
 						...(wf.settlement.mergeTool ? { mergeTool: wf.settlement.mergeTool } : {}),
 						...(wf.settlement.mergeId ? { mergeId: wf.settlement.mergeId } : {}),
@@ -2102,48 +2107,81 @@ export function collectActiveWorkflowOwners(workflows: Iterable<GraphWorkflowRec
 }
 
 /**
- * Derive exact, Schema-aligned mechanical settlement metadata for a workflow (`finish_wf` vs
- * `worktree({ action: "merge", id }) + finish_wf` vs no-worktree `finish_wf` vs auto-completed).
+ * Derive exact, Schema-aligned mechanical settlement metadata for a workflow, separating:
+ * 1) `automatic`: whether clean completion auto-completes without `finish_wf` (true for terminal
+ *    `completed`/`cancelled` workflows and for live pure read-only pipelines with no worktree/department branch);
+ * 2) `readyToSettle`: whether the workflow is currently in `awaiting_settlement` and ready to settle now;
+ * 3) Executable tool hints (`mergeTool`/`mergeId`/`settleTool`/`settleId`): emitted ONLY when
+ *    `readyToSettle === true` so running/blocked workflows never advertise unexecutable `finish_wf` calls.
  *
  * Pure and strip-types safe so Host `get_wf`, Rack `get_wf`, `[WF DONE]` cards, and `AWAITING SETTLEMENT`
  * dossiers all agree 100% on the required merge/settle tool and target ID.
  */
 export function describeWorkflowSettlementMechanics(
-	wf: Pick<GraphWorkflowRecord, "id" | "status" | "worktreeId" | "workspace">,
+	wf: Pick<GraphWorkflowRecord, "id" | "status" | "worktreeId" | "workspace"> &
+		Partial<Pick<GraphWorkflowRecord, "nodeOrder" | "nodes">>,
 	options?: { departmentWorktreeId?: string },
 ): GetWfJsonSettlementMechanics {
 	if (wf.status === "completed" || wf.status === "cancelled") {
-		return { automatic: true, mergeMode: "none" };
+		return { automatic: true, readyToSettle: false, mergeMode: "none" };
 	}
-	if (wf.worktreeId?.trim()) {
-		return {
-			automatic: false,
-			mergeMode: "finish_wf",
-			mergeTool: "finish_wf",
-			mergeId: wf.id,
-			settleTool: "finish_wf",
-			settleId: wf.id,
-		};
-	}
+
+	const hasPipelineWt = Boolean(wf.worktreeId?.trim());
 	const deptWtId =
 		(wf.workspace?.kind === "department" ? wf.workspace.worktreeId?.trim() : undefined) ||
 		options?.departmentWorktreeId?.trim() ||
 		undefined;
-	if (deptWtId) {
+	const mergeMode: GetWfJsonSettlementMechanics["mergeMode"] = hasPipelineWt
+		? "finish_wf"
+		: deptWtId
+			? "worktree_then_finish_wf"
+			: "none";
+
+	if (wf.status === "awaiting_settlement") {
+		if (hasPipelineWt) {
+			return {
+				automatic: false,
+				readyToSettle: true,
+				mergeMode: "finish_wf",
+				mergeTool: "finish_wf",
+				mergeId: wf.id,
+				settleTool: "finish_wf",
+				settleId: wf.id,
+			};
+		}
+		if (deptWtId) {
+			return {
+				automatic: false,
+				readyToSettle: true,
+				mergeMode: "worktree_then_finish_wf",
+				mergeTool: "worktree",
+				mergeId: deptWtId,
+				settleTool: "finish_wf",
+				settleId: wf.id,
+			};
+		}
 		return {
 			automatic: false,
-			mergeMode: "worktree_then_finish_wf",
-			mergeTool: "worktree",
-			mergeId: deptWtId,
+			readyToSettle: true,
+			mergeMode: "none",
 			settleTool: "finish_wf",
 			settleId: wf.id,
 		};
 	}
+
+	// Still `running` or `blocked`: never emit executable `mergeTool`/`settleTool` hints.
+	// Determine accurately whether clean completion will auto-complete (`automatic: true`) vs require manual settlement.
+	const hasReachableWritableAgent =
+		Boolean(wf.nodeOrder?.length && wf.nodes) &&
+		wf.nodeOrder!.some((id) => {
+			const node = Object.hasOwn(wf.nodes!, id) ? wf.nodes![id] : undefined;
+			return Boolean(node && node.state !== "skipped" && isWriteNode(node) && node.isolate !== false);
+		});
+	const automatic = !hasPipelineWt && !deptWtId && !hasReachableWritableAgent;
 	return {
-		automatic: false,
-		mergeMode: "none",
-		settleTool: "finish_wf",
-		settleId: wf.id,
+		automatic,
+		readyToSettle: false,
+		mergeMode: automatic ? "none" : mergeMode,
 	};
 }
 
