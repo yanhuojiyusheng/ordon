@@ -71,6 +71,7 @@ import {
 	resolveWorkflowEffectiveActor,
 	resolveWorkflowNotificationRecipient,
 	resolveWorkflowRunTarget,
+	sampleNodeWorkspaceRef,
 	sampleWorkflowLiveDigest,
 	workflowNeedsPipelineWorktree,
 	workflowOwnerOwnWorktreesDir,
@@ -122,6 +123,7 @@ export function archiveWorkflow(
 		...(wf.topologyVersion && wf.topologyVersion > 1 ? { topologyVersion: wf.topologyVersion } : {}),
 		contributors: [...wf.contributors],
 		...(wf.worktreeId ? { worktreeId: wf.worktreeId } : {}),
+		...(wf.workspace ? { workspace: { ...wf.workspace } } : {}),
 		...(options.mergedAt ? { mergedAt: options.mergedAt } : {}),
 		status,
 		nodeCount: wf.nodeOrder.length,
@@ -334,9 +336,7 @@ async function dispatchAgent(
 
 	// Allocate (or reuse) the team-level pipeline worktree when dispatching a write node in a git repo.
 	let assignedWorktreeId = wf.worktreeId;
-	const wantsPipelineWorktree =
-		nodeUsesPipelineWorktree(host, node) ||
-		(Boolean(wf.parentWorktreeId) && node.kind === "agent" && !node.readOnly && node.isolate !== false);
+	const wantsPipelineWorktree = nodeUsesPipelineWorktree(host, node, wf);
 
 	if (wantsPipelineWorktree) {
 		const ensured = ensureWorkflowPipelineWorktree(host, wf);
@@ -404,7 +404,7 @@ async function dispatchAgent(
 			for (const c of refreshedWf.contributors) {
 				if (!excludeTargets.includes(c)) excludeTargets.push(c);
 			}
-			const subjectBlock = buildWorkflowWorktreeSubjectBlock(host, refreshedWf, files);
+			const subjectBlock = buildWorkflowWorktreeSubjectBlock(host, refreshedWf, files, wfHistoryMap);
 			if (subjectBlock) parts.push(subjectBlock);
 		} else if (assignedWorktreeId && nodeIsNonReadOnlyManager(host, refreshedNode)) {
 			parts.push(
@@ -976,7 +976,7 @@ export async function executeEffects(
 					(fx.runs.length > 0 && (workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id)) ||
 					fx.dispatch.some((item) => {
 						const node = ownNode(wf, item.nodeId);
-						return Boolean(node && nodeUsesPipelineWorktree(host, node));
+						return Boolean(node && nodeUsesPipelineWorktree(host, node, wf));
 					});
 				if (needsWorktreeNow) {
 					const ensured = ensureWorkflowPipelineWorktree(host, wf);
@@ -1269,6 +1269,7 @@ export function onWorkflowTaskDeliveredForHost(
 				}
 			: before;
 	const preEndDigest = workflowHasMutableContent(digestView) ? sampleWorkflowLiveDigest(host, digestView) : undefined;
+	const preWorkspace = !nodeBefore.readOnly ? sampleNodeWorkspaceRef(host, before, input.sender.name) : undefined;
 	const safeBrief = input.deliverableBrief ? sanitizeDeliverableDecisionBrief(input.deliverableBrief) : undefined;
 	const fx = newEffects();
 	const routed = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
@@ -1293,6 +1294,7 @@ export function onWorkflowTaskDeliveredForHost(
 				...(input.risksCount !== undefined ? { risksCount: input.risksCount } : {}),
 				...(safeBrief ? { safeBrief } : {}),
 				...(preEndDigest ? { preEndDigest } : {}),
+				...(preWorkspace ? { preWorkspace } : {}),
 				recordPoolRoute: (liveWf, node, senderName) => {
 					const deliveredPool = node.target
 						? resolvePoolInScope(host.team, node.target, liveWf.ownerDepartment)

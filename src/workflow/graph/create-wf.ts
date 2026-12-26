@@ -326,7 +326,7 @@ function formatWorkflowPreview(
 
 		const pipelineWriters = comp.nodeOrder.filter((id) => {
 			const node = comp.nodes[id];
-			return Boolean(node && nodeUsesPipelineWorktree(host, node));
+			return Boolean(node && nodeUsesPipelineWorktree(host, node, tempWf));
 		});
 		const hasWritableAgent = comp.nodeOrder.some((id) => isWriteNode(comp.nodes[id]));
 		const hasWritableRun = workflowHasMutatingRun(host, tempWf);
@@ -339,7 +339,7 @@ function formatWorkflowPreview(
 		const entryAllocatesWt = comp.entryNodes.some((id) => {
 			const node = comp.nodes[id];
 			if (!node) return false;
-			return node.kind === "run" || nodeUsesPipelineWorktree(host, node);
+			return node.kind === "run" || nodeUsesPipelineWorktree(host, node, tempWf);
 		});
 		const wtDesc = reusesWt
 			? `reuse wt/${options.reworkExisting!.worktreeId}`

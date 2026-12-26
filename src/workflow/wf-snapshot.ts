@@ -29,6 +29,7 @@ import {
 	type GraphWorkflowBaseSync,
 	type GraphWorkflowHistoryRecord,
 	type GraphWorkflowRecord,
+	type GraphWorkspaceRef,
 	type NodeContentFreshness,
 } from "./graph-model.ts";
 import type { GetWfDetailLevel } from "../tools/wf-schema.ts";
@@ -144,6 +145,8 @@ export interface GetWfJsonNode {
 	artifactDigest?: string;
 	/** Objective freshness of this completed check/eval node relative to the workflow's live content. */
 	freshness?: NodeContentFreshness;
+	/** Explicit workspace & Git revision reference observed when this node produced its output. */
+	workspace?: GraphWorkspaceRef;
 	activations: number;
 	updatedAt: number;
 }
@@ -246,6 +249,8 @@ export interface GetWfJsonWorkflow {
 	topologyVersion?: number;
 	topologyHistory?: GraphTopologyRevision[];
 	hasWorktree: boolean;
+	/** Explicit workspace & Git revision reference produced by this workflow's latest write step. */
+	workspace?: GraphWorkspaceRef;
 	/** Current workflow content revision (`{ rev: "c5", digest: "git:..." }`), when tracked and readable. */
 	currentRevision?: { rev?: string; digest: string };
 	/** Set to `"unknown"` when a tracked worktree's live content could not be inspected. */
@@ -1211,6 +1216,7 @@ export function toCompactJsonWorkflow(wf: GetWfJsonWorkflow, options?: { keepSli
 		round: wf.round,
 		reworkCount: wf.reworkCount,
 		hasWorktree: wf.hasWorktree,
+		...(wf.workspace && wf.workspace.kind !== "root" ? { workspace: wf.workspace } : {}),
 		...(wf.currentRevision ? { currentRevision: wf.currentRevision } : {}),
 		...(wf.contentFreshness ? { contentFreshness: wf.contentFreshness } : {}),
 		contributors: wf.contributors,
@@ -1340,6 +1346,7 @@ export function serializeLiveWorkflowForJson(
 			...(nodeRevLabel ? { artifactRev: nodeRevLabel } : {}),
 			...(n.artifactDigest ? { artifactDigest: n.artifactDigest } : {}),
 			...(nodeFreshness ? { freshness: nodeFreshness } : {}),
+			...(n.workspace ? { workspace: { ...n.workspace } } : {}),
 			activations: n.activations,
 			updatedAt: n.updatedAt,
 		});
@@ -1410,6 +1417,7 @@ export function serializeLiveWorkflowForJson(
 		...(wf.topologyVersion && wf.topologyVersion > 1 ? { topologyVersion: wf.topologyVersion } : {}),
 		...(wf.topologyHistory?.length ? { topologyHistory: wf.topologyHistory } : {}),
 		hasWorktree: Boolean(wf.worktreeId),
+		...(wf.workspace ? { workspace: { ...wf.workspace } } : {}),
 		...(effectiveDigest
 			? {
 					currentRevision: {
@@ -1784,6 +1792,7 @@ export function serializeArchivedWorkflowForJson(
 		reworkCount: hist.reworkCount,
 		...(hist.topologyVersion && hist.topologyVersion > 1 ? { topologyVersion: hist.topologyVersion } : {}),
 		hasWorktree: Boolean(hist.worktreeId),
+		...(hist.workspace ? { workspace: { ...hist.workspace } } : {}),
 		contributors: [...hist.contributors],
 		createdAt: hist.createdAt,
 		updatedAt: hist.finishedAt,
@@ -1827,6 +1836,7 @@ export function serializeArchivedWorkflowForJson(
 				...(risksCount ? { risksCount } : {}),
 				...(deliverable ? { deliverable } : {}),
 				...(deliverableBody ? { deliverableBody } : {}),
+				...(n.workspace ? { workspace: { ...n.workspace } } : {}),
 				activations: n.activations,
 				updatedAt: hist.finishedAt,
 			};

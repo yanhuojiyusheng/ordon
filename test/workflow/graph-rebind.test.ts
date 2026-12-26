@@ -676,4 +676,187 @@ describe("update_wf execution-binding rebind (next_attempt / handoff / now)", ()
 		expect(existsSync(parentWt!.path)).toBe(false);
 		expect(h.rt.departmentWorktreeOf("repair-dept")).toBeUndefined();
 	});
+
+	it("allocates a unified wt/<wfId> for Boss multi-node workflows starting with a Department Manager so downstream { run } gates and read-only reviewers observe every department edit instead of running in root", async () => {
+		const h = makeHarness("mgr-multinode-unified-ws", [
+			{ name: "m1", codename: "Ada", role: "manager", department: "repair-dept" },
+			{ name: "dw1", codename: "Chen", role: "worker", department: "repair-dept" },
+			{ name: "r1", codename: "Eva", role: "reviewer" },
+		]);
+
+		const created = await h.rt.createWf("boss", {
+			name: "mgr-first-pipeline",
+			nodes: {
+				repair: { target: "repair-dept", goal: "Implement fix inside repair-dept" },
+				checks: {
+					run: [
+						`node -e 'const fs = require("node:fs"); if (!fs.readFileSync("a.ts","utf8").includes("dept-worker-fix")) process.exit(1);'`,
+					],
+				},
+				review: { target: "r1", readOnly: true, goal: "Review changes" },
+			},
+			edges: ["repair -> checks -> review"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("m1");
+
+		// Multi-node Manager workflow MUST allocate unified `wt/<wfId>` immediately and NEVER touch `dept-repair-dept`.
+		const wt = h.rt.worktreeOf(wfId);
+		expect(wt).toBeDefined();
+		expect(h.rt.departmentWorktreeOf("repair-dept")).toBeUndefined();
+		const mgrTaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.repair!.taskId!;
+		expect(h.rt.assignedTasks.get(mgrTaskId)?.worktreeId).toBe(wfId);
+
+		// Manager delegates to `dw1`, merges `subWf` into `wt/<wfId>`, and delivers `repair`.
+		const childRes = await h.rt.createWf("m1", { target: "dw1", goal: "Edit a.ts" });
+		expect(childRes.ok, childRes.message).toBe(true);
+		const subWfId = childRes.wfId!;
+		await h.waitForMemberRunning("dw1");
+		const subWt = h.rt.worktreeOf(subWfId)!;
+		const dwTaskId = readWorkflowLedger(h.paths).workflows[subWfId]!.nodes.step!.taskId!;
+		expect(
+			h.deliverAs("dw1", dwTaskId, "Updated a.ts", {
+				onBeforeDeliver: () => {
+					writeFileSync(join(subWt.path, "a.ts"), "export const a = 'dept-worker-fix';\n", "utf8");
+				},
+			}).ok,
+		).toBe(true);
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[subWfId]?.status === "awaiting_settlement", 10_000, "subWf settled");
+		expect((await h.rt.finishWf("m1", { wfId: subWfId, merge: true })).ok).toBe(true);
+
+		expect(h.deliverAs("m1", mgrTaskId, "Done by repair-dept").ok).toBe(true);
+		// Downstream `checks` runs inside `wt/<wfId>` (NOT root!), passes, and activates `review`.
+		await h.waitForMemberRunning("r1");
+		const liveWf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(liveWf.nodes.checks!.state).toBe("passed");
+		expect(liveWf.workspace?.kind).toBe("pipeline");
+		expect(liveWf.workspace?.worktreeId).toBe(wfId);
+		expect(liveWf.workspace?.commit).toMatch(/^[0-9a-f]{40}$/);
+
+		// Reviewer sees `[WORKFLOW WORKTREE]` pointing to `wt/<wfId>` with the exact diff and commit.
+		const revTaskId = liveWf.nodes.review!.taskId!;
+		const revCtx = h.rt.assignedTasks.get(revTaskId)?.brief?.context ?? "";
+		expect(revCtx).toContain(wt!.path);
+		expect(revCtx).toContain("dept-worker-fix");
+
+		expect(h.deliverAs("r1", revTaskId, "Looks clean", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement", 10_000, "wf awaiting_settlement");
+
+		const settled = await h.rt.finishWf("boss", { wfId, merge: true });
+		expect(settled.ok, settled.message).toBe(true);
+		expect(readFileSync(join(h.dir, "a.ts"), "utf8")).toContain("dept-worker-fix");
+		expect(h.rt.departmentWorktreeOf("repair-dept")).toBeUndefined();
+	});
+
+	it("records explicit department workspace & commit provenance on standalone 1-node Manager workflows and resolves it automatically for chained cross-workflow verification (wf-A -> wf-B) while staying fail-closed on ambiguous multi-workspace joins", async () => {
+		const h = makeHarness("dept-workspace-cross-wf", [
+			{ name: "m1", codename: "Ada", role: "manager", department: "repair-dept" },
+			{ name: "w1", codename: "Min", role: "worker" },
+			{ name: "r1", codename: "Eva", role: "reviewer" },
+		]);
+
+		// Ensure standing `dept-repair-dept` exists for standalone 1-node department delegation.
+		const deptEnsured = h.rt.ensureDepartmentWorktree("repair-dept", { owner: "m1" });
+		expect(deptEnsured.ok, deptEnsured.message).toBe(true);
+		const deptWt = h.rt.departmentWorktreeOf("repair-dept")!;
+
+		// 1) Standalone 1-node Manager workflow stays on `dept-repair-dept` (no `wt/wf-A`).
+		const wfARes = await h.rt.createWf("boss", { target: "repair-dept", goal: "Fix in dept branch" });
+		expect(wfARes.ok, wfARes.message).toBe(true);
+		const wfAId = wfARes.wfId!;
+		await h.waitForMemberRunning("m1");
+		expect(h.rt.worktreeOf(wfAId)).toBeUndefined();
+
+		const mgrTaskId = readWorkflowLedger(h.paths).workflows[wfAId]!.nodes.step!.taskId!;
+		writeFileSync(join(deptWt.path, "dept_fix.ts"), "export const fixed = 'dept-branch-only';\n", "utf8");
+		expect(h.deliverAs("m1", mgrTaskId, "Committed fix on dept-repair-dept").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfAId]?.status === "awaiting_settlement",
+			10_000,
+			"wfA awaiting_settlement",
+		);
+
+		// `wfA` records explicit `workspace` provenance (`kind: "department"`, `worktreeId`, `path`, `branch`, `commit`)
+		// and exposes it in `get_wf({ format: "json" })`.
+		const wfASnap = readWorkflowLedger(h.paths).workflows[wfAId]!;
+		expect(wfASnap.workspace?.kind).toBe("department");
+		expect(wfASnap.workspace?.worktreeId).toBe(deptWt.taskId);
+		expect(wfASnap.workspace?.path).toBe(deptWt.path);
+		expect(wfASnap.workspace?.branch).toBe(deptWt.branch);
+		const jsonText = h.rt.getWfText("boss", { wfId: wfAId, format: "json" });
+		const parsedJson = JSON.parse(jsonText) as {
+			workflows?: Array<{ workspace?: { kind: string; worktreeId?: string; path: string } }>;
+			workflow?: { workspace?: { kind: string; worktreeId?: string; path: string } };
+		};
+		const wfJson = parsedJson.workflow ?? parsedJson.workflows?.[0];
+		expect(wfJson?.workspace?.kind).toBe("department");
+		expect(wfJson?.workspace?.worktreeId).toBe(deptWt.taskId);
+
+		// 2) Chained read-only verification workflow `wf-B`: `wf-A -> verify({ run }) -> audit(r1)`.
+		// `verify` MUST run inside `dept-repair-dept` (seeing `dept_fix.ts`, which does NOT exist in root `h.dir`!)
+		// and `audit` MUST receive `[WORKFLOW WORKTREE]` + `[UPSTREAM]` pointing to `dept-repair-dept`.
+		expect(existsSync(join(h.dir, "dept_fix.ts"))).toBe(false);
+		const wfBRes = await h.rt.createWf("boss", {
+			name: "verify-dept-output",
+			nodes: {
+				verify: {
+					run: [
+						`node -e 'const fs = require("node:fs"); if (!fs.readFileSync("dept_fix.ts","utf8").includes("dept-branch-only")) process.exit(1);'`,
+					],
+				},
+				audit: { target: "r1", readOnly: true, goal: "Audit dept_fix.ts" },
+			},
+			edges: [`${wfAId} -> verify`, "verify -> audit"],
+		});
+		expect(wfBRes.ok, wfBRes.message).toBe(true);
+		const wfBId = wfBRes.wfId!;
+		await h.waitForMemberRunning("r1");
+
+		const wfBLive = readWorkflowLedger(h.paths).workflows[wfBId]!;
+		expect(wfBLive.nodes.verify!.state).toBe("passed");
+		const auditTaskId = wfBLive.nodes.audit!.taskId!;
+		const auditCtx = h.rt.assignedTasks.get(auditTaskId)?.brief?.context ?? "";
+		expect(auditCtx).toContain(deptWt.path);
+		expect(auditCtx).toContain(deptWt.branch);
+		expect(h.deliverAs("r1", auditTaskId, "Verified dept_fix.ts", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[wfBId], 10_000, "wfB auto-completed");
+
+		// 3) Ambiguous multi-workspace join (`wfA` in `dept-repair-dept` + `wfW` in `wt/wfW` -> `wfC`):
+		// must NOT guess a single worktree; instead runs at root and exposes BOTH `workspace:` pointers in `[UPSTREAM]`.
+		const wfWRes = await h.rt.createWf("boss", { target: "w1", goal: "Parallel worker edit" });
+		expect(wfWRes.ok, wfWRes.message).toBe(true);
+		const wfWId = wfWRes.wfId!;
+		await h.waitForMemberRunning("w1");
+		const wfWWt = h.rt.worktreeOf(wfWId)!;
+		const wTaskId = readWorkflowLedger(h.paths).workflows[wfWId]!.nodes.step!.taskId!;
+		expect(
+			h.deliverAs("w1", wTaskId, "Worker edit done", {
+				onBeforeDeliver: () => {
+					writeFileSync(join(wfWWt.path, "b.ts"), "export const b = 'worker-only';\n", "utf8");
+				},
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfWId]?.status === "awaiting_settlement",
+			10_000,
+			"wfW awaiting_settlement",
+		);
+
+		const wfCRes = await h.rt.createWf("boss", {
+			name: "join-two-workspaces",
+			nodes: {
+				compare: { target: "r1", readOnly: true, goal: "Compare both upstream workspaces" },
+			},
+			edges: [`${wfAId} -> compare (always)`, `${wfWId} -> compare (always)`],
+		});
+		expect(wfCRes.ok, wfCRes.message).toBe(true);
+		const wfCId = wfCRes.wfId!;
+		await h.waitForMemberRunning("r1");
+		const cmpTaskId = readWorkflowLedger(h.paths).workflows[wfCId]!.nodes.compare!.taskId!;
+		const cmpCtx = h.rt.assignedTasks.get(cmpTaskId)?.brief?.context ?? "";
+		expect(cmpCtx).toContain(`workspace: ${deptWt.path}`);
+		expect(cmpCtx).toContain(`workspace: ${wfWWt.path}`);
+		expect(cmpCtx).not.toContain("[WORKFLOW WORKTREE]");
+	});
 });

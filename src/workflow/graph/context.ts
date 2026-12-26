@@ -45,6 +45,7 @@ import {
 	type GraphWorkflowHistoryRecord,
 	type GraphWorkflowLedger,
 	type GraphWorkflowRecord,
+	type GraphWorkspaceRef,
 } from "../graph-model.js";
 import { renderWorkflowGraph } from "../graph-render.js";
 import {
@@ -62,9 +63,14 @@ import type { NotificationGuard } from "../wait-barrier.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import { serializeArchivedWorkflowDefinition, serializeLiveWorkflowDefinition } from "../wf-snapshot.js";
 import {
+	currentBranch,
 	formatDeliverWorktreeDiffDetailed,
+	headCommitOf,
 	isDepartmentWorktree,
+	isScratchWorktree,
+	isSnapshotWorktree,
 	worktreePath,
+	type WorktreeRecord,
 } from "../worktree.js";
 import {
 	hasPendingExternalPure,
@@ -650,6 +656,169 @@ export function resolveAbsPath(host: RuntimeHost, rawPath: string | undefined): 
 	return isAbsolute(rawPath) ? rawPath : resolve(host.paths.projectRoot, rawPath);
 }
 
+export function sampleNodeWorkspaceRef(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	senderName?: string,
+): GraphWorkspaceRef {
+	if (wf.worktreeId) {
+		const wt = host.worktreeOf(wf.worktreeId);
+		if (wt && !isDepartmentWorktree(wt) && existsSync(wt.path)) {
+			const commit = headCommitOf(wt.path);
+			const branch = currentBranch(wt.path) ?? wt.branch;
+			return {
+				kind: "pipeline",
+				worktreeId: wt.taskId,
+				path: wt.path,
+				...(branch ? { branch } : {}),
+				...(commit ? { commit } : {}),
+			};
+		}
+	}
+	if (wf.parentWorktreeId) {
+		const parentWt = host.worktreeOf(wf.parentWorktreeId);
+		if (parentWt && !isDepartmentWorktree(parentWt) && existsSync(parentWt.path)) {
+			const commit = headCommitOf(parentWt.path);
+			const branch = currentBranch(parentWt.path) ?? parentWt.branch;
+			return {
+				kind: "pipeline",
+				worktreeId: parentWt.taskId,
+				path: parentWt.path,
+				...(branch ? { branch } : {}),
+				...(commit ? { commit } : {}),
+			};
+		}
+	}
+	const senderMember = senderName ? findMember(host.reload(), senderName) : undefined;
+	if (senderMember?.role === "manager" && senderMember.department) {
+		const deptWt = host.departmentWorktreeOf(senderMember.department);
+		if (deptWt && existsSync(deptWt.path)) {
+			const commit = headCommitOf(deptWt.path);
+			const branch = currentBranch(deptWt.path) ?? deptWt.branch;
+			return {
+				kind: "department",
+				worktreeId: deptWt.taskId,
+				path: deptWt.path,
+				...(branch ? { branch } : {}),
+				...(commit ? { commit } : {}),
+			};
+		}
+	}
+	if (wf.ownerDepartment) {
+		const deptWt = host.departmentWorktreeOf(wf.ownerDepartment);
+		if (deptWt && existsSync(deptWt.path)) {
+			const commit = headCommitOf(deptWt.path);
+			const branch = currentBranch(deptWt.path) ?? deptWt.branch;
+			return {
+				kind: "department",
+				worktreeId: deptWt.taskId,
+				path: deptWt.path,
+				...(branch ? { branch } : {}),
+				...(commit ? { commit } : {}),
+			};
+		}
+	}
+	const rootBranch = currentBranch(host.cwd);
+	const rootCommit = headCommitOf(host.cwd);
+	return {
+		kind: "root",
+		path: host.cwd,
+		...(rootBranch ? { branch: rootBranch } : {}),
+		...(rootCommit ? { commit: rootCommit } : {}),
+	};
+}
+
+interface ResolvedLiveWorkspace {
+	ws: GraphWorkspaceRef;
+	worktree?: WorktreeRecord;
+	liveHead?: string;
+	drifted: boolean;
+}
+
+function resolveLiveWorkspaceFromRef(
+	host: RuntimeHost,
+	ws: GraphWorkspaceRef | undefined,
+): ResolvedLiveWorkspace | undefined {
+	if (!ws?.path || !existsSync(ws.path)) return undefined;
+	let worktree: WorktreeRecord | undefined;
+	if (ws.worktreeId) {
+		const found = host.worktreeOf(ws.worktreeId);
+		if (!found || found.path !== ws.path || !existsSync(found.path)) return undefined;
+		if (isScratchWorktree(found) || isSnapshotWorktree(found)) return undefined;
+		worktree = found;
+	}
+	const liveHead = headCommitOf(ws.path);
+	const drifted = Boolean(ws.commit && liveHead && liveHead !== ws.commit);
+	return { ws, ...(worktree ? { worktree } : {}), ...(liveHead ? { liveHead } : {}), drifted };
+}
+
+function formatWorkspaceRefTag(
+	ws: GraphWorkspaceRef,
+	live?: ResolvedLiveWorkspace,
+): string {
+	const shortCommit = ws.commit ? ws.commit.slice(0, 8) : undefined;
+	const refParts: string[] = [];
+	if (ws.branch && shortCommit) refParts.push(`${ws.branch}@${shortCommit}`);
+	else if (ws.branch) refParts.push(ws.branch);
+	else if (shortCommit) refParts.push(shortCommit);
+	if (ws.contentRev) refParts.push(`c${ws.contentRev}`);
+	if (live?.drifted && live.liveHead) {
+		refParts.push(`drifted: HEAD=${live.liveHead.slice(0, 8)}`);
+	}
+	return refParts.length > 0 ? `${ws.path} (${refParts.join(", ")})` : ws.path;
+}
+
+/**
+ * Resolve an unambiguous live upstream workspace across a workflow's external incoming edges (`wf-A -> wf-B`).
+ * Returns `undefined` when there are 0 live upstream workspaces or multiple distinct workspace directories
+ * (fail-closed: never guess between conflicting upstream workspaces).
+ */
+function resolveUniqueExternalUpstreamWorkspace(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	wfHistoryMap?: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
+): ResolvedLiveWorkspace | undefined {
+	const externalEdges = wf.edges.filter((e) => !e.back && !ownNode(wf, e.from));
+	if (externalEdges.length === 0) return undefined;
+	const firedExternal = externalEdges.filter((e) => ownEdgeStateOf(wf, e.id)?.token === "fired");
+	const edgesToInspect = firedExternal.length > 0 ? firedExternal : externalEdges;
+	const liveLedger = readWorkflowLedger(host.paths);
+	const histMap = wfHistoryMap ?? buildWfHistoryMap(host);
+	const resolvedByPath = new Map<string, ResolvedLiveWorkspace>();
+	for (const e of edgesToInspect) {
+		let candidateWs: GraphWorkspaceRef | undefined;
+		const liveSrc = ownWorkflow(liveLedger, e.from);
+		if (liveSrc) {
+			const refNode = e.ref ? ownNode(liveSrc, e.ref) : undefined;
+			candidateWs = refNode?.workspace ?? liveSrc.workspace;
+			if (!candidateWs && liveSrc.worktreeId) {
+				const wt = host.worktreeOf(liveSrc.worktreeId);
+				if (wt && !isDepartmentWorktree(wt) && existsSync(wt.path)) {
+					candidateWs = {
+						kind: "pipeline",
+						worktreeId: wt.taskId,
+						path: wt.path,
+						branch: currentBranch(wt.path) ?? wt.branch,
+						commit: headCommitOf(wt.path),
+					};
+				}
+			}
+		} else {
+			const histSrc = histMap.get(e.from);
+			if (histSrc) {
+				const refNode = e.ref ? histSrc.nodeSummary.find((n) => n.id === e.ref) : undefined;
+				candidateWs = refNode?.workspace ?? histSrc.workspace;
+			}
+		}
+		if (!candidateWs || candidateWs.kind === "root") continue;
+		const resolved = resolveLiveWorkspaceFromRef(host, candidateWs);
+		if (!resolved) continue;
+		resolvedByPath.set(resolved.ws.path, resolved);
+		if (resolvedByPath.size > 1) return undefined;
+	}
+	return resolvedByPath.size === 1 ? [...resolvedByPath.values()][0] : undefined;
+}
+
 export function buildUpstreamPipeBlock(
 	host: RuntimeHost,
 	wf: GraphWorkflowRecord,
@@ -677,12 +846,14 @@ export function buildUpstreamPipeBlock(
 		let verdictText = "";
 		let summaryText = "";
 		let absPath: string | undefined;
+		let upstreamWs: GraphWorkspaceRef | undefined;
 		if (up) {
 			const who = up.assignedMember ? host.codenameOf(up.assignedMember) : up.target;
 			label = `${up.id} (${up.kind}${who ? ` · ${who}` : ""}${up.taskId ? ` · ${up.taskId}` : ""})`;
 			if (up.verdict) verdictText = ` · verdict=${up.verdict}`;
 			summaryText = up.outputSummary?.trim() ?? "";
 			absPath = resolveAbsPath(host, up.outputPath);
+			upstreamWs = up.workspace;
 		} else {
 			const ext = lookupExternalSource(host, edge.from, wfHistoryMap, taskHistoryMap);
 			if (ext.liveWf) {
@@ -693,6 +864,7 @@ export function buildUpstreamPipeBlock(
 					if (refNode.verdict) verdictText = ` · verdict=${refNode.verdict}`;
 					summaryText = refNode.deliverableBrief?.summary ?? refNode.outputSummary ?? "";
 					absPath = resolveAbsPath(host, refNode.outputPath);
+					upstreamWs = refNode.workspace ?? ext.liveWf.workspace;
 				} else {
 					label = `${ext.liveWf.id}${ext.liveWf.name ? ` (${ext.liveWf.name})` : ""}`;
 					const lastOut = ext.liveWf.outputNodes
@@ -700,6 +872,7 @@ export function buildUpstreamPipeBlock(
 						.find((n) => n?.outputSummary || n?.outputPath);
 					summaryText = lastOut?.outputSummary ?? "";
 					absPath = resolveAbsPath(host, lastOut?.outputPath);
+					upstreamWs = ext.liveWf.workspace ?? lastOut?.workspace;
 				}
 			} else if (ext.histWf) {
 				const refNode = edge.ref ? ext.histWf.nodeSummary.find((n) => n.id === edge.ref) : undefined;
@@ -709,11 +882,13 @@ export function buildUpstreamPipeBlock(
 					if (refNode.verdict) verdictText = ` · verdict=${refNode.verdict}`;
 					summaryText = refNode.deliverableBrief?.summary ?? refNode.outputSummary ?? "";
 					absPath = resolveAbsPath(host, refNode.outputPath);
+					upstreamWs = refNode.workspace ?? ext.histWf.workspace;
 				} else {
 					label = `${ext.histWf.id}${ext.histWf.name ? ` (${ext.histWf.name})` : ""}`;
 					const lastOut = ext.histWf.nodeSummary.slice().reverse().find((n) => n.outputSummary || n.outputPath);
 					summaryText = lastOut?.outputSummary ?? "";
 					absPath = resolveAbsPath(host, lastOut?.outputPath);
+					upstreamWs = ext.histWf.workspace ?? lastOut?.workspace;
 				}
 			} else if (ext.liveTask) {
 				label = `${ext.liveTask.taskId} (${host.codenameOf(ext.liveTask.target)})`;
@@ -729,6 +904,10 @@ export function buildUpstreamPipeBlock(
 		const refTag = edge.ref ? ` · ref #${edge.ref}` : "";
 		const loopTag = edge.back ? " · loop feedback" : "";
 		const lines = [`- ${label}${verdictText}${refTag}${loopTag}`];
+		if (upstreamWs && upstreamWs.kind !== "root") {
+			const live = resolveLiveWorkspaceFromRef(host, upstreamWs);
+			lines.push(`  workspace: ${formatWorkspaceRefTag(upstreamWs, live)}`);
+		}
 		if (mode === "full" && absPath) {
 			const text = readRegularFileSync(absPath);
 			const raw = text === undefined ? undefined : redactCommandSecrets(text.trim());
@@ -747,13 +926,42 @@ export function buildWorkflowWorktreeSubjectBlock(
 	host: RuntimeHost,
 	wf: GraphWorkflowRecord,
 	files: string[],
+	wfHistoryMap?: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
 ): string | undefined {
-	const wtId = wf.worktreeId ?? wf.parentWorktreeId;
-	if (!wtId) return undefined;
-	const wt = host.worktreeOf(wtId);
-	if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return undefined;
+	let wt: WorktreeRecord | undefined;
+	let wsRef: GraphWorkspaceRef | undefined;
+	let resolvedLive: ResolvedLiveWorkspace | undefined;
+	const ownWtId = wf.worktreeId ?? wf.parentWorktreeId;
+	if (ownWtId) {
+		const found = host.worktreeOf(ownWtId);
+		if (found && !isDepartmentWorktree(found) && existsSync(found.path)) {
+			wt = found;
+			wsRef = wf.workspace;
+		}
+	}
+	if (!wt && wf.workspace && wf.workspace.kind !== "root") {
+		resolvedLive = resolveLiveWorkspaceFromRef(host, wf.workspace);
+		if (resolvedLive?.worktree) {
+			wt = resolvedLive.worktree;
+			wsRef = resolvedLive.ws;
+		}
+	}
+	if (!wt && liveWorkflowIsReadOnly(wf) === true) {
+		const extWs = resolveUniqueExternalUpstreamWorkspace(host, wf, wfHistoryMap);
+		if (extWs?.worktree) {
+			wt = extWs.worktree;
+			wsRef = extWs.ws;
+			resolvedLive = extWs;
+		}
+	}
+	if (!wt) return undefined;
 	const lines = [`[WORKFLOW WORKTREE] ${wf.id}${wf.contributors.length ? ` · writers: ${wf.contributors.join(", ")}` : ""}`];
-	lines.push(`Worktree: ${wt.path} (branch: ${wt.branch}, base: ${wt.base})`);
+	const commitNote = wsRef?.commit
+		? resolvedLive?.drifted && resolvedLive.liveHead
+			? `, recorded commit: ${wsRef.commit.slice(0, 8)}, live HEAD: ${resolvedLive.liveHead.slice(0, 8)} (drifted)`
+			: `, commit: ${wsRef.commit.slice(0, 8)}`
+		: "";
+	lines.push(`Worktree: ${wt.path} (branch: ${wt.branch}, base: ${wt.base}${commitNote})`);
 	const diff = formatDeliverWorktreeDiffDetailed(wt);
 	if (diff?.text) lines.push(clipText(redactCommandSecrets(diff.text), 2_400, "\n… [diff truncated]"));
 	// Attach latest write node's deliverable as read-only reference if present.
@@ -901,8 +1109,21 @@ export function validateNonBossRunNodes(
 	return { ok: true };
 }
 
-export function nodeUsesPipelineWorktree(host: RuntimeHost, node: GraphNodeRecord): boolean {
+export function nodeUsesPipelineWorktree(
+	host: RuntimeHost,
+	node: GraphNodeRecord,
+	wf?: Pick<GraphWorkflowRecord, "nodeOrder" | "parentWorktreeId" | "worktreeId">,
+): boolean {
 	if (node.kind !== "agent" || node.readOnly || node.isolate === false) return false;
+	// Any workflow that already owns a pipeline worktree, inherits a parent pipeline worktree, or connects
+	// multiple nodes (e.g. `repair(dept) -> checks({ run })`, `repair(dept) -> review(ro)`, `repair(dept) -> polish`)
+	// runs EVERY write agent — including a Department Manager — inside the shared `wt/<wfId>` so downstream
+	// gates, reviewers, and writers all observe the exact same workspace and revision.
+	// Standalone 1-node Manager delegations (`wf.nodeOrder.length === 1` without `worktreeId`/`parentWorktreeId`)
+	// keep using the department's standing `dept-*` main branch.
+	if (wf && (wf.worktreeId || wf.parentWorktreeId || wf.nodeOrder.length > 1)) {
+		return true;
+	}
 	const targetMember = findMember(host.team, node.target ?? "");
 	return targetMember?.role !== "manager";
 }
@@ -937,9 +1158,7 @@ export function workflowHasMutatingRun(host: RuntimeHost, wf: GraphWorkflowRecor
 export function workflowNeedsPipelineWorktree(host: RuntimeHost, wf: GraphWorkflowRecord): boolean {
 	const hasWriteAgent = wf.nodeOrder.some((id) => {
 		const node = ownNode(wf, id);
-		if (!node) return false;
-		if (nodeUsesPipelineWorktree(host, node)) return true;
-		return Boolean(wf.parentWorktreeId) && node.kind === "agent" && !node.readOnly && node.isolate !== false;
+		return Boolean(node && nodeUsesPipelineWorktree(host, node, wf));
 	});
 	if (hasWriteAgent) return true;
 	if (wf.owner === "boss") return false;
@@ -1021,6 +1240,41 @@ export function resolveWorkflowRunTarget(host: RuntimeHost, wf: GraphWorkflowRec
 			};
 		}
 	}
+	if (wf.workspace && wf.workspace.kind !== "root") {
+		const liveWs = resolveLiveWorkspaceFromRef(host, wf.workspace);
+		if (liveWs) {
+			return {
+				cwd: liveWs.ws.path,
+				targetDir: liveWs.ws.path,
+				...(liveWs.worktree?.base ? { baseBranch: liveWs.worktree.base } : liveWs.ws.branch ? { baseBranch: liveWs.ws.branch } : {}),
+				isolated: liveWs.ws.kind === "pipeline",
+			};
+		}
+	}
+	// If a standalone Manager workflow on `dept-*` had a downstream `{ run }` gate appended in-flight before
+	// the Manager delivered, anchor the gate to that department's live worktree instead of falling back to root.
+	for (const id of wf.nodeOrder) {
+		const n = ownNode(wf, id);
+		if (!nodeIsNonReadOnlyManager(host, n)) continue;
+		const mgr = findMember(host.team, n?.assignedMember ?? n?.target ?? "");
+		const mgrDeptWt = mgr?.department ? host.departmentWorktreeOf(mgr.department) : undefined;
+		if (mgrDeptWt && existsSync(mgrDeptWt.path)) {
+			return { cwd: mgrDeptWt.path, targetDir: mgrDeptWt.path, ...(mgrDeptWt.base ? { baseBranch: mgrDeptWt.base } : {}), isolated: false };
+		}
+	}
+	// Pure read-only verification workflow chained from an upstream workflow (`wf-A -> verify`): execute inside
+	// the single unambiguous live upstream workspace (e.g. `wt/wf-A` or `dept-*`) rather than root.
+	if (liveWorkflowIsReadOnly(wf) === true) {
+		const extWs = resolveUniqueExternalUpstreamWorkspace(host, wf);
+		if (extWs) {
+			return {
+				cwd: extWs.ws.path,
+				targetDir: extWs.ws.path,
+				...(extWs.worktree?.base ? { baseBranch: extWs.worktree.base } : extWs.ws.branch ? { baseBranch: extWs.ws.branch } : {}),
+				isolated: false,
+			};
+		}
+	}
 	if (wf.ownerDepartment) {
 		const deptWt = host.departmentWorktreeOf(wf.ownerDepartment);
 		if (deptWt && existsSync(deptWt.path)) {
@@ -1063,7 +1317,13 @@ export function formatGateSummary(results: readonly AcceptanceCheckResult[]): st
 }
 
 export function formatWorktreeSummaryLine(host: RuntimeHost, wf: GraphWorkflowRecord): string | undefined {
-	if (!wf.worktreeId) return undefined;
+	if (!wf.worktreeId) {
+		if (wf.workspace && wf.workspace.kind === "department") {
+			const live = resolveLiveWorkspaceFromRef(host, wf.workspace);
+			return `Workspace: ${formatWorkspaceRefTag(wf.workspace, live)}`;
+		}
+		return undefined;
+	}
 	const wt = host.worktreeOf(wf.worktreeId);
 	if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return undefined;
 	const diff = formatDeliverWorktreeDiffDetailed(wt);

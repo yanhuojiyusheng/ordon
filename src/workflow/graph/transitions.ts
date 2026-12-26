@@ -35,6 +35,7 @@ import {
 	type GraphWorkflowHistoryRecord,
 	type GraphWorkflowLedger,
 	type GraphWorkflowRecord,
+	type GraphWorkspaceRef,
 } from "../graph-model.js";
 import { clipText, redactCommandSecrets } from "../report.js";
 
@@ -176,6 +177,7 @@ export function summarizeRoundNodes(wf: GraphWorkflowRecord): GraphRoundNodeSumm
 			...(n.outputPath ? { outputPath: n.outputPath } : {}),
 			...(typeof n.risksCount === "number" && n.risksCount > 0 ? { risksCount: n.risksCount } : {}),
 			...(n.deliverableBrief ? { deliverableBrief: n.deliverableBrief } : {}),
+			...(n.workspace ? { workspace: { ...n.workspace } } : {}),
 		}));
 }
 
@@ -1178,6 +1180,7 @@ export interface TaskDeliveredTransitionInput {
 	risksCount?: number;
 	safeBrief?: DeliverableDecisionBrief;
 	preEndDigest?: string;
+	preWorkspace?: GraphWorkspaceRef;
 	recordPoolRoute?: (wf: GraphWorkflowRecord, node: GraphNodeRecord, senderName: string) => void;
 }
 
@@ -1221,6 +1224,14 @@ export function applyTaskDeliveredInLock(
 		let rev: number | undefined;
 		if (workflowHasMutableContent(wf) && input.preEndDigest) {
 			rev = recordWorkflowContentRevision(wf, input.preEndDigest, ctx.now);
+		}
+		if (input.preWorkspace) {
+			const ws: GraphWorkspaceRef = {
+				...input.preWorkspace,
+				...(rev !== undefined ? { contentRev: rev } : {}),
+			};
+			node.workspace = ws;
+			wf.workspace = ws;
 		}
 		const prevAttempt =
 			node.attempts?.find((a) => a.taskId === input.taskId)?.attempt ?? Math.max(1, node.activations);
@@ -1303,6 +1314,14 @@ export function applyTaskDeliveredInLock(
 			delete node.artifactStaleOnComplete;
 			delete node.startArtifactDigest;
 		}
+	}
+	if (!node.readOnly && input.preWorkspace) {
+		const ws: GraphWorkspaceRef = {
+			...input.preWorkspace,
+			...(node.artifactRev !== undefined ? { contentRev: node.artifactRev } : {}),
+		};
+		node.workspace = ws;
+		wf.workspace = ws;
 	}
 	if (node.state !== "running") return "refreshed";
 	let failReason: string | undefined;

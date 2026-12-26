@@ -77,6 +77,26 @@ export interface GraphNodeAttempt {
 	handoffNote?: string;
 }
 
+/**
+ * Explicit workspace & Git revision reference produced by a workflow or node execution.
+ * Ensures downstream gates, read-only evaluators, and cross-workflow dependents (`wf-A -> wf-B`)
+ * resolve the exact workspace and commit produced upstream — whether the executor was an individual,
+ * a pool, or a department Manager working on a standing `dept-*` branch.
+ */
+export interface GraphWorkspaceRef {
+	kind: "pipeline" | "department" | "root";
+	/** Worktree id (`wf-*` or `dept-*`) when backed by a managed Steward worktree. */
+	worktreeId?: string;
+	/** Canonical filesystem directory path of the workspace. */
+	path: string;
+	/** Git branch name at observation time (omitted in non-Git workspaces). */
+	branch?: string;
+	/** Git HEAD commit SHA at completion/checkpoint time (omitted in non-Git workspaces). */
+	commit?: string;
+	/** Monotonic content revision number (`cN`) when tracked on the owning workflow. */
+	contentRev?: number;
+}
+
 /** Active cooperative handoff marker while the outgoing executor finishes wrapping up before transferring to `toTarget`. */
 export interface GraphNodeHandoffState {
 	fromTaskId: string;
@@ -237,6 +257,8 @@ export interface GraphNodeRecord {
 	startArtifactDigest?: string;
 	/** True when workflow content mutated while this run/readOnly node was running (`startDigest !== endDigest`). */
 	artifactStaleOnComplete?: boolean;
+	/** Explicit workspace & Git revision reference observed when this node produced its output. */
+	workspace?: GraphWorkspaceRef;
 	updatedAt: number;
 }
 
@@ -386,6 +408,7 @@ export interface GraphRoundNodeSummary {
 	outputPath?: string;
 	risksCount?: number;
 	deliverableBrief?: DeliverableDecisionBrief;
+	workspace?: GraphWorkspaceRef;
 }
 
 /** Current binding version of a workflow node (defaults to 1). */
@@ -606,6 +629,8 @@ export interface GraphWorkflowRecord {
 	worktreeId?: string;
 	/** Inherited parent pipeline worktree id when a Manager spawns child workflows inside a parent `wt/<wfId>` (children branch from & merge back into this worktree instead of `dept-*`). */
 	parentWorktreeId?: string;
+	/** Explicit workspace & Git revision reference produced by this workflow's latest write step (for downstream gates, reviewers, and cross-workflow dependents). */
+	workspace?: GraphWorkspaceRef;
 	/** Optional explicit override for auto-checkpointing a dirty department/parent base worktree before branching (unset inherits `config.deptAutoCheckpoint`). */
 	includeDeptChanges?: boolean;
 	/** Monotonic content revision counter (`1 -> "c1"`, `2 -> "c2"`, ...). */
@@ -664,6 +689,8 @@ export interface GraphWorkflowHistoryRecord {
 	topologyVersion?: number;
 	contributors: string[];
 	worktreeId?: string;
+	/** Explicit workspace & Git revision reference produced by this workflow before archiving. */
+	workspace?: GraphWorkspaceRef;
 	mergedAt?: number;
 	status: "completed" | "cancelled";
 	nodeCount: number;
@@ -1848,6 +1875,25 @@ function sanitizeStoredGateResults(raw: unknown): AcceptanceCheckResult[] | unde
 	return out.length > 0 ? out : undefined;
 }
 
+const STORED_VALID_WORKSPACE_KINDS = new Set(["pipeline", "department", "root"]);
+
+function sanitizeStoredWorkspaceRef(raw: unknown): GraphWorkspaceRef | undefined {
+	if (!storedIsPlainObject(raw)) return undefined;
+	const ws = raw as Partial<GraphWorkspaceRef>;
+	if (typeof ws.kind !== "string" || !STORED_VALID_WORKSPACE_KINDS.has(ws.kind)) return undefined;
+	if (typeof ws.path !== "string" || !ws.path.trim()) return undefined;
+	return {
+		kind: ws.kind as GraphWorkspaceRef["kind"],
+		...(typeof ws.worktreeId === "string" && ws.worktreeId.trim() ? { worktreeId: ws.worktreeId.trim() } : {}),
+		path: ws.path.trim(),
+		...(typeof ws.branch === "string" && ws.branch.trim() ? { branch: ws.branch.trim() } : {}),
+		...(typeof ws.commit === "string" && ws.commit.trim() ? { commit: ws.commit.trim() } : {}),
+		...(typeof ws.contentRev === "number" && Number.isFinite(ws.contentRev) && ws.contentRev > 0
+			? { contentRev: Math.floor(ws.contentRev) }
+			: {}),
+	};
+}
+
 function sanitizeStoredNode(
 	rawNode: unknown,
 	nodeId: string,
@@ -1928,6 +1974,8 @@ function sanitizeStoredNode(
 	}
 	const deliverableBrief = sanitizeDeliverableDecisionBrief(n.deliverableBrief);
 	if (deliverableBrief) node.deliverableBrief = deliverableBrief;
+	const nodeWorkspace = sanitizeStoredWorkspaceRef(n.workspace);
+	if (nodeWorkspace) node.workspace = nodeWorkspace;
 	if (n.verdict === "pass" || n.verdict === "fail") node.verdict = n.verdict;
 	const gateResults = sanitizeStoredGateResults(n.gateResults);
 	if (gateResults) node.gateResults = gateResults;
@@ -2295,6 +2343,7 @@ export function sanitizeStoredWorkflow(
 		if (hasPending) pendingLoopReentries = cleanPending;
 	}
 
+	const wfWorkspace = sanitizeStoredWorkspaceRef(rec.workspace);
 	return {
 		ok: true,
 		workflow: {
@@ -2312,6 +2361,7 @@ export function sanitizeStoredWorkflow(
 			...(typeof rec.parentWorktreeId === "string" && rec.parentWorktreeId.trim()
 				? { parentWorktreeId: rec.parentWorktreeId.trim() }
 				: {}),
+			...(wfWorkspace ? { workspace: wfWorkspace } : {}),
 			...(typeof rec.includeDeptChanges === "boolean" ? { includeDeptChanges: rec.includeDeptChanges } : {}),
 			...(contentSeq ? { contentSeq } : {}),
 			...(contentRevisions ? { contentRevisions } : {}),
