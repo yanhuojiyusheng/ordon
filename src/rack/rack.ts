@@ -2828,7 +2828,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const entry = requireSession(String(cmd.name));
 				const promptId = typeof cmd.promptId === "string" && cmd.promptId ? cmd.promptId : "";
 				if (promptId) {
-					entry.inflight.set(promptId, { text: "", from: entry.session.messages.length });
+					entry.inflight.set(promptId, { text: "", from: entry.session.messages.length, resumeWait: true });
 				}
 				if (entry.busy || entry.pendingSteers.size > 0) {
 					reply(id, true, { waiting: false });

@@ -2,12 +2,14 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { expect, it } from "vitest";
 import * as __load0 from "../../src/rack/rack-protocol.ts";
 import * as __load1 from "../../src/workflow/metrics.ts";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { RackPool } from "../../src/rack/host.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import { type MemberMessage, deferred, hireStaff, internals, mustGet } from "./_receipt-fixture.ts";
+import { lastMessage, sseReply, startStubModel } from "../workflow/_worktree-fixture.ts";
 
 
 it("rack settlement slicing: an assistant stopReason=error passes the real error through (never disguised as unknown), auto-retry recovery yields a normal done, and untracked user notices are skipped", async () => {
@@ -109,6 +111,106 @@ it("rack settlement slicing: an assistant stopReason=error passes the real error
 	]);
 	expect(alpha?.text === "alpha result", `the first job still slices its own range: ${JSON.stringify(alpha)}`).toBeTruthy();
 	expect(sentinel?.text === "" && sentinel?.error === undefined, `a later empty-body sentinel must not borrow the preceding reply: ${JSON.stringify(sentinel)}`).toBeTruthy();
+
+	// 9) A resume-wait sentinel (registered by `resume-wait` while the member waits) is woken by a custom `steward-receipt`
+	//    message: the member's plain-text reply after that custom message must be sliced out, never dropped as empty.
+	const resumeWaitMessages = [
+		{ role: "user", content: [{ type: "text", text: "initial task" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "initial reply" }] },
+		{ role: "custom", customType: "steward-receipt", content: [{ type: "text", text: "[steward] receipt: subordinate delivered" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Got it, I will review and continue." }] },
+	];
+	const [wokeAtCustom] = sliceInflightAnswers(resumeWaitMessages, [["p1", { text: "", from: 2, resumeWait: true }]]);
+	expect(
+		wokeAtCustom?.error === undefined && wokeAtCustom?.text === "Got it, I will review and continue.",
+		`a resume-wait sentinel woken by a custom receipt must collect the assistant reply after it: ${JSON.stringify(wokeAtCustom)}`,
+	).toBeTruthy();
+	const [wokeAfterCustom] = sliceInflightAnswers(resumeWaitMessages, [["p1", { text: "", from: 3, resumeWait: true }]]);
+	expect(
+		wokeAfterCustom?.error === undefined && wokeAfterCustom?.text === "Got it, I will review and continue.",
+		`a resume-wait sentinel registered after the receipt must still collect the reply that follows it: ${JSON.stringify(wokeAfterCustom)}`,
+	).toBeTruthy();
+
+	// 10) A resume-wait sentinel must stop before the next user turn: a task dispatched right after the wait was restored
+	//     still gets its own reply (never judged empty because the sentinel consumed its user turn).
+	const nextTaskMessages = [
+		{ role: "user", content: [{ type: "text", text: "initial task" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "initial reply" }] },
+		{ role: "custom", customType: "steward-receipt", content: [{ type: "text", text: "[steward] receipt: subordinate delivered" }] },
+		{ role: "user", content: [{ type: "text", text: "[task from boss] new task" }] },
+		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "new task result" }] },
+	];
+	const [waiter, nextTask] = sliceInflightAnswers(nextTaskMessages, [
+		["p1", { text: "", from: 3, resumeWait: true }],
+		["p2", { text: "[task from boss] new task", from: 3 }],
+	]);
+	expect(waiter?.text === "", `a resume-wait sentinel must not claim the next user turn's reply: ${JSON.stringify(waiter)}`).toBeTruthy();
+	expect(
+		nextTask?.error === undefined && nextTask?.text === "new task result",
+		`the task dispatched after the restored wait must still get its own reply: ${JSON.stringify(nextTask)}`,
+	).toBeTruthy();
+
+	// 11) A legacy empty-text sentinel (wait-settled) must not steal a user turn whose reply belongs to another tracked job.
+	const [legacyWaiter, legacyNextTask] = sliceInflightAnswers(nextTaskMessages, [
+		["p1", { text: "", from: 3 }],
+		["p2", { text: "[task from boss] new task", from: 3 }],
+	]);
+	expect(legacyWaiter?.text === "", `a wait-settled sentinel must not steal a tracked task's user turn reply: ${JSON.stringify(legacyWaiter)}`).toBeTruthy();
+	expect(
+		legacyNextTask?.error === undefined && legacyNextTask?.text === "new task result",
+		`the tracked task after a wait-settled sentinel must still be attributed its reply: ${JSON.stringify(legacyNextTask)}`,
+	).toBeTruthy();
+});
+
+it("rack resume-wait end to end: a restored wait woken by a receipt custom message settles with the member's plain-text reply", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-resume-wait-"));
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const stub = await startStubModel(async (request, response) => {
+		const last = await lastMessage(request);
+		sseReply(response, "resume-wait", { content: last.text.includes("receipt") ? "PLAIN REPLY TO RECEIPT" : "PLAIN REPLY TO TASK" }, "stop");
+	});
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
+	try {
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: { stub: { baseUrl: stub.baseUrl, api: "openai-completions", apiKey: "[REDACTED]", models: [{ id: "probe", reasoning: false }] } },
+			}),
+		);
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "stub", defaultModel: "probe" }));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
+		pool.bindRole("w1", "worker", undefined, { codename: "Ari" });
+		const rack = await pool.ensureMember("w1");
+
+		// Baseline: a normal task settles with the member's plain-text reply.
+		const normal = await pool.runTask("w1", "initial task", 20_000);
+		expect(normal.status, `normal task baseline should settle done: ${JSON.stringify(normal)}`).toBe("done");
+		expect(normal.text, `normal task baseline body: ${JSON.stringify(normal)}`).toContain("PLAIN REPLY TO TASK");
+
+		// Restored wait (/reload or rack crash path): arm resume-wait, then wake the member with a receipt custom message.
+		const resumed = pool.resumeWait("w1", 600, true, 20_000);
+		let waiting = false;
+		const deadline = Date.now() + 5_000;
+		while (!waiting && Date.now() < deadline) {
+			const status = await rack.send({ type: "status", name: "w1" }, 5_000);
+			waiting = status.waiting === true;
+			if (!waiting) await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		expect(waiting, "resume-wait must arm the restored wait").toBe(true);
+		await pool.insert("w1", "[steward] receipt: subordinate delivered", undefined, "followUp");
+		const outcome = await resumed;
+		expect(outcome.status, `resume-wait woken by a receipt must settle with the reply, never unknown: ${JSON.stringify(outcome)}`).toBe("done");
+		expect(outcome.text, `resume-wait receipt wake body: ${JSON.stringify(outcome)}`).toContain("PLAIN REPLY TO RECEIPT");
+	} finally {
+		await pool.shutdownAndWait().catch(() => undefined);
+		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		await stub.close();
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+	}
 });
 
 it("rack preflight gating: concurrent prompts pass preflight serially so they never hit _startRun and trigger already processing; the gate never deadlocks after an exception", async () => {

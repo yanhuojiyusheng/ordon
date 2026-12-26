@@ -1461,6 +1461,12 @@ export function checkPostDoneToolCall(
 export interface InflightPrompt {
 	text: string;
 	from: number;
+	/**
+	 * Registered by `resume-wait`: the member is idle in a restored `wait`, so there is no user turn to match by text
+	 * and the wake comes from a custom (`steward-receipt` / talk) message. Its answer is the assistant replies right
+	 * after `from`, stopping before the next user turn so a task dispatched afterwards still owns its own turn.
+	 */
+	resumeWait?: boolean;
 }
 
 export interface SlicedPromptAnswer {
@@ -1484,6 +1490,18 @@ function userTurnText(message: Record<string, unknown>): string {
 	return parts.join("\n");
 }
 
+/** True when another tracked job matches this user turn's body, so an empty-text sentinel must not consume it. */
+function userTurnClaimedByOtherJob(
+	messages: ReadonlyArray<Record<string, unknown>>,
+	jobs: ReadonlyArray<readonly [string, InflightPrompt]>,
+	index: number,
+	selfIndex: number,
+): boolean {
+	const text = userTurnText(messages[index]!);
+	if (!text) return false;
+	return jobs.some(([, job], j) => j !== selfIndex && job.text !== "" && job.text === text);
+}
+
 /**
  * Slice every tracked assignment in this turn into its replies and terminal error by delivery range.
  *
@@ -1494,7 +1512,9 @@ function userTurnText(message: Record<string, unknown>): string {
  *   `upstream_stream_interrupted`), pass through `errorMessage` (or a fallback text) as `error`, so it is not disguised as
  *   `status: "unknown"` / `(no text output)`;
  * - when a non-empty body has no `user` turn with matching original text (session compacted and rebuilt, template expansion rewrote the body, delivery was dequeued, etc.),
- *   do not borrow replies from the adjacent untracked range; return an empty body, keep the cursor, and later tasks with matching bodies still align accurately.
+ *   do not borrow replies from the adjacent untracked range; return an empty body, keep the cursor, and later tasks with matching bodies still align accurately;
+ * - a `resumeWait` sentinel (restored wait woken by a custom receipt/talk message) slices assistant replies from `from` up to the next `user` turn,
+ *   and a legacy empty-text sentinel never consumes a `user` turn whose text another tracked job claims.
  */
 export function sliceInflightAnswers(
 	messages: ReadonlyArray<Record<string, unknown>>,
@@ -1503,12 +1523,15 @@ export function sliceInflightAnswers(
 	if (jobs.length === 0) return [];
 	let cursor = 0;
 	const out: SlicedPromptAnswer[] = [];
-	for (const [id, job] of jobs) {
+	for (let j = 0; j < jobs.length; j += 1) {
+		const [id, job] = jobs[j]!;
 		// Each job owns its own delivery offset: an empty-body job must start scanning at `from`, never at a stale cursor that
 		// still sits before it, otherwise it slices the reply of an earlier user turn as its own result.
 		cursor = Math.max(cursor, job.from);
-		while (cursor < messages.length && !isUserTurn(messages[cursor]!)) cursor += 1;
+		let start: number;
+		let end: number;
 		if (job.text) {
+			while (cursor < messages.length && !isUserTurn(messages[cursor]!)) cursor += 1;
 			let matched = cursor < messages.length && userTurnText(messages[cursor]!) === job.text;
 			if (!matched) {
 				for (let probe = cursor + 1; probe < messages.length; probe += 1) {
@@ -1526,10 +1549,28 @@ export function sliceInflightAnswers(
 				out.push({ id, text: "" });
 				continue;
 			}
+			start = cursor + 1;
+			end = start;
+			while (end < messages.length && !isUserTurn(messages[end]!)) end += 1;
+		} else if (job.resumeWait) {
+			// A resume-wait sentinel has no user turn to anchor on: it was registered while the member was idle in `wait`
+			// and is woken by a custom (`steward-receipt` / talk) message. Collect assistant replies from `from` up to the
+			// next user turn, and leave that turn (and its reply) for a later tracked job to claim.
+			start = cursor;
+			end = start;
+			while (end < messages.length && !isUserTurn(messages[end]!)) end += 1;
+		} else {
+			// wait-settled sentinel: keep the existing range semantics (anchor after the next user turn), but never consume
+			// a user turn whose reply belongs to another tracked job's text (e.g. a task dispatched after the sentinel).
+			while (cursor < messages.length && !isUserTurn(messages[cursor]!)) cursor += 1;
+			if (cursor < messages.length && userTurnClaimedByOtherJob(messages, jobs, cursor, j)) {
+				out.push({ id, text: "" });
+				continue;
+			}
+			start = cursor + 1;
+			end = start;
+			while (end < messages.length && !isUserTurn(messages[end]!)) end += 1;
 		}
-		const start = cursor + 1;
-		let end = start;
-		while (end < messages.length && !isUserTurn(messages[end]!)) end += 1;
 		const collected: string[] = [];
 		let lastAssistant: Record<string, unknown> | undefined;
 		for (let index = start; index < end; index += 1) {
