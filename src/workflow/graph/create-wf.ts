@@ -33,7 +33,7 @@ import {
 	mutateWorkflowLedger,
 	ownNode,
 	ownWorkflow,
-	readWorkflowLedger,
+	readWorkflowLedgerStrict,
 } from "../graph-store.js";
 import { clipText, redactCommandSecrets } from "../report.js";
 import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
@@ -641,7 +641,7 @@ export async function createWfForHost(
 	//     clones the existing workflow's clean definition (resetting all edge counts) for round N+1,
 	//     and optionally applies top-level overrides onto its sole entry agent node.
 	if (req.mode === "rework_clone") {
-		const existing = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
+		const existing = ownWorkflow(readWorkflowLedgerStrict(host.paths), req.wfId);
 		if (!existing) {
 			const archived = buildWfHistoryMap(host).get(req.wfId);
 			if (archived) {
@@ -722,7 +722,7 @@ export async function createWfForHost(
 	//     clones a live or archived workflow's topology into a brand-new independent workflow & worktree,
 	//     merging any named node patches and inheriting all unmentioned nodes and edges.
 	if (req.mode === "template_clone") {
-		const liveSrc = ownWorkflow(readWorkflowLedger(host.paths), req.fromWfId);
+		const liveSrc = ownWorkflow(readWorkflowLedgerStrict(host.paths), req.fromWfId);
 		const histSrc = liveSrc ? undefined : buildWfHistoryMap(host).get(req.fromWfId);
 		if (!liveSrc && !histSrc) {
 			return { ok: false, message: `Refused: template workflow "${req.fromWfId}" not found.` };
@@ -852,7 +852,7 @@ export async function createWfForHost(
 	// 2) Graph mode (covers 1-node shortcut, parallel disconnected nodes/subgraphs, multi-step pipelines, and same-wfId rework round N+1!)
 	// A rework round on an existing workflow resolves targets (notably department pools) in that workflow's own
 	// department scope: boss reworks have the root scope (""), so an eng pool would otherwise be unresolvable.
-	const reworkExisting = req.wfId ? ownWorkflow(readWorkflowLedger(host.paths), req.wfId) : undefined;
+	const reworkExisting = req.wfId ? ownWorkflow(readWorkflowLedgerStrict(host.paths), req.wfId) : undefined;
 
 	// Partial-patch rework: when `wfId` is given with `nodes` whose keys all exist in `reworkExisting` and
 	// `edges`/`output` are omitted, merge patched fields onto the existing nodes and inherit all unmentioned nodes + edges!
@@ -930,7 +930,7 @@ export async function createWfForHost(
 
 	// Upfront fail-closed validation of all cross-workflow `refs` across every compiled node (syntax, existence, round, visibility).
 	{
-		const liveLedgerForRefs = readWorkflowLedger(host.paths);
+		const liveLedgerForRefs = readWorkflowLedgerStrict(host.paths);
 		const refActorRole = actor === "boss" ? "boss" : findMember(team, actor)?.role;
 		const refActorScope = computeActorReadScope(team, actor, refActorRole);
 		for (const comp of components) {
@@ -967,7 +967,7 @@ export async function createWfForHost(
 			component.nodeOrder.length === 1 &&
 			component.edges.length === 0 &&
 			component.nodes[component.nodeOrder[0]!]?.kind === "agent";
-		const existing = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
+		const existing = ownWorkflow(readWorkflowLedgerStrict(host.paths), req.wfId);
 		if (!existing) {
 			const archived = wfHistoryMap.get(req.wfId);
 			if (archived) {
@@ -1052,7 +1052,7 @@ export async function createWfForHost(
 		if (!nextRoundResult.ok) return { ok: false, message: `Refused: ${nextRoundResult.message}` };
 		// Evict any still-buffered prior-round `[WF DONE]` / `[WF BLOCKED]` or old step notifications once Round N+1 is live.
 		evictStaleWorkflowNotifications(host, existing);
-		const nextRoundSnap = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
+		const nextRoundSnap = ownWorkflow(readWorkflowLedgerStrict(host.paths), req.wfId);
 		if (nextRoundSnap) clearAutoReleasePendingForWorkflow(host, nextRoundSnap);
 
 		const fxOut = await executeEffects(host, hooks, req.wfId, fx, {
@@ -1060,7 +1060,7 @@ export async function createWfForHost(
 			actor,
 			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 		});
-		const snap = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
+		const snap = ownWorkflow(readWorkflowLedgerStrict(host.paths), req.wfId);
 		const header = `Started round #${nextRoundResult.round} on ${req.wfId}${snap?.worktreeId ? ` (reusing worktree ${snap.worktreeId})` : ""}:`;
 		const body = snap ? renderGraph(host, snap, compIsSingle) : `Workflow ${req.wfId} completed immediately.`;
 		return {
@@ -1110,7 +1110,7 @@ export async function createWfForHost(
 			const parentTask = host.assignedTasks.get(effectiveParentWfId);
 			candidateWtId =
 				parentTask?.worktreeId ??
-				ownWorkflow(readWorkflowLedger(host.paths), effectiveParentWfId)?.worktreeId;
+				ownWorkflow(readWorkflowLedgerStrict(host.paths), effectiveParentWfId)?.worktreeId;
 		} else {
 			const boundDir = host.worktrees.boundDirOf(actor);
 			if (boundDir) {
@@ -1224,7 +1224,7 @@ export async function createWfForHost(
 		});
 		if (fxOut.warnings.length) allWarnings.push(...fxOut.warnings);
 		if (fxOut.parallelNotes.length) allParallelNotes.push(...fxOut.parallelNotes);
-		const snap = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+		const snap = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 		createdIds.push(wfId);
 		if (compIsSingle) {
 			const onlyRecord = snap ?? wf;

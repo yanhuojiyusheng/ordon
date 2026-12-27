@@ -15,7 +15,7 @@ import {
 	type BgTaskActionResult,
 	type BgTaskManager,
 } from "./bg-tasks.js";
-import { ownWorkflow, readWorkflowLedger } from "./graph-store.js";
+import { ownWorkflow, readWorkflowLedgerDegraded } from "./graph-store.js";
 import type { AssignedTaskRecord, BgTaskRequestParams } from "./runtime-types.js";
 import type { BufferedReceipt, WaitBarrierManager } from "./wait-barrier.js";
 import { isDepartmentWorktree, isSnapshotWorktree, type WorktreeRecord } from "./worktree.js";
@@ -61,7 +61,8 @@ export function resolveBgTaskWorktree(
 ): WorktreeRecord | undefined {
 	const direct = host.worktreeOf(ref);
 	if (direct) return direct;
-	const wf = ownWorkflow(readWorkflowLedger(host.paths), ref);
+	const wfRead = readWorkflowLedgerDegraded(host.paths);
+	const wf = wfRead.ok ? ownWorkflow(wfRead.ledger, ref) : undefined;
 	if (wf?.worktreeId) {
 		const byWf = host.worktreeOf(wf.worktreeId);
 		if (byWf) return byWf;

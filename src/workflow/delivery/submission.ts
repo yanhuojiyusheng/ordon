@@ -36,7 +36,7 @@ import {
 	type ReviewVerdictStatus,
 } from "../deliverable.js";
 import { nodeRequiresExplicitVerdict } from "../graph-model.js";
-import { ownWorkflow, readWorkflowLedger } from "../graph-store.js";
+import { ownWorkflow, readWorkflowLedgerDegraded, readWorkflowLedgerStrict } from "../graph-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import type { TaskDependency } from "../task-deps.js";
 import type { NotificationGuard, QueuedFollowUp } from "../followup-batch.js";
@@ -667,7 +667,16 @@ export function deliverReportForHost(
 						// still have running `{ run }` gates, awaiting_settlement worktrees, or blocked steps).
 						if (sender.role === "manager" && !rec.readOnly) {
 							const mgrScope = computeActorReadScope(host.team, sender.name, "manager");
-							const openSubWorkflows = Object.values(readWorkflowLedger(host.paths).workflows).filter(
+							let liveWfLedger: ReturnType<typeof readWorkflowLedgerStrict>;
+							try {
+								liveWfLedger = readWorkflowLedgerStrict(host.paths);
+							} catch (error) {
+								deliverableRefusal = {
+									text: `Refused: cannot verify subordinate department workflows before delivering task ${doneTaskId} because workflows.json is unreadable (${error instanceof Error ? error.message : String(error)}).`,
+								};
+								return { registered: false };
+							}
+							const openSubWorkflows = Object.values(liveWfLedger.workflows).filter(
 								(wf) =>
 									wf.id !== rec.workflowId &&
 									(wf.status === "running" || wf.status === "awaiting_settlement" || wf.status === "blocked") &&
@@ -703,7 +712,8 @@ export function deliverReportForHost(
 						// while a task already reported done into `pending_review` must not be overwritten without an explicit `reworkResponse`.
 						let requireVerdict = rec.requireVerdict === true;
 						if (!requireVerdict && rec.workflowId && rec.workflowNodeId) {
-							const liveWf = ownWorkflow(readWorkflowLedger(host.paths), rec.workflowId);
+							const wfRead = readWorkflowLedgerDegraded(host.paths);
+							const liveWf = wfRead.ok ? ownWorkflow(wfRead.ledger, rec.workflowId) : undefined;
 							const liveNode =
 								liveWf && Object.prototype.hasOwnProperty.call(liveWf.nodes, rec.workflowNodeId)
 									? liveWf.nodes[rec.workflowNodeId]

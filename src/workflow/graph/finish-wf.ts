@@ -14,7 +14,7 @@ import {
 	ownNode,
 	ownWorkflow,
 	readWorkflowHistoryMap,
-	readWorkflowLedger,
+	readWorkflowLedgerStrict,
 } from "../graph-store.js";
 import { redactCommandSecrets } from "../report.js";
 import type { RuntimeHost } from "../runtime-types.js";
@@ -176,7 +176,7 @@ export async function finishWfForHost(
 			results.push({ wfId: entry.wfId, ok: false, outcome: entryOutcome, message: liveScope.message });
 			continue;
 		}
-		const wf = ownWorkflow(readWorkflowLedger(host.paths), entry.wfId);
+		const wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), entry.wfId);
 
 		if (wf) {
 			const actorReadScope = computeActorReadScope(liveTeam, actor, actor === "boss" ? "boss" : findMember(liveTeam, actor)?.role);
@@ -248,7 +248,7 @@ export async function finishWfForHost(
 				const childWfIds = collectDescendantOpenWorkflowIds(host, parentSeeds, false);
 				const childCancelFailures: string[] = [];
 				for (const childId of childWfIds) {
-					if (!ownWorkflow(readWorkflowLedger(host.paths), childId)) continue;
+					if (!ownWorkflow(readWorkflowLedgerStrict(host.paths), childId)) continue;
 					const childRes = await finishWfForHost(
 						host,
 						hooks,
@@ -611,7 +611,7 @@ export async function finishWfForHost(
 			// workflow step tasks whose owning workflow already archived or moved past them.
 			closeOrphanedWorkflowStepTasksForHost(host, { allowReportedInFlight: true });
 			host.reloadAssignedTasks();
-			const openWfs = Object.values(readWorkflowLedger(host.paths).workflows).filter(
+			const openWfs = Object.values(readWorkflowLedgerStrict(host.paths).workflows).filter(
 				(w) => w.status === "running" || w.status === "awaiting_settlement" || w.status === "blocked",
 			);
 			if (openWfs.length > 0 && entryOutcome === "done") {
@@ -631,7 +631,7 @@ export async function finishWfForHost(
 				const cascadeFailures: string[] = [];
 				const childIds = collectDescendantOpenWorkflowIds(host, new Set([entry.wfId]), true);
 				for (const childId of childIds) {
-					if (!ownWorkflow(readWorkflowLedger(host.paths), childId)) continue;
+					if (!ownWorkflow(readWorkflowLedgerStrict(host.paths), childId)) continue;
 					const childRes = await finishWfForHost(
 						host,
 						hooks,

@@ -52,7 +52,7 @@ import {
 	mutateWorkflowLedger,
 	ownNode,
 	ownWorkflow,
-	readWorkflowLedger,
+	readWorkflowLedgerStrict,
 } from "../graph-store.js";
 import { clipText, redactCommandSecrets } from "../report.js";
 import type { RuntimeHost } from "../runtime-types.js";
@@ -1018,7 +1018,7 @@ export async function applyInFlightGraphPatchForHost(
 		};
 	}
 
-	const wf = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+	const wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
 	if (!wf) {
 		return { ok: false, status: "error", message: `${WF_NOT_FOUND_PREFIX} "${cleanId}".` };
 	}
@@ -1258,7 +1258,7 @@ export async function applyInFlightGraphPatchForHost(
 
 	// Validate cross-workflow `refs` on newly added / modified nodes.
 	{
-		const liveLedgerForRefs = readWorkflowLedger(host.paths);
+		const liveLedgerForRefs = readWorkflowLedgerStrict(host.paths);
 		const refRole = actor === "boss" ? "boss" : findMember(team, actor)?.role;
 		const refScope = computeActorReadScope(team, actor, refRole);
 		for (const id of touchedIds) {
@@ -1413,7 +1413,7 @@ export async function applyInFlightGraphPatchForHost(
 		actor,
 		...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 	});
-	const afterSnap = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+	const afterSnap = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
 	const header = `Patched ${cleanId} topology (v${casResult.version}: ${casResult.summary}):`;
 	const body = afterSnap ? renderGraph(host, afterSnap) : "";
 	return {
@@ -1507,7 +1507,7 @@ export async function updateWfForHost(
 			const refScope = computeActorReadScope(initialTeam, actor, refRole);
 			const checked = resolveWorkflowRefsBlock({
 				refs: cleanedRefs,
-				liveWorkflows: readWorkflowLedger(host.paths).workflows,
+				liveWorkflows: readWorkflowLedgerStrict(host.paths).workflows,
 				wfHistoryMap: buildWfHistoryMap(host),
 				canViewLiveWorkflow: (targetWf) => refScope.canViewWorkflow(targetWf),
 				canViewArchivedWorkflow: (targetHist) => refScope.canViewArchivedWorkflow(targetHist),
@@ -1651,7 +1651,7 @@ async function updateSingleWfForHost(
 			const refScope = computeActorReadScope(team, actor, refRole);
 			const checked = resolveWorkflowRefsBlock({
 				refs: cleanedRefs,
-				liveWorkflows: readWorkflowLedger(host.paths).workflows,
+				liveWorkflows: readWorkflowLedgerStrict(host.paths).workflows,
 				wfHistoryMap: buildWfHistoryMap(host),
 				canViewLiveWorkflow: (targetWf) => refScope.canViewWorkflow(targetWf),
 				canViewArchivedWorkflow: (targetHist) => refScope.canViewArchivedWorkflow(targetHist),
@@ -1699,7 +1699,7 @@ async function updateSingleWfForHost(
 	}
 
 	// 2) Live workflow in workflows.json
-	const wf = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+	const wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
 	if (!wf) {
 		return { ok: false, status: "error", message: `${WF_NOT_FOUND_PREFIX} "${cleanId}".` };
 	}
@@ -1954,7 +1954,7 @@ async function updateSingleWfForHost(
 		}
 
 		evictStaleWorkflowNotifications(host, wf);
-		const unlockedSnap = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+		const unlockedSnap = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
 		if (unlockedSnap) clearAutoReleasePendingForWorkflow(host, unlockedSnap);
 
 		const fxOut = await executeEffects(host, hooks, cleanId, fx, {
@@ -1962,7 +1962,7 @@ async function updateSingleWfForHost(
 			actor,
 			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 		});
-		const afterSnap = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+		const afterSnap = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
 		const patchTag = targetNode && hasContractPatch ? ` · amended node "${targetNode.id}"` : "";
 		const header = `Resumed ${cleanId} (extended ${unlockResult.extendedSummaries.join(", ")}${patchTag}):`;
 		const body = afterSnap ? renderGraph(host, afterSnap, afterSnap.isSingleShortcut === true) : "";
@@ -2553,14 +2553,14 @@ async function rebindWorkflowNodeForHost(
 			return { ok: false, status: unlockResult.status, wfId: cleanId, nodeId: targetNode.id, message: unlockResult.message };
 		}
 		evictStaleWorkflowNotifications(host, wf);
-		const unlockedSnap = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+		const unlockedSnap = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
 		if (unlockedSnap) clearAutoReleasePendingForWorkflow(host, unlockedSnap);
 		const fxOut = await executeEffects(host, hooks, cleanId, fx, {
 			inline: true,
 			actor,
 			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 		});
-		const afterSnap = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+		const afterSnap = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
 		const header = `Resumed ${cleanId} (rebound "${targetNode.id}" -> ${newTargetLabel} · binding v${unlockResult.bindingVersion}; extended ${unlockResult.extendedSummaries.join(", ")}):`;
 		const body = afterSnap ? renderGraph(host, afterSnap, afterSnap.isSingleShortcut === true) : "";
 		return {
@@ -2665,7 +2665,7 @@ async function rebindWorkflowNodeForHost(
 			return { ok: false, status: rec.status, wfId: cleanId, nodeId: targetNode.id, message: rec.message };
 		}
 		evictStaleWorkflowNotifications(host, wf);
-		const snap = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+		const snap = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
 		if (snap) clearAutoReleasePendingForWorkflow(host, snap);
 		const fxOut = await executeEffects(host, hooks, cleanId, fx, {
 			inline: true,
@@ -2677,7 +2677,7 @@ async function rebindWorkflowNodeForHost(
 				summaryPrefix: `[${cleanId}/${targetNode.id} RECOVERY] `,
 			},
 		});
-		const afterSnap = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+		const afterSnap = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
 		const header = `Recovered ${cleanId}/${targetNode.id}: ${oldTargetLabel} -> ${newTargetLabel} (binding v${rec.bindingVersion}):`;
 		const body = afterSnap ? renderGraph(host, afterSnap, afterSnap.isSingleShortcut === true) : "";
 		return {
@@ -3051,7 +3051,7 @@ async function rebindWorkflowNodeForHost(
 			summaryPrefix: `[${cleanId}/${targetNode.id} CUTOVER] `,
 		},
 	});
-	const afterSnap = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
+	const afterSnap = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
 	const extNote = committed.extendedSummaries.length > 0 ? `; extended ${committed.extendedSummaries.join(", ")}` : "";
 	const modeLabel = isUnclaimedPoolTicket && effective === "handoff" ? "handoff (immediate from pool queue)" : "now";
 	const header = `Cut over ${cleanId}/${targetNode.id}: ${oldExecLabel} -> ${newTargetLabel} (binding v${committed.bindingVersion}, effective: ${modeLabel}${extNote}):`;

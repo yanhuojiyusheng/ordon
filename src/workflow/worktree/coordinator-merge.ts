@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { ProjectBusyError } from "../../project/lock.js";
 import { linearMergeDepartmentUnits, type LinearDepartmentMergeResult } from "../dept-delivery-units.js";
-import { ownWorkflow, readWorkflowHistoryMap, readWorkflowLedger } from "../graph-store.js";
+import { ownWorkflow, readWorkflowHistoryMap, readWorkflowLedgerStrict } from "../graph-store.js";
 import { readTaskLedger } from "../task-store.js";
 import {
 	acquireWorktreeLock,
@@ -161,7 +161,7 @@ export function precheckSettle(
 			let delivered = Boolean(ledgerRow && (ledgerRow.state === "pending_review" || ledgerRow.reportedDone === true));
 			if (!delivered) {
 				try {
-					const wf = ownWorkflow(readWorkflowLedger(state.paths), taskId);
+					const wf = ownWorkflow(readWorkflowLedgerStrict(state.paths), taskId);
 					if (wf && wf.status === "awaiting_settlement" && !Object.values(wf.nodes).some((n) => n.state === "running")) {
 						delivered = true;
 					}

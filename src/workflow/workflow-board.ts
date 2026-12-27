@@ -18,7 +18,7 @@ import { readBoard, readDepartmentBoard, writeBoard, writeDepartmentBoard } from
 import type { Member, Team } from "../team/types.js";
 import { applyBoardMutation, type BoardMutationInput } from "./board-edit.js";
 import type { GraphWorkflowLedger } from "./graph-model.js";
-import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedger } from "./graph-store.js";
+import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedgerStrict } from "./graph-store.js";
 import type { WorkflowBoardEntry } from "./inject.js";
 import {
 	executeMemberNoteForHost,
@@ -262,7 +262,15 @@ export class WorkflowBoardService {
 		if (!cleanId) return { ok: false, message: "Refused: wfId cannot be empty." };
 		this.host.reload();
 		this.host.reloadAssignedTasks();
-		const wfLedger = readWorkflowLedger(this.host.paths);
+		let wfLedger: ReturnType<typeof readWorkflowLedgerStrict>;
+		try {
+			wfLedger = readWorkflowLedgerStrict(this.host.paths);
+		} catch (error) {
+			return {
+				ok: false,
+				message: `Refused: workflow board cannot be accessed because workflows.json is unreadable (${error instanceof Error ? error.message : String(error)}).`,
+			};
+		}
 		const directWf = ownWorkflow(wfLedger, cleanId);
 		if (directWf) {
 			const allowed =
@@ -303,7 +311,15 @@ export class WorkflowBoardService {
 		if (!cleanId) return { ok: false, message: "Refused: wfId cannot be empty." };
 		this.host.reload();
 		this.host.reloadAssignedTasks();
-		const wfLedger = readWorkflowLedger(this.host.paths);
+		let wfLedger: ReturnType<typeof readWorkflowLedgerStrict>;
+		try {
+			wfLedger = readWorkflowLedgerStrict(this.host.paths);
+		} catch (error) {
+			return {
+				ok: false,
+				message: `Refused: workflow board cannot be accessed because workflows.json is unreadable (${error instanceof Error ? error.message : String(error)}).`,
+			};
+		}
 		const directWf = ownWorkflow(wfLedger, cleanId);
 		const stepRec = !directWf ? this.host.assignedTasks.get(cleanId) : undefined;
 		const resolvedWfId =

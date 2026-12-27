@@ -58,7 +58,8 @@ import {
 	ownNode,
 	ownWorkflow,
 	readWorkflowHistoryMap,
-	readWorkflowLedger,
+	readWorkflowLedgerDegraded,
+	readWorkflowLedgerStrict,
 } from "../graph-store.js";
 import { isReadOnlyCommand } from "../readonly.js";
 import { clipText, readRegularFileSync, redactCommandSecrets } from "../report.js";
@@ -537,7 +538,7 @@ export function lookupExternalSource(
 	liveTask?: AssignedTaskRecord;
 	histTask?: TaskHistoryRecord;
 } {
-	return lookupExternalSourceFromLedger(host, readWorkflowLedger(host.paths), sourceId, wfHistoryMap, taskHistoryMap);
+	return lookupExternalSourceFromLedger(host, readWorkflowLedgerStrict(host.paths), sourceId, wfHistoryMap, taskHistoryMap);
 }
 
 /**
@@ -573,7 +574,7 @@ export function hasPendingExternal(
 	let taskHist = snapshots?.taskHist;
 	return hasPendingExternalPure(wf, {
 		liveLedger: () => {
-			liveLedger ??= readWorkflowLedger(host.paths);
+			liveLedger ??= readWorkflowLedgerStrict(host.paths);
 			return liveLedger;
 		},
 		hasLiveTask: (sourceId) => host.pending.has(sourceId) || host.assignedTasks.has(sourceId),
@@ -839,7 +840,7 @@ function resolveUniqueExternalUpstreamWorkspace(
 	if (externalEdges.length === 0) return undefined;
 	const firedExternal = externalEdges.filter((e) => ownEdgeStateOf(wf, e.id)?.token === "fired");
 	const edgesToInspect = firedExternal.length > 0 ? firedExternal : externalEdges;
-	const liveLedger = readWorkflowLedger(host.paths);
+	const liveLedger = readWorkflowLedgerStrict(host.paths);
 	const histMap = wfHistoryMap ?? buildWfHistoryMap(host);
 	const resolvedByPath = new Map<string, ResolvedLiveWorkspace>();
 	for (const e of edgesToInspect) {
@@ -1400,7 +1401,7 @@ export function ensureWorkflowPipelineWorktree(host: RuntimeHost, wf: GraphWorkf
 				markDirty();
 			}
 		});
-		next = ownWorkflow(readWorkflowLedger(host.paths), wf.id) ?? { ...wf, worktreeId: wf.id };
+		next = ownWorkflow(readWorkflowLedgerStrict(host.paths), wf.id) ?? { ...wf, worktreeId: wf.id };
 	}
 	return { ok: true, wf: next, ...(ensured.warning ? { warning: ensured.warning } : {}) };
 }
@@ -1907,9 +1908,10 @@ function workflowOwnedByWaiter(host: RuntimeHost, owner: string, wf: GraphWorkfl
 
 /** Return active (`status === "running"`) workflow ids currently owned by `owner` (including replaced/acting-vacant managers). */
 export function activeWorkflowIdsForOwnerForHost(host: RuntimeHost, owner: string): string[] {
-	const ledger = readWorkflowLedger(host.paths);
+	const read = readWorkflowLedgerDegraded(host.paths);
+	if (!read.ok) return [];
 	const ids: string[] = [];
-	for (const wf of Object.values(ledger.workflows)) {
+	for (const wf of Object.values(read.ledger.workflows)) {
 		if (wf.status !== "running" || !workflowOwnedByWaiter(host, owner, wf)) continue;
 		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) ids.push(wf.id);
 	}
@@ -1918,8 +1920,9 @@ export function activeWorkflowIdsForOwnerForHost(host: RuntimeHost, owner: strin
 
 /** Whether `owner` (including replaced/acting-vacant managers) has any workflow currently executing (`status === "running"`). */
 export function hasActiveWorkflowForOwnerForHost(host: RuntimeHost, owner: string, wfId?: string): boolean {
-	const ledger = readWorkflowLedger(host.paths);
-	for (const wf of Object.values(ledger.workflows)) {
+	const read = readWorkflowLedgerDegraded(host.paths);
+	if (!read.ok) return false;
+	for (const wf of Object.values(read.ledger.workflows)) {
 		if (wf.status !== "running" || !workflowOwnedByWaiter(host, owner, wf)) continue;
 		if (wfId && wf.id !== wfId) continue;
 		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) return true;

@@ -2,7 +2,7 @@ import { upOf } from "../../prompts/roles.js";
 import { waitBarrierOwnedBy } from "../../rack/rack-protocol.js";
 import type { MemberStatus } from "../../team/types.js";
 import type { NotificationGuard, QueuedFollowUp } from "../followup-batch.js";
-import { readWorkflowLedger } from "../graph-store.js";
+import { readWorkflowLedgerDegraded } from "../graph-store.js";
 import { push as pushHandover } from "../handover.js";
 import { formatDuration } from "../metrics.js";
 import { clipText } from "../report.js";
@@ -151,17 +151,15 @@ export function checkBossWaitForHost(
 	const hasPendingApproval = Boolean(host.pendingApproval());
 	const hasActiveWorkflow = host.hasActiveWorkflowForOwner?.("boss") === true;
 	const hasActiveDepartmentWorkflow = (() => {
-		try {
-			const workflows = Object.values(readWorkflowLedger(host.paths).workflows);
-			return workflows.some(
-				(wf) =>
-					wf.status === "running" &&
-					wf.owner !== "boss" &&
-					Object.values(wf.nodes).some((n) => n.state === "running"),
-			);
-		} catch {
-			return false;
-		}
+		const read = readWorkflowLedgerDegraded(host.paths);
+		if (!read.ok) return false;
+		const workflows = Object.values(read.ledger.workflows);
+		return workflows.some(
+			(wf) =>
+				wf.status === "running" &&
+				wf.owner !== "boss" &&
+				Object.values(wf.nodes).some((n) => n.state === "running"),
+		);
 	})();
 	const hasWaitingPoolTask = [...host.assignedTasks.values()].some(
 		(rec) => rec.waitingPool === true && (rec.assigner === "boss" || rec.assigner === "user"),
@@ -407,7 +405,7 @@ export function formatActiveProgressForHost(
 	}
 	const activeWfIds = host.activeWorkflowIdsForOwner?.(owner) ?? [];
 	if (activeWfIds.length > 0) {
-		const ledger = readWorkflowLedger(host.paths);
+		const ledger = readWorkflowLedgerDegraded(host.paths).ledger;
 		for (const wfId of activeWfIds) {
 			if (coveredWfIds.has(wfId)) continue;
 			if (onlyTaskIds && !onlyTaskIds.has(wfId)) continue;

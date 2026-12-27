@@ -19,7 +19,7 @@ import {
 } from "../../team/team.js";
 import type { Department, Member, Team } from "../../team/types.js";
 import type { GraphWorkflowRecord } from "../graph-model.js";
-import { readWorkflowLedger } from "../graph-store.js";
+import { readWorkflowLedgerStrict } from "../graph-store.js";
 import { clearDepartmentHandover } from "../handover.js";
 import { reclaimMemberSandboxCache } from "../readonly.js";
 import type { StoppedAssigned, StoppedTargetIdentity } from "../runtime-roster.js";
@@ -438,9 +438,9 @@ function openWorkflowsForTargets(
 	ignoreWfId?: string,
 ): { ok: true; workflows: GraphWorkflowRecord[] } | { ok: false; reason: string } {
 	const poolNames = poolsForMemberSet(host.team, memberNames);
-	let workflows: ReturnType<typeof readWorkflowLedger>["workflows"];
+	let workflows: ReturnType<typeof readWorkflowLedgerStrict>["workflows"];
 	try {
-		workflows = readWorkflowLedger(host.paths, { strict: true }).workflows;
+		workflows = readWorkflowLedgerStrict(host.paths).workflows;
 	} catch (error) {
 		return { ok: false, reason: error instanceof Error ? error.message : String(error) };
 	}
@@ -591,7 +591,7 @@ export async function autoReleaseTemporaryMemberForHost(
 					if (memberSet.has(rec.target) && rec.generation !== undefined && rec.generation !== gen) continue;
 					throw new Error(`temporary member ${name} received a new task (${rec.taskId}); auto-release skipped`);
 				}
-				for (const liveWf of Object.values(readWorkflowLedger(host.paths, { strict: true }).workflows)) {
+				for (const liveWf of Object.values(readWorkflowLedgerStrict(host.paths).workflows)) {
 					if (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement" && liveWf.status !== "blocked") {
 						continue;
 					}
@@ -947,7 +947,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 				if (queuedPoolTasksInDepartments(liveLedger, disk, [...liveSubtreeNames]).length > 0) {
 					throw new Error(`temporary department "${deptName}" still has queued pool task(s); auto-dissolve skipped`);
 				}
-				for (const liveWf of Object.values(readWorkflowLedger(host.paths, { strict: true }).workflows)) {
+				for (const liveWf of Object.values(readWorkflowLedgerStrict(host.paths).workflows)) {
 					if (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement" && liveWf.status !== "blocked") {
 						continue;
 					}

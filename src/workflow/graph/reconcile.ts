@@ -12,7 +12,7 @@
 
 import { appendCrashLog } from "../../project/crash-log.js";
 import { isWorkflowQuiescent, type GraphWorkflowRecord } from "../graph-model.js";
-import { mutateWorkflowLedger, ownNode, ownWorkflow, readWorkflowLedger } from "../graph-store.js";
+import { mutateWorkflowLedger, ownNode, ownWorkflow, readWorkflowLedgerDegraded, readWorkflowLedgerStrict } from "../graph-store.js";
 import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
 import { readTaskHistoryMap, type TaskHistoryRecord } from "../task-history.js";
 import { checkpointSharedWorktreeForStep } from "../worktree-coordinator.js";
@@ -293,7 +293,14 @@ export function reconcileRunningWorkflowEdgesForHost(host: RuntimeHost, hooks: W
 /** Relaunch `run` nodes that were executing when the process restarted, reconcile terminal-but-unarchived rows, resolve running agent nodes whose task vanished, re-evaluate external edges, close orphaned/superseded workflow step rows, and settle any workflow left quiescent in `running` after a crash or busy lock between Tx 1 and Tx 2. */
 export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks): void {
 	host.reloadAssignedTasks();
-	const ledger = readWorkflowLedger(host.paths);
+	const ledgerRead = readWorkflowLedgerDegraded(host.paths);
+	if (!ledgerRead.ok) {
+		host.onWarning(
+			`workflow startup recovery skipped because workflows.json is unreadable: ${ledgerRead.fault.message}`,
+		);
+		return;
+	}
+	const ledger = ledgerRead.ledger;
 	for (const wf of Object.values(ledger.workflows)) {
 		if (wf.status === "completed" || wf.status === "cancelled") {
 			reconcileTerminalWorkflowForHost(host, hooks, wf);
@@ -316,7 +323,7 @@ export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: Work
 		reconcileGhostAgentNodesForHost(host, hooks, wf);
 		reconcileRunningWorkflowEdgesForHost(host, hooks, wf.id);
 		try {
-			const liveWf = ownWorkflow(readWorkflowLedger(host.paths), wf.id);
+			const liveWf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wf.id);
 			if (
 				liveWf &&
 				liveWf.status === "running" &&
@@ -364,7 +371,7 @@ export function collectDescendantOpenWorkflowIds(
 	seedIds: ReadonlySet<string>,
 	isBossRoot: boolean,
 ): string[] {
-	const allOpen = Object.values(readWorkflowLedger(host.paths).workflows).filter(
+	const allOpen = Object.values(readWorkflowLedgerStrict(host.paths).workflows).filter(
 		(w) => w.status === "running" || w.status === "awaiting_settlement" || w.status === "blocked",
 	);
 	const soleBossRoot =

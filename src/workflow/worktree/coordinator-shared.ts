@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import type { StewardPaths } from "../../project/paths.js";
 import type { RackPool } from "../../rack/host.js";
 import { computeWorktreeContentDigest, computeWorktreeContentFingerprint } from "../acceptance-runner.js";
-import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedger } from "../graph-store.js";
+import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedgerDegraded, readWorkflowLedgerStrict } from "../graph-store.js";
 import { isDeliveredAwaitingReview } from "../task-journal.js";
 import { readTaskLedger } from "../task-store.js";
 import { rebindVerificationEntriesAfterCheckpoint } from "../verification-store.js";
@@ -34,7 +34,8 @@ export function workflowStepAwaitingDelivery(
 	taskId: string,
 ): boolean {
 	if (!workflowId || !workflowNodeId) return false;
-	const wf = ownWorkflow(readWorkflowLedger(host.paths), workflowId);
+	const wfRead = readWorkflowLedgerDegraded(host.paths);
+	const wf = wfRead.ok ? ownWorkflow(wfRead.ledger, workflowId) : undefined;
 	if (!wf || wf.status !== "running") return false;
 	const node = Object.hasOwn(wf.nodes, workflowNodeId) ? wf.nodes[workflowNodeId] : undefined;
 	if (!node || node.kind !== "agent" || node.state !== "running") return false;
@@ -358,7 +359,7 @@ export function executionClaimRefusal(state: CoordinatorState, taskId: string): 
 	}
 	// Shared pipeline worktrees (`wf-*`) remain claimed while any node in the owning workflow is actively running.
 	try {
-		const wfLedger = readWorkflowLedger(state.paths, { strict: true });
+		const wfLedger = readWorkflowLedgerStrict(state.paths);
 		const wf = ownWorkflow(wfLedger, taskId);
 		if (wf && Object.values(wf.nodes).some((n) => n.state === "running")) {
 			return {

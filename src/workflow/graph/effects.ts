@@ -32,7 +32,8 @@ import {
 	mutateWorkflowLedger,
 	ownNode,
 	ownWorkflow,
-	readWorkflowLedger,
+	readWorkflowLedgerDegraded,
+	readWorkflowLedgerStrict,
 } from "../graph-store.js";
 import { sandboxAvailable, sandboxCommand, worktreeSandboxCommand } from "../readonly.js";
 import { clipText, makeTaskId, redactCommandSecrets } from "../report.js";
@@ -215,7 +216,7 @@ async function cleanupWorkflowDrainSnapshots(
 	onlySnapshotIds?: readonly string[],
 ): Promise<void> {
 	if (onlySnapshotIds) {
-		const liveWf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+		const liveWf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 		for (const snapId of onlySnapshotIds) {
 			if (!snapId) continue;
 			if (liveWf && liveWf.status === "running") {
@@ -324,7 +325,7 @@ async function cancelLoopReentryTask(
 	options?: { actor?: string; actorGeneration?: number },
 ): Promise<{ ok: boolean; reason?: string }> {
 	if (!isTaskLive(host, taskId)) return { ok: true };
-	const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+	const wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 	if (!wf) return { ok: true };
 	const summary = `Cancelled: workflow ${wf.id} re-entered the loop and replaced in-flight node "${nodeId}" task.`;
 	const effectiveActor = options?.actor ?? resolveWorkflowEffectiveActor(host.reload(), wf);
@@ -416,7 +417,7 @@ async function dispatchAgent(
 	warnings?: string[];
 	parallelNotes?: string[];
 }> {
-	const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+	const wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 	const node = wf ? ownNode(wf, item.nodeId) : undefined;
 	if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.kind !== "agent") return {};
 
@@ -464,13 +465,13 @@ async function dispatchAgent(
 		const parts: string[] = [];
 		if (pipe) parts.push(pipe);
 		if (item.feedback) parts.push(`[LOOP FEEDBACK]\n${item.feedback}`);
-		const refreshedWf = ownWorkflow(readWorkflowLedger(host.paths), wfId) ?? wf;
+		const refreshedWf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId) ?? wf;
 		const refreshedNode = ownNode(refreshedWf, node.id) ?? node;
 		if (refreshedNode.handoffContext?.trim()) parts.push(refreshedNode.handoffContext.trim());
 		const priorRoundBlock = buildPriorRoundBlock(host, refreshedWf, node);
 		if (priorRoundBlock) parts.push(priorRoundBlock);
 		if (node.refs?.length && !node.independent) {
-			const liveLedger = readWorkflowLedger(host.paths);
+			const liveLedger = readWorkflowLedgerStrict(host.paths);
 			const ownerActor = resolveWorkflowEffectiveActor(host.reload(), refreshedWf);
 			const ownerRole = ownerActor === "boss" ? "boss" : findMember(host.team, ownerActor)?.role;
 			const ownerScope = computeActorReadScope(host.team, ownerActor, ownerRole);
@@ -749,7 +750,7 @@ export function launchRun(
 	nodeId: string,
 	triggerSender?: string,
 ): { failure?: { nodeId: string; reason: string } } {
-	let wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+	let wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 	let node = wf ? ownNode(wf, nodeId) : undefined;
 	if (!wf || !node || wf.status !== "running" || node.kind !== "run" || node.state !== "running") return {};
 	const activation = node.activations;
@@ -950,11 +951,11 @@ async function applyRunOutcome(
 	if (!applied) return;
 	const recipient = resolveWorkflowNotificationRecipient(host, {
 		owner: applied.owner,
-		ownerDepartment: ownWorkflow(readWorkflowLedger(host.paths), wfId)?.ownerDepartment ?? "",
+		ownerDepartment: ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId)?.ownerDepartment ?? "",
 	});
 	const hadBarrier = host.waitBarriers.has(recipient);
 	const afterRunCheckStalls = (): void => {
-		const liveAfter = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+		const liveAfter = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 		const wfSettledNow = !liveAfter || liveAfter.status !== "running";
 		const stillBuffered = hadBarrier && host.waitBarriers.has(recipient);
 		const justWoken = wfSettledNow && !stillBuffered ? new Set([recipient]) : undefined;
@@ -989,7 +990,9 @@ export async function triggerDownstreamWorkflows(
 	hooks: WorkflowEngineHooks,
 	sourceWfId: string,
 ): Promise<void> {
-	const ledger = readWorkflowLedger(host.paths);
+	const ledgerRead = readWorkflowLedgerDegraded(host.paths);
+	if (!ledgerRead.ok) return;
+	const ledger = ledgerRead.ledger;
 	const dependents = Object.values(ledger.workflows)
 		.filter((wf) => wf.status === "running" && wf.edges.some((e) => e.from === sourceWfId && !ownNode(wf, e.from)))
 		.map((wf) => wf.id);
@@ -1071,7 +1074,7 @@ export async function executeEffects(
 		// batch resolves the same workflow worktree. Pure read-only steps of a write pipeline stay lazy (no worktree
 		// until a run node or write step actually needs it), and a failure is handled per node by launchRun / dispatchAgent.
 		if (fx.runs.length > 0 || fx.dispatch.length > 0) {
-			const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+			const wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 			if (wf && wf.status === "running") {
 				const needsWorktreeNow =
 					(fx.runs.length > 0 && (workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id)) ||
@@ -1097,7 +1100,7 @@ export async function executeEffects(
 			if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
 		}
 		for (const item of fx.siblingNotices) {
-			const liveWf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+			const liveWf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 			if (!liveWf || liveWf.status !== "running") continue;
 			let recipient: string | undefined;
 			if (item.draining) {
@@ -1117,7 +1120,7 @@ export async function executeEffects(
 			void host.pool.say(recipient, notice, { spawn: false }).catch(() => {});
 		}
 		for (const item of fx.lateDrainFeedback) {
-			const liveWf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+			const liveWf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 			const card = formatLateDrainFeedbackCard(host, wfId, liveWf, item);
 			if (item.liveReworkTaskId) {
 				const liveRow = host.assignedTasks.get(item.liveReworkTaskId);
@@ -1283,7 +1286,7 @@ export function settleQuiescence(
 	// Pre-sample history maps and worktree records (including directory existence) BEFORE entering
 	// `mutateWorkflowLedger` so quiescence checks never scan workflow/task JSONL histories, touch
 	// `existsSync`, or invoke `git worktree list` while holding the 500ms `state.sqlite` lock.
-	const preLedger = readWorkflowLedger(host.paths);
+	const preLedger = readWorkflowLedgerStrict(host.paths);
 	const preWf = ownWorkflow(preLedger, wfId);
 	if (!preWf || preWf.status !== "running") return {};
 	const hasUnresolvedExternal = preWf.edges.some(
@@ -1395,7 +1398,9 @@ export function onWorkflowTaskDeliveredForHost(
 	input: WorkflowDeliveryInput,
 ): WorkflowDeliveryOutcome {
 	const summaryLine = clipText(redactCommandSecrets(input.summary || input.body), MAX_UPSTREAM_SUMMARY_CHARS, "…");
-	const before = ownWorkflow(readWorkflowLedger(host.paths), input.workflowId);
+	const beforeRead = readWorkflowLedgerDegraded(host.paths);
+	if (!beforeRead.ok) return { suppressDefaultReceipt: false };
+	const before = ownWorkflow(beforeRead.ledger, input.workflowId);
 	const nodeBefore = before ? ownNode(before, input.workflowNodeId) : undefined;
 	const isDrainingTask = Boolean(
 		before && before.status === "running" && before.drainingTasks?.some((d) => d.taskId === input.taskId),
@@ -1537,7 +1542,7 @@ export function onWorkflowTaskFailedForHost(
 		senderName?: string;
 	},
 ): boolean {
-	const wf = ownWorkflow(readWorkflowLedger(host.paths), input.workflowId);
+	const wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), input.workflowId);
 	const node = wf ? ownNode(wf, input.workflowNodeId) : undefined;
 	const isDrainingTask = Boolean(
 		wf && wf.status === "running" && wf.drainingTasks?.some((d) => d.taskId === input.taskId),
@@ -1632,7 +1637,9 @@ export function onWorkflowTaskSettledForHost(
 	taskId: string,
 	outcome: "done" | "cancelled",
 ): void {
-	const ledger = readWorkflowLedger(host.paths);
+	const ledgerRead = readWorkflowLedgerDegraded(host.paths);
+	if (!ledgerRead.ok) return;
+	const ledger = ledgerRead.ledger;
 	const affected = Object.values(ledger.workflows)
 		.filter(
 			(wf) =>

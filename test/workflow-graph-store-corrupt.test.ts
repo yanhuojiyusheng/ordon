@@ -13,9 +13,13 @@ import { expect, it, vi } from "vitest";
 import type { StewardPaths } from "../src/project/paths.ts";
 import type { GraphWorkflowRecord } from "../src/workflow/graph-model.ts";
 import {
+	appendWorkflowHistory,
+	createWorkflowViewReader,
 	mutateWorkflowLedger,
 	readWorkflowHistory,
 	readWorkflowLedger,
+	readWorkflowLedgerDegraded,
+	readWorkflowLedgerStrict,
 	workflowLedgerReadFault,
 	WorkflowLedgerCorruptError,
 } from "../src/workflow/graph-store.ts";
@@ -574,4 +578,53 @@ it("rejects archived topology containing prototype-dangerous node keys", () => {
 	};
 	writeFileSync(paths.workflowHistory, `${JSON.stringify(entry)}\n`);
 	expect(readWorkflowHistory(paths)).toEqual([]);
+});
+
+it("readWorkflowLedgerStrict throws on corruption while readWorkflowLedgerDegraded returns an explicit { ok, ledger, fault } union and protects history compaction", () => {
+	const { paths } = freshProject("wf-strict-vs-degraded");
+
+	// Missing file -> both strict and degraded return clean empty ledger with ok: true.
+	expect(readWorkflowLedgerStrict(paths)).toEqual({ version: 3, workflows: {} });
+	const cleanMissing = readWorkflowLedgerDegraded(paths);
+	expect(cleanMissing.ok).toBe(true);
+	expect(cleanMissing.fault).toBeUndefined();
+	expect(cleanMissing.ledger).toEqual({ version: 3, workflows: {} });
+
+	// Corrupt file -> strict throws, degraded returns `{ ok: false, ledger, fault }`, view reader exposes `fault`,
+	// and history compaction does not prune existing records while live references cannot be verified.
+	writeFileSync(paths.workflows, "{ broken", "utf8");
+	expect(() => readWorkflowLedgerStrict(paths)).toThrow(WorkflowLedgerCorruptError);
+	const warnings: string[] = [];
+	const degraded = readWorkflowLedgerDegraded(paths, { onFault: (msg) => warnings.push(msg) });
+	expect(degraded.ok).toBe(false);
+	if (!degraded.ok) {
+		expect(degraded.fault).toBeInstanceOf(WorkflowLedgerCorruptError);
+	}
+	expect(degraded.ledger).toEqual({ version: 3, workflows: {} });
+	expect(warnings).toHaveLength(1);
+
+	const viewReader = createWorkflowViewReader(paths);
+	const view = viewReader();
+	expect(view.live).toEqual([]);
+	expect(view.fault).toBeInstanceOf(WorkflowLedgerCorruptError);
+
+	const mkHist = (id: string, seq: number) => ({
+		version: 3 as const,
+		id,
+		owner: "boss",
+		ownerDepartment: "",
+		status: "completed" as const,
+		round: 1,
+		reworkCount: 0,
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: 100 + seq,
+		finishedAt: 200 + seq,
+		contributors: [],
+		nodeSummary: [],
+	});
+	appendWorkflowHistory(paths, mkHist("wf-old-1", 1), { maxEntries: 1 });
+	appendWorkflowHistory(paths, mkHist("wf-old-2", 2), { maxEntries: 1 });
+	// Because workflows.json is corrupt, compaction was skipped rather than dropping wf-old-1!
+	expect(readWorkflowHistory(paths).map((r) => r.id)).toEqual(["wf-old-1", "wf-old-2"]);
 });

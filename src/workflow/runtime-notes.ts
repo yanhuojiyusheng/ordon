@@ -12,7 +12,7 @@ import type { MemberRpcReply } from "../rack/rack-protocol.js";
 import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, isSameOrDirectChildDepartment } from "../team/department.js";
 import type { Team } from "../team/types.js";
-import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedger } from "./graph-store.js";
+import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedgerStrict } from "./graph-store.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 import {
 	MAX_NOTES_CHARS,
@@ -109,7 +109,7 @@ function saveScopedNote(
 ): { kind: "wf" | "task"; id: string } {
 	const cleanId = scopeId.trim();
 	if (!cleanId) throw new Error("wfId cannot be empty");
-	const wfLedger = readWorkflowLedger(host.paths);
+	const wfLedger = readWorkflowLedgerStrict(host.paths);
 	if (ownWorkflow(wfLedger, cleanId)) {
 		return saveWorkflowNote(host, targetName, cleanId, text, mode, authorLabel, actor);
 	}

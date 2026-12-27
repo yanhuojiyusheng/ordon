@@ -10,7 +10,7 @@ import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { reportFile } from "../../project/paths.js";
 import { isTerminalNodeState, type GraphWorkflowHistoryRecord, type GraphWorkflowRecord } from "../graph-model.js";
-import { ownNode, readWorkflowHistoryMap, readWorkflowLedger } from "../graph-store.js";
+import { ownNode, readWorkflowHistoryMap, readWorkflowLedgerStrict } from "../graph-store.js";
 import { appendTaskMetric } from "../metrics.js";
 import { summarizeReceipt } from "../report.js";
 import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
@@ -275,9 +275,9 @@ export function closeOrphanedWorkflowStepTasksForHost(
 	}
 	if (liveTasks.size === 0) return { closed: [] };
 
-	let wfLedger: ReturnType<typeof readWorkflowLedger>;
+	let wfLedger: ReturnType<typeof readWorkflowLedgerStrict>;
 	try {
-		wfLedger = readWorkflowLedger(host.paths, { strict: true });
+		wfLedger = readWorkflowLedgerStrict(host.paths);
 	} catch {
 		return { closed: [] };
 	}

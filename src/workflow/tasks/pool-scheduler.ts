@@ -21,7 +21,7 @@ import { isPoolRole, type MemberPool, type Team } from "../../team/types.js";
 import type { PoolToolParams } from "../../tools/pool-schema.js";
 import { makeStoredBrief, resolveTaskGoal, toTaskContract, type TaskBrief, type WriteScopeEntry } from "../brief.js";
 import { updateNodeAttemptExecutor, type GraphWorkflowRecord } from "../graph-model.js";
-import { mutateWorkflowLedger, ownNode, ownWorkflow, readWorkflowLedger } from "../graph-store.js";
+import { mutateWorkflowLedger, ownNode, ownWorkflow, readWorkflowLedgerDegraded, readWorkflowLedgerStrict } from "../graph-store.js";
 import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
 import { makeTaskId } from "../report.js";
 import { buildDependencyHistoryMap, notifyDependencyBlockedForHost, type DependencyBlockedNotice } from "./dependencies.js";
@@ -138,7 +138,8 @@ export function resolvePinnedPoolMember(
 	} = {},
 ): string | undefined {
 	if (options.independent === true || !options.workflowId) return undefined;
-	const wf = ownWorkflow(readWorkflowLedger(host.paths), options.workflowId);
+	const wfRead = readWorkflowLedgerDegraded(host.paths);
+	const wf = wfRead.ok ? ownWorkflow(wfRead.ledger, options.workflowId) : undefined;
 	if (!wf) return undefined;
 
 	const isEligible = (name: string | undefined): name is string => {
@@ -217,7 +218,8 @@ export function resolveDefaultWorkerPoolContextMode(
 ): ContextMode | undefined {
 	if (explicitContextMode !== undefined) return explicitContextMode;
 	if (pool.role !== "worker" || !workflowId) return undefined;
-	const wf = readWorkflowLedger(host.paths).workflows[workflowId];
+	const wfRead = readWorkflowLedgerDegraded(host.paths);
+	const wf = wfRead.ok ? ownWorkflow(wfRead.ledger, workflowId) : undefined;
 	if (!wf) return "distilled";
 	const participants = workflowParticipants(wf);
 	if (participants.has(memberName)) return "continue";
@@ -422,7 +424,8 @@ export async function handlePoolActionForHost(
 					: "No pools in the boss direct tier.",
 			};
 		}
-		const liveWorkflows = Object.values(readWorkflowLedger(host.paths).workflows);
+		const liveWorkflowsRead = readWorkflowLedgerDegraded(host.paths);
+		const liveWorkflows = Object.values(liveWorkflowsRead.ledger.workflows);
 		const allWorktrees = scoped.some((p) => p.temporary === true) ? host.worktreeList() : [];
 		const cards = scoped.map((p) => {
 			const liveMembers = p.members.filter(
@@ -1320,7 +1323,7 @@ export async function sweepTemporaryPoolsForHost(
 			const hasBg = currentPool.members.some((m) => host.runningBgTasksOf(m).length > 0);
 			if (hasBg) continue;
 			const poolInLiveWorkflow = (
-				wfList: ReturnType<typeof readWorkflowLedger>["workflows"],
+				wfList: ReturnType<typeof readWorkflowLedgerStrict>["workflows"],
 				checkTeam: typeof team,
 				checkMemberSet: ReadonlySet<string>,
 			): boolean =>
@@ -1336,9 +1339,9 @@ export async function sweepTemporaryPoolsForHost(
 								(poolBy(checkTeam, n.target)?.name === currentPool.name || checkMemberSet.has(n.target))),
 					);
 				});
-			let liveWorkflowsForCheck: ReturnType<typeof readWorkflowLedger>["workflows"];
+			let liveWorkflowsForCheck: ReturnType<typeof readWorkflowLedgerStrict>["workflows"];
 			try {
-				liveWorkflowsForCheck = readWorkflowLedger(host.paths, { strict: true }).workflows;
+				liveWorkflowsForCheck = readWorkflowLedgerStrict(host.paths).workflows;
 			} catch {
 				// Fail closed: never dissolve a temporary pool while workflows.json is unreadable.
 				continue;
@@ -1365,7 +1368,7 @@ export async function sweepTemporaryPoolsForHost(
 					if (countWaitingPoolTasks(liveLedger, livePool.name) > 0) return;
 					const liveMemberSet = new Set(livePool.members);
 					try {
-						if (poolInLiveWorkflow(readWorkflowLedger(host.paths, { strict: true }).workflows, disk, liveMemberSet)) {
+						if (poolInLiveWorkflow(readWorkflowLedgerStrict(host.paths).workflows, disk, liveMemberSet)) {
 							return;
 						}
 					} catch {
@@ -1416,7 +1419,7 @@ export async function sweepTemporaryPoolsForHost(
 					if ([...liveLedger.values()].some((t) => liveMemberSet.has(t.target))) {
 						throw new Error(`temporary pool "${currentPool.name}" member received open task(s); auto-dissolve skipped`);
 					}
-					if (poolInLiveWorkflow(readWorkflowLedger(host.paths, { strict: true }).workflows, disk, liveMemberSet)) {
+					if (poolInLiveWorkflow(readWorkflowLedgerStrict(host.paths).workflows, disk, liveMemberSet)) {
 						throw new Error(`temporary pool "${currentPool.name}" referenced by live workflow; auto-dissolve skipped`);
 					}
 					// Never spawn `git worktree list` inside `withStateLock`; read persisted `worktree-index/*.json` directly.

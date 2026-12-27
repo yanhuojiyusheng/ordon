@@ -26,7 +26,7 @@ import {
 } from "./capacity.js";
 import { departmentOfVacated, loadHandover, push as pushHandover } from "./handover.js";
 import { isWorkflowQuiescent } from "./graph-model.js";
-import { readWorkflowLedger } from "./graph-store.js";
+import { readWorkflowLedgerStrict } from "./graph-store.js";
 import { incrementOpsCounters } from "./ops-counters.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 import { classifyWorkflowStepRow, computeActorReadScope } from "./wf-read-model.js";
@@ -331,7 +331,7 @@ export class DeliveryController {
 	 */
 	private loadLiveWorkflowValidationMap(): Map<string, NotificationWorkflowStateView> | undefined {
 		try {
-			const ledger = readWorkflowLedger(this.host.paths);
+			const ledger = readWorkflowLedgerStrict(this.host.paths);
 			const map = new Map<string, NotificationWorkflowStateView>();
 			for (const [id, wf] of Object.entries(ledger.workflows)) {
 				if (!Object.hasOwn(ledger.workflows, id) || !wf) continue;
@@ -603,12 +603,17 @@ export class DeliveryController {
 		}
 		const tasks: CapacityTaskView[] = [];
 		const suppressedTaskIds = new Set<string>();
-		let cachedWorkflows: ReturnType<typeof readWorkflowLedger>["workflows"] | undefined;
+		let cachedWorkflows: ReturnType<typeof readWorkflowLedgerStrict>["workflows"] | undefined;
+		try {
+			cachedWorkflows = readWorkflowLedgerStrict(this.host.paths).workflows;
+		} catch {
+			// Fail closed on capacity claims when `workflows.json` is corrupt/unreadable, matching `tasks.json`.
+			return undefined;
+		}
 		for (const rec of this.host.assignedTasks.values()) {
 			let workflowManagedInFlight = false;
 			let autoClosing = false;
 			if (rec.workflowId) {
-				cachedWorkflows ??= readWorkflowLedger(this.host.paths).workflows;
 				const wf = cachedWorkflows[rec.workflowId];
 				// Lifecycle consistency guard: once a workflow has already auto-completed, settled, or been cancelled
 				// (removed from the live ledger or marked terminal), or a rework round / loop re-entry has already
@@ -699,7 +704,7 @@ export class DeliveryController {
 				...(job.started?.at !== undefined ? { startedAt: job.started.at } : {}),
 			});
 		}
-		const liveWorkflows = Object.values(cachedWorkflows ?? readWorkflowLedger(this.host.paths).workflows);
+		const liveWorkflows = Object.values(cachedWorkflows);
 		const ownerRole = owner === "boss" ? "boss" : this.host.team.members[owner]?.role;
 		const actorScope = computeActorReadScope(this.host.team, owner, ownerRole);
 		const directlyOwnedWfs = liveWorkflows.filter((wf) => actorScope.isDirectlyOwnedWorkflow(wf));

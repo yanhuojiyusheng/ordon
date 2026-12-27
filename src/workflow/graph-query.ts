@@ -44,7 +44,7 @@ import {
 	ownNode,
 	ownWorkflow,
 	readWorkflowHistoryMap,
-	readWorkflowLedger,
+	readWorkflowLedgerStrict,
 } from "./graph-store.js";
 import { bossVisibleMembers } from "./inject.js";
 import { clipText, formatNumberedNotes, redactCommandSecrets } from "./report.js";
@@ -510,7 +510,7 @@ function buildHostOverviewJsonSnapshot(
 	section: string,
 	options: {
 		team: ReturnType<RuntimeHost["reload"]>;
-		ledger: ReturnType<typeof readWorkflowLedger>;
+		ledger: ReturnType<typeof readWorkflowLedgerStrict>;
 		actorScope: ReturnType<typeof computeActorReadScope>;
 		now: number;
 		includeSettlementDetails: boolean;
@@ -896,9 +896,9 @@ function getWfJsonForHost(
 			...(clipped.length < redacted.length ? { truncated: true, omitted: ["profilesText"] } : {}),
 		});
 	}
-	let ledger: ReturnType<typeof readWorkflowLedger>;
+	let ledger: ReturnType<typeof readWorkflowLedgerStrict>;
 	try {
-		ledger = readWorkflowLedger(host.paths, { strict: true });
+		ledger = readWorkflowLedgerStrict(host.paths);
 	} catch (error) {
 		return formatWorkflowLedgerUnreadable(error, host.paths.workflows);
 	}
@@ -1106,9 +1106,9 @@ function getWfDefinitionForHost(
 	const team = host.reload();
 	const actorMember = actor === "boss" ? undefined : team.members[actor];
 	const actorScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : actorMember?.role);
-	let ledger: ReturnType<typeof readWorkflowLedger>;
+	let ledger: ReturnType<typeof readWorkflowLedgerStrict>;
 	try {
-		ledger = readWorkflowLedger(host.paths, { strict: true });
+		ledger = readWorkflowLedgerStrict(host.paths);
 	} catch (error) {
 		return formatWorkflowLedgerUnreadable(error, host.paths.workflows);
 	}
@@ -1155,9 +1155,9 @@ export function getWfTextForHost(
 			maxChars,
 		);
 	}
-	let ledger: ReturnType<typeof readWorkflowLedger>;
+	let ledger: ReturnType<typeof readWorkflowLedgerStrict>;
 	try {
-		ledger = readWorkflowLedger(host.paths, { strict: true });
+		ledger = readWorkflowLedgerStrict(host.paths);
 	} catch (error) {
 		return formatWorkflowLedgerUnreadable(error, host.paths.workflows);
 	}

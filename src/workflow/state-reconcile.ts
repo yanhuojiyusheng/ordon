@@ -16,7 +16,7 @@ import { existsSync } from "node:fs";
 import type { StewardLanguage } from "../i18n/index.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { isWorkflowQuiescent } from "./graph-model.js";
-import { ownWorkflow, readWorkflowHistoryMap, readWorkflowLedger } from "./graph-store.js";
+import { ownWorkflow, readWorkflowHistoryMap, readWorkflowLedgerStrict } from "./graph-store.js";
 import { hasPendingExternal } from "./graph/context.js";
 import { executeEffects } from "./graph/effects.js";
 import {
@@ -118,9 +118,9 @@ export function inspectRuntimeStateForHost(host: RuntimeHost): StateReconcileRep
 		};
 	}
 
-	let wfLedger: ReturnType<typeof readWorkflowLedger>;
+	let wfLedger: ReturnType<typeof readWorkflowLedgerStrict>;
 	try {
-		wfLedger = readWorkflowLedger(host.paths, { strict: true });
+		wfLedger = readWorkflowLedgerStrict(host.paths);
 	} catch (error) {
 		findings.push({
 			code: "WORKFLOW_LEDGER_CORRUPT",
@@ -465,9 +465,9 @@ export async function reconcileRuntimeStateForHost(
 	}
 
 	// 3. Reconcile workflow ledger rows (terminal unarchived, ghost running nodes, external edges, quiescent running).
-	let wfLedger: ReturnType<typeof readWorkflowLedger>;
+	let wfLedger: ReturnType<typeof readWorkflowLedgerStrict>;
 	try {
-		wfLedger = readWorkflowLedger(host.paths, { strict: true });
+		wfLedger = readWorkflowLedgerStrict(host.paths);
 	} catch (error) {
 		host.onWarning(`State reconcile workflow-ledger pass skipped: ${(error as Error).message}`);
 		const after = inspectRuntimeStateForHost(host);
@@ -506,7 +506,7 @@ export async function reconcileRuntimeStateForHost(
 
 		let liveWf: ReturnType<typeof ownWorkflow>;
 		try {
-			liveWf = ownWorkflow(readWorkflowLedger(host.paths, { strict: true }), wf.id);
+			liveWf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wf.id);
 		} catch (error) {
 			host.onWarning(`State reconcile skipped quiescence check for ${wf.id}: ${(error as Error).message}`);
 			continue;

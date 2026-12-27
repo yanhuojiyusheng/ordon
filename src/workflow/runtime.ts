@@ -33,7 +33,13 @@ import type {
 	MemberGetWfParams,
 	MemberUpdateWfParams,
 } from "../tools/wf-schema.js";
-import { mutateWorkflowLedger, ownWorkflow, readWorkflowHistory, readWorkflowLedger } from "./graph-store.js";
+import {
+	mutateWorkflowLedger,
+	ownWorkflow,
+	readWorkflowHistory,
+	readWorkflowLedgerDegraded,
+	readWorkflowLedgerStrict,
+} from "./graph-store.js";
 import {
 	activeWorkflowIdsForOwnerForHost,
 	createWfForHost,
@@ -3061,7 +3067,8 @@ export class StewardRuntime {
 			const parentTitle = deriveTaskTitle(hist.title, hist.text);
 			return parentTitle ? { parentTitle } : {};
 		};
-		const wfLedger = readWorkflowLedger(this.paths);
+		const wfRead = readWorkflowLedgerDegraded(this.paths, { onFault: (msg) => this.options.onWarning?.(msg) });
+		const wfLedger = wfRead.ledger;
 		const visibleRows = this.assignedTasksOf(name)
 			// A rehired generation must not see the predecessor's unclosed rows in its own `[TASKS]` block (they stay in the ledger and the
 			// superior can still accept the earlier deliverable by task id); legacy rows without a generation stay visible.
@@ -3497,7 +3504,7 @@ export class StewardRuntime {
 			}
 		}
 		try {
-			const wf = ownWorkflow(readWorkflowLedger(this.paths), taskId);
+			const wf = ownWorkflow(readWorkflowLedgerStrict(this.paths), taskId);
 			if (wf && wf.status !== "running") {
 				const seen = new Set<string>();
 				for (const node of Object.values(wf.nodes)) {
@@ -3643,7 +3650,7 @@ export class StewardRuntime {
 		const workflow = new Set<string>();
 		let runningWorkflowIds: Set<string> | undefined = new Set<string>();
 		try {
-			for (const wf of Object.values(readWorkflowLedger(this.paths, { strict: true }).workflows)) {
+			for (const wf of Object.values(readWorkflowLedgerStrict(this.paths).workflows)) {
 				if (wf.status === "completed" || wf.status === "cancelled") continue;
 				let runningNode = false;
 				for (const node of Object.values(wf.nodes)) {
@@ -3811,7 +3818,7 @@ export class StewardRuntime {
 			ids.push(id);
 		};
 		try {
-			const wf = ownWorkflow(readWorkflowLedger(this.paths), wfId);
+			const wf = ownWorkflow(readWorkflowLedgerStrict(this.paths), wfId);
 			if (!wf) return ids;
 			for (const node of Object.values(wf.nodes)) {
 				add(node.taskId);
@@ -4568,11 +4575,8 @@ export class StewardRuntime {
 
 	/** Return all live v3 workflows from `workflows.json` (read-only, for `/steward cost` orchestration diagnostics). */
 	liveWorkflows(): import("./graph-model.js").GraphWorkflowRecord[] {
-		try {
-			return Object.values(readWorkflowLedger(this.paths).workflows);
-		} catch {
-			return [];
-		}
+		const read = readWorkflowLedgerDegraded(this.paths);
+		return Object.values(read.ledger.workflows);
 	}
 
 	/** Return archived v3 workflows from `workflow-history.jsonl` (read-only, for `/steward cost` orchestration diagnostics). */

@@ -379,14 +379,17 @@ export interface ReadWorkflowLedgerOptions {
 	onFault?: (message: string) => void;
 }
 
+/** Explicit discriminated union returned by `readWorkflowLedgerDegraded()` so UI/display callers must acknowledge corruption faults. */
+export type DegradedWorkflowLedgerRead =
+	| { ok: true; ledger: GraphWorkflowLedger; fault?: undefined }
+	| { ok: false; ledger: GraphWorkflowLedger; fault: WorkflowLedgerCorruptError };
+
 /**
- * Read the workflow ledger. Missing file => empty ledger; corrupt file degrades on non-strict reads
- * while preserving bytes on disk and exposing `workflowLedgerReadFault`.
+ * Default strict workflow ledger reader for state-machine transitions, cleanup, lifecycle teardown,
+ * worktree guards, doctor/reconcile, and `get_wf` queries.
+ * Missing file => empty ledger; corrupt/unreadable file => throws `WorkflowLedgerCorruptError`.
  */
-export function readWorkflowLedger(
-	paths: Pick<StewardPaths, "workflows">,
-	options: ReadWorkflowLedgerOptions = {},
-): GraphWorkflowLedger {
+export function readWorkflowLedgerStrict(paths: Pick<StewardPaths, "workflows">): GraphWorkflowLedger {
 	try {
 		const ledger = readLedgerUnlocked(paths.workflows);
 		readFaults.delete(paths.workflows);
@@ -398,10 +401,40 @@ export function readWorkflowLedger(
 				? error
 				: new WorkflowLedgerCorruptError(paths.workflows, error instanceof Error ? error.message : String(error));
 		readFaults.set(paths.workflows, corrupt);
-		if (options.strict) throw corrupt;
-		reportReadFault(paths.workflows, corrupt, options.onFault);
-		return emptyLedger();
+		throw corrupt;
 	}
+}
+
+/**
+ * Explicit fault-aware degraded workflow ledger reader for display/telemetry paths (e.g. TUI render loop,
+ * status-block sync, best-effort compaction pinning) that must remain responsive while handling `fault` explicitly.
+ */
+export function readWorkflowLedgerDegraded(
+	paths: Pick<StewardPaths, "workflows">,
+	options: { onFault?: (message: string) => void } = {},
+): DegradedWorkflowLedgerRead {
+	try {
+		return { ok: true, ledger: readWorkflowLedgerStrict(paths) };
+	} catch (error) {
+		const corrupt =
+			error instanceof WorkflowLedgerCorruptError
+				? error
+				: new WorkflowLedgerCorruptError(paths.workflows, error instanceof Error ? error.message : String(error));
+		reportReadFault(paths.workflows, corrupt, options.onFault);
+		return { ok: false, ledger: emptyLedger(), fault: corrupt };
+	}
+}
+
+/**
+ * @deprecated Prefer `readWorkflowLedgerStrict(paths)` (default for all runtime/state-machine paths) or
+ * `readWorkflowLedgerDegraded(paths)` (explicit `{ ok, ledger, fault }` for UI/display surfaces).
+ */
+export function readWorkflowLedger(
+	paths: Pick<StewardPaths, "workflows">,
+	options: ReadWorkflowLedgerOptions = {},
+): GraphWorkflowLedger {
+	if (options.strict) return readWorkflowLedgerStrict(paths);
+	return readWorkflowLedgerDegraded(paths, options).ledger;
 }
 
 export function workflowLedgerReadFault(paths: Pick<StewardPaths, "workflows">): Error | undefined {
@@ -426,7 +459,7 @@ export function workflowWorktreeOwnershipBlockReason(
 	if (!cleanId) return undefined;
 	let ledger: GraphWorkflowLedger;
 	try {
-		ledger = readWorkflowLedger(paths, { strict: true });
+		ledger = readWorkflowLedgerStrict(paths);
 	} catch (error) {
 		const msg = error instanceof Error ? error.message : String(error);
 		return pickLang(lang, {
@@ -458,7 +491,7 @@ export function mutateWorkflowLedger<T>(
 ): T {
 	let result!: T;
 	withStateLock(paths, () => {
-		const ledger = readWorkflowLedger(paths, { strict: true });
+		const ledger = readWorkflowLedgerStrict(paths);
 		let dirty = false;
 		result = fn(ledger, () => {
 			dirty = true;
@@ -517,25 +550,26 @@ export interface WorkflowHistoryCompactOptions {
 
 function collectLiveReferencedWorkflowIds(
 	paths: Pick<StewardPaths, "workflowHistory"> & Partial<Pick<StewardPaths, "workflows">>,
-): Set<string> {
+): Set<string> | undefined {
 	const pinned = new Set<string>();
 	if (!paths.workflows) return pinned;
-	try {
-		const ledger = readWorkflowLedger({ workflows: paths.workflows });
-		for (const wf of Object.values(ledger.workflows)) {
-			if (wf.parentWfId) pinned.add(wf.parentWfId);
-			for (const edge of wf.edges) {
-				if (!ownNode(wf, edge.from)) pinned.add(edge.from);
-			}
-			for (const node of Object.values(wf.nodes)) {
-				for (const ref of node.refs ?? []) {
-					const wfPart = ref.split(/[/@:]/)[0]?.trim();
-					if (wfPart) pinned.add(wfPart);
-				}
+	const read = readWorkflowLedgerDegraded({ workflows: paths.workflows });
+	if (!read.ok) {
+		// Fail-closed on compaction: when workflows.json is unreadable, skip pruning older history entries
+		// rather than dropping records that live workflows may still reference.
+		return undefined;
+	}
+	for (const wf of Object.values(read.ledger.workflows)) {
+		if (wf.parentWfId) pinned.add(wf.parentWfId);
+		for (const edge of wf.edges) {
+			if (!ownNode(wf, edge.from)) pinned.add(edge.from);
+		}
+		for (const node of Object.values(wf.nodes)) {
+			for (const ref of node.refs ?? []) {
+				const wfPart = ref.split(/[/@:]/)[0]?.trim();
+				if (wfPart) pinned.add(wfPart);
 			}
 		}
-	} catch {
-		// Best-effort pinning; unreadable live ledger must never block compaction.
 	}
 	return pinned;
 }
@@ -592,14 +626,16 @@ function appendHistoryRecordLocked(
 	}
 	if (cached.records.length + 1 > maxEntries || fileSize > maxBytes) {
 		try {
-			const combined = [...cached.records, record];
 			const pinned = collectLiveReferencedWorkflowIds(paths);
-			const compacted = compactWorkflowHistoryEntries(combined, pinned, maxEntries, maxBytes);
-			const content = compacted.map((r) => `${JSON.stringify(r)}\n`).join("");
-			replaceFileAtomic(`${paths.workflowHistory}.compact.${process.pid}.tmp`, paths.workflowHistory, (tmp) => {
-				writeFileSync(tmp, content, "utf8");
-			});
-			workflowHistoryCache.delete(paths.workflowHistory);
+			if (pinned) {
+				const combined = [...cached.records, record];
+				const compacted = compactWorkflowHistoryEntries(combined, pinned, maxEntries, maxBytes);
+				const content = compacted.map((r) => `${JSON.stringify(r)}\n`).join("");
+				replaceFileAtomic(`${paths.workflowHistory}.compact.${process.pid}.tmp`, paths.workflowHistory, (tmp) => {
+					writeFileSync(tmp, content, "utf8");
+				});
+				workflowHistoryCache.delete(paths.workflowHistory);
+			}
 		} catch {
 			// Compaction is best-effort; the freshly appended record is already durable on disk.
 		}
@@ -965,7 +1001,7 @@ export function lookupWorkflowHistoryById(
  */
 export function createWorkflowViewReader(
 	paths: Pick<StewardPaths, "workflows" | "workflowHistory">,
-): () => { live: GraphWorkflowRecord[]; history: GraphWorkflowHistoryRecord[] } {
+): () => { live: GraphWorkflowRecord[]; history: GraphWorkflowHistoryRecord[]; fault?: WorkflowLedgerCorruptError } {
 	const stamp = (file: string): string => {
 		try {
 			const st = statSync(file);
@@ -976,14 +1012,22 @@ export function createWorkflowViewReader(
 	};
 	let liveStamp = "";
 	let live: GraphWorkflowRecord[] = [];
+	let fault: WorkflowLedgerCorruptError | undefined;
 	return () => {
 		const ls = stamp(paths.workflows);
 		if (ls !== liveStamp) {
 			liveStamp = ls;
-			live = ls === "missing" ? [] : Object.values(readWorkflowLedger(paths).workflows);
+			if (ls === "missing") {
+				live = [];
+				fault = undefined;
+			} else {
+				const read = readWorkflowLedgerDegraded(paths);
+				live = Object.values(read.ledger.workflows);
+				fault = read.ok ? undefined : read.fault;
+			}
 		}
 		// Reuse the immutable cached `records` reference directly so `viewWorkflowsCache` hits across unchanged frames.
 		const history = loadWorkflowHistoryCache(paths.workflowHistory).records;
-		return { live, history };
+		return fault ? { live, history, fault } : { live, history };
 	};
 }

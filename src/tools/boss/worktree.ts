@@ -2,7 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Type } from "typebox";
 import type { WorktreeFileCategory } from "../../rack/rack-protocol.js";
 import { activeManagerOfDepartment } from "../../team/department.js";
-import { ownWorkflow, readWorkflowLedger, workflowWorktreeOwnershipBlockReason } from "../../workflow/graph-store.js";
+import { ownWorkflow, readWorkflowLedgerStrict, workflowWorktreeOwnershipBlockReason } from "../../workflow/graph-store.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { inspectWorktreeDeliveryState, isDepartmentWorktree } from "../../workflow/worktree.js";
 import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.js";
@@ -536,7 +536,21 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 					};
 				}
 				const team = runtime.reload();
-				const wfLedger = readWorkflowLedger(runtime.paths);
+				let wfLedger: ReturnType<typeof readWorkflowLedgerStrict>;
+				try {
+					wfLedger = readWorkflowLedgerStrict(runtime.paths);
+				} catch (error) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Refused: cannot verify worktree sync ownership because workflows.json is unreadable (${error instanceof Error ? error.message : String(error)}).`,
+							},
+						],
+						details: { ok: false, action: "sync" },
+						isError: true,
+					};
+				}
 				const sittingManagerBlock = (targetId: string): string | undefined => {
 					if (params.overrideManager === true) return undefined;
 					const wt = runtime.worktreeOf(targetId);

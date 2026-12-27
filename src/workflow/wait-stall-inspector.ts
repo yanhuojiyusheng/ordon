@@ -10,7 +10,7 @@ import type { StewardConfig, Team } from "../team/types.js";
 import type { BgTaskManager } from "./bg-tasks.js";
 import type { FollowUpBatcher, SteerBatcher } from "./followup-batch.js";
 import type { GraphWorkflowRecord } from "./graph-model.js";
-import { readWorkflowLedger } from "./graph-store.js";
+import { readWorkflowLedgerDegraded } from "./graph-store.js";
 import type { AssignedTaskRecord, QueuedTask, ReloadWaitState, ReloadWaitingMember } from "./runtime-types.js";
 import type { StatusTracker } from "./status.js";
 import {
@@ -281,12 +281,8 @@ export class WaitStallInspector {
 			if (fxState.count > 0) activeNodes.add(`__wf_fx__:${wfId}`);
 		}
 
-		let liveWorkflows: Record<string, GraphWorkflowRecord> = {};
-		try {
-			liveWorkflows = readWorkflowLedger(this.host.paths).workflows;
-		} catch {
-			// Best-effort ledger read; fall back to member/bg stall detection.
-		}
+		const wfRead = readWorkflowLedgerDegraded(this.host.paths);
+		const liveWorkflows: Record<string, GraphWorkflowRecord> = wfRead.ledger.workflows;
 
 		const edges = new Map<string, string[]>();
 		const priority = new Map<string, number>();

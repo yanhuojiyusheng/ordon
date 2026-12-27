@@ -5,7 +5,7 @@ import { withBoardLock } from "../../team/team.js";
 import { actingSuperiorOfDepartment, departmentOf, isSameOrDirectChildDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../board-edit.js";
-import { ownWorkflow, readWorkflowLedger, workflowWorktreeOwnershipBlockReason } from "../graph-store.js";
+import { ownWorkflow, readWorkflowLedgerStrict, workflowWorktreeOwnershipBlockReason } from "../graph-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import { stripMessageZh, type MessageZh } from "../message-zh.js";
 import { appendMissingUpdateWfNotes } from "../wf-warning-notes.js";
@@ -696,7 +696,15 @@ export async function executeMemberWorktree(
 	}
 	if (event.action === "sync") {
 		const actorScope = computeActorReadScope(team, actor.name, "manager");
-		const wfLedger = readWorkflowLedger(host.paths);
+		let wfLedger: ReturnType<typeof readWorkflowLedgerStrict>;
+		try {
+			wfLedger = readWorkflowLedgerStrict(host.paths);
+		} catch (error) {
+			return {
+				ok: false,
+				text: `Refused: cannot verify worktree sync ownership because workflows.json is unreadable (${error instanceof Error ? error.message : String(error)}).`,
+			};
+		}
 		const resolveSyncTarget = (
 			rawId: string,
 		): { ok: true; record: WorktreeRecord } | { ok: false; text: string } => {

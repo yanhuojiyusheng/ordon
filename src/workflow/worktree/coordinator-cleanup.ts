@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { ProjectBusyError } from "../../project/lock.js";
-import { readWorkflowLedger } from "../graph-store.js";
+import { readWorkflowLedgerStrict } from "../graph-store.js";
 import { readTasks } from "../task-journal.js";
 import { readTaskLedger } from "../task-store.js";
 import {
@@ -462,7 +462,7 @@ export function pruneWorktrees(
 		for (const id of options.runningWorkflowIds) inFlightIds.add(id);
 	} else {
 		try {
-			const wfLedger = readWorkflowLedger(state.paths, { strict: true });
+			const wfLedger = readWorkflowLedgerStrict(state.paths);
 			for (const wf of Object.values(wfLedger.workflows)) {
 				if (wf.status !== "completed" && wf.status !== "cancelled") {
 					if (Object.values(wf.nodes).some((n) => n.state === "running")) {

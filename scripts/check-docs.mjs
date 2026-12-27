@@ -2491,6 +2491,30 @@ check("README & docs: user-facing tool signatures and key display labels stay al
 	assert(designDoc.includes("Allocation") && designDoc.includes("Execution"), "docs/DESIGN.md must document Allocation vs Execution");
 });
 
+check("Workflow ledger read discipline: src/ uses readWorkflowLedgerStrict or readWorkflowLedgerDegraded exclusively", () => {
+	const offenders = [];
+	const walk = (dir) => {
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			const abs = join(dir, entry.name);
+			if (entry.isDirectory()) {
+				walk(abs);
+			} else if (entry.isFile() && entry.name.endsWith(".ts")) {
+				const norm = abs.replace(/\\/g, "/");
+				const idx = norm.lastIndexOf("/src/");
+				const rel = idx >= 0 ? norm.slice(idx + 1) : norm;
+				if (rel === "src/workflow/graph-store.ts") continue;
+				const text = readFileSync(abs, "utf8");
+				if (/\breadWorkflowLedger\s*\(/.test(text)) offenders.push(rel);
+			}
+		}
+	};
+	walk(join(root, "src"));
+	assert(
+		offenders.length === 0,
+		`src/ must call readWorkflowLedgerStrict() or readWorkflowLedgerDegraded() instead of bare readWorkflowLedger(): ${offenders.join(", ")}`,
+	);
+});
+
 // Self-verification: the gate table counted `check(...)` registrations, so every one of them must have executed. A
 // registration inside an uncalled branch, or a counter drift, would otherwise leave the measured number self-certified.
 check("Self-check: every counted check:docs registration executed exactly once", () => {

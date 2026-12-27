@@ -94,7 +94,7 @@ import {
 	type NotificationWorkflowStateView,
 	type QueuedFollowUp,
 } from "./followup-batch.js";
-import { readWorkflowLedger } from "./graph-store.js";
+import { readWorkflowLedgerStrict } from "./graph-store.js";
 import type { UnifiedTaskRecord } from "./task-store.js";
 
 export type { StoppedAssigned, StoppedTargetIdentity };
@@ -1840,7 +1840,7 @@ export class RosterController {
 						this.host.reloadAssignedTasks();
 						let liveWorkflows: Map<string, NotificationWorkflowStateView> | undefined;
 						try {
-							const wfLedger = readWorkflowLedger(this.host.paths);
+							const wfLedger = readWorkflowLedgerStrict(this.host.paths);
 							liveWorkflows = new Map<string, NotificationWorkflowStateView>();
 							for (const [wfId, wf] of Object.entries(wfLedger.workflows)) {
 								if (!Object.hasOwn(wfLedger.workflows, wfId) || !wf) continue;
