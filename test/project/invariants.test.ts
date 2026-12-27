@@ -1,10 +1,20 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { SUBCOMMAND_LIST } from "../../src/extension/command-help.js";
+import {
+	captureLoadedRuntimeIdentity,
+	formatRuntimeDriftNotice,
+	inspectRuntimeVersion,
+	LOADED_RUNTIME_IDENTITY,
+} from "../../src/project/runtime-version.js";
 import { clipDisplay, displayWidth } from "../../src/workflow/status.js";
+import { buildCapabilitiesSnapshot, formatCapabilitiesText } from "../../src/workflow/wf-snapshot.js";
+import { freshTemplateRepo, trackTempDir } from "../helpers/fixture.ts";
 import { scanLockCallbacks } from "../helpers/lock-callback-guard.js";
 import { readStewardSubcommands } from "../helpers/steward-subcommands.js";
 
@@ -89,3 +99,110 @@ it("L4: every with*Lock call site passes a synchronous callback (fail-closed reg
 		.map((site) => `${site.file}:${site.line} ${site.helper}(${site.callback}) → ${site.problem}`);
 	expect(problems, `these lock callbacks are not provably synchronous: ${problems.join("; ")}`).toEqual([]);
 }, 120_000);
+
+describe("runtime-version introspection", () => {
+	it("reports packaged non-git installs cleanly with zero drift noise", () => {
+		const pkgDir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rt-pkg-")));
+		writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "pi-steward", version: "1.2.3" }), "utf8");
+
+		const id = captureLoadedRuntimeIdentity({ extensionRoot: pkgDir, loadedFrom: "dist" });
+		expect(id.packageVersion).toBe("1.2.3");
+		expect(id.loadedFrom).toBe("dist");
+		expect(id.extensionRepoRoot).toBeUndefined();
+		expect(id.loadedCommit).toBeUndefined();
+
+		const snap = inspectRuntimeVersion(id, { fresh: true });
+		expect(snap.drifted).toBe(false);
+		expect(snap.summary).toBe("v1.2.3 (dist)");
+		expect(formatRuntimeDriftNotice(snap)).toBeUndefined();
+
+		const capText = formatCapabilitiesText(
+			buildCapabilitiesSnapshot({ role: "boss", department: "", codemode: true, paused: false, runtime: snap }),
+		);
+		expect(capText).toContain("Runtime: v1.2.3 (dist)");
+		expect(capText).not.toContain("Runtime drift:");
+	});
+
+	it("tracks ahead, behind, and diverged drift against the extension's own source checkout HEAD without prescriptive coaching", () => {
+		const repoDir = freshTemplateRepo("runtime-version", {
+			branch: "master",
+			files: {
+				"package.json": JSON.stringify({ name: "pi-steward", version: "0.9.0" }),
+				"a.ts": "export const a = 1;\n",
+			},
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
+		const git = (args: string[]) => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
+		const c0 = git(["rev-parse", "HEAD"]);
+
+		// Capture at c1 so we can test ahead (+2), behind (-1), and diverged (+1/-1) cleanly.
+		writeFileSync(join(repoDir, "a.ts"), "export const a = 2;\n", "utf8");
+		git(["add", "a.ts"]);
+		git(["commit", "-m", "c1"]);
+		const c1 = git(["rev-parse", "HEAD"]);
+
+		const loaded = captureLoadedRuntimeIdentity({ extensionRoot: repoDir, loadedFrom: "src" });
+		expect(loaded.loadedCommit).toBe(c1);
+		expect(loaded.loadedDirty).toBe(false);
+
+		const sameSnap = inspectRuntimeVersion(loaded, { fresh: true });
+		expect(sameSnap.drifted).toBe(false);
+		expect(sameSnap.driftState).toBe("same");
+		expect(sameSnap.aheadCommits).toBe(0);
+		expect(sameSnap.behindCommits).toBe(0);
+		expect(formatRuntimeDriftNotice(sameSnap)).toBeUndefined();
+
+		// Advance 2 commits ahead of loadedCommit
+		writeFileSync(join(repoDir, "a.ts"), "export const a = 3;\n", "utf8");
+		git(["add", "a.ts"]);
+		git(["commit", "-m", "c2"]);
+		writeFileSync(join(repoDir, "a.ts"), "export const a = 4;\n", "utf8");
+		git(["add", "a.ts"]);
+		git(["commit", "-m", "c3"]);
+		const c3 = git(["rev-parse", "HEAD"]);
+
+		const aheadSnap = inspectRuntimeVersion(loaded, { fresh: true });
+		expect(aheadSnap.drifted).toBe(true);
+		expect(aheadSnap.driftState).toBe("ahead");
+		expect(aheadSnap.aheadCommits).toBe(2);
+		expect(aheadSnap.behindCommits).toBe(0);
+		expect(aheadSnap.sourceHead).toBe(c3);
+		const notice = formatRuntimeDriftNotice(aheadSnap)!;
+		expect(notice).toContain(`[RUNTIME] loaded ${c1.slice(0, 8)} (v0.9.0, src)`);
+		expect(notice).toContain(`source HEAD ${c3.slice(0, 8)}`);
+		expect(notice).toContain("drift +2 commits");
+		expect(notice.toLowerCase()).not.toContain("/reload");
+
+		const capText = formatCapabilitiesText(
+			buildCapabilitiesSnapshot({ role: "boss", department: "", codemode: true, paused: false, runtime: aheadSnap }),
+		);
+		expect(capText).toContain(`Runtime loaded: ${c1.slice(0, 8)} (v0.9.0, src)`);
+		expect(capText).toContain(`Source HEAD:    ${c3.slice(0, 8)}`);
+		expect(capText).toContain("Runtime drift:  +2 commits");
+
+		// Rewind behind loadedCommit (back to c0)
+		git(["reset", "--hard", c0]);
+		const behindSnap = inspectRuntimeVersion(loaded, { fresh: true });
+		expect(behindSnap.drifted).toBe(true);
+		expect(behindSnap.driftState).toBe("behind");
+		expect(behindSnap.aheadCommits).toBe(0);
+		expect(behindSnap.behindCommits).toBe(1);
+
+		// Diverge (+1/-1 from c1)
+		writeFileSync(join(repoDir, "div.ts"), "export const d = 1;\n", "utf8");
+		git(["add", "div.ts"]);
+		git(["commit", "-m", "diverged"]);
+		const divSnap = inspectRuntimeVersion(loaded, { fresh: true });
+		expect(divSnap.drifted).toBe(true);
+		expect(divSnap.driftState).toBe("diverged");
+		expect(divSnap.aheadCommits).toBe(1);
+		expect(divSnap.behindCommits).toBe(1);
+		expect(formatRuntimeDriftNotice(divSnap)).toContain("drift +1/-1 commits");
+
+		// Live module identity matches this repository's package.json version.
+		const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string };
+		expect(LOADED_RUNTIME_IDENTITY.packageVersion).toBe(pkg.version);
+	});
+});

@@ -8,6 +8,11 @@
  */
 
 import { isAbsolute, relative } from "node:path";
+import {
+	formatRuntimeDriftDelta,
+	inspectRuntimeVersion,
+	type RuntimeVersionSnapshot,
+} from "../project/runtime-version.ts";
 import { isBiliToolName, isMcpToolName } from "../rack/rack-protocol.ts";
 import type { WriteScopeEntry } from "./brief.ts";
 import type { SerializedDepartmentUnit } from "./dept-unit-inspect.ts";
@@ -101,6 +106,8 @@ export interface GetWfJsonCapabilities {
 	registrySource: "live" | "unavailable";
 	codemode: boolean;
 	paused: boolean;
+	/** Process-level runtime version & extension source-checkout drift introspection. */
+	runtime?: RuntimeVersionSnapshot;
 	restrictions: Array<{
 		code: StewardErrorCode;
 		summary: string;
@@ -527,6 +534,8 @@ export interface GetWfJsonSnapshot {
 	};
 	/** Runtime capability & dynamic restriction view (populated when `section === "capabilities"`). */
 	capabilities?: GetWfJsonCapabilities;
+	/** Process-level runtime drift snapshot (populated on overview snapshots ONLY when `runtime.drifted === true`). */
+	runtime?: RuntimeVersionSnapshot;
 	/** Ordered batch zero-side-effect integration preview (populated when `include` contains `"integration"`). */
 	integration?: GetWfJsonIntegrationPreview;
 	/** Host gate-queue load snapshot (when available). */
@@ -655,6 +664,8 @@ export interface CapabilitiesSnapshotInput {
 	deliveredFrozenTaskId?: string;
 	/** Live Pi tool registry (`getAllTools()` + `getActiveTools()`); when omitted, unverified tools report `"unknown"`. */
 	liveRegistry?: LiveToolRegistrySnapshot;
+	/** Optional runtime version introspection override (defaults to live `inspectRuntimeVersion()`). */
+	runtime?: RuntimeVersionSnapshot;
 }
 
 const STEWARD_TOOLS_BY_ROLE: Readonly<Record<string, readonly string[]>> = {
@@ -827,6 +838,7 @@ export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): Get
 	const role = input.role || "worker";
 	const department = input.department.trim();
 	const paused = input.paused === true;
+	const runtime = input.runtime ?? inspectRuntimeVersion();
 	const isReadOnlyRole = role === "reviewer" || role === "explorer";
 	const activeWts = [...(input.activeIsolatedWorktrees ?? [])];
 	const restrictions: GetWfJsonCapabilities["restrictions"] = [];
@@ -974,6 +986,7 @@ export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): Get
 			registrySource: "live",
 			codemode: effectiveCodemode,
 			paused,
+			runtime,
 			restrictions,
 			tools,
 		};
@@ -1012,6 +1025,7 @@ export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): Get
 		registrySource: "unavailable",
 		codemode,
 		paused,
+		runtime,
 		restrictions,
 		tools,
 	};
@@ -1022,6 +1036,20 @@ export function formatCapabilitiesText(cap: GetWfJsonCapabilities): string {
 		"[CAPABILITIES]",
 		`Role: ${cap.role} · Dept: ${cap.department || "(root)"} · Codemode: ${cap.codemode ? "on" : "off"} · Paused: ${cap.paused ? "yes" : "no"} · Registry: ${cap.registrySource}`,
 	];
+	if (cap.runtime) {
+		if (cap.runtime.drifted) {
+			const loadedShort = cap.runtime.loadedCommit?.slice(0, 8) ?? "unknown";
+			const headShort = cap.runtime.sourceHead?.slice(0, 8) ?? "unknown";
+			const dirtyTag = cap.runtime.loadedDirty ? ", dirty at load" : "";
+			lines.push(
+				`Runtime loaded: ${loadedShort} (v${cap.runtime.packageVersion}, ${cap.runtime.loadedFrom}${dirtyTag})`,
+				`Source HEAD:    ${headShort}`,
+				`Runtime drift:  ${formatRuntimeDriftDelta(cap.runtime)}`,
+			);
+		} else {
+			lines.push(`Runtime: ${cap.runtime.summary}`);
+		}
+	}
 	if (cap.restrictions.length > 0) {
 		lines.push("", "Active restrictions:");
 		for (const r of cap.restrictions) {

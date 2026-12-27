@@ -11,6 +11,7 @@ Owns the multi-team directory layout, cross-process SQLite file locks, three-lay
 - [crash-log.ts](crash-log.ts): the global crash log (default `~/.pi/steward/logs/crash.log`, auto-rotated to `.1` at 2 MiB; `PI_STEWARD_CRASH_LOG` can override or disable it).
 - [tmp-owner.ts](tmp-owner.ts): strip-types-safe ownership marker (`MANAGED_TMP_MARKER`, `markManagedTempDir`) for temp directories created under the system `tmpdir()`; `src/workflow/worktree-fingerprint.ts` (`steward-git-hash-*`) and `src/workflow/worktree-integration-preview.ts` (`steward-preview-idx-*`) stamp their temp directories here so crash leftovers are reclaimable.
 - [tmp-cleanup.ts](tmp-cleanup.ts): `markManagedTempDir` writes a `.steward-tmp-owner.json` ownership marker; `sweepStaleTempDirs` only cleans managed temp directories that carry a valid regular-file marker, have had no writes past the timeout and hold no active lock.
+- [runtime-version.ts](runtime-version.ts): strip-types-safe process-level runtime version & source-checkout drift introspection (`captureLoadedRuntimeIdentity`, `inspectRuntimeVersion`, `formatRuntimeDriftNotice`); captures the loaded extension version and Git commit once at process load and compares strictly against the extension's own source checkout `HEAD` (zero Git probes for packaged npm installs).
 
 ## Development rules and hard constraints
 

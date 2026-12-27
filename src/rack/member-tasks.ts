@@ -10,6 +10,7 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { formatRuntimeDriftNotice, inspectRuntimeVersion } from "../project/runtime-version.ts";
 import { PAUSE_STATE_FILE, verificationFileRel } from "../project/state-paths.ts";
 import { isSameOrDescendantDepartmentLike } from "../team/dept-tree.ts";
 import { deriveTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER } from "../workflow/brief.ts";
@@ -574,11 +575,13 @@ function buildDiskOverviewJsonSnapshot(input: {
 		tasks.push(serializeDiskTaskForJson(rec, projectRoot));
 	}
 
+	const runtimeVersion = inspectRuntimeVersion();
 	return {
 		schemaVersion: 1,
 		scope,
 		section,
 		generatedAt: now,
+		...(runtimeVersion.drifted ? { runtime: runtimeVersion } : {}),
 		workflows,
 		...(omitRoster ? { capacity } : { pools, members, ...(input.includeCapacity ? { capacity } : {}) }),
 		departments: filteredDepartments,
@@ -1397,12 +1400,14 @@ export function readMemberTasksFromDisk(
 			detail: "standard",
 			includeCapacity: true,
 		});
-		const rendered = renderCompactOverviewText({
+		const renderedBase = renderCompactOverviewText({
 			workflows: compactSnap.workflows ?? [],
 			departments: compactSnap.departments,
 			capacity: compactSnap.capacity,
 			showDepartmentsCapacity: true,
 		});
+		const runtimeNotice = formatRuntimeDriftNotice(inspectRuntimeVersion());
+		const rendered = runtimeNotice ? `${runtimeNotice}\n\n${renderedBase}` : renderedBase;
 		return withDiagnostics(baselineResetBanner ? `${baselineResetBanner}${rendered}` : rendered);
 	}
 
@@ -1414,6 +1419,8 @@ export function readMemberTasksFromDisk(
 	};
 
 	const sections: string[] = [];
+	const runtimeNotice = formatRuntimeDriftNotice(inspectRuntimeVersion());
+	if (runtimeNotice) sections.push(runtimeNotice);
 	if (role === "manager" && actorScope.ownerDept) {
 		const selfCodename = diskTeam.members?.[memberName]?.codename?.trim() || memberName;
 		const wfLoad = computeOwnedWorkflowLoad(ownedWorkflows);

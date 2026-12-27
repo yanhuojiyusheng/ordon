@@ -7,6 +7,7 @@
  */
 
 import { existsSync } from "node:fs";
+import { formatRuntimeDriftNotice, inspectRuntimeVersion } from "../project/runtime-version.js";
 import { childDepartments, isDescendantDepartment } from "../team/department.js";
 import { poolsInScope } from "../team/pool.js";
 import type { Member } from "../team/types.js";
@@ -808,11 +809,13 @@ function buildHostOverviewJsonSnapshot(
 	}
 
 	const gateSnap = hooks.acceptanceRunner?.gateQueueSnapshot();
+	const runtimeVersion = inspectRuntimeVersion();
 	return {
 		schemaVersion: 1,
 		scope,
 		section,
 		generatedAt: now,
+		...(runtimeVersion.drifted ? { runtime: runtimeVersion } : {}),
 		workflows,
 		...(omitRoster ? { capacity } : { pools, members, ...(options.includeCapacity ? { capacity } : {}) }),
 		departments: filteredDepartments,
@@ -1518,12 +1521,14 @@ export function getWfTextForHost(
 			detail: "standard",
 			includeCapacity: true,
 		});
-		const rendered = renderCompactOverviewText({
+		const renderedBase = renderCompactOverviewText({
 			workflows: compactSnap.workflows ?? [],
 			departments: compactSnap.departments,
 			capacity: compactSnap.capacity,
 			showDepartmentsCapacity: true,
 		});
+		const runtimeNotice = formatRuntimeDriftNotice(inspectRuntimeVersion());
+		const rendered = runtimeNotice ? `${runtimeNotice}\n\n${renderedBase}` : renderedBase;
 		return applyTextMaxCharsBudget(baselineResetBanner ? `${baselineResetBanner}${rendered}` : rendered, maxChars);
 	}
 
@@ -1653,6 +1658,7 @@ export function getWfTextForHost(
 		gateSnap && gateSnap.queuedCount > 0
 			? `[GATE QUEUE] ${gateSnap.runningCount}/${gateSnap.maxConcurrency} running · ${gateSnap.queuedCount} queued${gateSnap.throttled ? " (host load high)" : ""}`
 			: "";
-	const rendered = [orgOverview, wfSection, gateLine, baseView].filter(Boolean).join("\n\n");
+	const runtimeNotice = formatRuntimeDriftNotice(inspectRuntimeVersion()) ?? "";
+	const rendered = [runtimeNotice, orgOverview, wfSection, gateLine, baseView].filter(Boolean).join("\n\n");
 	return applyTextMaxCharsBudget(baselineResetBanner ? `${baselineResetBanner}${rendered}` : rendered, maxChars);
 }
