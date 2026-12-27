@@ -10,8 +10,6 @@ import type { RebindEffectiveMode } from "../../tools/wf-schema.js";
 import type { WriteScopeEntry } from "../brief.js";
 import {
 	clearWorkflowPoolRouteForNode,
-	effectiveEdgeMax,
-	effectiveEdgeProgress,
 	finalizeNodeAttempt,
 	formatContentRev,
 	markNodeAttemptHandingOff,
@@ -39,9 +37,10 @@ import {
 	sampleWorkflowLiveDigest,
 } from "./context.js";
 import { executeEffects } from "./effects.js";
-import { advanceInLock, edgeState, loopGroupState, newEffects, routeCompletion } from "./transitions.js";
+import { advanceInLock, newEffects, routeCompletion } from "./transitions.js";
 import type { UpdateWfResult, WorkflowEngineHooks } from "./types.js";
 import {
+	applyExtendCyclesPlan,
 	applyNodeContractPatch,
 	checkBossNodeUpdateGate,
 	extractBlockedFailReason,
@@ -302,19 +301,7 @@ export async function rebindWorkflowNodeForHost(
 			}
 			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, liveLoopBlocked);
 			if (!rechecked.ok) return rechecked;
-			const extendedSummaries: string[] = [];
-			for (const { edge, delta, loopGroup } of rechecked.plan) {
-				if (loopGroup) {
-					const gst = loopGroupState(liveWf, loopGroup);
-					gst.extraMax = (gst.extraMax ?? 0) + delta;
-					const prog = effectiveEdgeProgress(liveWf, edge);
-					extendedSummaries.push(`${edge.from} -> ${edge.to} [group=${loopGroup}]: ${prog.runs}/${prog.max} (+${delta})`);
-				} else {
-					const st = edgeState(liveWf, edge);
-					st.extraMax = (st.extraMax ?? 0) + delta;
-					extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
-				}
-			}
+			const extendedSummaries = applyExtendCyclesPlan(liveWf, rechecked.plan);
 			cur.target = newTargetCanonical;
 			cur.bindingVersion = nodeBindingVersion(cur) + 1;
 			clearWorkflowPoolRouteForNode(liveWf, cur.id);
@@ -522,11 +509,7 @@ export async function rebindWorkflowNodeForHost(
 			if (extendPlan && liveWf.status === "running") {
 				const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
 				if (!rechecked.ok) return rechecked;
-				for (const { edge, delta } of rechecked.plan) {
-					const st = edgeState(liveWf, edge);
-					st.extraMax = (st.extraMax ?? 0) + delta;
-					extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
-				}
+				extendedSummaries.push(...applyExtendCyclesPlan(liveWf, rechecked.plan));
 			}
 			// If a previous cooperative handoff was pending and the owner switched to `next_attempt`, cancel the pending handoff cleanly.
 			if (effective === "next_attempt" && cur.pendingHandoff) {
@@ -618,11 +601,7 @@ export async function rebindWorkflowNodeForHost(
 			if (extendPlan) {
 				const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
 				if (!rechecked.ok) return rechecked;
-				for (const { edge, delta } of rechecked.plan) {
-					const st = edgeState(liveWf, edge);
-					st.extraMax = (st.extraMax ?? 0) + delta;
-					extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
-				}
+				extendedSummaries.push(...applyExtendCyclesPlan(liveWf, rechecked.plan));
 			}
 			cur.target = newTargetCanonical;
 			cur.bindingVersion = nodeBindingVersion(cur) + 1;
@@ -791,11 +770,7 @@ export async function rebindWorkflowNodeForHost(
 		if (extendPlan) {
 			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
 			if (!rechecked.ok) return rechecked;
-			for (const { edge, delta } of rechecked.plan) {
-				const st = edgeState(liveWf, edge);
-				st.extraMax = (st.extraMax ?? 0) + delta;
-				extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
-			}
+			extendedSummaries.push(...applyExtendCyclesPlan(liveWf, rechecked.plan));
 		}
 		let rev: number | undefined;
 		if (workflowHasMutableContent(liveWf) && postCutoverDigest) {

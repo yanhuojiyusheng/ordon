@@ -12,12 +12,7 @@ import {
 	type MemberUpdateWfParams,
 } from "../../tools/wf-schema.js";
 import type { TaskPatchInput, WriteScopeEntry } from "../brief.js";
-import {
-	effectiveEdgeMax,
-	effectiveEdgeProgress,
-	type GraphEdge,
-	type GraphNodeRecord,
-} from "../graph-model.js";
+import type { GraphEdge, GraphNodeRecord } from "../graph-model.js";
 import { mutateWorkflowLedger, ownNode, ownWorkflow, readWorkflowLedgerStrict } from "../graph-store.js";
 import type { RuntimeHost } from "../runtime-types.js";
 import { computeActorReadScope } from "../wf-read-model.js";
@@ -33,7 +28,7 @@ import {
 	staleWorkflowActor,
 } from "./context.js";
 import { executeEffects } from "./effects.js";
-import { advanceInLock, edgeState, loopGroupState, newEffects, routeCompletion } from "./transitions.js";
+import { advanceInLock, newEffects, routeCompletion } from "./transitions.js";
 import {
 	WF_NOT_FOUND_PREFIX,
 	type UpdateWfItemResult,
@@ -41,6 +36,7 @@ import {
 	type WorkflowEngineHooks,
 } from "./types.js";
 import {
+	applyExtendCyclesPlan,
 	applyNodeContractPatch,
 	checkBossNodeUpdateGate,
 	extractBlockedFailReason,
@@ -530,19 +526,7 @@ async function updateSingleWfForHost(
 			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, liveLoopBlocked);
 			if (!rechecked.ok) return rechecked;
 
-			const extendedSummaries: string[] = [];
-			for (const { edge, delta, loopGroup } of rechecked.plan) {
-				if (loopGroup) {
-					const gst = loopGroupState(liveWf, loopGroup);
-					gst.extraMax = (gst.extraMax ?? 0) + delta;
-					const prog = effectiveEdgeProgress(liveWf, edge);
-					extendedSummaries.push(`${edge.from} -> ${edge.to} [group=${loopGroup}]: ${prog.runs}/${prog.max} (+${delta})`);
-				} else {
-					const st = edgeState(liveWf, edge);
-					st.extraMax = (st.extraMax ?? 0) + delta;
-					extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
-				}
-			}
+			const extendedSummaries = applyExtendCyclesPlan(liveWf, rechecked.plan);
 
 			if (targetNode && hasContractPatch) {
 				const cur = ownNode(liveWf, targetNode.id);
@@ -645,19 +629,7 @@ async function updateSingleWfForHost(
 			}
 			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
 			if (!rechecked.ok) return rechecked;
-			const summaries: string[] = [];
-			for (const { edge, delta, loopGroup } of rechecked.plan) {
-				if (loopGroup) {
-					const gst = loopGroupState(liveWf, loopGroup);
-					gst.extraMax = (gst.extraMax ?? 0) + delta;
-					const prog = effectiveEdgeProgress(liveWf, edge);
-					summaries.push(`${edge.from} -> ${edge.to} [group=${loopGroup}]: ${prog.runs}/${prog.max} (+${delta})`);
-				} else {
-					const st = edgeState(liveWf, edge);
-					st.extraMax = (st.extraMax ?? 0) + delta;
-					summaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
-				}
-			}
+			const summaries = applyExtendCyclesPlan(liveWf, rechecked.plan);
 			liveWf.updatedAt = Date.now();
 			markDirty();
 			return { ok: true as const, summaries };
@@ -781,19 +753,7 @@ async function updateSingleWfForHost(
 			}
 			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
 			if (!rechecked.ok) return rechecked;
-			const summaries: string[] = [];
-			for (const { edge, delta, loopGroup } of rechecked.plan) {
-				if (loopGroup) {
-					const gst = loopGroupState(liveWf, loopGroup);
-					gst.extraMax = (gst.extraMax ?? 0) + delta;
-					const prog = effectiveEdgeProgress(liveWf, edge);
-					summaries.push(`${edge.from} -> ${edge.to} [group=${loopGroup}]: ${prog.runs}/${prog.max} (+${delta})`);
-				} else {
-					const st = edgeState(liveWf, edge);
-					st.extraMax = (st.extraMax ?? 0) + delta;
-					summaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
-				}
-			}
+			const summaries = applyExtendCyclesPlan(liveWf, rechecked.plan);
 			if (hasContractPatch) applyNodeContractPatch(cur, params, parsedWriteScope, now);
 			liveWf.updatedAt = now;
 			markDirty();
@@ -846,12 +806,7 @@ async function updateSingleWfForHost(
 				mirrorStale = rechecked.message;
 				return false;
 			}
-			extendedSummaries = [];
-			for (const { edge, delta } of rechecked.plan) {
-				const st = edgeState(liveWf, edge);
-				st.extraMax = (st.extraMax ?? 0) + delta;
-				extendedSummaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
-			}
+			extendedSummaries = applyExtendCyclesPlan(liveWf, rechecked.plan);
 		}
 		const now = Date.now();
 		applyNodeContractPatch(cur, params, parsedWriteScope, now);

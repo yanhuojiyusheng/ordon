@@ -860,4 +860,84 @@ describe("update_wf execution-binding rebind (next_attempt / handoff / now)", ()
 		expect(cmpCtx).toContain(`workspace: ${wfWWt.path}`);
 		expect(cmpCtx).not.toContain("[WORKFLOW WORKTREE]");
 	});
+
+	it("applies extendCycles to shared loopGroup budgets on every running update_wf path (node patch, next_attempt, handoff, now)", async () => {
+		const h = makeHarness("rebind-extend-loopgroup", [
+			{ name: "w1", codename: "Min", role: "worker" },
+			{ name: "w2", codename: "Kai", role: "worker" },
+			{ name: "r1", codename: "Eva", role: "reviewer" },
+			{ name: "r2", codename: "Nora", role: "reviewer" },
+		]);
+		const modes = ["node_patch", "next_attempt", "handoff", "now"] as const;
+		for (const mode of modes) {
+			const created = await h.rt.createWf("boss", {
+				name: `extend-loopgroup-${mode}`,
+				nodes: {
+					repair: { target: "w1", goal: "Repair a.ts", writeScope: ["a.ts"] },
+					reviewA: { target: "r1", goal: "Review A" },
+					reviewB: { target: "r2", goal: "Review B" },
+				},
+				edges: ["repair -> {reviewA, reviewB}", "{reviewA, reviewB} -> repair (fail, max=1)"],
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+			await h.waitForMemberRunning("w1");
+
+			const upd =
+				mode === "node_patch"
+					? await h.rt.updateWf("boss", {
+							wfId,
+							nodeId: "repair",
+							context: "Tighten validation",
+							extendCycles: { "group:g1": 1 },
+						})
+					: await h.rt.updateWf("boss", {
+							wfId,
+							nodeId: "repair",
+							target: "w2",
+							effective: mode,
+							extendCycles: { "group:g1": 1 },
+						});
+			expect(upd.ok, `${mode}: ${upd.message}`).toBe(true);
+			expect(upd.message, `${mode}: receipt must report shared group progress`).toContain("[group=g1]");
+			expect(wf().loopGroupStates?.g1?.extraMax, `${mode}: loopGroup extraMax`).toBe(1);
+			expect(
+				Object.values(wf().edgeStates ?? {}).every((st) => (st.extraMax ?? 0) === 0),
+				`${mode}: grouped edges must not receive edge-level extraMax`,
+			).toBe(true);
+
+			const repairMemberAfterReentry = mode === "node_patch" ? "w1" : "w2";
+			let roundOneMember = "w1";
+			if (mode === "handoff") {
+				expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "partial work").ok).toBe(true);
+				await h.waitForMemberRunning("w2");
+				roundOneMember = "w2";
+			} else if (mode === "now") {
+				await h.waitForMemberRunning("w2");
+				roundOneMember = "w2";
+			}
+
+			const baseActivations = wf().nodes.repair!.activations;
+			const runFailingRound = async (member: string, round: number) => {
+				expect(h.deliverAs(member, wf().nodes.repair!.taskId!, `repair ${round}`).ok).toBe(true);
+				await h.waitForMemberRunning("r1");
+				await h.waitForMemberRunning("r2");
+				expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, `revA fail ${round}`, { verdict: "fail" }).ok).toBe(true);
+				expect(h.deliverAs("r2", wf().nodes.reviewB!.taskId!, `revB fail ${round}`, { verdict: "fail" }).ok).toBe(true);
+			};
+
+			// Round 1 consumes the base budget (1/1 -> still re-enters repair once).
+			await runFailingRound(roundOneMember, 1);
+			await h.waitForMemberRunning(repairMemberAfterReentry);
+			expect(wf().nodes.repair!.activations, `${mode}: activations after round 1`).toBe(baseActivations + 1);
+			expect(wf().loopGroupStates?.g1?.runs).toBe(1);
+
+			// Round 2 only re-enters repair because the shared group's extraMax reached 2 (without it: blocked 1/1).
+			await runFailingRound(repairMemberAfterReentry, 2);
+			await h.waitForMemberRunning(repairMemberAfterReentry);
+			expect(wf().nodes.repair!.activations, `${mode}: activations after round 2`).toBe(baseActivations + 2);
+			expect(wf().loopGroupStates?.g1).toEqual({ runs: 2, extraMax: 1 });
+		}
+	});
 });

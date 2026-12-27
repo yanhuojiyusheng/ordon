@@ -9,6 +9,7 @@ import type { Team } from "../../team/types.js";
 import type { BossUpdateWfParams, MemberUpdateWfParams } from "../../tools/wf-schema.js";
 import type { WriteScopeEntry } from "../brief.js";
 import {
+	effectiveEdgeMax,
 	effectiveEdgeProgress,
 	MAX_LOOP_BOUND,
 	MAX_TOTAL_LOOP_RUNS,
@@ -21,6 +22,7 @@ import {
 import type { RuntimeHost } from "../runtime-types.js";
 import { parseWfNodeTarget } from "../wf-query-core.js";
 import { formatGateSummary } from "./context.js";
+import { edgeState, loopGroupState } from "./transitions.js";
 
 const LEGACY_LOOP_BLOCK_RE = /^loop limit reached on ([^\s]+) -> ([^\s]+)\b/i;
 
@@ -315,6 +317,28 @@ export function resolveExtendCyclesPlan(
 	}
 
 	return { ok: true, plan };
+}
+
+/**
+ * Apply a resolved `extendCycles` plan to the live workflow record, charging shared `loopGroup`
+ * budgets (`loopGroupStates[group].extraMax`) for grouped edges and `edgeStates[edge.id].extraMax`
+ * otherwise, and return per-entry summary lines.
+ */
+export function applyExtendCyclesPlan(wf: GraphWorkflowRecord, plan: readonly ExtendEdgeEntry[]): string[] {
+	const summaries: string[] = [];
+	for (const { edge, delta, loopGroup } of plan) {
+		if (loopGroup) {
+			const gst = loopGroupState(wf, loopGroup);
+			gst.extraMax = (gst.extraMax ?? 0) + delta;
+			const prog = effectiveEdgeProgress(wf, edge);
+			summaries.push(`${edge.from} -> ${edge.to} [group=${loopGroup}]: ${prog.runs}/${prog.max} (+${delta})`);
+		} else {
+			const st = edgeState(wf, edge);
+			st.extraMax = (st.extraMax ?? 0) + delta;
+			summaries.push(`${edge.from} -> ${edge.to}: ${st.runs}/${effectiveEdgeMax(edge, st)} (+${delta})`);
+		}
+	}
+	return summaries;
 }
 
 export function extractBlockedFailReason(node: GraphNodeRecord): string | undefined {
