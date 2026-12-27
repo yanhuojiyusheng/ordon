@@ -3928,6 +3928,146 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
 
+	it("join onFail: 'drain' prioritizes a matching fail back-edge over an earlier-declared forward always edge for drain target, budget, and late findings", async () => {
+		const h = makeHarness("steward-graph-join-drain-backedge-priority-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+		]);
+
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w1", goal: "Fix both a.ts and b.ts", writeScope: ["a.ts", "b.ts"] },
+				reviewA: { target: "r1", goal: "Audit a.ts" },
+				reviewB: { target: "r2", goal: "Audit b.ts" },
+				gate: { join: "all", onFail: "drain" },
+				record: { run: "true" },
+			},
+			edges: [
+				"fix -> {reviewA, reviewB} -> gate",
+				"gate -> record (always)",
+				"gate -> fix (fail, max=2)",
+			],
+			output: ["record"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		await h.waitForMemberRunning("w1");
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		expect(
+			h.deliverAs("w1", wf().nodes.fix!.taskId!, "initial fix", {
+				onBeforeDeliver: () => {
+					writeFileSync(join(wtPath, "a.ts"), "export const a = 'v1-buggy';\n", "utf8");
+					writeFileSync(join(wtPath, "b.ts"), "export const b = 'v1-buggy';\n", "utf8");
+				},
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		const r2OldTask = wf().nodes.reviewB!.taskId!;
+
+		// `reviewA` fails first while `reviewB` runs: drain must bind to the fail back-edge target `fix`, not `record`.
+		expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "a.ts has a bug", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("w1");
+		expect(wf().nodes.fix!.activations).toBe(2);
+		expect(wf().drainingTasks).toHaveLength(1);
+		expect(wf().drainingTasks?.[0]?.reworkTargetNodeId).toBe("fix");
+		expect(wf().nodes.record!.state).toBe("waiting");
+
+		// Late findings from the drained sibling must steer the running `fix` executor (not `record`).
+		expect(h.deliverAs("r2", r2OldTask, "late b.ts finding", { verdict: "fail" }).ok).toBe(true);
+		expect(wf().notes?.w1?.[0]).toMatch(/\[late @c1 · reviewB\(Felix\)\] late b\.ts finding/);
+		expect(wf().notes?.boss).toBeUndefined();
+		expect(wf().nodes.record!.state).toBe("waiting");
+		const backEdge = wf().edges.find((e) => e.from === "gate" && e.to === "fix")!;
+		expect(wf().edgeStates[backEdge.id]?.runs).toBe(1);
+		const recordEdge = wf().edges.find((e) => e.from === "gate" && e.to === "record")!;
+		expect(wf().edgeStates[recordEdge.id]?.runs ?? 0).toBe(0);
+		await waitFor(() => !h.rt.assignedTasks.has(r2OldTask), 5_000, "drained reviewB task settled");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("join onFail: 'drain' checks the fail back-edge budget so an exhausted loop waits for siblings instead of draining on an unbounded forward edge", async () => {
+		const h = makeHarness("steward-graph-join-drain-backedge-budget-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Mira", role: "reviewer" },
+			{ name: "r2", codename: "Felix", role: "reviewer" },
+		]);
+
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w1", goal: "Fix both a.ts and b.ts", writeScope: ["a.ts", "b.ts"] },
+				reviewA: { target: "r1", goal: "Audit a.ts" },
+				reviewB: { target: "r2", goal: "Audit b.ts" },
+				gate: { join: "all", onFail: "drain" },
+				record: { run: "true" },
+			},
+			edges: [
+				"fix -> {reviewA, reviewB} -> gate",
+				"gate -> record (always)",
+				"gate -> fix (fail, max=1)",
+			],
+			output: ["record"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		// Round 1: `reviewA` fails while `reviewB` runs -> within `max=1`, so rework starts and `reviewB` drains.
+		await h.waitForMemberRunning("w1");
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		expect(
+			h.deliverAs("w1", wf().nodes.fix!.taskId!, "initial fix", {
+				onBeforeDeliver: () => {
+					writeFileSync(join(wtPath, "a.ts"), "export const a = 'v1-buggy';\n", "utf8");
+					writeFileSync(join(wtPath, "b.ts"), "export const b = 'v1-buggy';\n", "utf8");
+				},
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		const r2OldTask = wf().nodes.reviewB!.taskId!;
+		expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "a.ts has a bug", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("w1");
+		expect(wf().drainingTasks?.[0]?.reworkTargetNodeId).toBe("fix");
+		expect(h.deliverAs("r2", r2OldTask, "late b.ts finding", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => !h.rt.assignedTasks.has(r2OldTask), 5_000, "drained reviewB task settled");
+		const backEdge = wf().edges.find((e) => e.from === "gate" && e.to === "fix")!;
+		expect(wf().edgeStates[backEdge.id]?.runs).toBe(1);
+
+		// Round 2: `fix` #2 delivers; `reviewA` fails while `reviewB` still runs, but the fail back-edge budget is spent.
+		expect(
+			h.deliverAs("w1", wf().nodes.fix!.taskId!, "second fix", {
+				onBeforeDeliver: () => {
+					writeFileSync(join(wtPath, "a.ts"), "export const a = 'v2-fixed';\n", "utf8");
+					writeFileSync(join(wtPath, "b.ts"), "export const b = 'v2-fixed';\n", "utf8");
+				},
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		const r2Round2Task = wf().nodes.reviewB!.taskId!;
+		expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "a.ts still broken", { verdict: "fail" }).ok).toBe(true);
+		// Must wait for the remaining sibling (no premature drain onto the unbounded `record` edge).
+		expect(wf().status).toBe("running");
+		expect(wf().drainingTasks).toBeUndefined();
+		expect(wf().nodes.reviewB!.state).toBe("running");
+		expect(wf().nodes.reviewB!.taskId).toBe(r2Round2Task);
+		expect(wf().nodes.record!.state).toBe("waiting");
+
+		// Last sibling fails -> collect findings and block on the exhausted fail back-edge; `record` never runs.
+		expect(h.deliverAs("r2", r2Round2Task, "b.ts still broken", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => wf().status === "blocked", 10_000, "workflow blocked on loop limit");
+		expect(wf().nodes.gate!.blockReason ?? "").toContain("loop limit reached on gate -> fix (1/1)");
+		expect(wf().drainingTasks).toBeUndefined();
+		expect(wf().nodes.record!.state).toBe("waiting");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
 	it("supports 1-line edge drain shorthand ('{r1, r2} -> fix (fail, max=2, drain)') and safely records late @c1 notes without rolling back @c2 when rework finishes first", async () => {
 		const h = makeHarness("steward-graph-edge-drain-fast-rework-", [
 			{ name: "w1", codename: "Ada", role: "worker" },

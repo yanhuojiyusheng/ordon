@@ -1510,10 +1510,22 @@ function evaluateExplicitJoinNode(
 	const policyLabel = policy === "all" ? "all" : policy === "any" ? "any" : `quorum ${required}`;
 
 	if (!thresholdMet && pendingEdges.length > 0 && effectiveOnFail === "drain") {
-		const failOut = wf.edges.find((e) => e.from === node.id && (e.when === "fail" || e.when === "always"));
+		// Match `routeCompletion`: a matching back-edge takes priority over forward `fail`/`always` edges,
+		// so drain target, budget check, and late-finding routing all follow the actual fail route.
+		const failVerdict = { kind: node.kind, verdict: "fail" as const };
+		const matchedFailEdges = wf.edges.filter((e) => e.from === node.id && edgeMatchesOutcome(e, failVerdict));
+		const failBack = matchedFailEdges.find((e) => e.back);
+		const failOut = failBack ?? matchedFailEdges[0];
+		const forwardBudgetExhausted =
+			!failBack &&
+			matchedFailEdges.some((e) => {
+				const prog = effectiveEdgeProgress(wf, e);
+				return prog.max !== undefined && prog.runs >= prog.max;
+			});
 		const failProg = failOut ? effectiveEdgeProgress(wf, failOut) : undefined;
 		const canReenterNow = Boolean(
 			failOut &&
+				!forwardBudgetExhausted &&
 				(failProg?.max === undefined || failProg.runs < failProg.max) &&
 				totalRoundLoopRuns(wf) < MAX_TOTAL_LOOP_RUNS,
 		);
