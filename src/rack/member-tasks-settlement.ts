@@ -37,16 +37,19 @@ import {
 } from "../workflow/task-deps.ts";
 import { formatVerificationBlock } from "../workflow/verification.ts";
 import {
+	collectWorkflowVerificationIds,
 	renderAwaitingSettlementWorkflowsBlock,
 	type SettlementWorkflowInput,
 } from "../workflow/settlement-summary.ts";
+import { readAllDiskVerifications, resolveDeliveryTreeProvenance } from "../workflow/tree-provenance.ts";
+import type { WorktreeVerificationLedger } from "../workflow/verification.ts";
 import {
 	relOutputPath as projectRelativePath,
 	type DescribeWorkflowSettlementOptions,
 	type GetWfJsonIntegrationPreview,
 	type GetWfJsonWorkflow,
 } from "../workflow/wf-snapshot.ts";
-import { previewWorktreeIntegration, resolveIntegrationPreviewPlan, unknownIntegrationPreview } from "../workflow/worktree-integration-preview.ts";
+import { formatIntegrationPreview, previewWorktreeIntegration, resolveIntegrationPreviewPlan, unknownIntegrationPreview } from "../workflow/worktree-integration-preview.ts";
 import type { GetWfDetailLevel } from "../tools/wf-schema.ts";
 import {
 	buildNoIntegrableWorktreesAttachment,
@@ -203,6 +206,7 @@ export interface DiskSettlementQueryContext {
 	driftBatch: SettlementDriftBatchCache;
 	deptWtPathCache: Map<string, string | undefined>;
 	gitRepoCache: Map<string, boolean>;
+	verificationLedgersCache?: WorktreeVerificationLedger[];
 }
 
 export function createDiskSettlementQueryContext(): DiskSettlementQueryContext {
@@ -494,8 +498,34 @@ export function buildDiskSettlementWorkflowInput(
 				deptWtId,
 				runBaseCwd,
 			);
+			const provenance = liveContentDigest?.startsWith("git:")
+				? (() => {
+						if (!qctx.verificationLedgersCache) {
+							qctx.verificationLedgersCache = readAllDiskVerifications(stewardRoot);
+						}
+						const baseRev = baseBranch
+							? wtEntry?.baseCommit
+								? `${baseBranch}@${wtEntry.baseCommit.slice(0, 8)}`
+								: baseBranch
+							: undefined;
+						return resolveDeliveryTreeProvenance({
+							stewardRoot,
+							resultTree: liveContentDigest,
+							...(baseRev ? { baseRevision: baseRev } : {}),
+							sourceRevision: wf.worktreeId ?? wf.id,
+							subjectIds: [
+								wf.id,
+								...(wf.worktreeId ? [wf.worktreeId] : []),
+								...(deptWtId ? [deptWtId] : []),
+								...collectWorkflowVerificationIds(wf),
+							],
+							ledgers: qctx.verificationLedgersCache,
+						});
+					})()
+				: undefined;
 			return {
 				...(deptWtId ? { departmentWorktreeId: deptWtId } : {}),
+				...(provenance ? { provenance } : {}),
 				settlementPrediction,
 			};
 		})(),
@@ -1434,13 +1464,41 @@ export function attachDiskIntegrationPreview(
 	});
 	// Same target/strategy resolution as the Host side and the real merge (parentPath → nested no-ff, else root squash).
 	const plan = resolveIntegrationPreviewPlan({ items, fallbackTargetDir: projectRoot });
-	const preview = plan.ok
+	const rawPreview = plan.ok
 		? previewWorktreeIntegration({
 				targetDir: plan.targetDir,
 				items,
 				...(plan.strategy ? { strategy: plan.strategy } : {}),
 			})
 		: unknownIntegrationPreview({ sequence: includedWorktreeIds, error: plan.error });
+	const preview =
+		rawPreview.verdict === "clean" && rawPreview.finalTreeSha
+			? (() => {
+					const baseRev = rawPreview.baseHead
+						? `${rawPreview.baseBranch}@${rawPreview.baseHead.slice(0, 8)}`
+						: rawPreview.baseBranch;
+					const sourceRev =
+						rawPreview.resolvedInputs && rawPreview.resolvedInputs.length > 0
+							? rawPreview.resolvedInputs.map((i) => `${i.id}@${i.commit.slice(0, 8)}`).join(", ")
+							: rawPreview.subjectId;
+					const provenance = resolveDeliveryTreeProvenance({
+						stewardRoot,
+						resultTree: rawPreview.finalTreeSha,
+						baseRevision: baseRev,
+						sourceRevision: sourceRev,
+						subjectIds: [
+							...includedWorktreeIds,
+							...includedWfIds,
+							...(rawPreview.subjectId ? [rawPreview.subjectId] : []),
+							...rawPreview.sequence,
+							...(rawPreview.resolvedInputs?.map((i) => i.id) ?? []),
+						],
+					});
+					const withProv = { ...rawPreview, provenance };
+					withProv.text = formatIntegrationPreview(withProv);
+					return withProv;
+				})()
+			: rawPreview;
 	return buildSerializedIntegrationAttachment({
 		preview,
 		includedWfIds,

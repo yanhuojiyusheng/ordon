@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, wri
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
+import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
 import {
@@ -13,7 +14,11 @@ import {
 } from "../../src/workflow/dept-delivery-units.js";
 import { parseDiffSections } from "../../src/workflow/dept-unit-inspect.js";
 import type { GraphWorkflowHistoryRecord } from "../../src/workflow/graph-model.js";
+import { readWorkflowLedgerStrict } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import type { DeliveryTreeProvenance } from "../../src/workflow/tree-provenance.js";
+import { recordTaskVerification } from "../../src/workflow/verification-store.js";
+import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { simulateGitMergeTree } from "../../src/workflow/worktree-integration-preview.js";
 import {
 	createWorktree,
@@ -3059,5 +3064,327 @@ describe("five-state delivery unit evidence provenance (confirmed / inferred / p
 		expect(staleUnit?.evidence?.reason).toContain("no longer an ancestor");
 		const rewoundText = formatDepartmentDeliveryUnits(rewoundReport, { compact: true });
 		expect(rewoundText).toContain(`[stale: landing-receipt@${receiptTargetCommit.slice(0, 7)}]`);
+	});
+});
+
+describe("content-addressed delivery-to-verification tree provenance", () => {
+	it("converges bg_task and reviewer attestations onto Verified Tree across snapshot show, linear integration preview, atomic merge receipt, and drift stale transition", async () => {
+		const dir = freshTemplateRepo("tree-provenance-snap", {
+			branch: "master",
+			files: { "base.ts": "export const base = 1;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "m1", codename: "Lead", role: "manager", department: "eng" }]);
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+		const deptRes = rt.ensureDepartmentWorktree("eng", { owner: "m1" });
+		expect(deptRes.ok, deptRes.message).toBe(true);
+		const deptWt = deptRes.ok ? deptRes.record : undefined;
+		expect(deptWt).toBeDefined();
+
+		writeFileSync(join(deptWt!.path, "u1.ts"), "export const u1 = 1;\n", "utf8");
+		git(deptWt!.path, ["add", "u1.ts"]);
+		git(deptWt!.path, ["commit", "-m", "feat: unit 1\n\nSteward-Unit: wf-prov1"]);
+
+		const bossTool = createWorktreeTool(() => rt);
+
+		// 1) Create linear snapshot -> initially `unverified` in both snapshot show and linear integration preview.
+		const snapExec = await bossTool.execute(
+			"tc-prov-snap",
+			{ action: "snapshot", id: deptWt!.taskId, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(snapExec.isError).toBe(false);
+		const snapDetails = snapExec.details as { snapshotId?: string; resultTree?: string };
+		const snapId = snapDetails.snapshotId!;
+		const snapTree = snapDetails.resultTree!;
+		expect(snapTree).toMatch(/^[0-9a-f]{40}$/);
+
+		const showBefore = await bossTool.execute(
+			"tc-prov-show-before",
+			{ action: "show", id: snapId },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(showBefore.isError).toBe(false);
+		const provBefore = (showBefore.details as { provenance?: DeliveryTreeProvenance }).provenance;
+		expect(provBefore?.freshness).toBe("unverified");
+		expect(provBefore?.resultTree).toBe(snapTree);
+		expect(showBefore.content[0]?.type === "text" ? showBefore.content[0].text : "").toContain("Verification: unverified");
+
+		// 2) Run a passing bg_task on the snapshot AND attach a passing reviewer tree attestation on the same tree.
+		const bgRes = rt.runBgTask("boss", {
+			action: "start",
+			command: 'node -e "console.log(1)"',
+			label: "snap-unit",
+			snapshotId: snapId,
+		});
+		expect(bgRes.ok, bgRes.text).toBe(true);
+		const bgId = bgRes.task!.id;
+		const deadline = Date.now() + 8_000;
+		while (Date.now() < deadline) {
+			if (rt.bgTasks.recentViewsOf("boss", 5).some((v) => v.id === bgId && v.status === "passed")) break;
+			await new Promise((r) => setTimeout(r, 30));
+		}
+
+		recordTaskVerification(paths, snapId, {
+			verificationId: "wf-rev1/review",
+			command: "review: verified snapshot cleanly",
+			normalizedCommand: "review:wf-rev1/review",
+			relCwd: ".",
+			fingerprint: `git:${snapTree}`,
+			contentDigest: `git:${snapTree}`,
+			ok: true,
+			exitCode: 0,
+			durationMs: 0,
+			source: "reviewer",
+			verificationScope: "git_tree",
+			actor: "lin",
+			at: Date.now(),
+		});
+
+		// Snapshot show sees BOTH bg_task and reviewer attestations on `snapTree` (`current`).
+		const showAfter = await bossTool.execute(
+			"tc-prov-show-after",
+			{ action: "show", id: snapId },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const provAfter = (showAfter.details as { provenance?: DeliveryTreeProvenance }).provenance;
+		expect(provAfter?.freshness).toBe("current");
+		expect(provAfter?.resultTree).toBe(snapTree);
+		expect(provAfter?.verificationIds).toContain(bgId);
+		expect(provAfter?.verificationIds).toContain("wf-rev1/review");
+
+		// Linear integration preview on `dept-eng` (WITHOUT naming snapId!) computes the same resultTree and matches both verifications!
+		const previewRes = await bossTool.execute(
+			"tc-prov-preview",
+			{ action: "show", id: deptWt!.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(previewRes.isError).toBe(false);
+		const previewDetails = previewRes.details as { resultTree?: string; provenance?: DeliveryTreeProvenance };
+		expect(previewDetails.resultTree).toBe(snapTree);
+		expect(previewDetails.provenance?.freshness).toBe("current");
+		expect(previewDetails.provenance?.verificationIds).toContain(bgId);
+		expect(previewDetails.provenance?.verificationIds).toContain("wf-rev1/review");
+		const previewText = previewRes.content[0]?.type === "text" ? previewRes.content[0].text : "";
+		expect(previewText).toContain(`Result tree: ${snapTree.slice(0, 12)}`);
+		expect(previewText).toContain("Verification: current — 2 pass");
+
+		// 3) Mixed pass + fail on the SAME tree stays `current` and surfaces BOTH pass and fail objectively.
+		recordTaskVerification(paths, snapId, {
+			verificationId: "wf-rev2/review",
+			command: "review: edge case concern",
+			normalizedCommand: "review:wf-rev2/review",
+			relCwd: ".",
+			fingerprint: `git:${snapTree}`,
+			contentDigest: `git:${snapTree}`,
+			ok: false,
+			exitCode: 1,
+			durationMs: 0,
+			source: "reviewer",
+			verificationScope: "git_tree",
+			actor: "yu",
+			at: Date.now() + 10,
+		});
+		const showMixed = await bossTool.execute(
+			"tc-prov-mixed",
+			{ action: "show", id: snapId },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const mixedText = showMixed.content[0]?.type === "text" ? showMixed.content[0].text : "";
+		expect(mixedText).toContain("Verification: current — 2 pass, 1 fail");
+		expect(mixedText).toContain("wf-rev2/review");
+
+		// 4) Atomic merge via verified snapshot (keeping standing dept worktree open) reports landed resultTree + verificationIds even after snap-* cleanup.
+		const mergeRes = await bossTool.execute(
+			"tc-prov-merge",
+			{ action: "merge", snapshotId: snapId, keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(mergeRes.isError).toBe(false);
+		const mergeDetails = mergeRes.details as { resultTree?: string; provenance?: DeliveryTreeProvenance };
+		expect(mergeDetails.resultTree).toBe(snapTree);
+		expect(mergeDetails.provenance?.freshness).toBe("current");
+		expect(mergeDetails.provenance?.verificationIds).toContain(bgId);
+		expect(mergeDetails.provenance?.verificationIds).toContain("wf-rev1/review");
+
+		// 5) Adding a new unverified unit on `dept-eng` changes the simulated resultTree -> preview flips to `stale` referencing `snapTree`!
+		writeFileSync(join(deptWt!.path, "u2.ts"), "export const u2 = 2;\n", "utf8");
+		git(deptWt!.path, ["add", "u2.ts"]);
+		git(deptWt!.path, ["commit", "-m", "feat: unit 2\n\nSteward-Unit: wf-prov2"]);
+
+		const stalePreview = await bossTool.execute(
+			"tc-prov-stale",
+			{ action: "show", id: deptWt!.taskId, integration: true, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const staleDetails = stalePreview.details as { resultTree?: string; provenance?: DeliveryTreeProvenance };
+		expect(staleDetails.resultTree).not.toBe(snapTree);
+		expect(staleDetails.provenance?.freshness).toBe("stale");
+		expect(staleDetails.provenance?.staleFrom?.verifiedTree).toBe(snapTree);
+		expect(staleDetails.provenance?.staleFrom?.verificationIds).toContain(bgId);
+		const staleText = stalePreview.content[0]?.type === "text" ? stalePreview.content[0].text : "";
+		expect(staleText).toContain(`Verification: stale — last verified tree ${snapTree.slice(0, 12)}`);
+	});
+
+	it("records workflow reviewer tree attestations automatically and exposes matching settlement.provenance across Host and Rack get_wf", async () => {
+		const dir = freshTemplateRepo("tree-provenance-wf", {
+			branch: "master",
+			files: { "app.ts": "export const v = 0;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		team.departments.push({ name: "eng", parent: "", manager: "mgr", members: ["mgr", "w1", "r1"] });
+		hireMembers(team, paths, [
+			{ name: "mgr", codename: "Mgr", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
+			{ name: "r1", codename: "Lin", role: "reviewer", department: "eng" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+		const runningMembers = new Set<string>();
+		const holdGates: Array<() => void> = [];
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => {};
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+		rt.pool.runTask = async (name) => {
+			runningMembers.add(name);
+			return await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+				holdGates.push(() => resolve({ status: "done", text: "done" }));
+			});
+		};
+
+		expect(rt.ensureDepartmentWorktree("eng", { owner: "mgr" }).ok).toBe(true);
+
+		const created = await rt.createWf("mgr", {
+			nodes: {
+				fix: { target: "w1", goal: "Edit app.ts", writeScope: ["app.ts"] },
+				review: { target: "r1", goal: "Review app.ts", readOnly: true },
+			},
+			edges: ["fix -> review"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+
+		const waitForCond = async (fn: () => boolean, label: string) => {
+			const end = Date.now() + 8_000;
+			while (Date.now() < end) {
+				if (fn()) return;
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			throw new Error(`Timed out waiting for ${label}`);
+		};
+
+		await waitForCond(() => runningMembers.has("w1"), "w1 start");
+		const wt = rt.worktreeOf(wfId)!;
+		writeFileSync(join(wt.path, "app.ts"), "export const v = 1;\n", "utf8");
+		const fixTaskId = readWorkflowLedgerStrict(paths).workflows[wfId]!.nodes.fix!.taskId!;
+		expect(
+			(
+				await rt.handleMemberRpc("w1", {
+					kind: "deliver",
+					requestId: "req-prov-fix",
+					generation: 1,
+					taskId: fixTaskId,
+					fields: { summary: "Updated v to 1" },
+					body: "Updated v to 1",
+				})
+			).ok,
+		).toBe(true);
+
+		await waitForCond(() => runningMembers.has("r1"), "r1 start");
+		const revTaskId = readWorkflowLedgerStrict(paths).workflows[wfId]!.nodes.review!.taskId!;
+		expect(
+			(
+				await rt.handleMemberRpc("r1", {
+					kind: "deliver",
+					requestId: "req-prov-rev",
+					generation: 1,
+					taskId: revTaskId,
+					fields: { summary: "Looks solid", verdict: "pass" },
+					body: "Looks solid",
+				})
+			).ok,
+		).toBe(true);
+
+		await waitForCond(
+			() => readWorkflowLedgerStrict(paths).workflows[wfId]?.status === "awaiting_settlement",
+			"awaiting_settlement",
+		);
+		const verifiedTree = git(wt.path, ["rev-parse", "HEAD^{tree}"]);
+
+		// Both Host and Rack get_wf JSON expose identical `settlement.provenance` (`current`, `${wfId}/review`).
+		const hostJson = JSON.parse(rt.getWfText("mgr", { section: "decisions", format: "json" })) as GetWfJsonSnapshot;
+		const rackJson = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "mgr", "manager", undefined, 1, "decisions", undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+		const hostProv = hostJson.workflows?.find((w) => w.id === wfId)?.settlement?.provenance;
+		const rackProv = rackJson.workflows?.find((w) => w.id === wfId)?.settlement?.provenance;
+		expect(hostProv?.freshness).toBe("current");
+		expect(hostProv?.resultTree).toBe(verifiedTree);
+		expect(hostProv?.verificationIds).toContain(`${wfId}/review`);
+		expect(rackProv?.freshness).toBe("current");
+		expect(rackProv?.resultTree).toBe(verifiedTree);
+		expect(rackProv?.verificationIds).toContain(`${wfId}/review`);
+
+		// Standard AWAITING SETTLEMENT text dossier surfaces Result tree + Verification: current.
+		const readyText = rt.getWfText("mgr", { section: "ready" });
+		expect(readyText).toContain(`Result tree: ${verifiedTree.slice(0, 12)}`);
+		expect(readyText).toContain(`Verification: current — 1 pass (${wfId}/review [review/r1:pass])`);
+
+		// Modifying the worktree with a new unreviewed commit flips provenance immediately to `stale`!
+		writeFileSync(join(wt.path, "app.ts"), "export const v = 2;\n", "utf8");
+		git(wt.path, ["add", "app.ts"]);
+		git(wt.path, ["commit", "-m", "unreviewed edit"]);
+		const newTree = git(wt.path, ["rev-parse", "HEAD^{tree}"]);
+		expect(newTree).not.toBe(verifiedTree);
+
+		const staleJson = JSON.parse(rt.getWfText("mgr", { section: "decisions", format: "json" })) as GetWfJsonSnapshot;
+		const staleProv = staleJson.workflows?.find((w) => w.id === wfId)?.settlement?.provenance;
+		expect(staleProv?.freshness).toBe("stale");
+		expect(staleProv?.resultTree).toBe(newTree);
+		expect(staleProv?.staleFrom?.verifiedTree).toBe(verifiedTree);
+		expect(staleProv?.staleFrom?.verificationIds).toContain(`${wfId}/review`);
+		for (const release of holdGates) release();
 	});
 });

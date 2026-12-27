@@ -9,11 +9,18 @@ import {
 import { readWorkflowHistoryMap } from "../graph-store.js";
 import { readTaskLedger } from "../task-store.js";
 import {
+	formatDeliveryTreeProvenanceLines,
+	resolveDeliveryTreeProvenance,
+	type DeliveryTreeProvenance,
+} from "../tree-provenance.js";
+import {
 	acquireWorktreeLock,
 	createSnapshotWorktree,
 	currentBranch,
 	headCommitOf,
+	headTreeOf,
 	inspectSnapshotDrift,
+	inspectWorkingTreeDirtiness,
 	inspectWorktreeDeliveryState,
 	isDepartmentWorktree,
 	isScratchWorktree,
@@ -31,6 +38,7 @@ import {
 	type WorktreeShowOptions,
 } from "../worktree.js";
 import {
+	formatIntegrationPreview,
 	previewWorktreeIntegration,
 	resolveIntegrationPreviewPlan,
 	resolveIntegrationTargetDir,
@@ -143,15 +151,42 @@ export function inspectWorktree(
 			? ` [部门主分支: ${record.department}]`
 			: "";
 	let driftSection = "";
+	let provenance: DeliveryTreeProvenance | undefined;
 	if (isSnapshot) {
 		try {
 			const meta = record.snapshotMeta;
 			const drift = inspectSnapshotDrift(record, (id) => state.worktreeOf(id));
 			const inputsText = meta?.inputs.map((item) => `${item.id}@${item.commit.slice(0, 8)}`).join(", ") || "(none)";
+			const baseRev = record.baseCommit ? `${record.base}@${record.baseCommit.slice(0, 8)}` : record.base;
+			const subjectIds = [
+				record.taskId,
+				...(meta?.subjectId ? [meta.subjectId] : []),
+				...(meta?.inputs.map((item) => item.id) ?? []),
+			];
+			const snapDirtiness = existsSync(record.path) ? inspectWorkingTreeDirtiness(record.path) : undefined;
+			const liveSnapTree = existsSync(record.path) ? headTreeOf(record.path) : undefined;
+			const dirtyUnknown =
+				snapDirtiness && !snapDirtiness.ok
+					? "snapshot working tree status unreadable"
+					: snapDirtiness && snapDirtiness.count > 0
+						? `${snapDirtiness.count} uncommitted file(s) in snapshot checkout`
+						: meta?.treeSha && liveSnapTree && liveSnapTree !== meta.treeSha
+							? `snapshot HEAD tree (${liveSnapTree.slice(0, 12)}) differs from captured tree (${meta.treeSha.slice(0, 12)})`
+							: undefined;
+			provenance = resolveDeliveryTreeProvenance({
+				stewardRoot: state.paths.root,
+				resultTree: meta?.treeSha,
+				baseRevision: baseRev,
+				sourceRevision: inputsText,
+				subjectIds,
+				...(drift.exact ? {} : { staleReason: drift.summary }),
+				...(dirtyUnknown ? { unknownReason: dirtyUnknown } : {}),
+			});
 			const lines = [
 				`Snapshot: mode=${meta?.mode ?? "squash"} · tree=${meta?.treeSha?.slice(0, 12) ?? "?"} · owner=${record.owner ?? "boss"}`,
 				`Inputs (${meta?.inputs.length ?? 0}): ${inputsText}`,
 				`Freshness: ${drift.summary}`,
+				...formatDeliveryTreeProvenanceLines(provenance),
 			];
 			driftSection = `\n\n${lines.join("\n")}`;
 		} catch {
@@ -194,15 +229,71 @@ export function inspectWorktree(
 			// Best effort: never fail worktree show if drift inspection hits an unusual git layout.
 		}
 	}
+	if (!isSnapshot && existsSync(record.path)) {
+		try {
+			const dirtiness = inspectWorkingTreeDirtiness(record.path);
+			const liveTree = headTreeOf(record.path);
+			const liveHead = headCommitOf(record.path);
+			const baseRev = record.baseCommit ? `${record.base}@${record.baseCommit.slice(0, 8)}` : record.base;
+			const sourceRev = liveHead ? `${record.taskId}@${liveHead.slice(0, 8)}` : record.taskId;
+			provenance = resolveDeliveryTreeProvenance({
+				stewardRoot: state.paths.root,
+				resultTree: liveTree,
+				baseRevision: baseRev,
+				sourceRevision: sourceRev,
+				subjectIds: [record.taskId],
+				...(!dirtiness.ok
+					? { unknownReason: "working tree status unreadable" }
+					: dirtiness.count > 0
+						? { unknownReason: `${dirtiness.count} uncommitted file(s) in working tree` }
+						: {}),
+			});
+			if (provenance.freshness === "current" || provenance.freshness === "stale") {
+				driftSection = `${driftSection}\n\n${formatDeliveryTreeProvenanceLines(provenance).join("\n")}`;
+			}
+		} catch {
+			// Best effort: never fail worktree show on provenance inspection.
+		}
+	}
 	const delivery = inspectWorktreeDeliveryState(record);
 	return {
 		ok: true,
+		...(provenance ? { provenance } : {}),
 		...msg(
 			`worktree: ${record.path}${tag}\nbranch: ${branchLabel}\ndelivery: ${delivery.badge}\n${review.summary}${driftSection}`,
 			`worktree: ${record.path}${tagZh}\n分支: ${branchLabelZh}\n交付状态: ${delivery.badgeZh}\n${review.summaryZh}${driftSection}`,
 		),
 		...(includeDiff ? { diff: review.diff } : {}),
 	};
+}
+
+function attachPreviewTreeProvenance(
+	stewardRoot: string,
+	preview: IntegrationPreviewResult,
+	extraSubjectIds: readonly string[],
+): IntegrationPreviewResult {
+	if (preview.verdict !== "clean" || !preview.finalTreeSha) return preview;
+	const baseRev = preview.baseHead ? `${preview.baseBranch}@${preview.baseHead.slice(0, 8)}` : preview.baseBranch;
+	const sourceRev =
+		preview.resolvedInputs && preview.resolvedInputs.length > 0
+			? preview.resolvedInputs.map((i) => `${i.id}@${i.commit.slice(0, 8)}`).join(", ")
+			: preview.subjectId;
+	const subjectIds = [
+		...extraSubjectIds,
+		...(preview.subjectId ? [preview.subjectId] : []),
+		...preview.sequence,
+		...(preview.resolvedInputs?.map((i) => i.id) ?? []),
+	];
+	const provenance = resolveDeliveryTreeProvenance({
+		stewardRoot,
+		resultTree: preview.finalTreeSha,
+		baseRevision: baseRev,
+		sourceRevision: sourceRev,
+		subjectIds,
+	});
+	const next: IntegrationPreviewResult = { ...preview, provenance };
+	next.text = formatIntegrationPreview(next);
+	return next;
 }
 
 export function previewIntegration(
@@ -244,13 +335,14 @@ export function previewIntegration(
 		}
 		const targetRes = resolveIntegrationTargetDir([{ id: onlyId, record }], options.targetDir, state.cwd);
 		const wfHistory = readWorkflowHistoryMap(state.paths);
-		return previewDepartmentLinearUnits({
+		const linearPreview = previewDepartmentLinearUnits({
 			targetDir: targetRes.ok ? targetRes.targetDir : state.cwd,
 			deptRecord: record,
 			departmentName: record.department,
 			...(options.units !== undefined ? { units: options.units } : {}),
 			wfHistory,
 		});
+		return attachPreviewTreeProvenance(state.paths.root, linearPreview, [onlyId]);
 	}
 
 	const items = ids.map((id) => {
@@ -273,11 +365,12 @@ export function previewIntegration(
 		fallbackTargetDir: state.cwd,
 	});
 	if (!plan.ok) return makeUnknownBranch(plan.error);
-	return previewWorktreeIntegration({
+	const branchPreview = previewWorktreeIntegration({
 		targetDir: plan.targetDir,
 		items,
 		...(plan.strategy ? { strategy: plan.strategy } : {}),
 	});
+	return attachPreviewTreeProvenance(state.paths.root, branchPreview, ids);
 }
 
 /**

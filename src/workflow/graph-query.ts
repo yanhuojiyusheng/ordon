@@ -56,6 +56,8 @@ import {
 	type SettlementWorkflowInput,
 } from "./settlement-summary.js";
 import { readTaskVerification } from "./verification-store.js";
+import { readAllDiskVerifications, resolveDeliveryTreeProvenance } from "./tree-provenance.js";
+import type { WorktreeVerificationLedger } from "./verification.js";
 import { formatVerificationBlock } from "./verification.js";
 import {
 	classifyWorkflowStepRow,
@@ -210,6 +212,7 @@ interface HostSettlementQueryContext {
 	getWorktree(taskId: string): WorktreeRecord | undefined;
 	getDepartmentWorktree(dept: string): WorktreeRecord | undefined;
 	inGitRepo(): boolean;
+	getAllVerificationLedgers(): readonly WorktreeVerificationLedger[];
 	driftBatch: SettlementDriftBatchCache;
 }
 
@@ -218,6 +221,7 @@ function createHostSettlementQueryContext(host: RuntimeHost): HostSettlementQuer
 	let wtByTaskId: Map<string, WorktreeRecord> | undefined;
 	let deptWtByName: Map<string, WorktreeRecord> | undefined;
 	let cachedInGitRepo: boolean | undefined;
+	let cachedVerificationLedgers: WorktreeVerificationLedger[] | undefined;
 	const ensureLoaded = (): void => {
 		if (wtList) return;
 		wtList = host.worktreeList();
@@ -244,6 +248,10 @@ function createHostSettlementQueryContext(host: RuntimeHost): HostSettlementQuer
 		inGitRepo() {
 			if (cachedInGitRepo === undefined) cachedInGitRepo = Boolean(repoRoot(host.cwd));
 			return cachedInGitRepo;
+		},
+		getAllVerificationLedgers() {
+			if (!cachedVerificationLedgers) cachedVerificationLedgers = readAllDiskVerifications(host.paths.root);
+			return cachedVerificationLedgers;
 		},
 		driftBatch: createSettlementDriftBatchCache(),
 	};
@@ -364,6 +372,21 @@ function buildSettlementWorkflowInput(
 
 	const departmentWorktreeId = resolveDepartmentWorktreeIdForWorkflow(host, wf);
 	const settlementPrediction = buildHostSettlementPrediction(host, wf, qctx, departmentWorktreeId);
+	const provenance = liveContentDigest?.startsWith("git:")
+		? resolveDeliveryTreeProvenance({
+				stewardRoot: host.paths.root,
+				resultTree: liveContentDigest,
+				...(wt?.base ? { baseRevision: wt.baseCommit ? `${wt.base}@${wt.baseCommit.slice(0, 8)}` : wt.base } : {}),
+				sourceRevision: wf.worktreeId ?? wf.id,
+				subjectIds: [
+					wf.id,
+					...(wf.worktreeId ? [wf.worktreeId] : []),
+					...(departmentWorktreeId ? [departmentWorktreeId] : []),
+					...collectWorkflowVerificationIds(wf),
+				],
+				ledgers: qctx.getAllVerificationLedgers(),
+			})
+		: undefined;
 	return {
 		wf,
 		formatMember: (name: string) => (name === "boss" ? "boss" : `${host.codenameOf(name)}(${name})`),
@@ -375,6 +398,7 @@ function buildSettlementWorkflowInput(
 		...(liveContentDigest ? { liveContentDigest } : {}),
 		...(contentDigestUnreadable ? { contentDigestUnreadable: true } : {}),
 		...(departmentWorktreeId ? { departmentWorktreeId } : {}),
+		...(provenance ? { provenance } : {}),
 		settlementPrediction,
 	};
 }

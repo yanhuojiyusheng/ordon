@@ -46,6 +46,7 @@ import type { GetWfDetailLevel } from "../tools/wf-schema.ts";
 import { isReadOnlyCommand } from "./readonly.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
 import type { SettlementWorkflowInput } from "./settlement-summary.ts";
+import type { DeliveryTreeProvenance } from "./tree-provenance.ts";
 import { isTrustworthyVerificationCommand } from "./verification.ts";
 
 /**
@@ -260,6 +261,8 @@ export interface GetWfJsonSettlement {
 		artifactDigest?: string;
 		freshness?: NodeContentFreshness;
 	};
+	/** Content-addressed Git tree verification provenance across bg_task, run gates, and review attestations. */
+	provenance?: DeliveryTreeProvenance;
 }
 
 export interface GetWfJsonIntegrationItem {
@@ -1678,6 +1681,7 @@ export function serializeLiveWorkflowForJson(
 			...(runtimeChecks ? { runtimeChecks } : {}),
 			...(selfReportedChecks ? { selfReportedChecks } : {}),
 			...(evaluation ? { evaluation } : {}),
+			...(s.provenance ? { provenance: s.provenance } : {}),
 		};
 	} else if (settlementMechanics) {
 		settlement = { ...settlementMechanics };

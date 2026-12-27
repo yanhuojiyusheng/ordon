@@ -11,7 +11,7 @@ import { existsSync } from "node:fs";
 import { appendCrashLog } from "../../project/crash-log.js";
 import { resolvePoolInScope } from "../../team/pool.js";
 import { findMember } from "../../team/team.js";
-import { computeIntegrationDrift, runIntegrationCandidateChecks } from "../acceptance-runner.js";
+import { computeIntegrationDrift, computeWorktreeContentFingerprint, runIntegrationCandidateChecks } from "../acceptance-runner.js";
 import { sanitizeDeliverableDecisionBrief } from "../deliverable.js";
 import {
 	archivedTopologyOf,
@@ -40,7 +40,7 @@ import { clipText, makeTaskId, redactCommandSecrets } from "../report.js";
 import type { RuntimeHost } from "../runtime-types.js";
 import { clearPendingWorktreeMergeMarker } from "../task-history.js";
 import { recordWorkflowPoolRoute } from "../tasks/pool-scheduler.js";
-import { clearTaskVerification } from "../verification-store.js";
+import { clearTaskVerification, recordTaskVerification } from "../verification-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import { resolveWorkflowRefsBlock } from "../wf-refs.js";
 import { checkpointSharedWorktreeForStep } from "../worktree/coordinator-shared.js";
@@ -894,6 +894,30 @@ export function launchRun(
 			}
 		}
 		const runEndDigest = sampleWorkflowLiveDigest(host, wf);
+		if (runEndDigest?.startsWith("git:") && (!runStartDigest || runStartDigest === runEndDigest) && results.length > 0) {
+			const wtRec = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : host.worktreeOf(wf.id);
+			const fp = (wtRec && existsSync(wtRec.path) ? computeWorktreeContentFingerprint(wtRec.path) : undefined) ?? runEndDigest;
+			const ledgerTargetId = wf.worktreeId ?? wf.id;
+			const nowAt = Date.now();
+			for (const checkRes of results) {
+				recordTaskVerification(host.paths, ledgerTargetId, {
+					verificationId: `${wfId}/${nodeId}`,
+					command: checkRes.command,
+					relCwd: ".",
+					fingerprint: fp,
+					contentDigest: runEndDigest,
+					ok: checkRes.ok,
+					exitCode: checkRes.exitCode ?? null,
+					durationMs: checkRes.durationMs,
+					source: "host",
+					verificationScope: "git_tree",
+					actor: wf.owner,
+					...(checkRes.summary?.length ? { summary: checkRes.summary } : {}),
+					...(checkRes.errorSnippet ? { errorSnippet: checkRes.errorSnippet } : {}),
+					at: nowAt,
+				});
+			}
+		}
 		await applyRunOutcome(host, hooks, wfId, nodeId, activation, (n, liveWf, now) => {
 			n.verdict = ok ? "pass" : "fail";
 			n.state = ok ? "passed" : "failed";
@@ -1480,6 +1504,48 @@ export function onWorkflowTaskDeliveredForHost(
 		return res;
 	});
 	if (typeof routed !== "object" || routed.status !== "routed") return { suppressDefaultReceipt: false };
+	if (
+		!isDrainingTask &&
+		nodeBefore?.readOnly &&
+		(routed.verdict === "pass" || routed.verdict === "fail") &&
+		routed.artifactDigest?.startsWith("git:")
+	) {
+		const attestationTargetId = routed.worktreeId ?? input.workflowId;
+		const reviewEntry = {
+			verificationId: `${input.workflowId}/${input.workflowNodeId}`,
+			command: `review: ${clipText(summaryLine || routed.verdict, 120, "…")}`,
+			normalizedCommand: `review:${input.workflowId}/${input.workflowNodeId}`,
+			relCwd: ".",
+			fingerprint: routed.artifactDigest,
+			contentDigest: routed.artifactDigest,
+			ok: routed.verdict === "pass",
+			exitCode: routed.verdict === "pass" ? 0 : 1,
+			durationMs: 0,
+			source: "reviewer" as const,
+			verificationScope: "git_tree" as const,
+			actor: input.sender.name,
+			at: now,
+		};
+		recordTaskVerification(host.paths, attestationTargetId, reviewEntry);
+		if (nodeBefore.snapshotWorktreeId && nodeBefore.snapshotWorktreeId !== attestationTargetId) {
+			const snapRec = host.worktreeOf(nodeBefore.snapshotWorktreeId);
+			if (snapRec && isSnapshotWorktree(snapRec) && snapRec.snapshotMeta?.treeSha) {
+				recordTaskVerification(host.paths, snapRec.taskId, reviewEntry, {
+					snapshot: {
+						treeSha: snapRec.snapshotMeta.treeSha,
+						mode: snapRec.snapshotMeta.mode,
+						baseBranch: snapRec.base,
+						baseCommit: snapRec.baseCommit ?? "",
+						targetDir: snapRec.parentPath ?? snapRec.root,
+						owner: snapRec.owner ?? routed.wf.owner,
+						...(snapRec.department ? { department: snapRec.department } : {}),
+						inputs: snapRec.snapshotMeta.inputs.map((item) => ({ id: item.id, commit: item.commit })),
+						...(snapRec.snapshotMeta.subjectId ? { subjectId: snapRec.snapshotMeta.subjectId } : {}),
+					},
+				});
+			}
+		}
+	}
 	const effectOwner = routed.wf.owner;
 	const senderDept = input.sender.department || undefined;
 	const senderInfo = {

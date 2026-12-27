@@ -20,6 +20,10 @@ import { delimiter, join, resolve } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import { markManagedTempDir } from "../project/tmp-owner.ts";
 import { redactCommandSecrets } from "./report.ts";
+import {
+	formatDeliveryTreeProvenanceLines,
+	type DeliveryTreeProvenance,
+} from "./tree-provenance.ts";
 import { dirtyProjectFiles, pendingGitState, PROJECT_PATHS } from "./worktree-git-state.ts";
 import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.ts";
 
@@ -724,6 +728,8 @@ export interface IntegrationPreviewResult {
 	finalTreeSha?: string;
 	/** Exact resolved input commits used during simulation (`id` + snapshot commit SHA, plus the captured `head` and `treeOid` for dirty inputs). */
 	resolvedInputs?: Array<{ id: string; commit: string; head?: string; treeOid?: string }>;
+	/** Content-addressed verification provenance matched against `finalTreeSha` (populated when a steward state root is available). */
+	provenance?: DeliveryTreeProvenance;
 	error?: string;
 	text: string;
 }
@@ -943,6 +949,9 @@ export function formatIntegrationPreview(result: Omit<IntegrationPreviewResult, 
 		lines.push(
 			`Source (${result.subjectId ?? "dept"}): ${result.sourcePrecondition.summary} (linear merge requires a clean department working tree)`,
 		);
+	}
+	if (result.provenance) {
+		lines.push(...formatDeliveryTreeProvenanceLines(result.provenance));
 	}
 	if (result.error && result.individual.length === 0 && result.combined.length === 0) {
 		lines.push("", `UNKNOWN: ${result.error}`);

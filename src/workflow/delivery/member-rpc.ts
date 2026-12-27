@@ -1224,6 +1224,7 @@ export async function executeMemberWorktree(
 					heldBackUnits: merged.heldBackUnits,
 					keepWorktree: merged.keepWorktree,
 					...(merged.snapshotCleaned !== undefined ? { snapshotCleaned: merged.snapshotCleaned } : {}),
+					...(merged.provenance ? { provenance: merged.provenance } : {}),
 				},
 			};
 		}

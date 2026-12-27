@@ -97,6 +97,11 @@ import {
 } from "./bg-tasks.js";
 import { formatVerificationBlock, isTrustworthyVerificationCommand } from "./verification.js";
 import { readAllTaskVerifications, readTaskVerification, recordTaskVerification } from "./verification-store.js";
+import {
+	formatDeliveryTreeProvenanceLines,
+	resolveDeliveryTreeProvenance,
+	type DeliveryTreeProvenance,
+} from "./tree-provenance.js";
 import { readMemberProfiles } from "./member-profile.js";
 import { incrementOpsCounters, readOpsCounters, type TeamOpsCounters } from "./ops-counters.js";
 import type { BoardMutationInput } from "./board-edit.js";
@@ -2167,6 +2172,7 @@ export class StewardRuntime {
 						this.paths,
 						snapWt.taskId,
 						{
+							verificationId: task.id,
 							command: task.command,
 							relCwd: ".",
 							fingerprint: fp,
@@ -2191,6 +2197,7 @@ export class StewardRuntime {
 								owner: snapWt.owner ?? task.owner,
 								...(snapWt.department ? { department: snapWt.department } : {}),
 								inputs: meta.inputs.map((item) => ({ id: item.id, commit: item.commit })),
+								...(meta.subjectId ? { subjectId: meta.subjectId } : {}),
 							},
 						},
 					);
@@ -2216,7 +2223,15 @@ export class StewardRuntime {
 			if (fp && task.startFingerprint && commitMatches && fingerprintMatches) {
 				const contentDigest = computeWorktreeContentDigest(task.dir);
 				const bgSummary = extractBgCheckSummary(`${task.command}\n${receiptText}`, task.exitCode);
+				const endDirtiness = inspectWorkingTreeDirtiness(task.dir);
+				const cleanThroughout =
+					task.startDirty === false &&
+					task.endDirty === false &&
+					endDirtiness.ok &&
+					endDirtiness.count === 0;
+				const verificationScope = cleanThroughout && contentDigest?.startsWith("git:") ? "git_tree" : "working_dir";
 				recordTaskVerification(this.paths, task.taskId, {
+					verificationId: task.id,
 					command: task.command,
 					relCwd: ".",
 					fingerprint: fp,
@@ -2225,6 +2240,7 @@ export class StewardRuntime {
 					exitCode: task.exitCode ?? null,
 					durationMs: Math.max(0, (task.finishedAt ?? Date.now()) - task.startedAt),
 					source: "bg",
+					verificationScope,
 					actor: task.owner,
 					...(bgSummary.length > 0 ? { summary: bgSummary } : {}),
 					...(task.logFile ? { logPath: relative(this.cwd, task.logFile) } : {}),
@@ -3604,7 +3620,10 @@ export class StewardRuntime {
 		return out;
 	}
 
-	inspectWorktree(taskId: string, options?: WorktreeShowOptions): { ok: boolean; message: string; messageZh?: string; diff?: string } {
+	inspectWorktree(
+		taskId: string,
+		options?: WorktreeShowOptions,
+	): { ok: boolean; message: string; messageZh?: string; diff?: string; provenance?: DeliveryTreeProvenance } {
 		const result = this.worktrees.inspectWorktree(taskId, options);
 		if (!result.ok) return result;
 		const wt = this.worktreeOf(taskId);
@@ -3848,6 +3867,7 @@ export class StewardRuntime {
 		heldBackUnits: string[];
 		keepWorktree: boolean;
 		snapshotCleaned?: boolean;
+		provenance?: DeliveryTreeProvenance;
 		message: string;
 		messageZh?: string;
 	}> {
@@ -3946,6 +3966,20 @@ export class StewardRuntime {
 			snapCleanupNoteZh = ` 已核验快照 ${snapshotId}（tree ${snapshotVerification.expectedFinalTreeSha.slice(0, 12)}）一致；请稍后通过 worktree({ action: "drop", id: "${snapshotId}" }) 清理。`;
 		}
 
+		const sourceRevision = snapshotVerification.expectedUnitShas?.length
+			? snapshotVerification.expectedUnitShas.map((u) => `${u.unitId}@${u.sha.slice(0, 8)}`).join(", ")
+			: snapshotVerification.expectedSourceCommit
+				? `${deptRecord.taskId}@${snapshotVerification.expectedSourceCommit.slice(0, 8)}`
+				: deptRecord.taskId;
+		const provenance = resolveDeliveryTreeProvenance({
+			stewardRoot: this.paths.root,
+			resultTree: snapshotVerification.expectedFinalTreeSha,
+			baseRevision: `${deptRecord.base}@${snapshotVerification.expectedBaseCommit.slice(0, 8)}`,
+			sourceRevision,
+			subjectIds: [snapshotId, deptRecord.taskId, ...(units ?? [])],
+		});
+		const provNote = `\n${formatDeliveryTreeProvenanceLines(provenance).join("\n")}`;
+
 		return {
 			ok: true,
 			snapshotId,
@@ -3958,8 +3992,9 @@ export class StewardRuntime {
 			heldBackUnits,
 			keepWorktree,
 			snapshotCleaned,
-			message: `${mergeMessage}${snapCleanupNoteEn}`,
-			...(mergeMessageZh ? { messageZh: `${mergeMessageZh}${snapCleanupNoteZh}` } : {}),
+			provenance,
+			message: `${mergeMessage}${snapCleanupNoteEn}${provNote}`,
+			...(mergeMessageZh ? { messageZh: `${mergeMessageZh}${snapCleanupNoteZh}${provNote}` } : {}),
 		};
 	}
 

@@ -1848,6 +1848,10 @@ export type TaskDeliveredTransitionResult =
 			status: "routed";
 			wf: { id: string; owner: string; ownerDepartment: string };
 			verdict?: "pass" | "fail";
+			/** Evaluated content digest bound to the node at delivery time (e.g. `"git:<treeSha>"`). */
+			artifactDigest?: string;
+			/** Workflow worktree ID associated with this workflow when isolated. */
+			worktreeId?: string;
 			/** Present when this delivery completed a cooperative `effective: "handoff"` and re-dispatched the same node to `handoffTo`. */
 			handoffTo?: string;
 	  };
@@ -2110,6 +2114,8 @@ export function applyTaskDeliveredInLock(
 		status: "routed",
 		wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
 		verdict: node.verdict,
+		...(node.artifactDigest ? { artifactDigest: node.artifactDigest } : {}),
+		...(wf.worktreeId ? { worktreeId: wf.worktreeId } : {}),
 	};
 }
 

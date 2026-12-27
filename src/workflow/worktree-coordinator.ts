@@ -361,7 +361,7 @@ export class WorktreeCoordinator {
 	inspectWorktree(
 		taskId: string,
 		options?: WorktreeShowOptions,
-	): { ok: boolean; message: string; messageZh?: string; diff?: string } {
+	): { ok: boolean; message: string; messageZh?: string; diff?: string; provenance?: import("./tree-provenance.js").DeliveryTreeProvenance } {
 		return inspectWorktree(this.state, taskId, options);
 	}
 

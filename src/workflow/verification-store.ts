@@ -91,13 +91,20 @@ export function recordTaskVerification(
 	options?: { snapshot?: SnapshotVerificationMeta },
 ): WorktreeVerificationLedger {
 	const cleanCommand = redactCommandSecrets(entry.command).trim();
-	if (!isTrustworthyVerificationCommand(cleanCommand)) {
+	const isReviewAttestation =
+		entry.source === "reviewer" &&
+		entry.verificationScope === "git_tree" &&
+		cleanCommand.toLowerCase().startsWith("review:");
+	if (!isReviewAttestation && !isTrustworthyVerificationCommand(cleanCommand)) {
 		// Pipes/background/compound commands cannot prove verification success; never record them as cacheable passes.
 		return readTaskVerification(paths, taskId);
 	}
-	const normalizedCommand = normalizeVerificationCommand(entry.normalizedCommand ?? cleanCommand);
+	const normalizedCommand = isReviewAttestation
+		? (entry.normalizedCommand?.trim() || `review:${entry.verificationId?.trim() || taskId}`)
+		: normalizeVerificationCommand(entry.normalizedCommand ?? cleanCommand);
 	const relCwd = entry.relCwd.trim() || ".";
 	const sanitized: WorktreeVerificationEntry = {
+		...(entry.verificationId?.trim() ? { verificationId: redactCommandSecrets(entry.verificationId.trim()) } : {}),
 		command: cleanCommand,
 		normalizedCommand,
 		relCwd,

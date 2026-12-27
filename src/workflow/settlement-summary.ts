@@ -22,6 +22,10 @@ import {
 } from "./graph-model.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
 import {
+	formatDeliveryTreeProvenanceLines,
+	type DeliveryTreeProvenance,
+} from "./tree-provenance.ts";
+import {
 	isTrustworthyVerificationCommand,
 	normalizeVerificationCommand,
 	type WorktreeVerificationEntry,
@@ -70,6 +74,8 @@ export interface SettlementWorkflowInput {
 	departmentWorktreeId?: string;
 	/** Optional runtime environment context (`inGitRepo`, manager predicate, `runBaseCwd`) for live settlement prediction. */
 	settlementPrediction?: DescribeWorkflowSettlementOptions;
+	/** Optional content-addressed tree verification provenance (matching bg_task / run_gate / review attestations). */
+	provenance?: DeliveryTreeProvenance;
 }
 
 const ownNodeOf = (wf: GraphWorkflowRecord, id: string): GraphNodeRecord | undefined =>
@@ -451,6 +457,11 @@ export function renderAwaitingSettlementWorkflowsBlock(inputs: readonly Settleme
 		const sibling = siblingOverlaps.get(wf.id);
 		const siblingPart = sibling ? ` · Sibling overlap [derived]: ${sibling}` : "";
 		lines.push(`    ${evalLabel}: ${evalInfo.text}${driftPart}${syncPart}${siblingPart}`);
+		if (item.provenance && (item.provenance.freshness === "current" || item.provenance.freshness === "stale")) {
+			for (const pLine of formatDeliveryTreeProvenanceLines(item.provenance)) {
+				lines.push(`    ${pLine}`);
+			}
+		}
 
 		const summaryLine = formatPrimarySummaryLine(wf, item.projectRoot);
 		if (summaryLine) lines.push(summaryLine);

@@ -648,6 +648,7 @@ export interface RuntimeHost {
 		heldBackUnits: string[];
 		keepWorktree: boolean;
 		snapshotCleaned?: boolean;
+		provenance?: import("./tree-provenance.js").DeliveryTreeProvenance;
 		message: string;
 		messageZh?: string;
 	}>;

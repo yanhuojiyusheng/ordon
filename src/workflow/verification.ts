@@ -23,7 +23,9 @@ export type VerificationSource = "worker" | "reviewer" | "host" | "bg";
 export type VerificationScope = "git_tree" | "working_dir";
 
 export interface WorktreeVerificationEntry {
-	/** Original M13-redacted command string as executed. */
+	/** Optional stable identifier of the run or review that produced this entry (e.g. `"bg-24"`, `"wf-rev9/review"`, `"wf-123/checks"`). */
+	verificationId?: string;
+	/** Original M13-redacted command string as executed (or `"review: <summary>"` for tree-level review attestations). */
 	command: string;
 	/** Normalized command key used for deterministic cache lookup. */
 	normalizedCommand: string;
@@ -63,6 +65,10 @@ export interface SnapshotVerificationMeta {
 	owner: string;
 	department?: string;
 	inputs: Array<{ id: string; commit: string }>;
+	/** Optional subject worktree ID (e.g. `dept-*`) for single-department linear/branch snapshots. */
+	subjectId?: string;
+	/** Optional linear department delivery unit IDs included in this snapshot. */
+	units?: string[];
 }
 
 export interface WorktreeVerificationLedger {
@@ -996,6 +1002,12 @@ function normalizeSnapshotVerificationMeta(raw: unknown): SnapshotVerificationMe
 				.map((item) => ({ id: item.id.trim(), commit: item.commit.trim() }))
 		: [];
 	const department = typeof s.department === "string" && s.department.trim() ? s.department.trim() : undefined;
+	const subjectId = typeof s.subjectId === "string" && s.subjectId.trim() ? s.subjectId.trim() : undefined;
+	const units = Array.isArray(s.units)
+		? s.units
+				.filter((u): u is string => typeof u === "string" && Boolean(u.trim()))
+				.map((u) => u.trim())
+		: undefined;
 	return {
 		treeSha,
 		mode,
@@ -1005,7 +1017,20 @@ function normalizeSnapshotVerificationMeta(raw: unknown): SnapshotVerificationMe
 		owner,
 		...(department ? { department } : {}),
 		inputs,
+		...(subjectId ? { subjectId } : {}),
+		...(units?.length ? { units } : {}),
 	};
+}
+
+/** True when a stored entry is a structured reviewer/explorer tree attestation rather than a shell check. */
+export function isReviewTreeAttestationEntry(
+	entry: Pick<WorktreeVerificationEntry, "source" | "verificationScope" | "command">,
+): boolean {
+	return (
+		entry.source === "reviewer" &&
+		entry.verificationScope === "git_tree" &&
+		entry.command.trim().toLowerCase().startsWith("review:")
+	);
 }
 
 export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId: string): WorktreeVerificationLedger | undefined {
@@ -1019,13 +1044,22 @@ export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId:
 		if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
 		const e = item as Record<string, unknown>;
 		if (typeof e.command !== "string" || !e.command.trim()) continue;
-		// Legacy ledgers may predate pipe/background rejection; never surface or reuse untrusted entries.
-		if (!isTrustworthyVerificationCommand(e.command)) continue;
-		if (typeof e.fingerprint !== "string" || !e.fingerprint.trim()) continue;
-		if (typeof e.ok !== "boolean") continue;
 		const source = typeof e.source === "string" && VERIFICATION_SOURCE_SET.has(e.source)
 			? (e.source as VerificationSource)
 			: "worker";
+		const verificationScope =
+			e.verificationScope === "git_tree" || e.verificationScope === "working_dir"
+				? e.verificationScope
+				: undefined;
+		const isReviewAttestation = isReviewTreeAttestationEntry({
+			source,
+			verificationScope,
+			command: e.command,
+		});
+		// Legacy ledgers may predate pipe/background rejection; never surface or reuse untrusted shell entries.
+		if (!isReviewAttestation && !isTrustworthyVerificationCommand(e.command)) continue;
+		if (typeof e.fingerprint !== "string" || !e.fingerprint.trim()) continue;
+		if (typeof e.ok !== "boolean") continue;
 		const summary = Array.isArray(e.summary)
 			? e.summary.filter(
 					(s): s is AcceptanceCheckSummaryEntry =>
@@ -1036,6 +1070,9 @@ export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId:
 				)
 			: undefined;
 		entries.push({
+			...(typeof e.verificationId === "string" && e.verificationId.trim()
+				? { verificationId: e.verificationId.trim() }
+				: {}),
 			command: e.command.trim(),
 			normalizedCommand:
 				typeof e.normalizedCommand === "string" && e.normalizedCommand.trim()
@@ -1048,9 +1085,7 @@ export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId:
 			exitCode: typeof e.exitCode === "number" || e.exitCode === null ? e.exitCode : null,
 			durationMs: typeof e.durationMs === "number" && Number.isFinite(e.durationMs) && e.durationMs >= 0 ? e.durationMs : 0,
 			source,
-			...(e.verificationScope === "git_tree" || e.verificationScope === "working_dir"
-				? { verificationScope: e.verificationScope }
-				: {}),
+			...(verificationScope ? { verificationScope } : {}),
 			...(typeof e.actor === "string" && e.actor.trim() ? { actor: e.actor.trim() } : {}),
 			...(summary?.length ? { summary } : {}),
 			...(typeof e.errorSnippet === "string" && e.errorSnippet.trim() ? { errorSnippet: e.errorSnippet.trim() } : {}),

@@ -383,6 +383,8 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 							taskIds: ids,
 							baseBranch: preview.baseBranch,
 							...(preview.baseHead ? { baseHead: preview.baseHead } : {}),
+							...(preview.finalTreeSha ? { resultTree: preview.finalTreeSha } : {}),
+							...(preview.provenance ? { provenance: preview.provenance } : {}),
 							sequence: preview.sequence,
 							cleanOrder: preview.cleanOrder,
 							heldBack: preview.heldBack,
@@ -451,7 +453,14 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				const text = detail === "full" && result.diff ? `${result.message}\n\n${result.diff}` : result.message;
 				return {
 					content: [{ type: "text", text }],
-					details: { ok: result.ok, action: "show", id: taskId, taskId, detail },
+					details: {
+						ok: result.ok,
+						action: "show",
+						id: taskId,
+						taskId,
+						detail,
+						...(result.provenance ? { provenance: result.provenance } : {}),
+					},
 					isError: !result.ok,
 				};
 			}
@@ -527,6 +536,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 							heldBackUnits: result.heldBackUnits,
 							keepWorktree: result.keepWorktree,
 							...(result.snapshotCleaned !== undefined ? { snapshotCleaned: result.snapshotCleaned } : {}),
+							...(result.provenance ? { provenance: result.provenance } : {}),
 						},
 						isError: !result.ok,
 					};

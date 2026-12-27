@@ -18,6 +18,7 @@ import {
 	type WorktreeProbeFailure,
 	type WorktreeRecord,
 } from "../worktree.js";
+import type { DeliveryTreeProvenance } from "../tree-provenance.js";
 import type { IntegrationPreviewResult } from "../worktree-integration-preview.js";
 
 /**
@@ -164,7 +165,13 @@ export interface SyncWorktreeResult {
 }
 
 /** One receipt: `message` for the model (English), `messageZh` is the verbatim pre-migration Chinese original (command path only). */
-export type WorktreeReply = { ok: boolean; cleanupIncomplete?: boolean; message: string; messageZh?: string };
+export type WorktreeReply = {
+	ok: boolean;
+	cleanupIncomplete?: boolean;
+	provenance?: DeliveryTreeProvenance;
+	message: string;
+	messageZh?: string;
+};
 
 export interface CoordinatorBinding {
 	release: () => void;

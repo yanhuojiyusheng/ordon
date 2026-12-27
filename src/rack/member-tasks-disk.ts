@@ -1124,7 +1124,7 @@ export function sampleDiskLiveDigest(
 export function readDiskWorktreeIndexEntry(
 	stewardRoot: string,
 	wtId: string,
-): { taskId?: string; kind?: string; department?: string; root?: string; path?: string; branch?: string; base?: string; parentPath?: string; snapshotTreeSha?: string } | undefined {
+): { taskId?: string; kind?: string; department?: string; root?: string; path?: string; branch?: string; base?: string; baseCommit?: string; parentPath?: string; snapshotTreeSha?: string } | undefined {
 	const rel = worktreeIndexFileRel(wtId);
 	if (!rel) return undefined;
 	const text = readRegularFileSync(join(stewardRoot, rel));
@@ -1151,6 +1151,7 @@ export function readDiskWorktreeIndexEntry(
 			...(path ? { path } : {}),
 			...(typeof parsed.branch === "string" ? { branch: parsed.branch } : {}),
 			...(typeof parsed.base === "string" ? { base: parsed.base } : {}),
+			...(typeof parsed.baseCommit === "string" && parsed.baseCommit.trim() ? { baseCommit: parsed.baseCommit.trim() } : {}),
 			...(parentPath ? { parentPath } : {}),
 			...(snapshotTreeSha ? { snapshotTreeSha } : {}),
 		};
