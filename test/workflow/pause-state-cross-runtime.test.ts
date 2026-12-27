@@ -454,3 +454,61 @@ it("a failed resume clear does not resurrect the pause after another foreground 
 	b.stop();
 	a.release();
 });
+
+it("a third foreground resuming a cross-foreground pause does not count other sessions' tasks as retry failures and leaves them recoverable", async () => {
+	const fixture = freshGitProject("pause-foreign-session-resume");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-foreign-a", "turn running under foreground a");
+	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-foreign-b", deliverToBoss: () => {} }));
+	stubPool(b);
+	let releaseB = () => {};
+	const holdB = new Promise<void>((resolve) => {
+		releaseB = resolve;
+	});
+	let startedB = false;
+	b.pool.abort = async () => {
+		releaseB();
+	};
+	b.pool.runTask = async (_target, _prompt, _timeoutMs, signal) => {
+		startedB = true;
+		if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+		const onAbort = () => releaseB();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		await holdB;
+		signal?.removeEventListener("abort", onAbort);
+		if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+		return { status: "done", text: "turn running under foreground b" };
+	};
+	b.start();
+	await b.createTask("w2", "turn running under foreground b");
+	for (let i = 0; i < 2_000 && !startedB; i += 1) await new Promise((r) => setImmediate(r));
+
+	expect((await a.runtime.pauseWork("a pauses its own work")).ok).toBe(true);
+	expect((await b.pauseWork("b pauses its own work")).ok, "the second pause succeeds").toBe(true);
+
+	// A third foreground owns no work of its own but reads the merged pause and is asked to resume.
+	const c = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-foreign-c", deliverToBoss: () => {} }));
+	stubPool(c);
+	c.start();
+	expect(c.isPaused, "precondition: the third foreground sees the shared pause").toBe(true);
+	const resumed = await c.resumeWork();
+	expect(resumed.ok, `the team-wide resume succeeds: ${JSON.stringify(resumed)}`).toBe(true);
+	expect(resumed.resumedTasks, "another session's tasks must not be taken over").toBe(0);
+	expect(resumed.message, "other sessions' tasks must not be reported as awaiting retry").not.toMatch(/awaiting retry/);
+	expect(resumed.message, "the misleading retry instruction must be gone").not.toMatch(/run resume again/);
+	expect(resumed.message, "the report must name the true owner of the remaining tasks").toMatch(/another foreground session/);
+	expect(c.hasPausedTasks(), "the third foreground has nothing left to retry").toBe(false);
+	expect(existsSync(pauseStateFile(fixture.paths)), "the team-wide pause switch is still cleared for everyone").toBe(false);
+
+	// The owning foregrounds keep their tasks recoverable and can resume them themselves.
+	a.runtime.reload();
+	expect(a.runtime.isPaused, "the resume cleared the team-wide switch in a").toBe(false);
+	expect(a.runtime.hasPausedTasks(), "a still sees its own paused task awaiting resume").toBe(true);
+	const resumedA = await a.runtime.resumeWork();
+	expect(resumedA.ok && resumedA.resumedTasks === 1, `a resumes its own task: ${JSON.stringify(resumedA)}`).toBe(true);
+	// b's resume must recover its own task from the ledger even though its in-memory pause snapshot is stale.
+	const resumedB = await b.resumeWork();
+	expect(resumedB.ok && resumedB.resumedTasks === 1, `b resumes its own task: ${JSON.stringify(resumedB)}`).toBe(true);
+	a.release();
+	releaseB();
+});

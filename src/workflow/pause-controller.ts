@@ -591,7 +591,26 @@ export class PauseController {
 		this.pausedTalkMembers = [];
 		this.pausedTalkOwners.clear();
 
+		const sessionId = this.host.options.sessionId;
+		// Session ownership: `pause.json` is shared by every foreground, so its snapshot may list tasks whose ledger row belongs to another
+		// foreground session. Those must be neither resumed nor counted as retry failures here: only their owning foreground can wake them.
+		const ownerSessionById = new Map<string, string>();
+		if (sessionId) {
+			for (const [taskId, rec] of this.host.assignedTasks) {
+				const owner = rec.run?.sessionId;
+				if (owner) ownerSessionById.set(taskId, owner);
+			}
+		}
+		const ownedByThisSession = (task: ReloadTask): boolean => !sessionId || ownerSessionById.get(task.taskId) === sessionId;
+		const foreignToThisSession = (task: ReloadTask): boolean => {
+			if (!sessionId) return false;
+			const owner = ownerSessionById.get(task.taskId);
+			return owner !== undefined && owner !== sessionId;
+		};
+		const ownSavedTasks = savedTasks.filter(ownedByThisSession);
 		const beforePending = new Set(this.host.pending.keys());
+		// The recovery layer already filters its pending set by `sessionId`, so passing the shared snapshot only wakes this session's own tasks
+		// (and keeps the foreign ids visible to the orphaned-claim cleanup).
 		const resumedTasks = this.host.resumeTasksCore(savedTasks.length > 0 ? savedTasks : undefined);
 		const resumedMemberSet = new Set<string>();
 		for (const [taskId, task] of this.host.pending) {
@@ -602,13 +621,17 @@ export class PauseController {
 		// and would also treat a `queued` failure as already resumed and drop it.
 		// The in-memory fallback is only needed without a sessionId: with a sessionId, `resumeOne`'s failure branch has already left the snapshot in tasks.json,
 		// and writing another copy back would make the next `resumeWork` resume the same task twice.
-		// `attempted` is the full set of tasks this round actually attempted to resume (snapshot + on-disk fallback); the two have different sources and must not be added up:
-		// without a session `savedTasks` is everything, with a session `savedTasks` is already empty and only `diskTasks` remains.
-		const attempted = savedTasks.length > 0 ? savedTasks : diskTasks;
+		// `attempted` is the set of tasks this round actually attempted to resume: this session's snapshot entries, or the on-disk session
+		// fallback when the snapshot holds none of ours. Another foreground session's tasks are left untouched for that session.
+		const attempted = ownSavedTasks.length > 0 ? ownSavedTasks : diskTasks;
 		const retryTasks = attempted.filter((task) => !this.host.pending.has(task.taskId) && this.host.isCurrentTask(task) && this.ledgerLive(task));
+		// Tasks still live in the ledger but owned by another foreground session: report them by true ownership instead of as our retry failures.
+		const foreignTasks = savedTasks.filter(
+			(task) => foreignToThisSession(task) && !this.host.pending.has(task.taskId) && this.host.isCurrentTask(task) && this.ledgerLive(task),
+		);
 		// With a sessionId, `resumeOne`'s failure branch has already left the snapshot in tasks.json; writing it back into memory would make the next `resumeWork`
 		// resume the same task twice.
-		if (!this.host.options.sessionId && retryTasks.length > 0) this.pausedTasks = retryTasks;
+		if (!sessionId && retryTasks.length > 0) this.pausedTasks = retryTasks;
 
 		const wakePrompt = messageFrom("steward", "Work resumed; continue what was in progress before the pause (see the latest [STEWARD ACTIVE] block below for current state).");
 		// The generation is fixed the moment the list is obtained: earlier members in the loop need to await their wake-up, and later members may have been fired and re-hired
@@ -736,21 +759,34 @@ export class PauseController {
 		].filter((part) => part.length > 0).join("、");
 		const retrySuffix = retryNote.length > 0 ? `; plus ${retryNote}` : "";
 		const retrySuffixZh = retryNoteZh.length > 0 ? `；另有 ${retryNoteZh}` : "";
+		const foreignTaskCount = foreignTasks.length;
+		const foreignNote =
+			foreignTaskCount > 0
+				? `${foreignTaskCount} in-flight task(s) belong to another foreground session and remain resumable there`
+				: "";
+		const foreignNoteZh =
+			foreignTaskCount > 0 ? `${foreignTaskCount} 条在途任务属于另一个前台会话，仍可在该前台恢复` : "";
+		const foreignSuffix = foreignNote.length > 0 ? `; ${foreignNote}` : "";
+		const foreignSuffixZh = foreignNoteZh.length > 0 ? `；${foreignNoteZh}` : "";
 		const message = resumedMembers.length > 0
-			? `Work resumed: re-injected the latest state block to wake ${resumedMembers.length} previously working member(s) (${who})${resumedTasks > 0 ? `, resumed ${resumedTasks} in-flight task(s)` : ""}${retrySuffix}; idle members stay idle.`
+			? `Work resumed: re-injected the latest state block to wake ${resumedMembers.length} previously working member(s) (${who})${resumedTasks > 0 ? `, resumed ${resumedTasks} in-flight task(s)` : ""}${retrySuffix}${foreignSuffix}; idle members stay idle.`
 			: pendingRetry.length > 0 || retryTaskCount > 0
-				? `Left the paused state, but ${pendingRetry.length} member(s) still failed to wake and ${retryTaskCount} in-flight task(s) are still awaiting retry; run resume again once fixed.`
-				: wasBossPaused || hadBossFault
-					? "Work resumed (boss resumed); idle members stay idle."
-					: "Left the paused state (the paused members or tasks have ended/been removed); nothing left to wake; idle members stay idle.";
+				? `Left the paused state, but ${pendingRetry.length} member(s) still failed to wake and ${retryTaskCount} in-flight task(s) are still awaiting retry; run resume again once fixed${foreignSuffix}.`
+				: foreignTaskCount > 0
+					? `Left the paused state; ${foreignNote}; nothing left to wake in this session; idle members stay idle.`
+					: wasBossPaused || hadBossFault
+						? "Work resumed (boss resumed); idle members stay idle."
+						: "Left the paused state (the paused members or tasks have ended/been removed); nothing left to wake; idle members stay idle.";
 		// The Chinese counterpart is built alongside the English `message` (which stays the only model-facing text): the zh CLI echo shows it verbatim.
 		const messageZh = resumedMembers.length > 0
-			? `已恢复工作：重新注入最新状态块唤醒 ${resumedMembers.length} 名原工作成员（${whoZh}）${resumedTasks > 0 ? `，续跑 ${resumedTasks} 条在途任务` : ""}${retrySuffixZh}；空闲成员保持 idle。`
+			? `已恢复工作：重新注入最新状态块唤醒 ${resumedMembers.length} 名原工作成员（${whoZh}）${resumedTasks > 0 ? `，续跑 ${resumedTasks} 条在途任务` : ""}${retrySuffixZh}${foreignSuffixZh}；空闲成员保持 idle。`
 			: pendingRetry.length > 0 || retryTaskCount > 0
-				? `已退出暂停，但仍有 ${pendingRetry.length} 名成员唤醒失败、${retryTaskCount} 条在途任务待重试；修好后请再次执行 resume。`
-				: wasBossPaused || hadBossFault
-					? "已恢复工作（boss 已恢复）；空闲成员保持 idle。"
-					: "已退出暂停状态（暂停前的成员或任务已结束/移除），当前无待唤醒成员；空闲成员保持 idle。";
+				? `已退出暂停，但仍有 ${pendingRetry.length} 名成员唤醒失败、${retryTaskCount} 条在途任务待重试；修好后请再次执行 resume${foreignSuffixZh}。`
+				: foreignTaskCount > 0
+					? `已退出暂停状态；${foreignNoteZh}；本会话没有可唤醒的工作；空闲成员保持 idle。`
+					: wasBossPaused || hadBossFault
+						? "已恢复工作（boss 已恢复）；空闲成员保持 idle。"
+						: "已退出暂停状态（暂停前的成员或任务已结束/移除），当前无待唤醒成员；空闲成员保持 idle。";
 
 		this.host.emitViz({
 			kind: "message",
