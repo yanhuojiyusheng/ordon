@@ -6,7 +6,7 @@ import type { ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-
 import { describe, expect, it } from "vitest";
 import { renderRoster } from "../../src/extension/commands.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
-import { departmentBy } from "../../src/team/department.ts";
+import { departmentBy, directPoolSpanUnits, directReportsOf, permanentDirectSpan } from "../../src/team/department.ts";
 import { evaluateHire } from "../../src/team/hire.ts";
 import { hireMembers, loadTeam } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
@@ -465,11 +465,10 @@ describe("Temporary members and temporary task-force departments", () => {
 		const dir = freshGitRepo("pool-visibility-and-span");
 		const bossMessages: string[] = [];
 		const rt = makeRuntime(dir, { deliverToBoss: (msg) => bossMessages.push(msg) });
-		rt.updateConfig({ directSpanRemindThreshold: 4 });
+		rt.updateConfig({ directSpanRemindThreshold: 5 });
 		const bossHire = createBossHireTool((_ctx: ExtensionContext) => rt);
 
-		// 1) Hiring a 5-member standing pool must NOT trigger any direct-span warning even though 5 >= threshold 4
-		// (a standing pool counts as 1 span unit with 0 ungrouped direct members).
+		// 1) Hiring a 5-member standing pool contributes ceil(5 * 0.5) = 3 span units (< threshold 5 -> no warning).
 		const poolHire = await bossHire.execute(
 			"call-pool-5",
 			{
@@ -499,7 +498,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		const stateAfterPool = buildStewardState({
 			team: loadTeam(rt.paths),
 			statuses: [],
-			spanConfig: { directSpanRemindThreshold: 4, maxDepartmentDepth: 2 },
+			spanConfig: { directSpanRemindThreshold: 5, maxDepartmentDepth: 2 },
 		});
 		expect(stateAfterPool?.state).toContain("Pools: fix-pool(worker×5)");
 		expect(stateAfterPool?.state).not.toContain("Direct reports:");
@@ -507,7 +506,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(stateAfterPool?.scope).not.toContain("span:high");
 		expect(stateAfterPool?.state).not.toContain("direct reports. Before dispatch");
 
-		// 2) Hiring 1 standing direct explorer alongside the 5-member standing pool gives effective span = 2 (< 4) -> still no warning.
+		// 2) Hiring 1 standing direct explorer alongside the 5-member standing pool gives effective span = 3 + 1 = 4 (< 5) -> still no warning.
 		const explorerHire = await bossHire.execute(
 			"call-exp-1",
 			{ members: [{ name: "e1", codename: "Echo", role: "explorer" }] },
@@ -523,13 +522,13 @@ describe("Temporary members and temporary task-force departments", () => {
 		const stateWithExplorer = buildStewardState({
 			team: loadTeam(rt.paths),
 			statuses: [],
-			spanConfig: { directSpanRemindThreshold: 4, maxDepartmentDepth: 2 },
+			spanConfig: { directSpanRemindThreshold: 5, maxDepartmentDepth: 2 },
 		});
 		expect(stateWithExplorer?.state).toContain("Direct reports: Echo(explorer)");
 		expect(stateWithExplorer?.state).toContain("Pools: fix-pool(worker×5)");
 		expect(stateWithExplorer?.lazyScope).not.toBe(stateAfterPool?.lazyScope);
 
-		// 3) Adding a temporary explorer burst pool updates lazyScope and shows `, temp` in [TEAM] + `[temp]` in rosterSummary.
+		// 3) Adding a temporary explorer burst pool updates lazyScope, stays exempt from span, and shows `, temp` in [TEAM].
 		const tempPoolHire = await bossHire.execute(
 			"call-temp-exp-pool",
 			{
@@ -550,17 +549,18 @@ describe("Temporary members and temporary task-force departments", () => {
 			dummyToolCtx,
 		);
 		expect(tempPoolHire.isError).toBe(false);
+		expect(textOf(tempPoolHire)).not.toContain("[org span warning]");
 		const stateWithTempPool = buildStewardState({
 			team: loadTeam(rt.paths),
 			statuses: [],
-			spanConfig: { directSpanRemindThreshold: 4, maxDepartmentDepth: 2 },
+			spanConfig: { directSpanRemindThreshold: 5, maxDepartmentDepth: 2 },
 		});
 		expect(stateWithTempPool?.state).toContain("Pools: fix-pool(worker×5) · blind-squad(explorer×2, temp)");
 		expect(stateWithTempPool?.lazyScope).not.toBe(stateWithExplorer?.lazyScope);
 		expect(stateWithTempPool?.scope).not.toContain("span:high");
 
-		// 4) Adding 2 more unpooled permanent workers crosses threshold 4 (1 standing pool + 3 ungrouped = 4):
-		// warning names ONLY the 3 ungrouped direct members (never pooled workers) and mentions both dept and pool.
+		// 4) Adding 2 more unpooled permanent workers crosses threshold 5 (3 from fix-pool + 3 ungrouped = 6 >= 5):
+		// warning names ONLY the 3 ungrouped direct members (never pooled workers), discloses the 50% pool contribution, and mentions both dept and pool.
 		const crossThreshold = await bossHire.execute(
 			"call-ungrouped-2",
 			{
@@ -575,6 +575,9 @@ describe("Temporary members and temporary task-force departments", () => {
 		);
 		expect(crossThreshold.isError).toBe(false);
 		expect(textOf(crossThreshold)).toContain("[org span warning]");
+		expect(textOf(crossThreshold)).not.toContain("[org suggestion]");
+		expect(textOf(crossThreshold)).toContain("have 6 direct members");
+		expect(textOf(crossThreshold)).toContain("includes 3 from 1 direct pool(s) [5 members at 50%]");
 		expect(textOf(crossThreshold)).toContain("Echo(e1)");
 		expect(textOf(crossThreshold)).toContain("Hana(u1)");
 		expect(textOf(crossThreshold)).toContain("Ian(u2)");
@@ -582,6 +585,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(textOf(crossThreshold)).toContain("pool(");
 		const spanMsg = bossMessages.find((m) => m.includes("[span reminder]")) ?? "";
 		expect(spanMsg).toContain("3 ungrouped:");
+		expect(spanMsg).toContain("3 from direct pool(s) at 50%: fix-pool(worker×5→3)");
 		expect(spanMsg).not.toContain("Ada(pw1");
 		expect(spanMsg).toContain("pool(");
 
@@ -1345,5 +1349,232 @@ describe("Temporary members and temporary task-force departments", () => {
 			"zh",
 		);
 		expect(capturedTitle).toContain("[\u4e34\u65f6]");
+	});
+
+	it("directSpanRemindThreshold defaults to 8 and weights standing direct pools at 50% (rounded up, min 1) with pool-only overflow support and no false alarms", async () => {
+		expect(DEFAULT_CONFIG.directSpanRemindThreshold).toBe(8);
+		expect(directPoolSpanUnits(0)).toBe(1);
+		expect(directPoolSpanUnits(1)).toBe(1);
+		expect(directPoolSpanUnits(2)).toBe(1);
+		expect(directPoolSpanUnits(3)).toBe(2);
+		expect(directPoolSpanUnits(4)).toBe(2);
+		expect(directPoolSpanUnits(5)).toBe(3);
+		expect(directPoolSpanUnits(6)).toBe(3);
+		expect(directPoolSpanUnits(8)).toBe(4);
+		expect(directPoolSpanUnits(10)).toBe(5);
+		expect(directPoolSpanUnits(16)).toBe(8);
+
+		// A) 4 ungrouped + 1 standing 8-member pool = 4 + 4 = 8 -> triggers under default threshold 8
+		const dirMixed = freshGitRepo("span-pool-mixed-8");
+		const mixedBossMsgs: string[] = [];
+		const rtMixed = makeRuntime(dirMixed, { deliverToBoss: (msg) => mixedBossMsgs.push(msg) });
+		const bossHireMixed = createBossHireTool((_ctx: ExtensionContext) => rtMixed);
+		const pool8Res = await bossHireMixed.execute(
+			"mix-pool-8",
+			{
+				pools: [
+					{
+						name: "dev-pool",
+						role: "worker",
+						members: Array.from({ length: 8 }, (_, i) => ({ name: `mp${i + 1}`, codename: `P${i + 1}` })),
+					},
+				],
+			},
+			undefined,
+			undefined,
+			dummyToolCtx,
+		);
+		expect(pool8Res.isError).toBe(false);
+		expect(textOf(pool8Res)).not.toContain("[org span warning]");
+		expect(textOf(pool8Res)).not.toContain("[org suggestion]");
+
+		const ungrouped3Res = await bossHireMixed.execute(
+			"mix-u-3",
+			{
+				members: [
+					{ name: "mu1", codename: "U1", role: "worker" },
+					{ name: "mu2", codename: "U2", role: "worker" },
+					{ name: "mu3", codename: "U3", role: "reviewer" },
+				],
+			},
+			undefined,
+			undefined,
+			dummyToolCtx,
+		);
+		expect(ungrouped3Res.isError).toBe(false);
+		// 4 (from 8-member pool) + 3 ungrouped = 7 < 8 -> still quiet
+		expect(textOf(ungrouped3Res)).not.toContain("[org span warning]");
+		expect(textOf(ungrouped3Res)).not.toContain("[org suggestion]");
+		expect(rtMixed.permanentDirectSpanCount()).toBe(7);
+
+		// 4th ungrouped member crosses default threshold 8 (4 + 4 = 8)
+		const ungrouped4Res = await bossHireMixed.execute(
+			"mix-u-4",
+			{ members: [{ name: "mu4", codename: "U4", role: "explorer" }] },
+			undefined,
+			undefined,
+			dummyToolCtx,
+		);
+		expect(ungrouped4Res.isError).toBe(false);
+		expect(textOf(ungrouped4Res)).toContain("[org span warning]");
+		expect(textOf(ungrouped4Res)).not.toContain("[org suggestion]");
+		expect(textOf(ungrouped4Res)).toContain("have 8 direct members");
+		expect(textOf(ungrouped4Res)).toContain("includes 4 from 1 direct pool(s) [8 members at 50%]");
+		expect(mixedBossMsgs.some((m) => m.includes("[span reminder]") && m.includes("dev-pool(worker×8→4)"))).toBe(true);
+		const mixedState = buildStewardState({ team: loadTeam(rtMixed.paths), statuses: [] });
+		expect(mixedState?.scope).toContain("span:high");
+		expect(mixedState?.state).toContain("8 direct reports (includes 4 from 1 direct pool(s) at 50%)");
+
+		// B) 0 ungrouped + 1 standing 16-member pool = 8 -> closes the ungrouped === 0 blind spot
+		const dirPoolOnly = freshGitRepo("span-pool-only-16");
+		const poolOnlyBossMsgs: string[] = [];
+		const rtPoolOnly = makeRuntime(dirPoolOnly, { deliverToBoss: (msg) => poolOnlyBossMsgs.push(msg) });
+		const bossHirePoolOnly = createBossHireTool((_ctx: ExtensionContext) => rtPoolOnly);
+		const bigPoolRes = await bossHirePoolOnly.execute(
+			"big-pool-16",
+			{
+				pools: [
+					{
+						name: "mega-pool",
+						role: "worker",
+						members: Array.from({ length: 16 }, (_, i) => ({ name: `bp${i + 1}`, codename: `B${i + 1}` })),
+					},
+				],
+			},
+			undefined,
+			undefined,
+			dummyToolCtx,
+		);
+		expect(bigPoolRes.isError).toBe(false);
+		expect(textOf(bigPoolRes)).toContain("[org span warning]");
+		expect(textOf(bigPoolRes)).not.toContain("[org suggestion]");
+		expect(textOf(bigPoolRes)).toContain("have 8 direct span units");
+		expect(textOf(bigPoolRes)).toContain("mega-pool(worker×16→8)");
+		expect(textOf(bigPoolRes)).toContain("dept({ action:");
+		expect(textOf(bigPoolRes)).not.toContain("pool({ action:");
+		expect(poolOnlyBossMsgs.some((m) => m.includes("[span reminder]") && m.includes("mega-pool(worker×16→8)"))).toBe(true);
+		const poolOnlyState = buildStewardState({ team: loadTeam(rtPoolOnly.paths), statuses: [] });
+		expect(poolOnlyState?.scope).toContain("span:high");
+		expect(poolOnlyState?.state).toContain("8 direct span units (direct pools at 50%: mega-pool(16→8))");
+
+		// Topping up an existing temporary pool without repeating `temporary: true` must NOT trigger a span warning
+		const dirTempTopup = freshGitRepo("span-temp-pool-topup");
+		const rtTempTopup = makeRuntime(dirTempTopup);
+		rtTempTopup.updateConfig({ directSpanRemindThreshold: 2 });
+		const bossHireTempTopup = createBossHireTool((_ctx: ExtensionContext) => rtTempTopup);
+		const tempCreate = await bossHireTempTopup.execute(
+			"temp-pool-create",
+			{
+				pools: [
+					{
+						name: "burst-pool",
+						role: "explorer",
+						temporary: true,
+						members: [
+							{ name: "tp1", codename: "T1" },
+							{ name: "tp2", codename: "T2" },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			dummyToolCtx,
+		);
+		expect(tempCreate.isError).toBe(false);
+		const tempTopup = await bossHireTempTopup.execute(
+			"temp-pool-topup",
+			{
+				pools: [
+					{
+						name: "burst-pool",
+						members: [
+							{ name: "tp3", codename: "T3" },
+							{ name: "tp4", codename: "T4" },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			dummyToolCtx,
+		);
+		expect(tempTopup.isError).toBe(false);
+		expect(textOf(tempTopup)).not.toContain("[org span warning]");
+		expect(textOf(tempTopup)).not.toContain("[org suggestion]");
+
+		// C) L1 manager hiring into a standing department pool with 0 ungrouped triggers sub-dept span reminder
+		const dirMgrPool = freshGitRepo("span-mgr-pool-only");
+		const rtMgrPool = makeRuntime(dirMgrPool);
+		rtMgrPool.updateConfig({ directSpanRemindThreshold: 3 });
+		const bossHireMgr = createBossHireTool((_ctx: ExtensionContext) => rtMgrPool);
+		const deptInit = await bossHireMgr.execute(
+			"dept-init",
+			{
+				departments: [{ name: "eng", manager: { name: "m1", codename: "Mia" } }],
+			},
+			undefined,
+			undefined,
+			dummyToolCtx,
+		);
+		expect(deptInit.isError).toBe(false);
+		const mgrHireRes = await rtMgrPool.hireWithExistingMoves(
+			Array.from({ length: 6 }, (_, i) => ({ name: `dw${i + 1}`, codename: `D${i + 1}`, role: "worker" as const })),
+			[],
+			{ name: "m1", generation: 1, department: "eng" },
+			undefined,
+			[{ name: "eng-workers", role: "worker", hiredMembers: Array.from({ length: 6 }, (_, i) => `dw${i + 1}`) }],
+		);
+		expect(mgrHireRes.ok, mgrHireRes.message).toBe(true);
+		expect(mgrHireRes.message).toContain("[org suggestion]");
+		expect(mgrHireRes.message).toContain("have 3 direct span units in \"eng\"");
+		expect(mgrHireRes.message).toContain("eng-workers(worker×6→3)");
+		const mgrTeam = loadTeam(rtMgrPool.paths);
+		const mgrState = buildMemberState({
+			member: mgrTeam.members["m1"]!,
+			team: mgrTeam,
+			statuses: [],
+			tasks: [],
+			spanConfig: { directSpanRemindThreshold: 3, maxDepartmentDepth: 2 },
+		});
+		expect(mgrState.state).toContain("3 direct span units (direct pools at 50%: eng-workers(6→3))");
+
+		// D) No false alarm when span >= 8 comes solely from child managers + tiny (1-2 member, spanUnits === 1) pools
+		const dirNoFalse = freshGitRepo("span-no-false-alarm");
+		const rtNoFalse = makeRuntime(dirNoFalse);
+		const bossHireNoFalse = createBossHireTool((_ctx: ExtensionContext) => rtNoFalse);
+		const sevenDeptsAndTinyPool = await bossHireNoFalse.execute(
+			"depts-and-tiny-pool",
+			{
+				departments: Array.from({ length: 7 }, (_, i) => ({
+					name: `dept${i + 1}`,
+					manager: { name: `mgr${i + 1}`, codename: `M${i + 1}` },
+				})),
+				pools: [
+					{
+						name: "tiny-exp",
+						role: "explorer",
+						members: [
+							{ name: "ex1", codename: "E1" },
+							{ name: "ex2", codename: "E2" },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			dummyToolCtx,
+		);
+		expect(sevenDeptsAndTinyPool.isError).toBe(false);
+		expect(textOf(sevenDeptsAndTinyPool)).not.toContain("[org span warning]");
+		expect(textOf(sevenDeptsAndTinyPool)).not.toContain("[org suggestion]");
+		const noFalseTeam = loadTeam(rtNoFalse.paths);
+		const noFalseSpan = permanentDirectSpan(noFalseTeam, "", directReportsOf(noFalseTeam, "boss"));
+		expect(noFalseSpan.spanCount).toBe(8);
+		expect(noFalseSpan.ungrouped).toHaveLength(0);
+		expect(noFalseSpan.oversizedDirectPools).toHaveLength(0);
+		const noFalseState = buildStewardState({ team: noFalseTeam, statuses: [] });
+		expect(noFalseState?.scope).not.toContain("span:high");
+		expect(noFalseState?.state).not.toContain("Before dispatch");
 	});
 });

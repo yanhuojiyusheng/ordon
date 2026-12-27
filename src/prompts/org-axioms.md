@@ -7,7 +7,7 @@
   - Exceptional one-off bursts → `temporary: true`.
   Compose freely; keep simple tasks simple. Need for a department comes primarily from an independent ongoing decision loop — headcount is secondary.
 - **Reuse capacity independently of topology**: Reuse seated staff before adding headcount (direct, in a `pool`, or reorganized via `dept`/`pool`).
-- **Before hiring or dispatching**: As a secondary span guardrail, if the current or planned permanent roster would give you 9+ direct reports, group shared functions under managers first, including independent reviewers.
+- **Before hiring or dispatching**: As a secondary span guardrail, if the current or planned permanent roster would give you 8+ direct reports (direct pools: 50%), group shared functions under managers first, including independent reviewers.
 - **Roles (permission × memory)**:
   - `worker`: writable (`writeScope`/`wt/<wfId>`), single-thread cumulative context (pool Round 1 starts distilled; same-`wfId` rework keeps affinity).
   - `reviewer`: read-only **context-aware** evaluator (`[BOARD]`/`[FACTS]` + memory) for contract/output review, rework re-checks, and rubric shards.

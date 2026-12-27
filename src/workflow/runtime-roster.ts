@@ -1065,7 +1065,8 @@ export class RosterController {
 			const hiredUnpooledPermanent = effectiveInputs.some(
 				(i) => i.temporary !== true && !pooledHiredNames.has(i.name.trim()),
 			);
-			if (hiredUnpooledPermanent) {
+			const hiredStandingDirectPool = plannedPools.some((p) => !p.temporary && p.hiredMembers.length > 0);
+			if (hiredUnpooledPermanent || hiredStandingDirectPool) {
 				finalMessage = applyDirectSpanCheck(this.host, actor, finalMessage, options);
 			}
 		}

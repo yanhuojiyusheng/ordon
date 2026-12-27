@@ -691,13 +691,13 @@ it("M13: receipts, tracker and timeline.jsonl from failed task settlement are al
 
 it("resident boss and manager org axioms check the projected span before hiring and decouple capacity from topology", () => {
 	for (const template of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
-		expect(template).toContain("9+ direct reports");
+		expect(template).toContain("8+ direct reports");
 		expect(template).toContain("Before hiring or dispatching");
 		expect(template).toContain("Reuse capacity independently of topology");
-		expect(applyDirectSpanThreshold(template, 9)).toBe(template);
-		expect(applyDirectSpanThreshold(template, 4.9)).toBe(template.replace("9+ direct reports", "4+ direct reports"));
+		expect(applyDirectSpanThreshold(template, 8)).toBe(template);
+		expect(applyDirectSpanThreshold(template, 4.9)).toBe(template.replace("8+ direct reports", "4+ direct reports"));
 		const off = applyDirectSpanThreshold(template, 0);
-		expect(off).not.toContain("9+ direct reports");
+		expect(off).not.toContain("8+ direct reports");
 		expect(off).not.toContain("Before hiring or dispatching");
 		expect(off).toContain("Reuse capacity independently of topology");
 		expect(off).toContain("standing functional departments");

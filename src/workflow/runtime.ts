@@ -21,7 +21,7 @@ import { runBgTaskForHost, type BgTaskExecHost } from "./bg-task-exec.js";
 import { resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RackEvent, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
-import { actingSuperiorOfDepartment, activeManagerOfDepartment, alignDepartments, departmentOf, departmentTreeOrder, directReportsOf, membersOf, migrateDirect, parentOf, permanentDirectSpan, vacancies } from "../team/department.js";
+import { actingSuperiorOfDepartment, activeManagerOfDepartment, alignDepartments, departmentOf, departmentTreeOrder, directReportsOf, membersOf, migrateDirect, parentOf, type PermanentDirectSpan, permanentDirectSpan, vacancies } from "../team/department.js";
 import type { PoolToolParams } from "../tools/pool-schema.js";
 import type {
 	BossCreateWfParams,
@@ -1799,10 +1799,15 @@ export class StewardRuntime {
 		return membersOf(this.team, "").filter((m) => !m.temporary && !m.pool).map((m) => m.name);
 	}
 
-	/** Effective permanent direct span for boss (unpooled direct staff + standing L1 managers + standing direct pools). */
-	permanentDirectSpanCount(): number {
+	/** Effective permanent direct span breakdown for boss (unpooled direct staff + standing L1 managers + standing direct pools at 50%). */
+	permanentDirectSpanSummary(): PermanentDirectSpan {
 		this.reload();
-		return permanentDirectSpan(this.team, "", directReportsOf(this.team, "boss")).spanCount;
+		return permanentDirectSpan(this.team, "", directReportsOf(this.team, "boss"));
+	}
+
+	/** Effective permanent direct span for boss (unpooled direct staff + standing L1 managers + standing direct pools at 50%). */
+	permanentDirectSpanCount(): number {
+		return this.permanentDirectSpanSummary().spanCount;
 	}
 
 	vacancies(): string[] {

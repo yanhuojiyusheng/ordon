@@ -3,7 +3,7 @@ import type { StewardPaths } from "../project/paths.js";
 import type { StewardLanguage } from "../i18n/index.js";
 import { actingSuperiorOfDepartmentLike, activeManagerOfDepartmentLike } from "./dept-tree.ts";
 import { poolsInScope } from "./pool.ts";
-import { DEFAULT_CONFIG, RESERVED_TARGET_KEYWORDS, type Department, type Member, type Role, type Team } from "./types.ts";
+import { DEFAULT_CONFIG, RESERVED_TARGET_KEYWORDS, type Department, type Member, type PoolRole, type Role, type Team } from "./types.ts";
 
 /**
  * Departments: who works where and who reports to whom.
@@ -341,18 +341,43 @@ export function actingSuperiorOfMember(team: Team, member: Member): string | und
 	return parent ? actingSuperiorOfDepartment(team, parent) : undefined;
 }
 
+/** Weight applied to standing (non-temporary) direct pool members when computing effective direct span (50%, rounded up, min 1). */
+export const DIRECT_POOL_SPAN_WEIGHT = 0.5;
+
+/** Effective direct-span units contributed by a standing (non-temporary) direct pool. */
+export function directPoolSpanUnits(livePermanentMemberCount: number): number {
+	return Math.max(1, Math.ceil(livePermanentMemberCount * DIRECT_POOL_SPAN_WEIGHT));
+}
+
+export interface PermanentDirectPoolSpan {
+	name: string;
+	role: PoolRole;
+	memberCount: number;
+	spanUnits: number;
+}
+
+export interface PermanentDirectSpan {
+	spanCount: number;
+	ungrouped: Member[];
+	standingPoolsCount: number;
+	poolSpanUnits: number;
+	poolMemberCount: number;
+	standingPools: PermanentDirectPoolSpan[];
+	oversizedDirectPools: PermanentDirectPoolSpan[];
+}
+
 /**
  * Effective permanent direct span for a tier (`""` = boss direct; non-empty = department):
  * - each unpooled permanent direct staff member counts as 1;
  * - each permanent child-department manager in `reports` counts as 1;
- * - each standing (non-temporary) pool in this tier counts as 1 (never N per pooled member).
+ * - each standing (non-temporary) pool in this tier counts at 50% of its live permanent members (rounded up, min 1).
  * Temporary members, temporary pools, and pooled members are never counted as ungrouped direct staff.
  */
 export function permanentDirectSpan(
 	team: Team,
 	dept: string,
 	reports: readonly Member[],
-): { spanCount: number; ungrouped: Member[]; standingPoolsCount: number } {
+): PermanentDirectSpan {
 	const scope = dept.trim();
 	const ungrouped: Member[] = [];
 	let childManagers = 0;
@@ -364,11 +389,29 @@ export function permanentDirectSpan(
 			childManagers += 1;
 		}
 	}
-	const standingPoolsCount = poolsInScope(team, scope).filter((p) => !p.temporary).length;
+	const standingPools: PermanentDirectPoolSpan[] = [];
+	let poolSpanUnits = 0;
+	let poolMemberCount = 0;
+	for (const pool of poolsInScope(team, scope)) {
+		if (pool.temporary) continue;
+		const memberCount = pool.members.filter((name) => {
+			const member = team.members[name];
+			return member !== undefined && !member.temporary;
+		}).length;
+		const spanUnits = directPoolSpanUnits(memberCount);
+		poolSpanUnits += spanUnits;
+		poolMemberCount += memberCount;
+		standingPools.push({ name: pool.name, role: pool.role, memberCount, spanUnits });
+	}
+	const oversizedDirectPools = standingPools.filter((p) => p.spanUnits >= 2);
 	return {
-		spanCount: ungrouped.length + childManagers + standingPoolsCount,
+		spanCount: ungrouped.length + childManagers + poolSpanUnits,
 		ungrouped,
-		standingPoolsCount,
+		standingPoolsCount: standingPools.length,
+		poolSpanUnits,
+		poolMemberCount,
+		standingPools,
+		oversizedDirectPools,
 	};
 }
 

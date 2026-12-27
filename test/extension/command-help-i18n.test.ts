@@ -95,7 +95,7 @@ const ZH_GOLDEN_SHA: Record<string, string> = {
 	clear: "673df4e24948cacb705824659fdcd50ec49d39a6ab4eb43781a10b8db4cbba16",
 	wipe: "42c53a4c838ea7b44aeb5c156a19a2a459b4e79ee253a99fbc8aa231c3d8b9bb",
 	reset: "c9dbbb1e47d3e1713a590071996349db037374b80bcefef8bdef13a10eaf5bf3",
-	settings: "ded57e3efd8558ae16c40de17ff2c614555c6adc9ce23742d3bb50377ec538fd",
+	settings: "aed7d0e95ccf06db6b9e6cde3ca9e557fd8d57d94f279f70fcbc00901655b2d1",
 	setting: "0c57f9e0a29c555aab50b101cc94369c8170ad6a4b723ecec0870244576e2557",
 	help: "a32262d880ca3e4a415a6bd379b83c0ba51988a3886059bc22b76a5708c4e686",
 };

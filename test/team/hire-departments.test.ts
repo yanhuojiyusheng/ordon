@@ -223,8 +223,8 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 		}
 	});
 
-	it("boss hire tool direct-report soft reminder threshold: no reminder at 8, a reminder (non-blocking) at the 9th, and no false positive for department organization", async () => {
-		const dir = makeTempDir("steward-hire-span-9-");
+	it("boss hire tool direct-report soft reminder threshold: no reminder at 7, a reminder (non-blocking) at the 8th, and no false positive for department organization", async () => {
+		const dir = makeTempDir("steward-hire-span-8-");
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -234,7 +234,6 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			{ name: "w4", codename: "Dan", role: "worker", department: "" },
 			{ name: "w5", codename: "Eve", role: "worker", department: "" },
 			{ name: "w6", codename: "Hana", role: "worker", department: "" },
-			{ name: "w7", codename: "Ian", role: "worker", department: "" },
 		]);
 		saveTeam(paths, team);
 
@@ -242,7 +241,22 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 		try {
 			const bossHire = createBossHireTool(() => rt);
 
-			// 8th direct member: the org span warning is not triggered
+			// 7th direct member: the org span warning is not triggered
+			const res7 = await bossHire.execute(
+				"c-7",
+				{ members: [{ name: "w7", codename: "Ian", role: "worker" }] },
+				undefined,
+				undefined,
+				dummyCtx,
+			);
+			expect(res7.isError).toBeFalsy();
+			expect(res7.details?.status).toBe("admitted");
+			expect(countOf(textOf(res7), "[org span warning]"), `7 direct reports must not raise a span warning: ${textOf(res7)}`).toBe(0);
+			expect(countOf(textOf(res7), "[org suggestion]"), `7 direct reports must not raise a roster-level org suggestion: ${textOf(res7)}`).toBe(0);
+
+			expect(rt.stewardState()?.state).not.toContain("Before dispatch");
+
+			// 8th direct member: still enrolled normally (soft reminder), carrying the org span warning
 			const res8 = await bossHire.execute(
 				"c-8",
 				{ members: [{ name: "w8", codename: "Fay", role: "worker" }] },
@@ -252,25 +266,10 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			);
 			expect(res8.isError).toBeFalsy();
 			expect(res8.details?.status).toBe("admitted");
-			expect(countOf(textOf(res8), "[org span warning]"), `8 direct reports must not raise a span warning: ${textOf(res8)}`).toBe(0);
-			expect(countOf(textOf(res8), "[org suggestion]"), `8 direct reports must not raise a roster-level org suggestion: ${textOf(res8)}`).toBe(0);
-
-			expect(rt.stewardState()?.state).not.toContain("Before dispatch");
-
-			// 9th direct member: still enrolled normally (soft reminder), carrying the org span warning
-			const res9 = await bossHire.execute(
-				"c-9",
-				{ members: [{ name: "w9", codename: "Gus", role: "worker" }] },
-				undefined,
-				undefined,
-				dummyCtx,
-			);
-			expect(res9.isError).toBeFalsy();
-			expect(res9.details?.status).toBe("admitted");
-			expect(textOf(res9)).toContain("org span warning");
-			expect(textOf(res9)).toContain("have 9 direct members");
-			expect(textOf(res9)).toContain("Before dispatch");
-			expect(rt.stewardState()?.state).toContain("9 direct reports");
+			expect(textOf(res8)).toContain("org span warning");
+			expect(textOf(res8)).toContain("have 8 direct members");
+			expect(textOf(res8)).toContain("Before dispatch");
+			expect(rt.stewardState()?.state).toContain("8 direct reports");
 			expect(rt.stewardState()?.state).toContain("Before dispatch");
 
 			// Hiring by departments: no department-less direct member was hired, so no tool-side direct-span reminder is appended
@@ -515,7 +514,7 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			// 2) Hot-swapped threshold 0 (reminders off): hiring on up to the 5th person raises no org reminder at all
 			rt.updateConfig({ directSpanRemindThreshold: 0 });
 			expect(rt.config.directSpanRemindThreshold).toBe(0);
-			expect(buildBossPrompt(paths, { directSpanRemindThreshold: 0 })).not.toContain("9+ direct reports");
+			expect(buildBossPrompt(paths, { directSpanRemindThreshold: 0 })).not.toContain("8+ direct reports");
 			expect(rt.stewardState()?.state).not.toContain("Before dispatch");
 
 			const res5 = await bossHire.execute(
