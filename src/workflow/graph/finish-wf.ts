@@ -45,6 +45,7 @@ import {
 	terminalArchiveReasonOf,
 } from "./reconcile.js";
 import { applyCancelWorkflowInLock, revertCancelWorkflowInLock } from "./transitions.js";
+import type { GraphWorkflowRecord } from "../graph-types.js";
 import {
 	runKey,
 	WF_NOT_FOUND_PREFIX,
@@ -269,10 +270,11 @@ export async function finishWfForHost(
 					});
 					continue;
 				}
-				const preCancelSnapshot = wf;
+				let preCancelSnapshot: GraphWorkflowRecord | undefined;
 				const cancelApplied = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 					const live = ownWorkflow(ledger, entry.wfId);
 					if (!live) return undefined;
+					preCancelSnapshot = structuredClone(live);
 					const applied = applyCancelWorkflowInLock(
 						live,
 						reason,
@@ -304,11 +306,12 @@ export async function finishWfForHost(
 					}
 					if (failure !== undefined) cancelFailures.push(`${tid}: ${failure}`);
 				}
-				if (cancelFailures.length > 0 && preCancelSnapshot) {
+				const snapshotToRestore = preCancelSnapshot;
+				if (cancelFailures.length > 0 && snapshotToRestore) {
 					mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 						const live = ownWorkflow(ledger, entry.wfId);
 						if (!live) return;
-						revertCancelWorkflowInLock(live, preCancelSnapshot, cancelledTaskIds);
+						revertCancelWorkflowInLock(live, snapshotToRestore, cancelledTaskIds);
 						markDirty();
 					});
 					results.push({

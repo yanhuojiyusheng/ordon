@@ -2496,16 +2496,45 @@ export function revertCancelWorkflowInLock(
 ): void {
 	live.status = preCancelSnapshot.status;
 	live.updatedAt = preCancelSnapshot.updatedAt;
+	// Restore workflow-level pending runtime state deleted by applyCancelWorkflowInLock, excluding draining entries
+	// whose detached task really was cancelled (a partial cancel failure must not resurrect dead draining tasks).
+	if (preCancelSnapshot.pendingLoopReentries) {
+		live.pendingLoopReentries = structuredClone(preCancelSnapshot.pendingLoopReentries);
+	} else {
+		delete live.pendingLoopReentries;
+	}
+	const keptDrainingTasks = (preCancelSnapshot.drainingTasks ?? []).filter((d) => !cancelledTaskIds.has(d.taskId));
+	if (keptDrainingTasks.length > 0) {
+		live.drainingTasks = structuredClone(keptDrainingTasks);
+	} else {
+		delete live.drainingTasks;
+	}
+	const cancelledDrainTasksByNode = new Map<string, string[]>();
+	for (const d of preCancelSnapshot.drainingTasks ?? []) {
+		if (!cancelledTaskIds.has(d.taskId)) continue;
+		cancelledDrainTasksByNode.set(d.nodeId, [...(cancelledDrainTasksByNode.get(d.nodeId) ?? []), d.taskId]);
+	}
 	for (const [nid, prev] of Object.entries(preCancelSnapshot.nodes)) {
 		const cur = live.nodes[nid];
 		if (!cur) continue;
 		// Tasks that really were cancelled keep their terminal binding; every other node returns to its pre-cancel state.
 		if (cur.taskId && cancelledTaskIds.has(cur.taskId)) continue;
+		const cancelledDrainTasks = cancelledDrainTasksByNode.get(nid);
+		if (cancelledDrainTasks && !isTerminalNodeState(prev.state)) {
+			for (const taskId of cancelledDrainTasks) {
+				finalizeNodeAttempt(cur, taskId, { status: "cancelled", finishedAt: cur.updatedAt, executor: cur.assignedMember });
+			}
+			continue;
+		}
 		if (!isTerminalNodeState(prev.state)) {
 			cur.state = prev.state;
 			if (prev.blockReason !== undefined) cur.blockReason = prev.blockReason;
 			else delete cur.blockReason;
 			cur.updatedAt = prev.updatedAt;
+			if (prev.pendingHandoff) cur.pendingHandoff = structuredClone(prev.pendingHandoff);
+			else delete cur.pendingHandoff;
+			if (prev.attempts) cur.attempts = structuredClone(prev.attempts);
+			else delete cur.attempts;
 		}
 	}
 }

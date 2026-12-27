@@ -2,7 +2,9 @@ import { existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { applyCancelWorkflowInLock, revertCancelWorkflowInLock } from "../../src/workflow/graph/transitions.ts";
+import type { GraphWorkflowRecord } from "../../src/workflow/graph-types.ts";
+import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
@@ -277,6 +279,55 @@ describe("cancel-wf-refused-step-task", () => {
 		gates.get("w1")?.({ status: "failed", text: "aborted" });
 	});
 
+	it("restores pending handoff, attempts, pending loop reentries, and draining tasks when finish_wf(cancelled) is refused", async () => {
+		const { dir, paths } = prepareProject("steward-cancel-wf-refused-pending-");
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w2", codename: "Kai", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+		const gates = new Map<string, (outcome: GateOutcome) => void>();
+		const rt1 = makeRuntime(dir, "sess-1", gates, { start: true });
+
+		const created = await rt1.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await waitFor(() => gates.has("w1"), 10_000, "w1 running in sess-1");
+		const stepTask = readWorkflowLedger(paths).workflows[wfId]!.nodes.step!.taskId!;
+
+		const rebind = await rt1.updateWf("boss", { wfId, target: "w2", effective: "handoff", handoffNote: "take over" });
+		expect(rebind.ok, rebind.message).toBe(true);
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			const live = ledger.workflows[wfId]!;
+			live.pendingLoopReentries = {
+				step: {
+					targetNodeId: "step",
+					entries: [{ edgeId: "e-back", fromNodeId: "step", feedback: "retry", at: 100 }],
+					sinceAt: 100,
+				},
+			};
+			live.drainingTasks = [
+				{ taskId: "drain-not-live", nodeId: "step", reworkTargetNodeId: "step", reworkActivation: 1, startedAt: 101 },
+			];
+			markDirty();
+		});
+		const preCancel = readWorkflowLedger(paths).workflows[wfId]!;
+		expect(preCancel.nodes.step!.pendingHandoff?.fromTaskId).toBe(stepTask);
+		expect(preCancel.nodes.step!.attempts?.[0]?.status).toBe("handing_off");
+
+		const rt2 = makeRuntime(dir, "sess-2", new Map(), { start: false });
+		const refused = await rt2.finishWf("boss", { wfId, outcome: "cancelled" });
+		expect(refused.ok, refused.message).toBe(false);
+		expect(refused.message).toMatch(/Cancel refused/i);
+
+		const after = readWorkflowLedger(paths).workflows[wfId]!;
+		expect(after.status).toBe("running");
+		expect(after.nodes.step!.state).toBe("running");
+		expect(after.nodes.step!.pendingHandoff).toEqual(preCancel.nodes.step!.pendingHandoff);
+		expect(after.nodes.step!.attempts).toEqual(preCancel.nodes.step!.attempts);
+		expect(after.pendingLoopReentries).toEqual(preCancel.pendingLoopReentries);
+		expect(after.drainingTasks).toEqual(preCancel.drainingTasks);
+		gates.get("w1")?.({ status: "failed", text: "aborted" });
+	});
+
 	it("still cancels a running write workflow normally when every bound step task cancels", async () => {
 		const { dir, paths } = prepareProject("steward-cancel-wf-normal-");
 		const gates = new Map<string, (outcome: GateOutcome) => void>();
@@ -298,5 +349,71 @@ describe("cancel-wf-refused-step-task", () => {
 		expect(readTaskHistory(paths).find((h) => h.taskId === stepTask)?.outcome).toBe("cancelled");
 		expect(rt.worktreeOf(wfId), "the workflow worktree record must be dropped").toBeUndefined();
 		expect(existsSync(wtPath), "the worktree directory must be removed").toBe(false);
+	});
+
+	it("restores pending state on a partial cancel failure while keeping successfully cancelled nodes terminal", async () => {
+		const { dir, paths } = prepareProject("steward-cancel-wf-partial-rollback-");
+		const gates = new Map<string, (outcome: GateOutcome) => void>();
+		const rt = makeRuntime(dir, "sess-partial", gates, { start: true });
+		const created = await rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await waitFor(() => gates.has("w1"), 10_000, "w1 running");
+		const base = readWorkflowLedger(paths).workflows[wfId]!;
+		const cancelledTask = base.nodes.step!.taskId!;
+		const otherTask = "task-other-kept";
+		const pre: GraphWorkflowRecord = structuredClone(base);
+		pre.nodes.step!.pendingHandoff = {
+			fromTaskId: cancelledTask,
+			fromExecutor: "w1",
+			toTarget: "w2",
+			toBindingVersion: 2,
+			requestedAt: 100,
+		};
+		pre.nodes.step!.attempts = [
+			{ attempt: 1, taskId: cancelledTask, bindingVersion: 1, boundTarget: "w1", executor: "w1", status: "running", startedAt: 90 },
+		];
+		const other = structuredClone(pre.nodes.step!);
+		other.id = "other";
+		other.taskId = otherTask;
+		other.attempts = [
+			{ attempt: 1, taskId: otherTask, bindingVersion: 1, boundTarget: "w1", executor: "w1", status: "running", startedAt: 90 },
+		];
+		other.pendingHandoff = {
+			fromTaskId: otherTask,
+			fromExecutor: "w1",
+			toTarget: "w2",
+			toBindingVersion: 2,
+			requestedAt: 101,
+		};
+		pre.nodes.other = other;
+		pre.nodeOrder = [...pre.nodeOrder, "other"];
+		pre.pendingLoopReentries = {
+			step: {
+				targetNodeId: "step",
+				entries: [{ edgeId: "e-back", fromNodeId: "other", feedback: "retry", at: 102 }],
+				sinceAt: 102,
+			},
+		};
+		pre.drainingTasks = [
+			{ taskId: "drain-cancelled", nodeId: "step", reworkTargetNodeId: "step", reworkActivation: 1, startedAt: 103 },
+			{ taskId: "drain-kept", nodeId: "other", reworkTargetNodeId: "step", reworkActivation: 1, startedAt: 104 },
+		];
+
+		const live = structuredClone(pre);
+		applyCancelWorkflowInLock(live, "cancel reason", () => true, 999);
+		expect(live.pendingLoopReentries).toBeUndefined();
+		expect(live.drainingTasks).toBeUndefined();
+		revertCancelWorkflowInLock(live, pre, new Set([cancelledTask, "drain-cancelled"]));
+
+		expect(live.status).toBe("running");
+		expect(live.nodes.step!.state, "a really cancelled task keeps its terminal node").toBe("cancelled");
+		expect(live.nodes.step!.pendingHandoff).toBeUndefined();
+		expect(live.nodes.other!.state).toBe("running");
+		expect(live.nodes.other!.pendingHandoff).toEqual(pre.nodes.other!.pendingHandoff);
+		expect(live.nodes.other!.attempts).toEqual(pre.nodes.other!.attempts);
+		expect(live.pendingLoopReentries).toEqual(pre.pendingLoopReentries);
+		expect(live.drainingTasks, "a cancelled draining task must not be restored").toEqual([pre.drainingTasks![1]]);
+		gates.get("w1")?.({ status: "failed", text: "aborted" });
 	});
 });
