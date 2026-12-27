@@ -3,6 +3,7 @@
  * workflows keep enough static graph shape for `/steward view` to draw them after the live ledger drops them.
  */
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { archivedTopologyOf, type GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
@@ -211,5 +212,111 @@ describe("archived workflow topology", () => {
 		expect(lookupWorkflowHistoryById(paths, "wf-h4")?.id).toBe("wf-h4");
 		expect(readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-h4")).toContain("done wf-h4");
 		expect(readMemberTasksFromDisk(paths.root, "m1", "manager", "wf-h1")).not.toContain("done wf-h1");
+	});
+
+	it("redacts handoffContext, pendingHandoff.note, and attempts[].handoffNote on disk across workflows.json, roundsHistory, and workflow-history.jsonl (M13)", () => {
+		const { paths } = freshProject("wf-handoff-redaction");
+		const secret1 = "ghp_111122223333444455556666777788889999";
+		const secret2 = "ghp_aaaabbbbccccddddeeeeffff000011112222";
+		const secret3 = "ghp_999988887777666655554444333322221111";
+		const secret4 = "ghp_fedcba9876543210fedcba9876543210abcd";
+		const now = 1_700_000_000_000;
+
+		const wf = sampleWorkflow();
+		wf.id = "wf-handoff-m13";
+		wf.status = "running";
+		wf.nodes.impl = {
+			...wf.nodes.impl!,
+			handoffContext: `Continue with token ${secret1}`,
+			pendingHandoff: {
+				fromTaskId: "t-1",
+				fromExecutor: "w1",
+				toTarget: "w2",
+				toBindingVersion: 2,
+				requestedAt: now,
+				note: `Pass Authorization: Bearer ${secret2}`,
+			},
+			attempts: [
+				{
+					attempt: 1,
+					taskId: "t-1",
+					bindingVersion: 1,
+					boundTarget: "w1",
+					executor: "w1",
+					status: "handed_off",
+					startedAt: now - 1000,
+					finishedAt: now,
+					handoffNote: `Previous attempt used ${secret3}`,
+				},
+			],
+		};
+		wf.roundsHistory = [
+			{
+				round: 1,
+				startedAt: now - 3000,
+				endedAt: now - 2000,
+				status: "awaiting_settlement",
+				nodeSummary: [
+					{
+						id: "impl",
+						kind: "agent",
+						state: "done",
+						activations: 1,
+						attempts: [
+							{
+								attempt: 1,
+								taskId: "t-r1",
+								bindingVersion: 1,
+								boundTarget: "w1",
+								status: "handed_off",
+								startedAt: now - 3000,
+								finishedAt: now - 2500,
+								handoffNote: `Round 1 token ${secret4}`,
+							},
+						],
+					},
+				],
+			},
+		];
+
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows[wf.id] = wf;
+			markDirty();
+		});
+		const rawLiveDisk = readFileSync(paths.workflows, "utf8");
+		for (const secret of [secret1, secret2, secret3, secret4]) {
+			expect(rawLiveDisk).not.toContain(secret);
+		}
+		expect(rawLiveDisk).toContain("[REDACTED]");
+
+		appendWorkflowHistory(paths, {
+			version: 3,
+			id: wf.id,
+			owner: "boss",
+			ownerDepartment: "",
+			round: 2,
+			reworkCount: 1,
+			status: "completed",
+			nodeCount: 1,
+			edgeCount: 0,
+			contributors: ["w1", "w2"],
+			createdAt: now - 5000,
+			finishedAt: now,
+			nodeSummary: [
+				{
+					id: "impl",
+					kind: "agent",
+					state: "done",
+					activations: 2,
+					attempts: wf.nodes.impl.attempts,
+				},
+			],
+			roundsHistory: wf.roundsHistory,
+		});
+		const rawHistDisk = readFileSync(paths.workflowHistory, "utf8");
+		for (const secret of [secret1, secret2, secret3, secret4]) {
+			expect(rawHistDisk).not.toContain(secret);
+		}
+		expect(rawHistDisk).toContain("[REDACTED]");
 	});
 });

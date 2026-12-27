@@ -25,6 +25,7 @@ import {
 	type GraphArchivedTopology,
 	type GraphEdgeState,
 	type GraphLoopGroupState,
+	type GraphNodeAttempt,
 	type GraphNodeRecord,
 	type GraphRoundArchive,
 	type GraphWorkflowHistoryRecord,
@@ -73,8 +74,23 @@ export class WorkflowLedgerCorruptError extends Error {
 	}
 }
 
+function redactAttempts(attempts: readonly GraphNodeAttempt[] | undefined): GraphNodeAttempt[] | undefined {
+	if (!attempts?.length) return undefined;
+	return attempts.map((a) => ({
+		...a,
+		...(a.handoffNote ? { handoffNote: redactCommandSecrets(a.handoffNote) } : {}),
+	}));
+}
+
 function redactNode(node: GraphNodeRecord): GraphNodeRecord {
 	const safeBrief = node.deliverableBrief ? sanitizeDeliverableDecisionBrief(node.deliverableBrief) : undefined;
+	const safeAttempts = redactAttempts(node.attempts);
+	const safePendingHandoff = node.pendingHandoff
+		? {
+				...node.pendingHandoff,
+				...(node.pendingHandoff.note ? { note: redactCommandSecrets(node.pendingHandoff.note) } : {}),
+			}
+		: undefined;
 	return {
 		...node,
 		...(node.goal ? { goal: redactCommandSecrets(node.goal) } : {}),
@@ -82,6 +98,9 @@ function redactNode(node: GraphNodeRecord): GraphNodeRecord {
 		...(node.context ? { context: redactCommandSecrets(node.context) } : {}),
 		...(node.refs?.length ? { refs: node.refs.map((r) => redactCommandSecrets(r)) } : {}),
 		...(node.run ? { run: node.run.map((c) => redactCommandSecrets(c)) } : {}),
+		...(node.handoffContext ? { handoffContext: redactCommandSecrets(node.handoffContext) } : {}),
+		...(safePendingHandoff ? { pendingHandoff: safePendingHandoff } : {}),
+		...(safeAttempts ? { attempts: safeAttempts } : {}),
 		...(node.outputSummary ? { outputSummary: redactCommandSecrets(node.outputSummary) } : {}),
 		...(node.selfVerifySummary ? { selfVerifySummary: redactCommandSecrets(node.selfVerifySummary) } : {}),
 		...(safeBrief ? { deliverableBrief: safeBrief } : {}),
@@ -103,10 +122,12 @@ function redactRoundArchive(archive: GraphRoundArchive): GraphRoundArchive {
 		...archive,
 		nodeSummary: archive.nodeSummary.map((n) => {
 			const cleanBrief = n.deliverableBrief ? sanitizeDeliverableDecisionBrief(n.deliverableBrief) : undefined;
+			const cleanAttempts = redactAttempts(n.attempts);
 			return {
 				...n,
 				...(n.outputSummary ? { outputSummary: redactCommandSecrets(n.outputSummary) } : {}),
 				...(cleanBrief ? { deliverableBrief: cleanBrief } : { deliverableBrief: undefined }),
+				...(cleanAttempts ? { attempts: cleanAttempts } : {}),
 			};
 		}),
 	};
@@ -445,10 +466,12 @@ function redactHistoryRecord(record: GraphWorkflowHistoryRecord): GraphWorkflowH
 		...(record.reason ? { reason: redactCommandSecrets(record.reason) } : {}),
 		nodeSummary: record.nodeSummary.map((n) => {
 			const cleanBrief = n.deliverableBrief ? sanitizeDeliverableDecisionBrief(n.deliverableBrief) : undefined;
+			const cleanAttempts = redactAttempts(n.attempts);
 			return {
 				...n,
 				...(n.outputSummary ? { outputSummary: redactCommandSecrets(n.outputSummary) } : {}),
 				...(cleanBrief ? { deliverableBrief: cleanBrief } : { deliverableBrief: undefined }),
+				...(cleanAttempts ? { attempts: cleanAttempts } : {}),
 			};
 		}),
 		...(record.roundsHistory?.length ? { roundsHistory: record.roundsHistory.map(redactRoundArchive) } : {}),
