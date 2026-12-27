@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.12] - 2026-12-27
+
 ### New Features
 
 - **Named Compile-Time Workflow Presets (`create_wf({ presets, nodes: { id: { use } } })`)**: Added reusable named Agent step `presets` referenced explicitly by nodes via `use: "<presetName>"` across fresh graphs, same-`wfId` partial-patch/reshape rework, and live/archived `fromWfId` template clones (`src/tools/wf-schema.ts`, `src/workflow/graph/context.ts`, `src/workflow/graph/create-wf.ts`, `src/workflow/graph-model.ts`):
