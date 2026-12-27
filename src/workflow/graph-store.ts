@@ -410,9 +410,13 @@ export function readWorkflowLedgerStrict(paths: Pick<StewardPaths, "workflows">)
  * status-block sync, best-effort compaction pinning) that must remain responsive while handling `fault` explicitly.
  */
 export function readWorkflowLedgerDegraded(
-	paths: Pick<StewardPaths, "workflows">,
+	paths: Pick<StewardPaths, "workflows"> | undefined,
 	options: { onFault?: (message: string) => void } = {},
 ): DegradedWorkflowLedgerRead {
+	if (!paths?.workflows) {
+		const corrupt = new WorkflowLedgerCorruptError("<workflows.json>", "Workflow ledger path is unavailable");
+		return { ok: false, ledger: emptyLedger(), fault: corrupt };
+	}
 	try {
 		return { ok: true, ledger: readWorkflowLedgerStrict(paths) };
 	} catch (error) {

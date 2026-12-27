@@ -151,6 +151,7 @@ export function checkBossWaitForHost(
 	const hasPendingApproval = Boolean(host.pendingApproval());
 	const hasActiveWorkflow = host.hasActiveWorkflowForOwner?.("boss") === true;
 	const hasActiveDepartmentWorkflow = (() => {
+		if (!host.paths?.workflows) return false;
 		const read = readWorkflowLedgerDegraded(host.paths);
 		if (!read.ok) return false;
 		const workflows = Object.values(read.ledger.workflows);
