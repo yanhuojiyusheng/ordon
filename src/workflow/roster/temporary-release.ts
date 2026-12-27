@@ -436,16 +436,21 @@ function openWorkflowsForTargets(
 	host: RuntimeHost,
 	memberNames: ReadonlySet<string>,
 	ignoreWfId?: string,
-): GraphWorkflowRecord[] {
+): { ok: true; workflows: GraphWorkflowRecord[] } | { ok: false; reason: string } {
 	const poolNames = poolsForMemberSet(host.team, memberNames);
-	const workflows = readWorkflowLedger(host.paths).workflows;
+	let workflows: ReturnType<typeof readWorkflowLedger>["workflows"];
+	try {
+		workflows = readWorkflowLedger(host.paths, { strict: true }).workflows;
+	} catch (error) {
+		return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+	}
 	const found: GraphWorkflowRecord[] = [];
 	for (const wf of Object.values(workflows)) {
 		if (ignoreWfId && wf.id === ignoreWfId) continue;
 		if (wf.status !== "running" && wf.status !== "awaiting_settlement" && wf.status !== "blocked") continue;
 		if (workflowReferencesAnyMember(wf, memberNames, poolNames)) found.push(wf);
 	}
-	return found;
+	return { ok: true, workflows: found };
 }
 
 /**
@@ -483,8 +488,16 @@ export async function autoReleaseTemporaryMemberForHost(
 		const memberSet = new Set([name]);
 		const openTasks = openTasksForTargets(host, memberSet, new Map([[name, gen]]), options.triggeredByTaskId);
 		if (openTasks.length > 0) return { released: false };
-		const openWorkflows = openWorkflowsForTargets(host, memberSet, options.triggeredByTaskId);
-		if (openWorkflows.length > 0) return { released: false };
+		const openWorkflowsRes = openWorkflowsForTargets(host, memberSet, options.triggeredByTaskId);
+		if (!openWorkflowsRes.ok) {
+			setMemberAutoReleasePending(host, hooks, name, true);
+			return {
+				released: false,
+				deferred: true,
+				note: `[temp hold] Temporary member ${member.codename}(${name}) auto-release deferred because workflows.json is unreadable (${openWorkflowsRes.reason}).`,
+			};
+		}
+		if (openWorkflowsRes.workflows.length > 0) return { released: false };
 
 		if (host.isPaused) {
 			// Pause freezes releases: persist the durable hold and let resume's `retryDeferredTemporaryReleases` release it.
@@ -578,7 +591,7 @@ export async function autoReleaseTemporaryMemberForHost(
 					if (memberSet.has(rec.target) && rec.generation !== undefined && rec.generation !== gen) continue;
 					throw new Error(`temporary member ${name} received a new task (${rec.taskId}); auto-release skipped`);
 				}
-				for (const liveWf of Object.values(readWorkflowLedger(host.paths).workflows)) {
+				for (const liveWf of Object.values(readWorkflowLedger(host.paths, { strict: true }).workflows)) {
 					if (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement" && liveWf.status !== "blocked") {
 						continue;
 					}
@@ -677,7 +690,16 @@ export async function autoDissolveTemporaryDepartmentForHost(
 			};
 		}
 
-		const openWorkflows = openWorkflowsForTargets(host, memberNameSet, options.triggeredByTaskId);
+		const openWorkflowsRes = openWorkflowsForTargets(host, memberNameSet, options.triggeredByTaskId);
+		if (!openWorkflowsRes.ok) {
+			setDepartmentAutoReleasePending(host, hooks, deptName, true);
+			return {
+				released: false,
+				deferred: true,
+				note: `[temp hold] Temporary department "${deptName}" auto-dissolve deferred because workflows.json is unreadable (${openWorkflowsRes.reason}).`,
+			};
+		}
+		const openWorkflows = openWorkflowsRes.workflows;
 		if (openWorkflows.length > 0) {
 			const managerStillBusy = Boolean(
 				rootDept.manager && openWorkflows.some((wf) => workflowExecutesMember(wf, rootDept.manager)),
@@ -925,7 +947,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 				if (queuedPoolTasksInDepartments(liveLedger, disk, [...liveSubtreeNames]).length > 0) {
 					throw new Error(`temporary department "${deptName}" still has queued pool task(s); auto-dissolve skipped`);
 				}
-				for (const liveWf of Object.values(readWorkflowLedger(host.paths).workflows)) {
+				for (const liveWf of Object.values(readWorkflowLedger(host.paths, { strict: true }).workflows)) {
 					if (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement" && liveWf.status !== "blocked") {
 						continue;
 					}

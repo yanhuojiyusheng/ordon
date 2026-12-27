@@ -3,13 +3,23 @@
  * startup consistency checks, and `/steward doctor` / `/steward reconcile` CLI preview/apply tests.
  */
 
+import { existsSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { handleDoctorCommand } from "../../src/extension/commands.ts";
 import type { StewardCommandDeps } from "../../src/extension/steward.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { archiveWorkflowRecord, mutateWorkflowLedger, readWorkflowHistoryMap, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
+import {
+	archiveWorkflowRecord,
+	mutateWorkflowLedger,
+	readWorkflowHistoryMap,
+	readWorkflowLedger,
+	WORKFLOW_LEDGER_UNREADABLE_PREFIX,
+} from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import type { RuntimeHost } from "../../src/workflow/runtime-types.ts";
+import { closeOrphanedWorkflowStepTasksForHost } from "../../src/workflow/state-reconcile.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
@@ -325,5 +335,116 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		await handleDoctorCommand([], deps);
 		expect(notifications).toHaveLength(3);
 		expect(notifications[2]!.text).toContain("all clear");
+	});
+
+	it("fails closed across orphan cleanup, doctor, temporary member/pool release, worktree prune, and Boss get_wf when workflows.json is corrupt", async () => {
+		const { paths, rt } = makeRuntime("reconcile-corrupt-wf-ledger");
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "tmp1", codename: "Temp1", role: "worker", department: "", temporary: true },
+			{ name: "tp1", codename: "Pool1", role: "explorer", department: "", temporary: true },
+		]);
+		team.members.tmp1!.autoReleasePending = true;
+		saveTeam(paths, team);
+		rt.reload();
+		const poolRes = await rt.handlePoolAction("boss", {
+			action: "create",
+			name: "temp-pool",
+			role: "explorer",
+			members: ["tp1"],
+			temporary: true,
+		});
+		expect(poolRes.ok, poolRes.message).toBe(true);
+		const reloadedTeam = loadTeam(paths);
+		const poolRec = reloadedTeam.pools!.find((p) => p.name === "temp-pool")!;
+		poolRec.autoReleasePending = true;
+		saveTeam(paths, reloadedTeam);
+		rt.reload();
+
+		// Launch a real workflow so a real `wf-*` pipeline worktree and step task exist on disk.
+		const created = await rt.createWf("boss", { target: "w1", goal: "Edit src.ts", writeScope: ["src.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wtPath = rt.worktreeOf(wfId)!.path;
+		expect(existsSync(wtPath)).toBe(true);
+
+		const now = Date.now();
+		// Also seed a delivered workflow step task in tasks.json (not pending) that would be deleted by fail-open cleanup.
+		(
+			rt as unknown as {
+				tasks: {
+					mutateAssignedTasks: (
+						fn: (tasks: Map<string, Record<string, unknown>>, markDirty: () => void) => void,
+					) => void;
+				};
+			}
+		).tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-step-delivered", {
+				taskId: "t-step-delivered",
+				workflowId: wfId,
+				workflowNodeId: "step",
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "Delivered workflow step",
+				state: "pending_review",
+				stateRevision: 1,
+				reportedDone: true,
+				reportPath: `${paths.root}/step.md`,
+				createdAt: now - 5_000,
+				generation: 1,
+			});
+			markDirty();
+		});
+
+		// Corrupt workflows.json on disk.
+		writeFileSync(paths.workflows, "{ broken workflow ledger", "utf8");
+
+		// 1) Orphan step cleanup & doctor/reconcile MUST fail closed and NEVER delete the delivered step task!
+		const host = (rt as unknown as { host: RuntimeHost }).host;
+		const orphanRes = closeOrphanedWorkflowStepTasksForHost(host, { allowReportedInFlight: true });
+		expect(orphanRes.closed).toEqual([]);
+		expect(readTaskLedger(paths).has("t-step-delivered")).toBe(true);
+
+		const doctor = rt.inspectState();
+		expect(doctor.counts.autoFixable).toBe(0);
+		expect(doctor.counts.manual).toBe(1);
+		expect(doctor.findings[0]?.code).toBe("WORKFLOW_LEDGER_CORRUPT");
+		expect(doctor.findings.some((f) => f.code === "ORPHAN_MISSING_WF_TASK")).toBe(false);
+
+		const reconciled = await rt.reconcileState({ apply: true });
+		expect(reconciled.applied).toBe(false);
+		expect(reconciled.appliedCount).toBe(0);
+		expect(readTaskLedger(paths).has("t-step-delivered")).toBe(true);
+
+		// 2) Temporary member release & temporary pool sweep MUST fail closed (never fire/dissolve while workflows.json is unreadable)!
+		await (rt as unknown as { retryDeferredTemporaryReleases: () => Promise<void> }).retryDeferredTemporaryReleases();
+		const teamAfterRetry = loadTeam(paths);
+		expect(teamAfterRetry.members.tmp1).toBeTruthy();
+		expect(teamAfterRetry.pools?.some((p) => p.name === "temp-pool")).toBe(true);
+
+		// 3) Worktree prune MUST fail closed and keep the workflow worktree untouched!
+		const pruned = rt.pruneWorktrees();
+		expect(pruned.ok).toBe(false);
+		expect(pruned.prunedIds).not.toContain(wfId);
+		expect(pruned.kept.some((k) => k.taskId === wfId)).toBe(true);
+		expect(existsSync(wtPath)).toBe(true);
+
+		// 4) Boss `get_wf` tool fails closed symmetrically with Rack (`isError: true`, `details.ok: false`) across text, json, and definition!
+		const bossGetWf = createGetWfTool(() => rt);
+		for (const params of [
+			{},
+			{ format: "json" as const },
+			{ wfId, format: "definition" as const },
+		]) {
+			const res = await bossGetWf.execute("tc-corrupt-wf", params, undefined, undefined, {} as never);
+			const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+			expect(text.startsWith(WORKFLOW_LEDGER_UNREADABLE_PREFIX), `params=${JSON.stringify(params)} text=${text}`).toBe(true);
+			expect(res.isError).toBe(true);
+			expect(res.details).toMatchObject({ ok: false });
+		}
+		// Profiles query does not require workflows.json and keeps working.
+		const profRes = await bossGetWf.execute("tc-corrupt-prof", { section: "profiles" }, undefined, undefined, {} as never);
+		expect(profRes.isError).toBeFalsy();
 	});
 });

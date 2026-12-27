@@ -58,6 +58,9 @@ export function ownNode(
 	return Object.hasOwn(wf.nodes, nodeId) ? wf.nodes[nodeId] : undefined;
 }
 
+/** Stable prefix shared by Host and Rack when `workflows.json` exists on disk but cannot be parsed/validated. */
+export const WORKFLOW_LEDGER_UNREADABLE_PREFIX = "Workflow ledger corrupted";
+
 /**
  * Thrown when `workflows.json` **exists but cannot be read** (0 bytes, broken JSON, invalid structure).
  *
@@ -66,12 +69,26 @@ export function ownNode(
  */
 export class WorkflowLedgerCorruptError extends Error {
 	readonly path: string;
+	readonly reason: string;
 
 	constructor(path: string, reason: string) {
 		super(`Workflow ledger is corrupt and cannot be read (${reason}): ${path}`);
 		this.name = "WorkflowLedgerCorruptError";
 		this.path = path;
+		this.reason = reason;
 	}
+}
+
+/** Format a consistent fail-closed error string matching Rack's `MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX` contract. */
+export function formatWorkflowLedgerUnreadable(error: unknown, fallbackPath: string): string {
+	const path = error instanceof WorkflowLedgerCorruptError ? error.path : fallbackPath;
+	const reason =
+		error instanceof WorkflowLedgerCorruptError
+			? error.reason
+			: error instanceof Error
+				? error.message
+				: String(error);
+	return `${WORKFLOW_LEDGER_UNREADABLE_PREFIX} (${reason}): ${path}. The original file was left untouched; fix it and retry.`;
 }
 
 function redactAttempts(attempts: readonly GraphNodeAttempt[] | undefined): GraphNodeAttempt[] | undefined {

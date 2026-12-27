@@ -275,7 +275,12 @@ export function closeOrphanedWorkflowStepTasksForHost(
 	}
 	if (liveTasks.size === 0) return { closed: [] };
 
-	const wfLedger = readWorkflowLedger(host.paths);
+	let wfLedger: ReturnType<typeof readWorkflowLedger>;
+	try {
+		wfLedger = readWorkflowLedger(host.paths, { strict: true });
+	} catch {
+		return { closed: [] };
+	}
 	const wfHistory = readWorkflowHistoryMap(host.paths);
 	const candidates = new Map<string, OrphanTaskClassification>();
 	for (const rec of liveTasks.values()) {

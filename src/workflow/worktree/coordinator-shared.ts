@@ -358,7 +358,7 @@ export function executionClaimRefusal(state: CoordinatorState, taskId: string): 
 	}
 	// Shared pipeline worktrees (`wf-*`) remain claimed while any node in the owning workflow is actively running.
 	try {
-		const wfLedger = readWorkflowLedger(state.paths);
+		const wfLedger = readWorkflowLedger(state.paths, { strict: true });
 		const wf = ownWorkflow(wfLedger, taskId);
 		if (wf && Object.values(wf.nodes).some((n) => n.state === "running")) {
 			return {
@@ -366,8 +366,14 @@ export function executionClaimRefusal(state: CoordinatorState, taskId: string): 
 				zh: `流水线 ${wf.id} 仍有正在运行的步骤占用此工作树。请等待其返回，或先用 finish_wf({ wfId: "${wf.id}", outcome: "cancelled" }) 取消。`,
 			};
 		}
-	} catch {
-		// Best-effort workflow check: never mask unrelated worktree operations on unreadable workflow ledger.
+	} catch (error) {
+		if (taskId.startsWith("wf-")) {
+			const msg = error instanceof Error ? error.message : String(error);
+			return {
+				en: `workflow ledger could not be read to verify whether ${taskId} is still running (${msg}); fix workflows.json first.`,
+				zh: `无法读取工作流账本以确认 ${taskId} 是否仍在运行（${msg}）；请先修复 workflows.json。`,
+			};
+		}
 	}
 	return undefined;
 }

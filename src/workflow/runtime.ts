@@ -3639,9 +3639,9 @@ export class StewardRuntime {
 	 * Fail-closed: when the ledger cannot be read (corrupt/unreadable), every snapshot worktree is treated as busy so
 	 * prune/drop/eviction keep them until the ledger is readable again.
 	 */
-	private snapshotLiveness(): { busy: Set<string>; workflow: Set<string>; runningWorkflowIds: Set<string> } {
+	private snapshotLiveness(): { busy: Set<string>; workflow: Set<string>; runningWorkflowIds?: Set<string> } {
 		const workflow = new Set<string>();
-		const runningWorkflowIds = new Set<string>();
+		let runningWorkflowIds: Set<string> | undefined = new Set<string>();
 		try {
 			for (const wf of Object.values(readWorkflowLedger(this.paths, { strict: true }).workflows)) {
 				if (wf.status === "completed" || wf.status === "cancelled") continue;
@@ -3657,8 +3657,9 @@ export class StewardRuntime {
 				}
 			}
 		} catch {
-			// Fail-closed: an unreadable workflow ledger must never let prune/drop/eviction delete a pinned snapshot;
-			// conservatively protect every snapshot worktree until the ledger can be read again.
+			// Fail-closed: an unreadable workflow ledger must never pass an empty `runningWorkflowIds` set (which would
+			// bypass `pruneWorktrees`'s own strict ledger guard) or let prune/drop/eviction delete a pinned snapshot.
+			runningWorkflowIds = undefined;
 			try {
 				for (const wt of this.worktreeList()) {
 					if (isSnapshotWorktree(wt)) workflow.add(wt.taskId);
@@ -3673,7 +3674,11 @@ export class StewardRuntime {
 			const wt = this.worktreeOf(task.taskId);
 			if (wt && isSnapshotWorktree(wt)) busy.add(wt.taskId);
 		}
-		return { busy, workflow, runningWorkflowIds };
+		return {
+			busy,
+			workflow,
+			...(runningWorkflowIds ? { runningWorkflowIds } : {}),
+		};
 	}
 
 	createIntegrationSnapshot(
@@ -4009,7 +4014,7 @@ export class StewardRuntime {
 			...options,
 			busySnapshotIds: options?.busySnapshotIds ?? snapshotLiveness!.busy,
 			workflowSnapshotIds: options?.workflowSnapshotIds ?? (hasCustomBusy ? new Set<string>() : snapshotLiveness!.workflow),
-			...(options?.runningWorkflowIds === undefined && snapshotLiveness
+			...(options?.runningWorkflowIds === undefined && snapshotLiveness?.runningWorkflowIds !== undefined
 				? { runningWorkflowIds: snapshotLiveness.runningWorkflowIds }
 				: {}),
 		});

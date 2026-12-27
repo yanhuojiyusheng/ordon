@@ -38,7 +38,14 @@ import {
 	type GraphWorkflowRecord,
 } from "./graph-model.js";
 import { renderWorkflowSummaryLine } from "./graph-render.js";
-import { lookupWorkflowHistoryById, ownNode, ownWorkflow, readWorkflowHistoryMap, readWorkflowLedger } from "./graph-store.js";
+import {
+	formatWorkflowLedgerUnreadable,
+	lookupWorkflowHistoryById,
+	ownNode,
+	ownWorkflow,
+	readWorkflowHistoryMap,
+	readWorkflowLedger,
+} from "./graph-store.js";
 import { bossVisibleMembers } from "./inject.js";
 import { clipText, formatNumberedNotes, redactCommandSecrets } from "./report.js";
 import type { RuntimeHost } from "./runtime-types.js";
@@ -870,7 +877,31 @@ function getWfJsonForHost(
 	const includeDeliverables = Boolean(params.include?.includes("deliverables"));
 	const includeDiff = Boolean(params.include?.includes("diff"));
 	const includeIntegration = Boolean(params.include?.includes("integration"));
-	const ledger = readWorkflowLedger(host.paths);
+	if (
+		!wfId &&
+		!wfIds &&
+		(params.section === "profiles" || params.member?.trim() || params.module?.trim())
+	) {
+		// Delegate profile errors/filtering verbatim for now (keep error prefixes intact).
+		const profileText = hooks.getTaskText({ section: "profiles", member: params.member, module: params.module });
+		if (profileText.startsWith("Member profile") || profileText.startsWith("Task ledger")) return profileText;
+		const redacted = redactCommandSecrets(profileText);
+		const clipped = maxChars ? applyTextMaxCharsBudget(redacted, Math.max(200, maxChars - 180)) : redacted;
+		return JSON.stringify({
+			schemaVersion: 1,
+			scope,
+			section: "profiles",
+			generatedAt: now,
+			profilesText: clipped,
+			...(clipped.length < redacted.length ? { truncated: true, omitted: ["profilesText"] } : {}),
+		});
+	}
+	let ledger: ReturnType<typeof readWorkflowLedger>;
+	try {
+		ledger = readWorkflowLedger(host.paths, { strict: true });
+	} catch (error) {
+		return formatWorkflowLedgerUnreadable(error, host.paths.workflows);
+	}
 	const findArchived = buildHostArchivedLookup(host);
 
 	// 0) Ordered batch lookup (`wfIds` passed)
@@ -953,22 +984,6 @@ function getWfJsonForHost(
 	}
 
 	const section = params.section ?? (isBoss ? "assigned" : "all");
-	if (section === "profiles" || params.member?.trim() || params.module?.trim()) {
-		// Delegate profile errors/filtering verbatim for now (keep error prefixes intact).
-		const profileText = hooks.getTaskText({ section: "profiles", member: params.member, module: params.module });
-		if (profileText.startsWith("Member profile") || profileText.startsWith("Task ledger")) return profileText;
-		const redacted = redactCommandSecrets(profileText);
-		const clipped = maxChars ? applyTextMaxCharsBudget(redacted, Math.max(200, maxChars - 180)) : redacted;
-		return JSON.stringify({
-			schemaVersion: 1,
-			scope,
-			section: "profiles",
-			generatedAt: now,
-			profilesText: clipped,
-			...(clipped.length < redacted.length ? { truncated: true, omitted: ["profilesText"] } : {}),
-		});
-	}
-
 	if (section === "capabilities") {
 		const capabilities = buildHostCapabilities(host, actor, team);
 		const snapshot: GetWfJsonSnapshot = {
@@ -1091,7 +1106,12 @@ function getWfDefinitionForHost(
 	const team = host.reload();
 	const actorMember = actor === "boss" ? undefined : team.members[actor];
 	const actorScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : actorMember?.role);
-	const ledger = readWorkflowLedger(host.paths);
+	let ledger: ReturnType<typeof readWorkflowLedger>;
+	try {
+		ledger = readWorkflowLedger(host.paths, { strict: true });
+	} catch (error) {
+		return formatWorkflowLedgerUnreadable(error, host.paths.workflows);
+	}
 	return executeWfDefinitionQuery({
 		wfId,
 		actorScope,
@@ -1125,7 +1145,22 @@ export function getWfTextForHost(
 	const maxChars = normalizeGetWfMaxChars(params.maxChars);
 	const includeIntegration = Boolean(params.include?.includes("integration"));
 	const includeDeliverables = Boolean(params.include?.includes("deliverables"));
-	const ledger = readWorkflowLedger(host.paths);
+	if (
+		!wfId &&
+		!wfIds &&
+		(params.section === "profiles" || params.member?.trim() || params.module?.trim())
+	) {
+		return applyTextMaxCharsBudget(
+			hooks.getTaskText({ section: "profiles", member: params.member, module: params.module }),
+			maxChars,
+		);
+	}
+	let ledger: ReturnType<typeof readWorkflowLedger>;
+	try {
+		ledger = readWorkflowLedger(host.paths, { strict: true });
+	} catch (error) {
+		return formatWorkflowLedgerUnreadable(error, host.paths.workflows);
+	}
 	const findArchived = buildHostArchivedLookup(host);
 	const sampleHostLiveDigest = (wf: GraphWorkflowRecord): string | null | undefined => {
 		if (!wf.worktreeId && !wf.contentRevisions?.length) return undefined;

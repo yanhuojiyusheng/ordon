@@ -457,11 +457,12 @@ export function pruneWorktrees(
 			inFlightIds.add(row.worktreeId);
 		}
 	}
+	let workflowLedgerFault: string | undefined;
 	if (options.runningWorkflowIds) {
 		for (const id of options.runningWorkflowIds) inFlightIds.add(id);
 	} else {
 		try {
-			const wfLedger = readWorkflowLedger(state.paths);
+			const wfLedger = readWorkflowLedger(state.paths, { strict: true });
 			for (const wf of Object.values(wfLedger.workflows)) {
 				if (wf.status !== "completed" && wf.status !== "cancelled") {
 					if (Object.values(wf.nodes).some((n) => n.state === "running")) {
@@ -469,8 +470,8 @@ export function pruneWorktrees(
 					}
 				}
 			}
-		} catch {
-			// Best-effort workflow liveness check.
+		} catch (error) {
+			workflowLedgerFault = error instanceof Error ? error.message : String(error);
 		}
 	}
 	const isActiveScratchParent = (ownerTaskId: string | undefined): boolean => {
@@ -488,9 +489,39 @@ export function pruneWorktrees(
 	const kept: Array<{ taskId: string; reason: string; reasonZh?: string }> = [];
 	const failed: string[] = listed.probeFailures.map((failure) => `${failure.subject ? `${failure.subject}: ` : ""}${failure.detail}`);
 	const failedZh: string[] = listed.probeFailures.map((failure) => `${failure.subject ? `${failure.subject}：` : ""}${failure.detailZh ?? failure.detail}`);
+	if (workflowLedgerFault) {
+		failed.push(`workflows.json: ${workflowLedgerFault}`);
+		failedZh.push(`workflows.json：${workflowLedgerFault}`);
+	}
 
 	for (const record of records) {
 		if (options.filter && !options.filter(record)) continue;
+		if (workflowLedgerFault) {
+			if (isSnapshotWorktree(record) && !options.busySnapshotIds) {
+				kept.push({
+					taskId: record.taskId,
+					reason: "workflow ledger is unreadable; skipped to protect active workflow snapshots",
+					reasonZh: "工作流账本无法读取，已跳过以保护在途工作流快照",
+				});
+				continue;
+			}
+			if (!isSnapshotWorktree(record) && !isScratchWorktree(record)) {
+				kept.push({
+					taskId: record.taskId,
+					reason: "workflow ledger is unreadable; skipped to protect active workflows",
+					reasonZh: "工作流账本无法读取，已跳过以保护在途工作流",
+				});
+				continue;
+			}
+			if (isScratchWorktree(record) && record.ownerTaskId?.startsWith("wf-")) {
+				kept.push({
+					taskId: record.taskId,
+					reason: "workflow ledger is unreadable; skipped to protect active workflow scratch worktree",
+					reasonZh: "工作流账本无法读取，已跳过以保护在途工作流实验工作树",
+				});
+				continue;
+			}
+		}
 		if (isSnapshotWorktree(record)) {
 			if (options.busySnapshotIds?.has(record.taskId)) {
 				kept.push({ taskId: record.taskId, ...busySnapshotKept(record.taskId) });

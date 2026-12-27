@@ -44,6 +44,7 @@ import { isDepartmentWorktree } from "./worktree.js";
 export { closeOrphanedWorkflowStepTasksForHost, type CloseOrphanedWorkflowTasksResult };
 
 export type StateReconcileFindingCode =
+	| "WORKFLOW_LEDGER_CORRUPT"
 	| "ORPHAN_ARCHIVED_WF_TASK"
 	| "SUPERSEDED_WF_STEP_TASK"
 	| "ORPHAN_MISSING_WF_TASK"
@@ -117,7 +118,27 @@ export function inspectRuntimeStateForHost(host: RuntimeHost): StateReconcileRep
 		};
 	}
 
-	const wfLedger = readWorkflowLedger(host.paths);
+	let wfLedger: ReturnType<typeof readWorkflowLedger>;
+	try {
+		wfLedger = readWorkflowLedger(host.paths, { strict: true });
+	} catch (error) {
+		findings.push({
+			code: "WORKFLOW_LEDGER_CORRUPT",
+			severity: "error",
+			autoFixable: false,
+			subjectKind: "workflow",
+			subjectId: "workflows.json",
+			summary: `Workflow ledger unreadable: ${(error as Error).message}`,
+			summaryZh: `工作流账本无法读取：${(error as Error).message}`,
+			plannedChange: "Manual repair required before reconciliation",
+			plannedChangeZh: "需先手动修复工作流账本文件后再执行协调",
+		});
+		return {
+			checkedAt,
+			findings,
+			counts: { total: findings.length, autoFixable: 0, manual: findings.length },
+		};
+	}
 	const wfHistory = readWorkflowHistoryMap(host.paths);
 	const taskHistory = (() => {
 		try {
@@ -444,7 +465,20 @@ export async function reconcileRuntimeStateForHost(
 	}
 
 	// 3. Reconcile workflow ledger rows (terminal unarchived, ghost running nodes, external edges, quiescent running).
-	const wfLedger = readWorkflowLedger(host.paths);
+	let wfLedger: ReturnType<typeof readWorkflowLedger>;
+	try {
+		wfLedger = readWorkflowLedger(host.paths, { strict: true });
+	} catch (error) {
+		host.onWarning(`State reconcile workflow-ledger pass skipped: ${(error as Error).message}`);
+		const after = inspectRuntimeStateForHost(host);
+		return {
+			applied: actions.length > 0,
+			before,
+			after,
+			appliedCount: actions.length,
+			actions,
+		};
+	}
 	for (const wf of Object.values(wfLedger.workflows)) {
 		if (wf.status === "completed" || wf.status === "cancelled") {
 			const archived = reconcileTerminalWorkflowForHost(host, hooks, wf);
@@ -470,7 +504,13 @@ export async function reconcileRuntimeStateForHost(
 			});
 		}
 
-		const liveWf = ownWorkflow(readWorkflowLedger(host.paths), wf.id);
+		let liveWf: ReturnType<typeof ownWorkflow>;
+		try {
+			liveWf = ownWorkflow(readWorkflowLedger(host.paths, { strict: true }), wf.id);
+		} catch (error) {
+			host.onWarning(`State reconcile skipped quiescence check for ${wf.id}: ${(error as Error).message}`);
+			continue;
+		}
 		if (liveWf && liveWf.status === "running" && isWorkflowQuiescent(liveWf) && !hasPendingExternal(host, liveWf)) {
 			try {
 				host.markWorkflowEffectInFlight?.(wf.id, liveWf.owner, true);

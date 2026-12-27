@@ -1336,7 +1336,14 @@ export async function sweepTemporaryPoolsForHost(
 								(poolBy(checkTeam, n.target)?.name === currentPool.name || checkMemberSet.has(n.target))),
 					);
 				});
-			if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows, freshTeam, memberSet)) continue;
+			let liveWorkflowsForCheck: ReturnType<typeof readWorkflowLedger>["workflows"];
+			try {
+				liveWorkflowsForCheck = readWorkflowLedger(host.paths, { strict: true }).workflows;
+			} catch {
+				// Fail closed: never dissolve a temporary pool while workflows.json is unreadable.
+				continue;
+			}
+			if (poolInLiveWorkflow(liveWorkflowsForCheck, freshTeam, memberSet)) continue;
 
 			const candidateMembers = currentPool.members.filter((m) => Boolean(freshTeam.members[m]));
 			if (candidateMembers.length === 0) {
@@ -1357,7 +1364,14 @@ export async function sweepTemporaryPoolsForHost(
 					const liveLedger = readTaskLedger(host.paths);
 					if (countWaitingPoolTasks(liveLedger, livePool.name) > 0) return;
 					const liveMemberSet = new Set(livePool.members);
-					if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows, disk, liveMemberSet)) return;
+					try {
+						if (poolInLiveWorkflow(readWorkflowLedger(host.paths, { strict: true }).workflows, disk, liveMemberSet)) {
+							return;
+						}
+					} catch {
+						// Fail closed inside the lock when workflows.json cannot be read.
+						return;
+					}
 					dissolvePoolRecord(disk, livePool.name);
 					alignPools(disk);
 					saveTeamNow(host.paths, disk);
@@ -1402,7 +1416,7 @@ export async function sweepTemporaryPoolsForHost(
 					if ([...liveLedger.values()].some((t) => liveMemberSet.has(t.target))) {
 						throw new Error(`temporary pool "${currentPool.name}" member received open task(s); auto-dissolve skipped`);
 					}
-					if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows, disk, liveMemberSet)) {
+					if (poolInLiveWorkflow(readWorkflowLedger(host.paths, { strict: true }).workflows, disk, liveMemberSet)) {
 						throw new Error(`temporary pool "${currentPool.name}" referenced by live workflow; auto-dissolve skipped`);
 					}
 					// Never spawn `git worktree list` inside `withStateLock`; read persisted `worktree-index/*.json` directly.

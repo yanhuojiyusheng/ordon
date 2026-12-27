@@ -1,5 +1,6 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { WF_NOT_FOUND_PREFIX } from "../../workflow/graph-engine.js";
+import { WORKFLOW_LEDGER_UNREADABLE_PREFIX } from "../../workflow/graph-store.js";
 import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../../workflow/member-profile.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { TASK_LEDGER_UNREADABLE_PREFIX, TASK_NOT_FOUND_PREFIX } from "../../workflow/runtime-tasks.js";
@@ -30,7 +31,8 @@ export function createGetWfTool(
 				text.startsWith(PROFILE_NOT_FOUND_PREFIX) ||
 				text.startsWith(PROFILE_DIRECT_CHAIN_PREFIX) ||
 				text.startsWith(WF_DEFINITION_REFUSED_PREFIX);
-			const unreadable = text.startsWith(TASK_LEDGER_UNREADABLE_PREFIX);
+			const unreadable =
+				text.startsWith(TASK_LEDGER_UNREADABLE_PREFIX) || text.startsWith(WORKFLOW_LEDGER_UNREADABLE_PREFIX);
 			const effectiveSection =
 				wfIds?.length
 					? "batch"
