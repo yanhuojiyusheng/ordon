@@ -21,13 +21,32 @@ import {
 } from "./member-tasks-worker.ts";
 
 const WORKER_IDLE_TIMEOUT_MS = 60_000;
+/** Default per-request timeout for off-thread Git-probing `get_wf` queries before recycling a wedged worker. */
+export const DEFAULT_MEMBER_TASKS_WORKER_TIMEOUT_MS = 20_000;
+/** Default maximum concurrent/queued off-thread `get_wf` requests per Rack process before applying backpressure. */
+export const DEFAULT_MEMBER_TASKS_MAX_PENDING_JOBS = 16;
+
+export interface ReadMemberTasksAsyncOptions {
+	/** Per-request timeout in ms before recycling the wedged worker (default `DEFAULT_MEMBER_TASKS_WORKER_TIMEOUT_MS`). */
+	timeoutMs?: number;
+	/** Maximum queued/in-flight off-thread requests allowed simultaneously (default `DEFAULT_MEMBER_TASKS_MAX_PENDING_JOBS`). */
+	maxPendingJobs?: number;
+	/** Optional worker script URL override (used by tests to simulate slow/wedged workers cleanly). */
+	workerUrl?: URL;
+}
 
 interface PendingWorkerJob {
+	id: number;
+	wireRequest: MemberTasksWorkerRequest;
+	deadlineAt: number;
+	timeoutMs: number;
+	timer: ReturnType<typeof setTimeout>;
 	resolve: (result: MemberTasksWorkerResult) => void;
 	reject: (error: Error) => void;
 }
 
 let activeWorker: Worker | undefined;
+let activeWorkerUrl: URL | undefined;
 let workerSeq = 0;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 const pendingJobs = new Map<number, PendingWorkerJob>();
@@ -75,9 +94,36 @@ export class MemberTasksWorkerDisposedError extends Error {
 	}
 }
 
+/** Thrown when an off-thread `get_wf` query exceeds its timeout budget and triggers worker recycling. */
+export class MemberTasksWorkerTimeoutError extends Error {
+	readonly timeoutMs: number;
+
+	constructor(timeoutMs: number) {
+		super(
+			`get_wf off-thread query timed out after ${timeoutMs}ms (worker recycled); retry or narrow the query (e.g. omit include: ["integration"]).`,
+		);
+		this.name = "MemberTasksWorkerTimeoutError";
+		this.timeoutMs = timeoutMs;
+	}
+}
+
+/** Thrown when the off-thread `get_wf` worker queue reaches its backpressure limit (`maxPendingJobs`). */
+export class MemberTasksWorkerQueueFullError extends Error {
+	readonly maxPendingJobs: number;
+
+	constructor(pendingCount: number, maxPendingJobs: number) {
+		super(
+			`get_wf off-thread worker queue is full (${pendingCount}/${maxPendingJobs} pending Git-probing requests); retry shortly or narrow the query.`,
+		);
+		this.name = "MemberTasksWorkerQueueFullError";
+		this.maxPendingJobs = maxPendingJobs;
+	}
+}
+
 function failAllPending(reason: string, disposed = false): void {
 	for (const [id, job] of pendingJobs) {
 		pendingJobs.delete(id);
+		clearTimeout(job.timer);
 		job.reject(disposed ? new MemberTasksWorkerDisposedError(reason) : new Error(reason));
 	}
 }
@@ -134,46 +180,114 @@ export function buildMemberTasksWorkerExecArgv(
 	return out;
 }
 
-function ensureWorker(): Worker {
-	if (activeWorker) return activeWorker;
+function defaultWorkerUrl(): URL {
 	const workerFile = import.meta.url.endsWith(".js") ? "./member-tasks-worker.js" : "./member-tasks-worker.ts";
-	const workerUrl = new URL(workerFile, import.meta.url);
-	const execArgv = buildMemberTasksWorkerExecArgv(workerFile);
-	const worker = new Worker(workerUrl, { execArgv });
+	return new URL(workerFile, import.meta.url);
+}
+
+function ensureWorker(workerUrlOverride?: URL): Worker {
+	const targetUrl = workerUrlOverride ?? defaultWorkerUrl();
+	if (activeWorker && activeWorkerUrl?.href === targetUrl.href) return activeWorker;
+	if (activeWorker && pendingJobs.size === 0) {
+		const prev = activeWorker;
+		activeWorker = undefined;
+		activeWorkerUrl = undefined;
+		clearIdleTimer();
+		void prev.terminate().catch(() => {});
+	}
+	if (activeWorker) return activeWorker;
+	const execArgv = buildMemberTasksWorkerExecArgv(targetUrl.pathname);
+	const worker = new Worker(targetUrl, { execArgv });
 	worker.unref();
 	worker.on("message", (msg: { id: number; ok: boolean; result?: MemberTasksWorkerResult; error?: string }) => {
+		if (activeWorker !== worker) return;
 		const job = pendingJobs.get(msg.id);
 		if (!job) return;
 		pendingJobs.delete(msg.id);
+		clearTimeout(job.timer);
 		if (msg.ok && msg.result) job.resolve(msg.result);
 		else job.reject(new Error(msg.error ?? "member-tasks worker failed"));
 		scheduleIdleTerminate();
 	});
 	worker.on("error", (err) => {
-		if (activeWorker === worker) activeWorker = undefined;
+		if (activeWorker !== worker) return;
+		activeWorker = undefined;
+		activeWorkerUrl = undefined;
 		clearIdleTimer();
 		failAllPending(err instanceof Error ? err.message : String(err));
 	});
 	worker.on("exit", (code) => {
-		if (activeWorker === worker) activeWorker = undefined;
+		if (activeWorker !== worker) return;
+		activeWorker = undefined;
+		activeWorkerUrl = undefined;
 		clearIdleTimer();
 		if (pendingJobs.size > 0) failAllPending(`member-tasks worker exited with code ${code}`);
 	});
 	activeWorker = worker;
+	activeWorkerUrl = targetUrl;
 	return worker;
+}
+
+/**
+ * Recycle a wedged worker after a job times out, then re-dispatch any still-valid sibling jobs queued
+ * behind it onto a fresh worker so one slow Git probe never starves other members in the same Rack.
+ */
+function recycleWorkerAfterTimeout(workerUrlOverride?: URL): void {
+	clearIdleTimer();
+	const wedged = activeWorker;
+	activeWorker = undefined;
+	activeWorkerUrl = undefined;
+	if (wedged) {
+		void wedged.terminate().catch(() => {});
+	}
+	const now = Date.now();
+	const survivors: PendingWorkerJob[] = [];
+	for (const [id, job] of pendingJobs) {
+		if (job.deadlineAt <= now) {
+			pendingJobs.delete(id);
+			clearTimeout(job.timer);
+			job.reject(new MemberTasksWorkerTimeoutError(job.timeoutMs));
+		} else {
+			survivors.push(job);
+		}
+	}
+	if (survivors.length === 0) return;
+	let fresh: Worker;
+	try {
+		fresh = ensureWorker(workerUrlOverride);
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		failAllPending(`member-tasks worker restart failed: ${msg}`);
+		return;
+	}
+	for (const job of survivors) {
+		fresh.postMessage({ id: job.id, request: job.wireRequest });
+	}
 }
 
 /**
  * Execute a member `get_wf` disk read asynchronously.
  *
- * Offloads Git-probing queries to the background worker thread and syncs any refreshed `changes`
- * baseline back into the main thread tracker; automatically falls back to inline execution if the
- * worker fails to boot or exits mid-flight.
+ * Offloads Git-probing queries to the background worker thread with per-request timeout + worker recycling
+ * and bounded queue backpressure, syncing refreshed `changes` baselines back only when updated on the same
+ * epoch; falls back to inline execution only on unexpected worker boot/crash errors (never on dispose,
+ * timeout, or queue-full backpressure).
  */
-export async function readMemberTasksAsync(request: MemberTasksWorkerRequest): Promise<string> {
+export async function readMemberTasksAsync(
+	request: MemberTasksWorkerRequest,
+	options: ReadMemberTasksAsyncOptions = {},
+): Promise<string> {
 	if (!shouldOffloadMemberTaskQuery(request)) {
 		return runMemberTasksRequest(request).text;
 	}
+	const maxPendingJobs = Math.max(
+		1,
+		Math.floor(options.maxPendingJobs ?? DEFAULT_MEMBER_TASKS_MAX_PENDING_JOBS),
+	);
+	if (pendingJobs.size >= maxPendingJobs) {
+		throw new MemberTasksWorkerQueueFullError(pendingJobs.size, maxPendingJobs);
+	}
+	const timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? DEFAULT_MEMBER_TASKS_WORKER_TIMEOUT_MS));
 	const startEpoch = getDiskMemberWfChangesEpoch(request.stewardRoot, request.memberName);
 	const prevChangesBaseline = getDiskMemberWfChangesBaseline(request.stewardRoot, request.memberName);
 	const wireRequest: MemberTasksWorkerRequest = {
@@ -182,10 +296,19 @@ export async function readMemberTasksAsync(request: MemberTasksWorkerRequest): P
 	};
 	try {
 		clearIdleTimer();
-		const worker = ensureWorker();
+		const worker = ensureWorker(options.workerUrl);
 		const id = ++workerSeq;
+		const deadlineAt = Date.now() + timeoutMs;
 		const result = await new Promise<MemberTasksWorkerResult>((resolve, reject) => {
-			pendingJobs.set(id, { resolve, reject });
+			const timer = setTimeout(() => {
+				const timedOut = pendingJobs.get(id);
+				if (!timedOut) return;
+				pendingJobs.delete(id);
+				timedOut.reject(new MemberTasksWorkerTimeoutError(timeoutMs));
+				recycleWorkerAfterTimeout(options.workerUrl);
+			}, timeoutMs);
+			timer.unref();
+			pendingJobs.set(id, { id, wireRequest, deadlineAt, timeoutMs, timer, resolve, reject });
 			worker.postMessage({ id, request: wireRequest });
 		});
 		if (
@@ -197,12 +320,22 @@ export async function readMemberTasksAsync(request: MemberTasksWorkerRequest): P
 		}
 		return result.text;
 	} catch (error) {
-		// On deliberate shutdown/dispose, fail fast instead of synchronously re-running blocking Git probes on the main thread.
-		if (error instanceof MemberTasksWorkerDisposedError) {
+		// On deliberate shutdown, timeout, or queue overflow, fail fast instead of synchronously re-running
+		// blocking Git probes on the Rack main thread.
+		if (
+			error instanceof MemberTasksWorkerDisposedError ||
+			error instanceof MemberTasksWorkerTimeoutError ||
+			error instanceof MemberTasksWorkerQueueFullError
+		) {
 			throw error;
 		}
 		return runMemberTasksRequest(request).text;
 	}
+}
+
+/** Current count of queued/in-flight off-thread member-tasks queries (used by tests & diagnostics). */
+export function pendingMemberTasksWorkerJobs(): number {
+	return pendingJobs.size;
 }
 
 /** Whether the background member-tasks worker thread is currently live (used by tests to confirm off-thread execution). */
@@ -215,6 +348,7 @@ export async function disposeMemberTasksWorker(): Promise<void> {
 	clearIdleTimer();
 	const w = activeWorker;
 	activeWorker = undefined;
+	activeWorkerUrl = undefined;
 	failAllPending("member-tasks worker disposed", true);
 	if (w) {
 		await w.terminate().catch(() => {});

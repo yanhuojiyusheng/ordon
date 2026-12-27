@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { RackPool, RackProcess } from "../../src/rack/host.ts";
@@ -14,6 +15,9 @@ import {
 	disposeMemberTasksWorker,
 	isMemberTasksWorkerActive,
 	MemberTasksWorkerDisposedError,
+	MemberTasksWorkerQueueFullError,
+	MemberTasksWorkerTimeoutError,
+	pendingMemberTasksWorkerJobs,
 	readMemberTasksAsync,
 	shouldOffloadMemberTaskQuery,
 } from "../../src/rack/member-tasks-async.ts";
@@ -589,6 +593,58 @@ describe("member-tasks-async-worker-and-rpc-timeout", () => {
 			await expectDisposed;
 		} finally {
 			resetDiskMemberWfChangesBaseline(paths.root, "m1");
+			await disposeMemberTasksWorker();
+		}
+	});
+
+	it("recycles a wedged member-tasks worker on per-request timeout so sibling queued queries complete, and enforces maxPendingJobs backpressure", async () => {
+		const { dir, paths } = freshProject("member-tasks-timeout-queue");
+		// Tiny synthetic worker: hangs synchronously on taskId === "wf-hang", responds instantly for any other request.
+		const stubWorkerPath = join(dir, "stub-worker.mjs");
+		writeFileSync(
+			stubWorkerPath,
+			`import { parentPort } from "node:worker_threads";
+parentPort.on("message", (msg) => {
+	if (msg.request?.taskId === "wf-hang") {
+		const end = Date.now() + 30_000;
+		while (Date.now() < end) {}
+	}
+	parentPort.postMessage({ id: msg.id, ok: true, result: { text: "ok:" + (msg.request?.taskId ?? "all") } });
+});
+`,
+			"utf8",
+		);
+		const workerUrl = pathToFileURL(stubWorkerPath);
+		await disposeMemberTasksWorker();
+		try {
+			// 1) Launch a wedged head request (`wf-hang`) with a 120ms timeout + a sibling request (`wf-fast`) behind it.
+			//    Queue limit 2 rejects a 3rd concurrent request immediately with MemberTasksWorkerQueueFullError!
+			const wedgedPromise = readMemberTasksAsync(
+				{ stewardRoot: paths.root, memberName: "m1", role: "manager", taskId: "wf-hang" },
+				{ timeoutMs: 120, maxPendingJobs: 2, workerUrl },
+			);
+			const expectWedgedTimeout = expect(wedgedPromise).rejects.toBeInstanceOf(MemberTasksWorkerTimeoutError);
+
+			const siblingPromise = readMemberTasksAsync(
+				{ stewardRoot: paths.root, memberName: "m2", role: "manager", taskId: "wf-fast" },
+				{ timeoutMs: 5_000, maxPendingJobs: 2, workerUrl },
+			);
+			expect(pendingMemberTasksWorkerJobs()).toBe(2);
+
+			await expect(
+				readMemberTasksAsync(
+					{ stewardRoot: paths.root, memberName: "m3", role: "manager", taskId: "wf-overflow" },
+					{ timeoutMs: 5_000, maxPendingJobs: 2, workerUrl },
+				),
+			).rejects.toBeInstanceOf(MemberTasksWorkerQueueFullError);
+
+			// 2) Once `wf-hang` times out at ~120ms, the wedged worker is terminated/recycled and `wf-fast`
+			//    automatically re-dispatches on the fresh worker and completes cleanly!
+			await expectWedgedTimeout;
+			const siblingResult = await siblingPromise;
+			expect(siblingResult).toBe("ok:wf-fast");
+			expect(pendingMemberTasksWorkerJobs()).toBe(0);
+		} finally {
 			await disposeMemberTasksWorker();
 		}
 	});
