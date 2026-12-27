@@ -446,7 +446,9 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		// wfA: fresh observed check + separate self-report + eval [reported] pass + risk count + sibling overlap [derived] on shared.ts
 		expect(ready).toContain(`${wfAId} · Fix A`);
 		expect(ready).toContain("Writers: Yan(w1)");
-		expect(ready).toContain("Observed: ✓ vitest: 4 passed [worker] · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
+		expect(ready).toContain(
+			"Observed: ✓ review: Verified Fix A cleanly [reviewer] · ✓ vitest: 4 passed [worker] · Reported: ✓ pnpm vitest run a.test.ts (4 passed)",
+		);
 		expect(ready).toContain("Evaluation [reported]: pass (Rev(r1))");
 		expect(ready).toContain(`Sibling overlap [derived]: ${wfBId} (shared.ts)`);
 		expect(ready).toContain("(1 risk)");
@@ -460,14 +462,14 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		// Mutate wtA after the recorded runtime verification -> must flip from fresh PASS to STALE!
 		writeFileSync(join(wtA, "a.ts"), "export const a = 11;\n");
 		const staleReady = rt.getWfText("boss", { section: "ready" });
-		expect(staleReady).toContain("Observed: stale (1 prior run) · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
+		expect(staleReady).toContain("Observed: stale (2 prior runs) · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
 
 		// Manager-side disk reader (`readMemberTasksFromDisk`) uses the same shared dossier format when a manager owns workflows.
 		const diskView = readMemberTasksFromDisk(paths.root, "boss", "manager", undefined, 1, "ready");
 		expect(diskView).toContain("AWAITING SETTLEMENT (2)");
 		expect(diskView).not.toContain("MERGE READY");
 		expect(diskView).not.toContain("merge: true");
-		expect(diskView).toContain("Observed: stale (1 prior run) · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
+		expect(diskView).toContain("Observed: stale (2 prior runs) · Reported: ✓ pnpm vitest run a.test.ts (4 passed)");
 		expect(diskView).toContain("Observed: none · Reported: ✓ pnpm vitest run b.test.ts (3 passed)");
 	});
 

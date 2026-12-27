@@ -846,7 +846,7 @@ describe("unified v3 workflow engine E2E", () => {
 		const diskAfterRound2 = readMemberTasksFromDisk(h.paths.root, "w1", "worker", wfId, 1);
 		for (const view of [hostAfterRound2, diskAfterRound2]) {
 			expect(view).toContain("Previous rounds: #1 (awaiting_settlement)");
-			expect(view).toContain('prior stale  3 stale runs (pass detail="full" to expand)');
+			expect(view).toContain('prior stale  4 stale runs (pass detail="full" to expand)');
 		}
 		const hostAfterRound2Full = h.rt.getWfText("boss", { wfId, detail: "full" });
 		const diskAfterRound2Full = readMemberTasksFromDisk(

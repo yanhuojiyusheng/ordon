@@ -500,7 +500,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 						isError: true,
 					};
 				}
-				const existingRecord = runtime.worktreeOf(taskId);
+				const existingRecord = runtime.worktreeOf?.(taskId);
 				const isSnapshotMerge = Boolean(
 					snapshotParam || (existingRecord && isSnapshotWorktree(existingRecord)) || taskId.startsWith("snap-"),
 				);

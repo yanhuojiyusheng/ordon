@@ -27,7 +27,7 @@ const ROOT = fileURLToPath(new URL("../../", import.meta.url));
  */
 const REGISTERED_LOCK_CALL_SITES: Readonly<Record<string, number>> = {
 	"extension/commands.ts": 1,
-	"project/config.ts": 1,
+	"project/config.ts": 2,
 	"project/crash-log.ts": 1,
 	"project/paths.ts": 2,
 	"project/tmp-cleanup.ts": 1,
