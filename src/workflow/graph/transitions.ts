@@ -2494,6 +2494,7 @@ export function revertCancelWorkflowInLock(
 	preCancelSnapshot: GraphWorkflowRecord,
 	cancelledTaskIds: ReadonlySet<string>,
 ): void {
+	const cancelledAt = live.updatedAt;
 	live.status = preCancelSnapshot.status;
 	live.updatedAt = preCancelSnapshot.updatedAt;
 	// Restore workflow-level pending runtime state deleted by applyCancelWorkflowInLock, excluding draining entries
@@ -2518,15 +2519,8 @@ export function revertCancelWorkflowInLock(
 		const cur = live.nodes[nid];
 		if (!cur) continue;
 		// Tasks that really were cancelled keep their terminal binding; every other node returns to its pre-cancel state.
-		if (cur.taskId && cancelledTaskIds.has(cur.taskId)) continue;
-		const cancelledDrainTasks = cancelledDrainTasksByNode.get(nid);
-		if (cancelledDrainTasks && !isTerminalNodeState(prev.state)) {
-			for (const taskId of cancelledDrainTasks) {
-				finalizeNodeAttempt(cur, taskId, { status: "cancelled", finishedAt: cur.updatedAt, executor: cur.assignedMember });
-			}
-			continue;
-		}
-		if (!isTerminalNodeState(prev.state)) {
+		const currentTaskCancelled = Boolean(cur.taskId && cancelledTaskIds.has(cur.taskId));
+		if (!currentTaskCancelled && !isTerminalNodeState(prev.state)) {
 			cur.state = prev.state;
 			if (prev.blockReason !== undefined) cur.blockReason = prev.blockReason;
 			else delete cur.blockReason;
@@ -2535,6 +2529,14 @@ export function revertCancelWorkflowInLock(
 			else delete cur.pendingHandoff;
 			if (prev.attempts) cur.attempts = structuredClone(prev.attempts);
 			else delete cur.attempts;
+		}
+		// Detached draining tasks that really were cancelled stay cancelled in attempts even when the node itself is
+		// restored, kept terminal, or later re-entered with another bound task.
+		const cancelledDrainTasks = cancelledDrainTasksByNode.get(nid);
+		if (cancelledDrainTasks) {
+			for (const taskId of cancelledDrainTasks) {
+				finalizeNodeAttempt(cur, taskId, { status: "cancelled", finishedAt: cancelledAt });
+			}
 		}
 	}
 }

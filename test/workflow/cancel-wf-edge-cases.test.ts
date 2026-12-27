@@ -416,4 +416,105 @@ describe("cancel-wf-refused-step-task", () => {
 		expect(live.drainingTasks, "a cancelled draining task must not be restored").toEqual([pre.drainingTasks![1]]);
 		gates.get("w1")?.({ status: "failed", text: "aborted" });
 	});
+
+	it("restores a detached draining sibling node on partial cancel rollback", async () => {
+		const { dir, paths } = prepareProject("steward-cancel-rollback-draining-sibling-");
+		const gates = new Map<string, (outcome: GateOutcome) => void>();
+		const rt = makeRuntime(dir, "sess-drain-sibling", gates, { start: true });
+		const created = await rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await waitFor(() => gates.has("w1"), 10_000, "w1 running");
+		const base = readWorkflowLedger(paths).workflows[wfId]!;
+		const liveTask = base.nodes.step!.taskId!;
+		const pre: GraphWorkflowRecord = structuredClone(base);
+		const sibling = structuredClone(pre.nodes.step!);
+		sibling.id = "sibling";
+		sibling.state = "waiting";
+		delete sibling.taskId;
+		delete sibling.assignedMember;
+		delete sibling.pendingHandoff;
+		sibling.historyTaskIds = ["drain-cancelled"];
+		sibling.attempts = [
+			{ attempt: 1, taskId: "drain-cancelled", bindingVersion: 1, boundTarget: "w1", executor: "w1", status: "running", startedAt: 90 },
+		];
+		sibling.updatedAt = 88;
+		pre.nodes.sibling = sibling;
+		pre.nodeOrder = [...pre.nodeOrder, "sibling"];
+		pre.drainingTasks = [
+			{ taskId: "drain-cancelled", nodeId: "sibling", reworkTargetNodeId: "step", reworkActivation: 1, startedAt: 91 },
+		];
+
+		const live = structuredClone(pre);
+		applyCancelWorkflowInLock(live, "cancel reason", () => true, 999);
+		// The detached drain task cancelled successfully; the live step task cancellation failed.
+		revertCancelWorkflowInLock(live, pre, new Set(["drain-cancelled"]));
+
+		expect(live.status).toBe("running");
+		expect(live.drainingTasks, "a cancelled draining task must not be restored").toBeUndefined();
+		expect(live.nodes.sibling!.state, "a detached draining sibling returns to its pre-cancel waiting state").toBe("waiting");
+		expect(live.nodes.sibling!.blockReason).toBeUndefined();
+		expect(live.nodes.sibling!.updatedAt).toBe(88);
+		expect(live.nodes.sibling!.attempts?.[0]).toMatchObject({ taskId: "drain-cancelled", status: "cancelled", finishedAt: 999, executor: "w1" });
+		expect(live.nodes.step!.state).toBe("running");
+		expect(live.nodes.step!.attempts?.find((a) => a.taskId === liveTask)?.status).toBe("running");
+		gates.get("w1")?.({ status: "failed", text: "aborted" });
+	});
+
+	it("handles a re-entered node with a new bound task when a prior draining task was cancelled", async () => {
+		const { dir, paths } = prepareProject("steward-cancel-rollback-reentered-");
+		const gates = new Map<string, (outcome: GateOutcome) => void>();
+		const rt = makeRuntime(dir, "sess-reentered", gates, { start: true });
+		const created = await rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await waitFor(() => gates.has("w1"), 10_000, "w1 running");
+		const base = readWorkflowLedger(paths).workflows[wfId]!;
+		const pre: GraphWorkflowRecord = structuredClone(base);
+		pre.nodes.step!.taskId = "new-task";
+		pre.nodes.step!.attempts = [
+			{ attempt: 1, taskId: "drain-old", bindingVersion: 1, boundTarget: "w1", executor: "w1", status: "running", startedAt: 90 },
+			{ attempt: 2, taskId: "new-task", bindingVersion: 1, boundTarget: "w1", executor: "w2", status: "running", startedAt: 110 },
+		];
+		pre.nodes.step!.pendingHandoff = {
+			fromTaskId: "new-task",
+			fromExecutor: "w2",
+			toTarget: "w1",
+			toBindingVersion: 2,
+			requestedAt: 111,
+		};
+		pre.drainingTasks = [
+			{ taskId: "drain-old", nodeId: "step", reworkTargetNodeId: "step", reworkActivation: 1, startedAt: 91 },
+		];
+
+		// Case A: the new bound task is also really cancelled — the node keeps its cancelled binding, but the old
+		// cancelled draining task must still be finalized in attempts.
+		const bothCancelled = structuredClone(pre);
+		applyCancelWorkflowInLock(bothCancelled, "cancel reason", () => true, 999);
+		revertCancelWorkflowInLock(bothCancelled, pre, new Set(["drain-old", "new-task"]));
+		expect(bothCancelled.nodes.step!.state).toBe("cancelled");
+		expect(bothCancelled.nodes.step!.pendingHandoff).toBeUndefined();
+		expect(bothCancelled.nodes.step!.attempts?.find((a) => a.taskId === "drain-old")).toMatchObject({
+			status: "cancelled",
+			finishedAt: 999,
+			executor: "w1",
+		});
+		expect(bothCancelled.nodes.step!.attempts?.find((a) => a.taskId === "new-task")?.status).toBe("cancelled");
+
+		// Case B: cancel of the new bound task was refused — the node restores its pre-cancel state while the old
+		// cancelled draining task stays finalized as cancelled.
+		const newTaskKept = structuredClone(pre);
+		applyCancelWorkflowInLock(newTaskKept, "cancel reason", () => true, 999);
+		revertCancelWorkflowInLock(newTaskKept, pre, new Set(["drain-old"]));
+		expect(newTaskKept.nodes.step!.state).toBe("running");
+		expect(newTaskKept.nodes.step!.pendingHandoff).toEqual(pre.nodes.step!.pendingHandoff);
+		expect(newTaskKept.nodes.step!.attempts?.find((a) => a.taskId === "drain-old")).toMatchObject({
+			status: "cancelled",
+			finishedAt: 999,
+			executor: "w1",
+		});
+		expect(newTaskKept.nodes.step!.attempts?.find((a) => a.taskId === "new-task")?.status).toBe("running");
+		expect(newTaskKept.drainingTasks).toBeUndefined();
+		gates.get("w1")?.({ status: "failed", text: "aborted" });
+	});
 });
