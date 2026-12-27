@@ -870,5 +870,26 @@ describe("worker experimental scratch worktrees", () => {
 		expect(wt.dirtyProjectFiles(repo).files).toEqual([]);
 		expect(wt.pendingGitState(repo)).toBeUndefined();
 		expect(existsSync(conflict.path)).toBe(true);
+
+		// 4) A cherry-pick failure without unmerged files (the target already contains the identical change, so the pick
+		// is empty) rolls back cleanly and keeps Git's raw reason, but must not be reported as a conflict.
+		const empty = makeWf("wf-linear-empty-pick");
+		writeFileSync(join(empty.path, "already.ts"), "export const already = 1;\n");
+		gitIn(empty.path, "add", "already.ts");
+		gitIn(empty.path, "commit", "-m", "feat: already applied change");
+		writeFileSync(join(repo, "already.ts"), "export const already = 1;\n");
+		gitIn(repo, "add", "already.ts");
+		gitIn(repo, "commit", "-m", "feat: root already has the same change");
+		const rootBeforeEmpty = gitIn(repo, "rev-parse", "HEAD");
+		const emptyRes = rt.mergeWorktree("wf-linear-empty-pick", { strategy: "linear" });
+		expect(emptyRes.ok).toBe(false);
+		expect(emptyRes.conflictAborted).toBeUndefined();
+		expect(emptyRes.message).toMatch(/no unmerged files/i);
+		expect(emptyRes.message).not.toMatch(/cherry-pick conflict/i);
+		expect(emptyRes.message).toMatch(/empty|already|nothing to commit/i);
+		expect(gitIn(repo, "rev-parse", "HEAD")).toBe(rootBeforeEmpty);
+		expect(wt.dirtyProjectFiles(repo).files).toEqual([]);
+		expect(wt.pendingGitState(repo)).toBeUndefined();
+		expect(existsSync(empty.path)).toBe(true);
 	});
 });

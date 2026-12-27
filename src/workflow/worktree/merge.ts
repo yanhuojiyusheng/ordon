@@ -688,15 +688,26 @@ export function mergeWorktree(
 				const after = pendingState(targetDir);
 				const conflicting = after?.conflicting ?? [];
 				const filesNote = conflicting.length > 0 ? ` (${conflicting.join(", ")})` : "";
+				// A cherry-pick can also fail without any conflict (e.g. the change is already present, leaving an empty
+				// pick, or Git refuses the commit); only real unmerged entries justify conflict wording and conflictAborted.
+				const isConflict = conflicting.length > 0;
 				// Linear replay is atomic: any failure (first commit or mid-sequence) rolls the target back cleanly,
-				// so a conflict never leaves half-applied commits or an unfinished cherry-pick behind.
+				// so a failure never leaves half-applied commits or an unfinished cherry-pick behind.
 				if (rollbackLinear()) {
+					if (isConflict) {
+						return {
+							ok: false,
+							conflictAborted: true,
+							reason: `linear cherry-pick conflict on commit ${sha.slice(0, 7)} in ${targetLabel}${filesNote}${mergeNote}; rolled back cleanly to ${preOid.slice(0, 7)} (task branch ${record.branch} and worktree ${record.path} kept intact).\nraw output: ${detail}`,
+							reasonZh: `在${targetLabelZh}线性重放提交 ${sha.slice(0, 7)} 时发生冲突${filesNote}${mergeNoteZh}；已干净回滚至 ${preOid.slice(0, 7)}（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。\n原始信息：${detail}`,
+							conflicting,
+						};
+					}
 					return {
 						ok: false,
-						conflictAborted: true,
-						reason: `linear cherry-pick conflict on commit ${sha.slice(0, 7)} in ${targetLabel}${filesNote}${mergeNote}; rolled back cleanly to ${preOid.slice(0, 7)} (task branch ${record.branch} and worktree ${record.path} kept intact).\nraw output: ${detail}`,
-						reasonZh: `在${targetLabelZh}线性重放提交 ${sha.slice(0, 7)} 时发生冲突${filesNote}${mergeNoteZh}；已干净回滚至 ${preOid.slice(0, 7)}（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。\n原始信息：${detail}`,
-						conflicting,
+						reason: `linear cherry-pick failed on commit ${sha.slice(0, 7)} in ${targetLabel} with no unmerged files (for example the change is already present or Git rejected the pick); rolled back cleanly to ${preOid.slice(0, 7)} (task branch ${record.branch} and worktree ${record.path} kept intact).\nraw output: ${detail}`,
+						reasonZh: `在${targetLabelZh}线性重放提交 ${sha.slice(0, 7)} 时失败，没有未合并文件（例如该改动已存在或 Git 拒绝了该提交）；已干净回滚至 ${preOid.slice(0, 7)}（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。\n原始信息：${detail}`,
+						conflicting: [],
 					};
 				}
 				if (after) {
