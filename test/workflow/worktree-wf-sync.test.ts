@@ -356,6 +356,37 @@ describe("workflow worktree baseline sync (worktree action: sync)", () => {
 		expect(readFileSync(join(dir, "upstream-only.ts"), "utf8").trim()).toBe("export const u = 99;");
 	});
 
+	it("explicit worktree commit completing a pending sync merge refreshes baseSync like deliver (clears conflictPending and marks round checks fresh)", () => {
+		const dir = freshRepo("wf-commit-merge-basesync");
+		commitFile(dir, "conflict.ts", "export const line = 'base';\n", "base conflict file");
+		const runtime = createBootstrappedRuntime(dir);
+
+		const wfId = "wf-commit";
+		const wtCommit = wt.createWorktree({ root: dir, taskId: wfId, assigner: "boss" });
+		commitFile(wtCommit.path, "conflict.ts", "export const line = 'from-wf';\n", "wf edit");
+		seedWorkflow(dir, makeWorkflowRecord({ id: wfId, owner: "boss", ownerDepartment: "" }));
+		commitFile(dir, "conflict.ts", "export const line = 'from-main';\n", "main edit");
+
+		const kept = runtime.syncWorktree(wfId, { onConflict: "keep" });
+		expect(kept.conflictKept, `sync should keep the conflict: ${kept.message}`).toBe(true);
+		const pending = ownWorkflow(readWorkflowLedger(runtime.paths), wfId);
+		expect(pending?.baseSync?.conflictPending).toBe(true);
+		expect(serializeLiveWorkflowForJson(pending!, { now: Date.now() }).baseSync?.checksStale).toBe(true);
+
+		writeFileSync(join(wtCommit.path, "conflict.ts"), "export const line = 'resolved';\n", "utf8");
+		const committed = runtime.commitWorktree(wfId, "resolve sync conflict");
+		expect(committed.ok, committed.message).toBe(true);
+		expect(committed.mergeCompleted).toBe(true);
+		expect(wt.pendingGitState(wtCommit.path)).toBeUndefined();
+
+		const after = ownWorkflow(readWorkflowLedger(runtime.paths), wfId);
+		expect(after?.baseSync?.conflictPending, "an explicit merge-completing commit must clear conflictPending").toBeUndefined();
+		expect(after?.baseSync?.conflicting).toBeUndefined();
+		expect(after?.baseSync?.afterRound, "the merge landed inside round 1, so round 1 checks are fresh").toBe(0);
+		expect(after?.baseSync?.commit, "baseSync must point at the merge completion commit").toBe(committed.fullCommit?.slice(0, 8));
+		expect(serializeLiveWorkflowForJson(after!, { now: Date.now() }).baseSync?.checksStale).toBe(false);
+	});
+
 	it("isolates conflicts in batch sync and enforces Boss/Manager isomorphic authorization", async () => {
 		const dir = freshRepo("wf-sync-batch-authz");
 		commitFile(dir, "doc.md", "v1\n", "base doc");

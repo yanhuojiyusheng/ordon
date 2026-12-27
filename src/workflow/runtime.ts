@@ -190,7 +190,7 @@ import {
 	type WorktreeRecord,
 	type WorktreeShowOptions,
 } from "./worktree.js";
-import { WorktreeCoordinator } from "./worktree-coordinator.js";
+import { refreshWorkflowBaseSyncAfterMergeCompletion, WorktreeCoordinator } from "./worktree-coordinator.js";
 
 export type {
 	AssignedTaskRecord,
@@ -3410,6 +3410,17 @@ export class StewardRuntime {
 		options?: Parameters<WorktreeCoordinator["commitWorktree"]>[2],
 	): ReturnType<WorktreeCoordinator["commitWorktree"]> {
 		const result = this.worktrees.commitWorktree(taskId, message, options);
+		if (result.ok && result.mergeCompleted) {
+			// An explicit commit that completed a pending sync merge must refresh baseSync just like the deliver-path
+			// checkpoint: clear conflictPending and mark this round's gates fresh. The worktree id is the workflow id for
+			// shared wf-* worktrees; a step task's worktree carries its workflowId in rebindTaskIds.
+			refreshWorkflowBaseSyncAfterMergeCompletion(
+				this.paths,
+				[taskId, ...(options?.rebindTaskIds ?? [])],
+				result.fullCommit ?? result.commit,
+				(messageText) => this.options.onWarning?.(messageText),
+			);
+		}
 		if (result.ok) this.options.onChange?.();
 		return result;
 	}

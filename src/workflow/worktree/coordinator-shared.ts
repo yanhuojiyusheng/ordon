@@ -97,26 +97,45 @@ export function checkpointSharedWorktreeForStep(input: {
 		}
 	}
 	if (cp.mergeCompleted && workflowId && host.paths) {
-		try {
-			mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		refreshWorkflowBaseSyncAfterMergeCompletion(host.paths, [workflowId], cp.head, host.onWarning);
+	}
+}
+
+/**
+ * Refresh a workflow's `baseSync` metadata once a pending sync merge completes inside the current round. Shared by the
+ * deliver-path checkpoint commit and the explicit `worktree commit` path: clearing `conflictPending` / `conflicting` and
+ * moving the recorded commit to the merge commit marks this round's gates as fresh again (settlement summaries stop
+ * reporting CONFLICT PENDING). Workflow ids without a `baseSync` are ignored; a ledger write failure only warns.
+ */
+export function refreshWorkflowBaseSyncAfterMergeCompletion(
+	paths: Pick<StewardPaths, "workflows" | "locks">,
+	workflowIds: readonly string[],
+	head: string | undefined,
+	onWarning: (message: string) => void,
+): void {
+	const ids = [...new Set(workflowIds.filter((id) => Boolean(id?.trim())))];
+	if (ids.length === 0) return;
+	try {
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			const now = Date.now();
+			for (const workflowId of ids) {
 				const wf = ownWorkflow(ledger, workflowId);
-				if (!wf?.baseSync) return;
-				const now = Date.now();
+				if (!wf?.baseSync) continue;
 				wf.baseSync = {
 					branch: wf.baseSync.branch,
-					commit: cp.head ? cp.head.slice(0, 8) : wf.baseSync.commit,
+					commit: head ? head.slice(0, 8) : wf.baseSync.commit,
 					at: now,
 					// Merge completed inside the current round before any downstream gates run, so gates in this round are fresh.
 					afterRound: Math.min(wf.baseSync.afterRound, Math.max(0, wf.round - 1)),
 				};
 				wf.updatedAt = now;
 				markDirty();
-			});
-		} catch (error) {
-			host.onWarning(
-				`Workflow ${workflowId} baseSync metadata update after merge completion failed: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
+			}
+		});
+	} catch (error) {
+		onWarning(
+			`Workflow ${ids.join(", ")} baseSync metadata update after merge completion failed: ${error instanceof Error ? error.message : String(error)}`,
+		);
 	}
 }
 
