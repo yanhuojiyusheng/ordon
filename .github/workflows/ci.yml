@@ -23,6 +23,12 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - name: Build dist and verify release metadata
+        run: pnpm build && pnpm version:check
+      - name: Smoke-test compiled dist/rack without TypeScript stripping
+        run: >-
+          node --no-experimental-strip-types --check dist/rack/rack.js &&
+          node --no-experimental-strip-types -e "import { existsSync } from 'node:fs'; import { runMemberTasksRequest } from './dist/rack/member-tasks-worker.js'; if (typeof runMemberTasksRequest !== 'function') throw new Error('worker missing'); for (const f of ['dist/prompts/boss.md', 'dist/prompts/member.md', 'dist/prompts/manager.md']) { if (!existsSync(f)) throw new Error('missing ' + f); } console.log('dist/rack smoke ok');"
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'

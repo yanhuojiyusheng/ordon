@@ -12,6 +12,7 @@
 	"license": "MIT",
 	"files": [
 		"src",
+		"dist",
 		"LICENSE",
 		"README.md",
 		"README.zh-CN.md",
@@ -24,6 +25,7 @@
 	},
 	"scripts": {
 		"build": "node scripts/build.mjs",
+		"prepack": "pnpm build",
 		"check": "pnpm typecheck && pnpm lint && pnpm unit && pnpm check:docs && pnpm check:strip-types",
 		"check:fast": "pnpm typecheck:fast && pnpm lint && pnpm unit:changed",
 		"check:verbose": "node -e \"process.env.PI_UNIT_VERBOSE='1'; process.exitCode = require('node:child_process').spawnSync('pnpm check', { shell: true, stdio: 'inherit' }).status ?? 1\"",
