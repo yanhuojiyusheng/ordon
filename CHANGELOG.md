@@ -38,6 +38,7 @@
 
 ### Fixed
 
+- Refused blocked loop-unlock `update_wf({ extendCycles })` when the combined required retries plus already-spent runs would exceed the per-round `MAX_TOTAL_LOOP_RUNS` ceiling (`src/workflow/graph/update-wf-helpers.ts`), leaving the workflow state unchanged.
 - Manager capacity summaries no longer count other departments' staff as a manager's own direct staff while a manager seat is vacant.
 - Manager board receipts and tool hints now correctly say that a manager's own department board preview shows 400 characters instead of 800.
 - Suspending or dissolving an empty department is now refused while undelivered handover messages remain in it.

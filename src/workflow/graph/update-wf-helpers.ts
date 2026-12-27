@@ -22,7 +22,7 @@ import {
 import type { RuntimeHost } from "../runtime-types.js";
 import { parseWfNodeTarget } from "../wf-query-core.js";
 import { formatGateSummary } from "./context.js";
-import { edgeState, loopGroupState } from "./transitions.js";
+import { edgeState, loopGroupState, totalRoundLoopRuns } from "./transitions.js";
 
 const LEGACY_LOOP_BLOCK_RE = /^loop limit reached on ([^\s]+) -> ([^\s]+)\b/i;
 
@@ -296,6 +296,19 @@ export function resolveExtendCyclesPlan(
 	}
 
 	if (wf.status === "blocked") {
+		const requiredUnits = new Set<string>();
+		for (const edges of loopBlockedByNode.values()) {
+			for (const e of edges) requiredUnits.add(budgetUnitOf(e));
+		}
+		const roundSpent = totalRoundLoopRuns(wf);
+		const projectedRoundSpent = roundSpent + requiredUnits.size;
+		if (projectedRoundSpent > MAX_TOTAL_LOOP_RUNS) {
+			return {
+				ok: false,
+				status: "blocked",
+				message: `Refused: resuming ${requiredUnits.size} blocked loop retry unit(s) would reach ${projectedRoundSpent}/${MAX_TOTAL_LOOP_RUNS} loop runs in round #${wf.round} (${roundSpent} already spent); extendCycles cannot exceed the hard per-round ceiling. Start round #${wf.round + 1} via create_wf({ wfId: "${wf.id}", ... }) or cancel with finish_wf({ wfId: "${wf.id}", outcome: "cancelled" }).`,
+			};
+		}
 		const uncovered: string[] = [];
 		for (const [nodeId, edges] of loopBlockedByNode.entries()) {
 			for (const e of edges) {

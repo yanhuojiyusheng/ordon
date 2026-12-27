@@ -858,7 +858,7 @@ export function reenterLoop(
  * - If any queued entry exhausted its `max` budget, blocks the exhausted node(s) cleanly with a combined
  *   reason summarizing all sibling failures (without charging phantom runs to non-exhausted siblings).
  */
-function totalRoundLoopRuns(
+export function totalRoundLoopRuns(
 	wf: Pick<GraphWorkflowRecord, "edges" | "edgeStates" | "loopGroupStates" | "retiredLoopRuns">,
 ): number {
 	let sum = wf.retiredLoopRuns ?? 0;

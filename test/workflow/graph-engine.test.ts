@@ -14,6 +14,7 @@ import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
+import type { GraphNodeInput } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { parseWorkflowRef } from "../../src/workflow/wf-refs.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
@@ -4529,5 +4530,80 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		for (const id of mgrCreated.wfIds ?? []) {
 			await h.rt.finishWf("m1", { wfId: id, outcome: "cancelled" });
 		}
+	});
+});
+
+describe("blocked round-ceiling unlock guards", () => {
+	it("refuses plain and handoff blocked unlocks when required retries cannot fit the round ceiling without changing state", async () => {
+		const reviewerIds = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"];
+		const h = makeHarness(
+			"steward-ceiling-unlock-",
+			[
+				...reviewerIds.map((id, i) => ({ name: id, codename: `Rev${i + 1}`, role: "reviewer" as const })),
+				{ name: "s8", codename: "Rev8", role: "reviewer" as const },
+			],
+		);
+		const nodes: Record<string, GraphNodeInput> = { r: { run: ["node -e 'process.exit(0)'"] } };
+		for (const id of reviewerIds) nodes[id] = { target: id, goal: `Review ${id}`, readOnly: true };
+		const created = await h.rt.createWf("boss", {
+			nodes,
+			edges: [
+				`r -> {${reviewerIds.join(", ")}} (pass)`,
+				...reviewerIds.map((id) => `${id} -> r (fail, max=5)`),
+			],
+			output: reviewerIds,
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+		const spentRuns = () => {
+			const w = wf();
+			return reviewerIds.reduce((sum, id) => {
+				const edge = w.edges.find((e) => e.from === id && e.to === "r")!;
+				return sum + (w.edgeStates[edge.id]?.runs ?? 0);
+			}, 0);
+		};
+		const failAll = async (round: number) => {
+			for (const id of reviewerIds) await h.waitForMemberRunning(id);
+			for (const id of reviewerIds) {
+				expect(h.deliverAs(id, wf().nodes[id]!.taskId!, `${id} fail ${round}`, { verdict: "fail" }).ok).toBe(true);
+			}
+		};
+
+		await failAll(1);
+		await waitFor(() => spentRuns() === 7, 10_000, "round 1 spent 7 loop runs");
+		await failAll(2);
+		await waitFor(() => spentRuns() === 14, 10_000, "round 2 spent 14 loop runs");
+		await failAll(3);
+		await waitFor(() => wf().status === "blocked", 10_000, "round loop ceiling blocked");
+		expect(spentRuns()).toBe(14);
+		const promptsBefore = h.runPrompts.length;
+
+		// 1) Extending a single edge cannot fit the 7 required retries into the remaining 6 run capacity: refuse cleanly.
+		const refused = await h.rt.updateWf("boss", { wfId, extendCycles: { "s1 -> r": 1 } });
+		expect(refused.ok).toBe(false);
+		expect(refused.message).toContain("21/20");
+		expect(wf().status).toBe("blocked");
+		expect(spentRuns()).toBe(14);
+		for (const id of reviewerIds) expect(wf().nodes[id]!.state).toBe("blocked");
+		const s1Edge = wf().edges.find((e) => e.from === "s1" && e.to === "r")!;
+		expect(wf().edgeStates[s1Edge.id]?.extraMax).toBeUndefined();
+		expect(h.runPrompts.length).toBe(promptsBefore);
+
+		// 2) The handoff rebind path shares the same helper and must refuse identically.
+		const refusedHandoff = await h.rt.updateWf("boss", {
+			wfId,
+			nodeId: "s1",
+			target: "s8",
+			effective: "handoff",
+			extendCycles: { "s1 -> r": 1 },
+		});
+		expect(refusedHandoff.ok).toBe(false);
+		expect(refusedHandoff.message).toContain("21/20");
+		expect(wf().status).toBe("blocked");
+		expect(spentRuns()).toBe(14);
+		expect(wf().nodes.s1!.target).toBe("s1");
+		expect(wf().edgeStates[s1Edge.id]?.extraMax).toBeUndefined();
+		expect(h.runPrompts.length).toBe(promptsBefore);
 	});
 });
