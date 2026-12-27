@@ -20,7 +20,7 @@ import type {
 	ThinkingLevel,
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
-import type { BgTaskActionResult } from "./bg-tasks.js";
+import type { BgTaskActionResult, BgTaskView } from "./bg-tasks.js";
 import type { BoardMutationInput, BoardWriteMode } from "./board-edit.js";
 import type { DismissedFinding, TaskBrief, TaskPatchInput } from "./brief.js";
 import type { CapacityBgTaskView } from "./capacity.js";
@@ -744,6 +744,8 @@ export interface RuntimeHost {
 	runningBgTaskIdsOf(owner: string): string[];
 	/** Compact summaries of currently running `bg_task`s owned by `owner` for `[Capacity]` display. */
 	runningBgTasksOf(owner: string): CapacityBgTaskView[];
+	/** Running + most recent completed `bg_task` views owned by `owner` for decision-dashboard display. */
+	recentBgTasksOf(owner: string, maxCompleted?: number): BgTaskView[];
 	/** Terminal `bg_task` ids already inspected/cancelled by their owner, whose queued completion notices should be dropped. */
 	readonly acknowledgedBgTasks: ReadonlySet<string>;
 	/** Cancel all running `bg_task`s owned by `owner` (e.g. when a manager is suspended/fired). */

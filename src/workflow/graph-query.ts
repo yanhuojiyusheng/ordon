@@ -63,7 +63,7 @@ import {
 	resolveVisibleWorkflow,
 	synthesizeMemberExecution,
 } from "./wf-read-model.js";
-import { buildWfChangeSnapshot } from "./wf-changes.js";
+import { buildWfChangeSnapshot, summarizeDecisionChanges } from "./wf-changes.js";
 import {
 	applyJsonMaxCharsBudget,
 	applyTextMaxCharsBudget,
@@ -85,8 +85,10 @@ import {
 	parseWfNodeTarget,
 	partitionIntegrationCandidates,
 	renderArchivedWorkflowDetailText,
+	renderCompactDecisionsView,
 	renderCompactOverviewText,
 	renderCompactSingleWorkflowText,
+	renderDecisionSupplementalSections,
 	renderSingleWfNodeText,
 	validateWfIdSelection,
 	type WfIntegrationCandidate,
@@ -101,13 +103,16 @@ import {
 	serializeLiveWorkflowForJson,
 	relOutputPath as projectRelativePath,
 	type DescribeWorkflowSettlementOptions,
+	type GetWfJsonActiveMember,
 	type GetWfJsonCapabilities,
+	type GetWfJsonDecisionChangesSummary,
 	type GetWfJsonDepartment,
 	type GetWfJsonIntegrationPreview,
 	type GetWfJsonMember,
 	type GetWfJsonPool,
 	type GetWfJsonSnapshot,
 	type GetWfJsonTask,
+	type GetWfJsonVerificationRun,
 	type GetWfJsonWorkflow,
 } from "./wf-snapshot.js";
 import {
@@ -711,7 +716,7 @@ function buildHostOverviewJsonSnapshot(
 		};
 	});
 	const filteredDepartments =
-		section === "ready" || section === "decisions"
+		section === "ready"
 			? departments.filter((d) => d.readyOutputs > 0 || d.dirtyWorkingTree === true)
 			: departments;
 
@@ -808,6 +813,12 @@ function buildHostOverviewJsonSnapshot(
 		tasks.push(serializeTaskRecordForJson(rec, host.paths.projectRoot));
 	}
 
+	const verifications = section === "decisions" ? collectHostDecisionVerifications(host, actor, now) : [];
+	const activeMembers =
+		section === "decisions"
+			? collectHostDecisionActiveMembers(host, visibleMemberObjs, allocatedTaskByMember, now)
+			: [];
+
 	const gateSnap = hooks.acceptanceRunner?.gateQueueSnapshot();
 	const runtimeVersion = inspectRuntimeVersion();
 	return {
@@ -820,6 +831,8 @@ function buildHostOverviewJsonSnapshot(
 		...(omitRoster ? { capacity } : { pools, members, ...(options.includeCapacity ? { capacity } : {}) }),
 		departments: filteredDepartments,
 		tasks,
+		...(verifications.length > 0 ? { verifications } : {}),
+		...(activeMembers.length > 0 ? { activeMembers } : {}),
 		...(integrationPreview ? { integration: integrationPreview.json } : {}),
 		...(gateSnap
 			? {
@@ -832,6 +845,100 @@ function buildHostOverviewJsonSnapshot(
 				}
 			: {}),
 	};
+}
+
+function collectHostDecisionVerifications(
+	host: RuntimeHost,
+	actor: string,
+	now: number,
+): GetWfJsonVerificationRun[] {
+	return host.recentBgTasksOf(actor, 5).map((t) => {
+		const tree = t.taskId?.startsWith("snap-") ? host.worktreeOf(t.taskId)?.snapshotMeta?.treeSha : undefined;
+		const elapsedMs = Math.max(0, (t.status === "running" ? now : (t.finishedAt ?? now)) - t.startedAt);
+		const label = t.label?.trim() ? redactCommandSecrets(t.label.trim()) : undefined;
+		const command = t.command?.trim() ? redactCommandSecrets(t.command.trim()) : undefined;
+		const commit = (t.endCommit ?? t.startCommit)?.trim() || undefined;
+		return {
+			id: t.id,
+			status: t.status,
+			...(label ? { label } : {}),
+			...(command ? { command } : {}),
+			target: t.dirLabel || "root",
+			elapsedMs,
+			...(tree ? { tree } : {}),
+			...(commit ? { commit } : {}),
+			...(t.taintedByMerge ? { tainted: true } : {}),
+		};
+	});
+}
+
+function collectHostDecisionActiveMembers(
+	host: RuntimeHost,
+	visibleMemberObjs: readonly Member[],
+	allocatedTaskByMember: ReadonlyMap<string, string>,
+	now: number,
+): GetWfJsonActiveMember[] {
+	const out: GetWfJsonActiveMember[] = [];
+	for (const m of visibleMemberObjs) {
+		if (host.stoppingMembers.has(m.name) || host.pausedTarget(m.name)) continue;
+		const taskId = allocatedTaskByMember.get(m.name);
+		if (!taskId) continue;
+		const rec = host.assignedTasks.get(taskId);
+		const workflowId = rec?.workflowId?.trim() || undefined;
+		const startedAt = rec?.roundStartedAt ?? rec?.startedAt ?? rec?.createdAt;
+		const elapsedMs =
+			typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0
+				? Math.max(0, now - startedAt)
+				: undefined;
+		out.push({
+			name: m.name,
+			codename: host.codenameOf(m.name),
+			role: m.role,
+			...(m.department ? { department: m.department } : {}),
+			...(workflowId ? { workflowId } : {}),
+			taskId,
+			...(elapsedMs !== undefined ? { elapsedMs } : {}),
+		});
+	}
+	out.sort((a, b) => (b.elapsedMs ?? -1) - (a.elapsedMs ?? -1) || a.name.localeCompare(b.name));
+	return out;
+}
+
+function withHostVerificationsForTracker(
+	host: RuntimeHost,
+	actor: string,
+	now: number,
+	snap: GetWfJsonSnapshot,
+	precomputed?: readonly GetWfJsonVerificationRun[],
+): GetWfJsonSnapshot {
+	const verifications = precomputed ?? collectHostDecisionVerifications(host, actor, now);
+	return verifications.length > 0 ? { ...snap, verifications: [...verifications] } : snap;
+}
+
+function computeHostDecisionChanges(
+	host: RuntimeHost,
+	hooks: Pick<WorkflowEngineHooks, "getTaskText"> & Partial<Pick<WorkflowEngineHooks, "acceptanceRunner">>,
+	actor: string,
+	team: ReturnType<RuntimeHost["reload"]>,
+	ledger: ReturnType<typeof readWorkflowLedgerStrict>,
+	actorScope: ReturnType<typeof computeActorReadScope>,
+	now: number,
+	verifications: readonly GetWfJsonVerificationRun[],
+): GetWfJsonDecisionChangesSummary | undefined {
+	if (!host.wfChangesTracker) return undefined;
+	const lightSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
+		team,
+		ledger,
+		actorScope,
+		now,
+		includeSettlementDetails: false,
+	});
+	const curr = buildWfChangeSnapshot(withHostVerificationsForTracker(host, actor, now, lightSnap, verifications));
+	const prev = host.wfChangesTracker.get(actor);
+	host.wfChangesTracker.set(actor, curr);
+	if (!prev) return undefined;
+	const removedWfIds = Object.keys(prev.workflows).filter((id) => !Object.hasOwn(curr.workflows, id));
+	return summarizeDecisionChanges(prev, curr, buildArchivedWorkflowStatusMap(host, removedWfIds));
 }
 
 /** Structured scoped JSON snapshot for `get_wf({ format: "json" })` (Boss and host-side queries). */
@@ -1023,13 +1130,18 @@ function getWfJsonForHost(
 				host.wfChangesTracker?.set(actor, curr);
 			},
 			buildLightOverview: () =>
-				buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
-					team,
-					ledger,
-					actorScope,
+				withHostVerificationsForTracker(
+					host,
+					actor,
 					now,
-					includeSettlementDetails: false,
-				}),
+					buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
+						team,
+						ledger,
+						actorScope,
+						now,
+						includeSettlementDetails: false,
+					}),
+				),
 			buildFullOverview: () =>
 				buildHostOverviewJsonSnapshot(host, hooks, actor, isBoss ? "assigned" : "all", {
 					team,
@@ -1055,7 +1167,19 @@ function getWfJsonForHost(
 		includeDeliverableBodies: includeDeliverables,
 		detail,
 	});
-	if ((section === "assigned" || section === "all") && host.wfChangesTracker) {
+	if (section === "decisions") {
+		const changesSummary = computeHostDecisionChanges(
+			host,
+			hooks,
+			actor,
+			team,
+			ledger,
+			actorScope,
+			now,
+			snapshot.verifications ?? [],
+		);
+		if (changesSummary) snapshot.changesSummary = changesSummary;
+	} else if ((section === "assigned" || section === "all") && host.wfChangesTracker) {
 		// Never let `detail: "compact"` drop nodes/members/pools from the incremental changes baseline.
 		const baselineSnap =
 			detail === "compact"
@@ -1067,7 +1191,10 @@ function getWfJsonForHost(
 						includeSettlementDetails: false,
 					})
 				: snapshot;
-		host.wfChangesTracker.set(actor, buildWfChangeSnapshot(baselineSnap));
+		host.wfChangesTracker.set(
+			actor,
+			buildWfChangeSnapshot(withHostVerificationsForTracker(host, actor, now, baselineSnap)),
+		);
 	}
 	return applyJsonMaxCharsBudget(snapshot, maxChars);
 }
@@ -1388,16 +1515,41 @@ export function getWfTextForHost(
 			return hooks.getTaskText({ section });
 		}
 		if (detail === "compact") {
+			const now = Date.now();
 			const compactSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, section, {
 				team,
 				ledger,
 				actorScope,
-				now: Date.now(),
+				now,
 				includeSettlementDetails: true,
 				includeOutput: true,
 				detail: "standard",
 				includeCapacity: true,
 			});
+			if (section === "decisions") {
+				const changesSummary = computeHostDecisionChanges(
+					host,
+					hooks,
+					actor,
+					team,
+					ledger,
+					actorScope,
+					now,
+					compactSnap.verifications ?? [],
+				);
+				return applyTextMaxCharsBudget(
+					renderCompactDecisionsView({
+						workflows: compactSnap.workflows ?? [],
+						tasks: compactSnap.tasks,
+						departments: compactSnap.departments,
+						capacity: compactSnap.capacity,
+						verifications: compactSnap.verifications,
+						activeMembers: compactSnap.activeMembers,
+						changesSummary,
+					}),
+					maxChars,
+				);
+			}
 			return applyTextMaxCharsBudget(
 				renderCompactOverviewText({
 					workflows: compactSnap.workflows ?? [],
@@ -1417,7 +1569,37 @@ export function getWfTextForHost(
 					? host.listDepartmentDeliveryReports({ ownerDepartment: actorMember.department })
 					: [];
 		const deptOutputsBlock = formatDepartmentOutputsForReady(deptReports);
-		if (visibleWfs.length === 0 && !deptOutputsBlock) return applyTextMaxCharsBudget(baseReady, maxChars);
+		let supplementalBlocks: string[] = [];
+		if (section === "decisions") {
+			const now = Date.now();
+			const decisionSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, "decisions", {
+				team,
+				ledger,
+				actorScope,
+				now,
+				includeSettlementDetails: false,
+			});
+			const changesSummary = computeHostDecisionChanges(
+				host,
+				hooks,
+				actor,
+				team,
+				ledger,
+				actorScope,
+				now,
+				decisionSnap.verifications ?? [],
+			);
+			supplementalBlocks = renderDecisionSupplementalSections({
+				departments: decisionSnap.departments,
+				verifications: decisionSnap.verifications,
+				activeMembers: decisionSnap.activeMembers,
+				changesSummary,
+				includeDelivery: (decisionSnap.departments?.length ?? 0) > 0,
+			});
+		}
+		if (visibleWfs.length === 0 && !deptOutputsBlock && supplementalBlocks.length === 0) {
+			return applyTextMaxCharsBudget(baseReady, maxChars);
+		}
 		const header = section === "decisions" ? "[DECISIONS]" : "[READY]";
 		// Keep the task-level queue body from the standalone renderer, dropping its own header and trailing
 		// `[Capacity]` footer so the merged output carries one header and one capacity tail.
@@ -1469,7 +1651,7 @@ export function getWfTextForHost(
 			);
 			if (preview) wfLines.push("", preview.text);
 		}
-		const blocks = [taskQueue, wfLines.join("\n"), deptOutputsBlock].filter(Boolean);
+		const blocks = [taskQueue, wfLines.join("\n"), deptOutputsBlock, ...supplementalBlocks].filter(Boolean);
 		const out = blocks.length > 0 ? `${header}\n${blocks.join("\n\n")}${capTail}` : `${header}${capTail}`;
 		return applyTextMaxCharsBudget(out, maxChars);
 	}
@@ -1480,13 +1662,18 @@ export function getWfTextForHost(
 			return hooks.getTaskText({ section: "assigned" });
 		}
 		const now = Date.now();
-		const lightSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
-			team,
-			ledger,
-			actorScope,
+		const lightSnap = withHostVerificationsForTracker(
+			host,
+			actor,
 			now,
-			includeSettlementDetails: false,
-		});
+			buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
+				team,
+				ledger,
+				actorScope,
+				now,
+				includeSettlementDetails: false,
+			}),
+		);
 		const delta = executeWfChangesTextQuery({
 			lightSnap,
 			getPrev: () => host.wfChangesTracker?.get(actor),
@@ -1502,13 +1689,18 @@ export function getWfTextForHost(
 	if (detail === "compact" && host.taskStore.readFault === undefined) {
 		const now = Date.now();
 		if (section !== "changes" && host.wfChangesTracker) {
-			const lightSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
-				team,
-				ledger,
-				actorScope,
+			const lightSnap = withHostVerificationsForTracker(
+				host,
+				actor,
 				now,
-				includeSettlementDetails: false,
-			});
+				buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
+					team,
+					ledger,
+					actorScope,
+					now,
+					includeSettlementDetails: false,
+				}),
+			);
 			host.wfChangesTracker.set(actor, buildWfChangeSnapshot(lightSnap));
 		}
 		const compactSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
@@ -1545,13 +1737,19 @@ export function getWfTextForHost(
 		return baseView;
 	}
 	if (section !== "changes" && host.wfChangesTracker) {
-		const lightSnap = buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
-			team,
-			ledger,
-			actorScope,
-			now: Date.now(),
-			includeSettlementDetails: false,
-		});
+		const now = Date.now();
+		const lightSnap = withHostVerificationsForTracker(
+			host,
+			actor,
+			now,
+			buildHostOverviewJsonSnapshot(host, hooks, actor, "all", {
+				team,
+				ledger,
+				actorScope,
+				now,
+				includeSettlementDetails: false,
+			}),
+		);
 		host.wfChangesTracker.set(actor, buildWfChangeSnapshot(lightSnap));
 	}
 	const actorMember = actor === "boss" ? undefined : team.members[actor];

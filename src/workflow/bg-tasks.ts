@@ -1940,6 +1940,19 @@ export class BgTaskManager {
 		return { ...res, text: lines.join("\n") };
 	}
 
+	/** Return all running tasks plus up to `maxCompleted` most recent completed tasks owned by `owner` (read-only). */
+	recentViewsOf(owner: string, maxCompleted = 5): BgTaskView[] {
+		const mine = [...this.tasks.values()].filter((t) => t.owner === owner);
+		const running = mine
+			.filter((t) => t.status === "running")
+			.sort((a, b) => a.startedAt - b.startedAt);
+		const finished = mine
+			.filter((t) => t.status !== "running")
+			.sort((a, b) => (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt))
+			.slice(0, Math.max(0, maxCompleted));
+		return [...running, ...finished].map((t) => toView(t));
+	}
+
 	/** List running and recent background tasks scoped strictly to `owner`, refreshing live HEAD drift. */
 	list(owner: string): BgTaskActionResult {
 		const mine = [...this.tasks.values()]

@@ -549,7 +549,7 @@ export const bossGetWfParametersSchema = Type.Object({
 	section: Type.Optional(
 		Type.Enum(["all", "assigned", "changes", "plan", "ready", "decisions", "profiles", "capabilities"], {
 			description:
-				"Without wfId: assigned (default), changes (incremental diff since last overview/changes check; initializes baseline on first call), ready/decisions (batch settlement dossiers: diff, runtime vs reported checks, eval, drift & overlaps), plan, profiles, capabilities (live tool exposure & dynamic restrictions), or all",
+				'Without wfId: assigned (default), changes (incremental diff since last overview/decisions/changes check; initializes baseline on first call), ready (settlement dossiers: diff, runtime vs reported checks, eval, drift & overlaps), decisions (one-shot objective dashboard: TEAM, REQUIRES ATTENTION, all-dept DELIVERY, VERIFICATION bg_tasks, ACTIVE members & CHANGES SINCE LAST VIEW; pass detail="compact" for concise view), plan, profiles, capabilities (live tool exposure & dynamic restrictions), or all',
 		}),
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
@@ -599,7 +599,7 @@ export const memberGetWfParametersSchema = Type.Object({
 	section: Type.Optional(
 		Type.Enum(["all", "changes", "ready", "decisions", "profiles", "capabilities"], {
 			description:
-				"Without wfId: all (default), changes (incremental diff since last all/changes check; initializes baseline on first call), ready/decisions (managers: batch settlement dossiers), profiles, or capabilities (live tool exposure & dynamic restrictions)",
+				'Without wfId: all (default), changes (incremental diff since last all/decisions/changes check; initializes baseline on first call), ready (managers: settlement dossiers), decisions (managers: one-shot objective dashboard covering TEAM, REQUIRES ATTENTION, sub-dept DELIVERY, VERIFICATION, ACTIVE & CHANGES SINCE LAST VIEW; pass detail="compact" for concise view), profiles, or capabilities (live tool exposure & dynamic restrictions)',
 		}),
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),

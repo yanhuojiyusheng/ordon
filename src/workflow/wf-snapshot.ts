@@ -467,6 +467,41 @@ export interface GetWfJsonMissingWorkflow {
 	code: "NOT_FOUND" | "OUT_OF_SCOPE";
 }
 
+export interface GetWfJsonVerificationRun {
+	id: string;
+	status: "running" | "passed" | "failed" | "cancelled" | "timed_out";
+	label?: string;
+	command?: string;
+	/** Target identifier (`snap-*`, `wf-*`, or `dirLabel`). */
+	target: string;
+	elapsedMs: number;
+	/** Snapshot Git tree SHA (when targeting a `snap-*`). */
+	tree?: string;
+	/** Short Git commit SHA captured when the verification ran. */
+	commit?: string;
+	tainted?: boolean;
+}
+
+export interface GetWfJsonActiveMember {
+	name: string;
+	codename: string;
+	role: string;
+	taskId?: string;
+	workflowId?: string;
+	elapsedMs?: number;
+}
+
+export interface GetWfJsonDecisionChangesSummary {
+	deliveries: number;
+	newlyBlocked: number;
+	workflowsAdded: number;
+	workflowsRemoved: number;
+	workflowsUpdated: number;
+	departmentOutputsChanged: number;
+	verificationsCompleted: number;
+	lines: string[];
+}
+
 export interface GetWfJsonCapacity {
 	workersBusy: number;
 	workersTotal: number;
@@ -527,6 +562,12 @@ export interface GetWfJsonSnapshot {
 	members?: GetWfJsonMember[];
 	/** Visible open tasks in scope (excluding terminal/superseded/auto-closing ghost rows). */
 	tasks?: GetWfJsonTask[];
+	/** Running and recent background verification runs owned by the caller (populated in `section === "decisions"`). */
+	verifications?: GetWfJsonVerificationRun[];
+	/** Currently executing members in scope with task/workflow & elapsed time (populated in `section === "decisions"`). */
+	activeMembers?: GetWfJsonActiveMember[];
+	/** Compact objective delta summary since the caller's previous `get_wf` view (populated in `section === "decisions"` when changed). */
+	changesSummary?: GetWfJsonDecisionChangesSummary;
 	/** Boss/member plan view (populated when `section === "plan"`). */
 	plan?: {
 		root?: { taskId: string; title?: string; steps: GetWfJsonPlanStep[] };

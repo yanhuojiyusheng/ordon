@@ -44,7 +44,9 @@ import {
 	serializeLiveWorkflowForJson,
 	toCompactJsonWorkflow,
 	WF_DEFINITION_REFUSED_PREFIX,
+	type GetWfJsonActiveMember,
 	type GetWfJsonCapabilities,
+	type GetWfJsonDecisionChangesSummary,
 	type GetWfJsonDepartment,
 	type GetWfJsonIntegrationPreview,
 	type GetWfJsonIntegrationSkippedItem,
@@ -53,6 +55,7 @@ import {
 	type GetWfJsonPool,
 	type GetWfJsonSnapshot,
 	type GetWfJsonTask,
+	type GetWfJsonVerificationRun,
 	type GetWfJsonWorkflow,
 } from "./wf-snapshot.ts";
 import type { IntegrationPreviewResult } from "./worktree-integration-preview.ts";
@@ -561,6 +564,189 @@ export function renderCompactOverviewText(input: {
 		return "No actionable or in-flight workflows.";
 	}
 	return sections.join("\n\n");
+}
+
+function formatDecisionAgeMs(ms: number | undefined): string {
+	if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+	const sec = Math.floor(ms / 1_000);
+	if (sec < 60) return `${sec}s`;
+	const min = Math.floor(sec / 60);
+	if (min < 60) {
+		const rem = sec % 60;
+		return rem > 0 ? `${min}m${rem}s` : `${min}m`;
+	}
+	const hr = Math.floor(min / 60);
+	const remMin = min % 60;
+	return remMin > 0 ? `${hr}h${remMin}m` : `${hr}h`;
+}
+
+function formatDecisionDepartmentLine(d: GetWfJsonDepartment, nameWidth: number): string {
+	const nameCol = `${d.name}${d.temporary ? "[temp]" : ""}`.padEnd(nameWidth);
+	const parts: string[] = [`${d.readyOutputs} ready`];
+	const unknownCount = d.unknownUnitIds?.length ?? 0;
+	if (unknownCount > 0) parts.push(`${unknownCount} unknown`);
+	const staleCount = (d.units ?? []).filter((u) => u.confidence === "stale").length;
+	if (staleCount > 0) parts.push(`${staleCount} stale`);
+	if (d.dirtyWorkingTree) parts.push("dirty");
+	if (d.readyUnitIds.length > 0) {
+		const sample = d.readyUnitIds.slice(0, 3).join(", ") + (d.readyUnitIds.length > 3 ? `, +${d.readyUnitIds.length - 3}` : "");
+		parts.push(`(${sample})`);
+	}
+	return `  ${nameCol}  ${parts.join(" · ")}`;
+}
+
+function formatDecisionVerificationLines(verifications: readonly GetWfJsonVerificationRun[]): string[] {
+	if (verifications.length === 0) return [];
+	const idWidth = Math.max(5, ...verifications.map((v) => v.id.length));
+	return verifications.map((v) => {
+		const idCol = v.id.padEnd(idWidth);
+		const stCol = v.status.padEnd(9);
+		const detailParts: string[] = [];
+		if (v.status === "running") {
+			const age = formatDecisionAgeMs(v.elapsedMs);
+			if (age) detailParts.push(age);
+			detailParts.push(v.target);
+		} else {
+			detailParts.push(v.target);
+			if (v.tree) detailParts.push(`tree: ${v.tree.slice(0, 8)}`);
+			else if (v.commit) detailParts.push(`@${v.commit.slice(0, 8)}`);
+		}
+		if (v.tainted) detailParts.push("tainted");
+		if (v.label) detailParts.push(clipText(v.label, 32, "…"));
+		return `  ${idCol}  ${stCol}  ${detailParts.join(" · ")}`;
+	});
+}
+
+function formatDecisionActiveLines(activeMembers: readonly GetWfJsonActiveMember[]): string[] {
+	if (activeMembers.length === 0) return [];
+	const nameWidth = Math.max(6, ...activeMembers.map((m) => (m.codename || m.name).length));
+	return activeMembers.map((m) => {
+		const label = (m.codename || m.name).padEnd(nameWidth);
+		const work = m.workflowId ?? m.taskId ?? "active";
+		const age = formatDecisionAgeMs(m.elapsedMs);
+		return `  ${label}  ${work}${age ? `  ${age}` : ""}`;
+	});
+}
+
+/**
+ * Pure objective 6-section decision dashboard for `get_wf({ section: "decisions", detail: "compact" })`,
+ * shared symmetrically by Host and Rack: TEAM / REQUIRES ATTENTION / DELIVERY / VERIFICATION / ACTIVE /
+ * CHANGES SINCE LAST VIEW. Zero prescriptive coaching.
+ */
+export function renderCompactDecisionsView(input: {
+	workflows: readonly GetWfJsonWorkflow[];
+	tasks?: readonly GetWfJsonTask[];
+	departments?: readonly GetWfJsonDepartment[];
+	capacity?: GetWfJsonSnapshot["capacity"];
+	verifications?: readonly GetWfJsonVerificationRun[];
+	activeMembers?: readonly GetWfJsonActiveMember[];
+	changesSummary?: GetWfJsonDecisionChangesSummary;
+}): string {
+	const sections: string[] = [];
+
+	// 1) TEAM
+	if (input.capacity) {
+		const c = input.capacity;
+		const idle = Math.max(0, c.workersTotal - c.workersBusy);
+		const parts = [`${c.workersTotal} members · ${c.workersBusy} working · ${idle} idle`];
+		if (c.managersTotal > 0) parts.push(`managers ${c.managersActive}/${c.managersTotal}`);
+		if (c.poolQueued > 0) parts.push(`${c.poolQueued} queued`);
+		sections.push(`TEAM\n  ${parts.join(" · ")}`);
+	}
+
+	// 2) REQUIRES ATTENTION
+	const actionableWfs = input.workflows.filter((w) => w.status === "awaiting_settlement" || w.status === "blocked");
+	const actionableTasks = (input.tasks ?? []).filter(
+		(t) => t.target !== "boss" && (t.state === "pending_review" || Boolean(t.lastBlockerText)),
+	);
+	if (actionableWfs.length > 0 || actionableTasks.length > 0) {
+		const lines = ["REQUIRES ATTENTION"];
+		for (const raw of actionableWfs) {
+			const w = toCompactJsonWorkflow(raw);
+			const rev = w.currentRevision?.rev ? `@${w.currentRevision.rev}` : "";
+			if (w.status === "blocked") {
+				const reason = w.blocker ? clipText(w.blocker, 68, "…") : "blocked";
+				lines.push(`  ${w.id}  blocked${rev}  ${reason}`);
+			} else {
+				const parts: string[] = [];
+				if (w.diffSummary) parts.push(w.diffSummary);
+				if (w.verdict) parts.push(`eval:${w.verdict}${rev}`);
+				if (w.freshness === "fresh") parts.push("verified");
+				else if (w.freshness === "stale" || w.freshness === "mixed") parts.push(`verification ${w.freshness}`);
+				else if (w.freshness === "unknown") parts.push("verification unknown");
+				if (w.drift) parts.push(`drift:${w.drift}`);
+				if (w.risksCount) parts.push(`${w.risksCount} risk${w.risksCount === 1 ? "" : "s"}`);
+				lines.push(`  ${w.id}  awaiting_settlement${parts.length ? `  ${parts.join(" · ")}` : ""}`);
+			}
+		}
+		for (const t of actionableTasks) {
+			const status = t.lastBlockerText ? `blocked: ${clipText(t.lastBlockerText, 56, "…")}` : t.state;
+			lines.push(`  ${t.taskId}  ${t.target}  ${status}`);
+		}
+		sections.push(lines.join("\n"));
+	}
+
+	// 3) DELIVERY (all direct departments, including 0 ready)
+	const depts = input.departments ?? [];
+	if (depts.length > 0) {
+		const nameWidth = Math.max(8, ...depts.map((d) => `${d.name}${d.temporary ? "[temp]" : ""}`.length));
+		sections.push(["DELIVERY", ...depts.map((d) => formatDecisionDepartmentLine(d, nameWidth))].join("\n"));
+	}
+
+	// 4) VERIFICATION (running + recent bg_tasks)
+	const verLines = formatDecisionVerificationLines(input.verifications ?? []);
+	if (verLines.length > 0) {
+		sections.push(["VERIFICATION", ...verLines].join("\n"));
+	}
+
+	// 5) ACTIVE (currently executing members with workflow/task and elapsed time)
+	const activeLines = formatDecisionActiveLines(input.activeMembers ?? []);
+	if (activeLines.length > 0) {
+		sections.push(["ACTIVE", ...activeLines].join("\n"));
+	}
+
+	// 6) CHANGES SINCE LAST VIEW
+	if (input.changesSummary && input.changesSummary.lines.length > 0) {
+		sections.push(["CHANGES SINCE LAST VIEW", ...input.changesSummary.lines.map((l) => `  ${l}`)].join("\n"));
+	}
+
+	if (sections.length === 0) {
+		return "No items requiring attention or active work.";
+	}
+	return sections.join("\n\n");
+}
+
+/**
+ * Supplemental objective decision blocks appended to standard `get_wf({ section: "decisions" })`
+ * (Host and Rack) when non-empty: all-department DELIVERY status, VERIFICATION runs, ACTIVE members,
+ * and CHANGES SINCE LAST VIEW.
+ */
+export function renderDecisionSupplementalSections(input: {
+	departments?: readonly GetWfJsonDepartment[];
+	verifications?: readonly GetWfJsonVerificationRun[];
+	activeMembers?: readonly GetWfJsonActiveMember[];
+	changesSummary?: GetWfJsonDecisionChangesSummary;
+	/** Omit DELIVERY when `departments` is empty. */
+	includeDelivery?: boolean;
+}): string[] {
+	const blocks: string[] = [];
+	const depts = input.departments ?? [];
+	if (input.includeDelivery && depts.length > 0) {
+		const nameWidth = Math.max(8, ...depts.map((d) => `${d.name}${d.temporary ? "[temp]" : ""}`.length));
+		blocks.push(["DELIVERY", ...depts.map((d) => formatDecisionDepartmentLine(d, nameWidth))].join("\n"));
+	}
+	const verLines = formatDecisionVerificationLines(input.verifications ?? []);
+	if (verLines.length > 0) {
+		blocks.push(["VERIFICATION", ...verLines].join("\n"));
+	}
+	const activeLines = formatDecisionActiveLines(input.activeMembers ?? []);
+	if (activeLines.length > 0) {
+		blocks.push(["ACTIVE", ...activeLines].join("\n"));
+	}
+	if (input.changesSummary && input.changesSummary.lines.length > 0) {
+		blocks.push(["CHANGES SINCE LAST VIEW", ...input.changesSummary.lines.map((l) => `  ${l}`)].join("\n"));
+	}
+	return blocks;
 }
 
 /**

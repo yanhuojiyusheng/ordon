@@ -1,12 +1,15 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { loadConfig, patchConfigFile } from "../../src/project/config.js";
 import { stewardPaths } from "../../src/project/paths.js";
-import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
-import { hireMembers, saveTeam } from "../../src/team/team.js";
+import { readMemberTasksFromDisk, resetDiskMemberWfChangesBaseline } from "../../src/rack/member-tasks.js";
+import { runMemberTasksRequest } from "../../src/rack/member-tasks-worker.js";
+import { ensureDirs, hireMembers, saveTeam } from "../../src/team/team.js";
 import { DEFAULT_CONFIG } from "../../src/team/types.js";
+import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
 import { formatSettingsSummary, parseSettingCliAssignment } from "../../src/tui/settings.js";
 import {
 	FooterDeltaTracker,
@@ -15,8 +18,13 @@ import {
 	stripCapacityFooter,
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.js";
+import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.js";
+import { mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { TaskStore } from "../../src/workflow/task-store.js";
+import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
+import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.js";
+import { freshTemplateRepo } from "../helpers/fixture.js";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -684,4 +692,327 @@ it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides complet
 	expect(mgrText).not.toContain('{ wfId: "t-conflict"');
 	expect(mgrText).toContain('finish_wf({ items: [{ wfId: "t-ok-1", merge: true }, { wfId: "t-ok-2", merge: true }, { wfId: "t-sub", merge: true }] })');
 	expect(mgrText, "conflict decision hints must not reference removed tools").not.toMatch(/\b(?:create_task|finish_task|update_task)\b/);
+});
+
+it('get_wf({ section: "decisions" }) delivers one-shot objective dashboard (compact, standard, JSON) across Host and Rack', async () => {
+	const dir = freshTemplateRepo("decisions-dashboard", {
+		branch: "master",
+		files: { "README.md": "# demo\n" },
+		userName: "Test",
+		userEmail: "test@example.com",
+	});
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-decisions-dashboard",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+
+	rt.team.departments.push(
+		{ name: "maintenance", parent: "", manager: "mmgr", members: ["mmgr", "mw1"] },
+		{ name: "lifecycle", parent: "", manager: "lmgr", members: ["lmgr", "lw1"] },
+		{ name: "sub-zero", parent: "maintenance", manager: "smgr", members: ["smgr", "sw1"] },
+	);
+	hireMembers(rt.team, paths, [
+		{ name: "mmgr", codename: "MaintMgr", role: "manager", department: "maintenance" },
+		{ name: "mw1", codename: "MaintW1", role: "worker", department: "maintenance" },
+		{ name: "lmgr", codename: "LifeMgr", role: "manager", department: "lifecycle" },
+		{ name: "lw1", codename: "LifeW1", role: "worker", department: "lifecycle" },
+		{ name: "smgr", codename: "SubMgr", role: "manager", department: "sub-zero" },
+		{ name: "sw1", codename: "SubW1", role: "worker", department: "sub-zero" },
+		{ name: "mira", codename: "Mira", role: "worker", department: "" },
+		{ name: "anton", codename: "Anton", role: "worker", department: "" },
+	]);
+	saveTeam(paths, rt.team);
+	rt.reload();
+
+	// 1) Give `maintenance` 1 ready delivery unit; keep `lifecycle` at 0 ready.
+	expect(rt.ensureDepartmentWorktree("maintenance").ok).toBe(true);
+	expect(rt.ensureDepartmentWorktree("lifecycle").ok).toBe(true);
+	const maintWt = rt.departmentWorktreeOf("maintenance")!;
+	const unitWt = createWorktree({
+		root: dir,
+		taskId: "wf-munit1",
+		owner: "mw1",
+		department: "maintenance",
+		baseDir: maintWt.path,
+		parentTaskId: maintWt.taskId,
+	});
+	writeFileSync(join(unitWt.path, "maint.txt"), "ready unit\n", "utf8");
+	execFileSync("git", ["add", "maint.txt"], { cwd: unitWt.path, stdio: "ignore" });
+	execFileSync("git", ["commit", "-m", "Maint unit"], { cwd: unitWt.path, stdio: "ignore" });
+	expect(
+		mergeWorktree(unitWt, {
+			targetDir: maintWt.path,
+			strategy: "no-ff",
+			message: "Maint unit\n\nSteward-Unit: wf-munit1",
+		}).ok,
+	).toBe(true);
+
+	// 2) Create a snapshot worktree and run one passed + one running bg_task for Boss, plus one passed bg_task for MaintMgr.
+	const bossWorktreeTool = createWorktreeTool(() => rt);
+	const snapExec = await bossWorktreeTool.execute(
+		"tc-decisions-snap",
+		{ action: "snapshot", id: maintWt.taskId, strategy: "linear" },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(snapExec.isError).toBe(false);
+	const snapDetails = snapExec.details as { snapshotId?: string; resultTree?: string };
+	const snapId = snapDetails.snapshotId!;
+	const snapTree = snapDetails.resultTree!;
+	expect(snapId).toMatch(/^snap-/);
+	expect(snapTree).toBeTruthy();
+
+	const passedBg = rt.runBgTask("boss", {
+		action: "start",
+		command: 'node -e "console.log(1)"',
+		label: "unit-check",
+		snapshotId: snapId,
+	});
+	expect(passedBg.ok, passedBg.text).toBe(true);
+	const passedBgId = passedBg.task!.id;
+	const runningBg = rt.runBgTask("boss", {
+		action: "start",
+		command: 'node -e "setTimeout(() => {}, 30000)"',
+		label: "long-suite",
+	});
+	expect(runningBg.ok, runningBg.text).toBe(true);
+	const runningBgId = runningBg.task!.id;
+	const mgrBg = rt.runBgTask("mmgr", {
+		action: "start",
+		command: 'node -e "console.log(2)"',
+		label: "dept-check",
+	});
+	expect(mgrBg.ok, mgrBg.text).toBe(true);
+	const mgrBgId = mgrBg.task!.id;
+
+	// Wait for the quick node commands to finish.
+	const waitDeadline = Date.now() + 8_000;
+	while (Date.now() < waitDeadline) {
+		const bossViews = rt.bgTasks.recentViewsOf("boss", 5);
+		const mgrViews = rt.bgTasks.recentViewsOf("mmgr", 5);
+		if (
+			bossViews.some((v) => v.id === passedBgId && v.status === "passed") &&
+			mgrViews.some((v) => v.id === mgrBgId && v.status === "passed")
+		) {
+			break;
+		}
+		await new Promise((r) => setTimeout(r, 30));
+	}
+
+	// 3) Seed 3 Boss workflows (awaiting_settlement, blocked, running) + 1 MaintMgr running workflow.
+	const now = Date.now();
+	const makeWf = (id: string, owner: string, ownerDepartment: string, status: GraphWorkflowRecord["status"], target: string, blockReason?: string): GraphWorkflowRecord => ({
+		version: 3,
+		id,
+		owner,
+		ownerDepartment,
+		status,
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		entryNodes: ["s1"],
+		outputNodes: ["s1"],
+		nodeOrder: ["s1"],
+		nodes: {
+			s1: {
+				id: "s1",
+				kind: "agent",
+				pipe: "summary",
+				target,
+				assignedMember: target,
+				goal: `Goal for ${id}`,
+				state: status === "awaiting_settlement" ? "done" : status === "blocked" ? "blocked" : "running",
+				...(blockReason ? { blockReason } : {}),
+				activations: 1,
+				updatedAt: now,
+			},
+		},
+		edges: [],
+		edgeStates: {},
+		edgeSeq: 0,
+		activitySeq: 0,
+		createdAt: now - 12 * 60_000,
+		roundStartedAt: now - 12 * 60_000,
+		updatedAt: now,
+	});
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows["wf-ret1"] = makeWf("wf-ret1", "boss", "", "awaiting_settlement", "anton");
+		ledger.workflows["wf-blk1"] = makeWf("wf-blk1", "boss", "", "blocked", "anton", "Waiting for input");
+		ledger.workflows["wf-run1"] = makeWf("wf-run1", "boss", "", "running", "mira");
+		ledger.workflows["wf-mgr1"] = makeWf("wf-mgr1", "mmgr", "maintenance", "running", "mw1");
+		markDirty();
+	});
+	const store = new TaskStore(paths);
+	store.mutate((map, markDirty) => {
+		map.set("t-mira-1", {
+			taskId: "t-mira-1",
+			target: "mira",
+			assigner: "boss",
+			assignerLabel: "boss",
+			workflowId: "wf-run1",
+			state: "active",
+			text: "Run wf-run1",
+			reportPath: join(paths.root, "t-mira-1.md"),
+			createdAt: now - 12 * 60_000,
+			startedAt: now - 12 * 60_000,
+			roundStartedAt: now - 12 * 60_000,
+		});
+		map.set("t-mw1-1", {
+			taskId: "t-mw1-1",
+			target: "mw1",
+			assigner: "mmgr",
+			assignerLabel: "MaintMgr",
+			assignerDepartment: "maintenance",
+			workflowId: "wf-mgr1",
+			state: "active",
+			text: "Run wf-mgr1",
+			reportPath: join(paths.root, "t-mw1-1.md"),
+			createdAt: now - 8 * 60_000,
+			startedAt: now - 8 * 60_000,
+			roundStartedAt: now - 8 * 60_000,
+		});
+		markDirty();
+	});
+
+	try {
+		// First compact call: establishes baseline -> omits CHANGES SINCE LAST VIEW, shows all 5 live sections.
+		const compactFirst = rt.getWfText("boss", { section: "decisions", detail: "compact" });
+		expect(compactFirst).toContain("TEAM");
+		expect(compactFirst).toContain("working");
+		expect(compactFirst).toContain("idle");
+		expect(compactFirst).toContain("REQUIRES ATTENTION");
+		expect(compactFirst).toContain("wf-ret1");
+		expect(compactFirst).toContain("wf-blk1");
+		expect(compactFirst).toContain("Waiting for input");
+		expect(compactFirst).toContain("DELIVERY");
+		expect(compactFirst).toContain("maintenance");
+		expect(compactFirst).toContain("1 ready");
+		expect(compactFirst).toContain("lifecycle");
+		expect(compactFirst).toContain("0 ready");
+		expect(compactFirst).toContain("VERIFICATION");
+		expect(compactFirst).toContain(passedBgId);
+		expect(compactFirst).toContain(`tree: ${snapTree.slice(0, 8)}`);
+		expect(compactFirst).toContain(runningBgId);
+		expect(compactFirst).toContain("running");
+		expect(compactFirst).toContain("ACTIVE");
+		expect(compactFirst).toContain("Mira");
+		expect(compactFirst).toContain("wf-run1");
+		expect(compactFirst).not.toContain("CHANGES SINCE LAST VIEW");
+		// Pure objective facts — zero prescriptive coaching.
+		expect(compactFirst.toLowerCase()).not.toMatch(/\b(?:recommend|should review|suggest splitting)\b/);
+
+		// Second call with a state transition (wf-run1 settles to awaiting_settlement + new bg_task passes):
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-run1"]!.status = "awaiting_settlement";
+			ledger.workflows["wf-run1"]!.nodes.s1!.state = "done";
+			markDirty();
+		});
+		rt.runBgTask("boss", { action: "cancel", id: runningBgId });
+		const secondBg = rt.runBgTask("boss", {
+			action: "start",
+			command: 'node -e "console.log(3)"',
+			label: "post-check",
+		});
+		expect(secondBg.ok, secondBg.text).toBe(true);
+		const secondBgId = secondBg.task!.id;
+		const secondDeadline = Date.now() + 8_000;
+		while (Date.now() < secondDeadline) {
+			if (rt.bgTasks.recentViewsOf("boss", 5).some((v) => v.id === secondBgId && v.status === "passed")) break;
+			await new Promise((r) => setTimeout(r, 30));
+		}
+
+		const compactSecond = rt.getWfText("boss", { section: "decisions", detail: "compact" });
+		expect(compactSecond).toContain("CHANGES SINCE LAST VIEW");
+		expect(compactSecond).toContain("+ 1 delivery");
+		expect(compactSecond).toContain("+ 1 verification completed");
+
+		// Third call with zero changes omits CHANGES SINCE LAST VIEW cleanly.
+		const compactThird = rt.getWfText("boss", { section: "decisions", detail: "compact" });
+		expect(compactThird).not.toContain("CHANGES SINCE LAST VIEW");
+
+		// Standard decisions view preserves [DECISIONS] / [Capacity] and appends DELIVERY (all depts), VERIFICATION, ACTIVE.
+		const standardDec = rt.getWfText("boss", { section: "decisions" });
+		expect(standardDec).toContain("[DECISIONS]");
+		expect(standardDec).toContain("AWAITING SETTLEMENT");
+		expect(standardDec).toContain("BLOCKED (1)");
+		expect(standardDec).toContain("DELIVERY");
+		expect(standardDec).toContain("lifecycle");
+		expect(standardDec).toContain("0 ready");
+		expect(standardDec).toContain("VERIFICATION");
+		expect(standardDec).toContain(passedBgId);
+		expect(standardDec).toContain("ACTIVE");
+		expect(standardDec).toContain("[Capacity]");
+
+		// section: "ready" JSON still filters out 0-ready departments (backward compatibility).
+		const readyJson = JSON.parse(rt.getWfText("boss", { section: "ready", format: "json" })) as GetWfJsonSnapshot;
+		expect((readyJson.departments ?? []).map((d) => d.name)).toEqual(["maintenance"]);
+
+		// section: "decisions" JSON includes all direct departments, verifications, activeMembers, and changesSummary after change.
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-blk2"] = makeWf("wf-blk2", "boss", "", "blocked", "anton", "New block");
+			markDirty();
+		});
+		const bossDecJson = JSON.parse(rt.getWfText("boss", { section: "decisions", format: "json" })) as GetWfJsonSnapshot;
+		expect((bossDecJson.departments ?? []).map((d) => d.name).sort()).toEqual(["lifecycle", "maintenance"]);
+		expect(bossDecJson.verifications?.some((v) => v.id === passedBgId && v.tree === snapTree)).toBe(true);
+		expect(bossDecJson.activeMembers?.some((m) => m.name === "mira" && m.workflowId === "wf-run1")).toBe(true);
+		expect(bossDecJson.changesSummary?.lines).toContain("+ 1 blocked");
+
+		// Host vs Rack parity for Manager (`mmgr`): compact, JSON, and worker baselineUpdated sync.
+		resetDiskMemberWfChangesBaseline(paths.root, "mmgr");
+		const hostMgrJson = JSON.parse(rt.getWfText("mmgr", { section: "decisions", format: "json" })) as GetWfJsonSnapshot;
+		const rackMgrJson = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "mmgr", "manager", undefined, 1, "decisions", undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+		expect((hostMgrJson.departments ?? []).map((d) => d.name)).toEqual(["sub-zero"]);
+		expect((rackMgrJson.departments ?? []).map((d) => d.name)).toEqual(["sub-zero"]);
+		expect(hostMgrJson.verifications?.map((v) => ({ id: v.id, status: v.status }))).toEqual(
+			rackMgrJson.verifications?.map((v) => ({ id: v.id, status: v.status })),
+		);
+		expect(hostMgrJson.activeMembers?.map((m) => ({ name: m.name, workflowId: m.workflowId }))).toEqual(
+			rackMgrJson.activeMembers?.map((m) => ({ name: m.name, workflowId: m.workflowId })),
+		);
+
+		// Rack worker-thread runner reports baselineUpdated: true on section: "decisions" and captures deltas on next view.
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-mgr1"]!.status = "awaiting_settlement";
+			ledger.workflows["wf-mgr1"]!.nodes.s1!.state = "done";
+			markDirty();
+		});
+		const workerRes = runMemberTasksRequest({
+			stewardRoot: paths.root,
+			memberName: "mmgr",
+			role: "manager",
+			generation: 1,
+			section: "decisions",
+			detail: "compact",
+		});
+		expect(workerRes.baselineUpdated).toBe(true);
+		expect(workerRes.nextChangesBaseline).toBeDefined();
+		expect(workerRes.text).toContain("TEAM");
+		expect(workerRes.text).toContain("REQUIRES ATTENTION");
+		expect(workerRes.text).toContain("wf-mgr1");
+		expect(workerRes.text).toContain("DELIVERY");
+		expect(workerRes.text).toContain("sub-zero");
+		expect(workerRes.text).toContain("0 ready");
+		expect(workerRes.text).toContain("VERIFICATION");
+		expect(workerRes.text).toContain(mgrBgId);
+		expect(workerRes.text).toContain("CHANGES SINCE LAST VIEW");
+		expect(workerRes.text).toContain("+ 1 delivery");
+	} finally {
+		rt.runBgTask("boss", { action: "cancel", id: runningBgId });
+		resetDiskMemberWfChangesBaseline(paths.root, "mmgr");
+	}
 });

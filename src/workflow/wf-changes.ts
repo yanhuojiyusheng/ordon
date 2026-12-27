@@ -13,6 +13,7 @@
 
 import { clipText, redactCommandSecrets } from "./report.ts";
 import type {
+	GetWfJsonDecisionChangesSummary,
 	GetWfJsonDepartment,
 	GetWfJsonMember,
 	GetWfJsonPool,
@@ -86,6 +87,8 @@ export interface WfChangeSnapshot {
 	tasks: Record<string, WfChangeTaskState>;
 	departments: Record<string, WfChangeDepartmentState>;
 	pools: Record<string, WfChangePoolState>;
+	/** Optional `bg-* -> status` map for tracking verification completion deltas in `section: "decisions"`. */
+	verifications?: Record<string, string>;
 }
 
 export interface WfChangeItemDiff<T> {
@@ -199,7 +202,7 @@ function summarizeWorkflowForChanges(wf: GetWfJsonWorkflow): WfChangeWorkflowSta
 
 /** Extract a deterministic, clock-free semantic snapshot from a full-scope `GetWfJsonSnapshot`. */
 export function buildWfChangeSnapshot(
-	input: Pick<GetWfJsonSnapshot, "workflows" | "members" | "tasks" | "departments" | "pools">,
+	input: Pick<GetWfJsonSnapshot, "workflows" | "members" | "tasks" | "departments" | "pools" | "verifications">,
 ): WfChangeSnapshot {
 	const workflows = emptyDict<WfChangeWorkflowState>();
 	const wfIds = new Set<string>();
@@ -270,7 +273,22 @@ export function buildWfChangeSnapshot(
 		};
 	}
 
-	return { workflows, members, tasks, departments, pools };
+	let verifications: Record<string, string> | undefined;
+	if (input.verifications && input.verifications.length > 0) {
+		verifications = emptyDict<string>();
+		for (const v of input.verifications) {
+			verifications[v.id] = v.status;
+		}
+	}
+
+	return {
+		workflows,
+		members,
+		tasks,
+		departments,
+		pools,
+		...(verifications ? { verifications } : {}),
+	};
 }
 
 function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
@@ -615,6 +633,101 @@ export function buildWfChangesJsonPayload(input: {
 			departments: d.departments.removed.map((dept) => ({ id: dept.name })),
 			pools: d.pools.removed.map((p) => ({ id: p.name, department: p.department })),
 		},
+	};
+}
+
+/**
+ * Summarize semantic state transitions since the actor's previous `get_wf` view into compact, objective
+ * decision-dashboard bullet lines (zero prescriptive commentary; returns `undefined` when unchanged).
+ */
+export function summarizeDecisionChanges(
+	prev: WfChangeSnapshot,
+	curr: WfChangeSnapshot,
+	archivedWorkflowStatuses?: ReadonlyMap<string, "completed" | "cancelled">,
+): GetWfJsonDecisionChangesSummary | undefined {
+	const diff = diffWfChangeSnapshots(prev, curr, archivedWorkflowStatuses);
+	let deliveries = 0;
+	let newlyBlocked = 0;
+	const workflowsAdded = diff.workflows.added.length;
+	const workflowsRemoved = diff.workflows.removed.length;
+	let workflowsUpdated = 0;
+
+	for (const wf of diff.workflows.added) {
+		if (wf.status === "awaiting_settlement") deliveries += 1;
+		else if (wf.status === "blocked") newlyBlocked += 1;
+	}
+	for (const item of diff.workflows.changed) {
+		const fromSt = item.from?.status;
+		const toSt = item.to.status;
+		if (toSt === "awaiting_settlement" && fromSt !== "awaiting_settlement") {
+			deliveries += 1;
+		} else if (toSt === "blocked" && fromSt !== "blocked") {
+			newlyBlocked += 1;
+		} else {
+			workflowsUpdated += 1;
+		}
+	}
+	for (const rem of diff.workflows.removed) {
+		if (rem.archivedStatus === "completed" && rem.from.status === "running") {
+			deliveries += 1;
+		}
+	}
+
+	for (const t of diff.tasks.added) {
+		if (t.state === "pending_review" || t.reportedDone) deliveries += 1;
+		else if (t.lastBlockerText) newlyBlocked += 1;
+	}
+	for (const item of diff.tasks.changed) {
+		const fromDone = item.from?.state === "pending_review" || item.from?.reportedDone === true;
+		const toDone = item.to.state === "pending_review" || item.to.reportedDone === true;
+		if (toDone && !fromDone) deliveries += 1;
+		if (item.to.lastBlockerText && !item.from?.lastBlockerText) newlyBlocked += 1;
+	}
+
+	let departmentOutputsChanged = 0;
+	for (const d of diff.departments.changed) {
+		const fromIds = d.from?.readyUnitIds.join(",") ?? "";
+		const toIds = d.to.readyUnitIds.join(",");
+		if (d.from?.readyOutputs !== d.to.readyOutputs || fromIds !== toIds) {
+			departmentOutputsChanged += 1;
+		}
+	}
+
+	let verificationsCompleted = 0;
+	const terminalVer = new Set(["passed", "failed", "timed_out"]);
+	const prevVers = prev.verifications ?? {};
+	const currVers = curr.verifications ?? {};
+	for (const [id, status] of Object.entries(currVers)) {
+		if (!Object.hasOwn(currVers, id)) continue;
+		const prevSt = Object.hasOwn(prevVers, id) ? prevVers[id] : undefined;
+		if (terminalVer.has(status) && (!prevSt || prevSt === "running")) {
+			verificationsCompleted += 1;
+		}
+	}
+
+	const lines: string[] = [];
+	if (deliveries > 0) lines.push(`+ ${deliveries} ${deliveries === 1 ? "delivery" : "deliveries"}`);
+	if (newlyBlocked > 0) lines.push(`+ ${newlyBlocked} blocked`);
+	if (verificationsCompleted > 0) {
+		lines.push(`+ ${verificationsCompleted} ${verificationsCompleted === 1 ? "verification" : "verifications"} completed`);
+	}
+	if (departmentOutputsChanged > 0) {
+		lines.push(`~ ${departmentOutputsChanged} ${departmentOutputsChanged === 1 ? "department delivery" : "department deliveries"} updated`);
+	}
+	if (workflowsAdded > 0) lines.push(`+ ${workflowsAdded} ${workflowsAdded === 1 ? "workflow" : "workflows"} started`);
+	if (workflowsUpdated > 0) lines.push(`~ ${workflowsUpdated} ${workflowsUpdated === 1 ? "workflow" : "workflows"} progressed`);
+	if (workflowsRemoved > 0) lines.push(`- ${workflowsRemoved} ${workflowsRemoved === 1 ? "workflow" : "workflows"} settled/closed`);
+
+	if (lines.length === 0) return undefined;
+	return {
+		deliveries,
+		newlyBlocked,
+		workflowsAdded,
+		workflowsRemoved,
+		workflowsUpdated,
+		departmentOutputsChanged,
+		verificationsCompleted,
+		lines,
 	};
 }
 

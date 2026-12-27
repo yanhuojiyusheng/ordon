@@ -18,10 +18,11 @@ import {
 	type GraphWorkflowHistoryRecord,
 	type GraphWorkflowRecord,
 } from "../workflow/graph-model.ts";
-import { readRegularFileDetailedSync, readRegularFileSync, type RegularFileReadResult } from "../workflow/report.ts";
+import { readRegularFileDetailedSync, readRegularFileSync, redactCommandSecrets, type RegularFileReadResult } from "../workflow/report.ts";
 import type { TaskDependency, TaskDependencyBlock } from "../workflow/task-deps.ts";
 import { normalizeVerificationLedgerLenient } from "../workflow/verification.ts";
 import { collectWorkflowVerificationIds } from "../workflow/settlement-summary.ts";
+import type { GetWfJsonVerificationRun } from "../workflow/wf-snapshot.ts";
 import { computeWorktreeContentDigest } from "../workflow/worktree-fingerprint.ts";
 import { projectRootFromStewardRoot } from "./member-cwd.ts";
 
@@ -881,6 +882,106 @@ export function readDiskRunningBgTaskIds(
 	return out;
 }
 
+/**
+ * Read running and recent completed `bg_task` verification runs owned by `ownerName` from `<stewardRoot>/bg-tasks.json`
+ * (strip-types safe, non-blocking, M13-redacted).
+ */
+export function readDiskRecentBgTasks(
+	stewardRoot: string,
+	ownerName: string,
+	generation?: number,
+	maxCompleted = 5,
+	now = Date.now(),
+): GetWfJsonVerificationRun[] {
+	const text = readRegularFileSync(join(stewardRoot, "bg-tasks.json"));
+	if (text === undefined) return [];
+	try {
+		const raw = JSON.parse(text) as { tasks?: unknown };
+		if (!Array.isArray(raw?.tasks)) return [];
+		const validStatuses = new Set(["running", "passed", "failed", "cancelled", "timed_out"]);
+		interface ParsedBg {
+			id: string;
+			status: GetWfJsonVerificationRun["status"];
+			label?: string;
+			command?: string;
+			target: string;
+			taskId?: string;
+			startedAt: number;
+			finishedAt?: number;
+			commit?: string;
+			tainted?: boolean;
+		}
+		const mine: ParsedBg[] = [];
+		for (const item of raw.tasks) {
+			if (!item || typeof item !== "object") continue;
+			const rec = item as Record<string, unknown>;
+			if (rec.owner !== ownerName) continue;
+			if (
+				generation !== undefined &&
+				typeof rec.ownerGeneration === "number" &&
+				rec.ownerGeneration !== generation
+			) {
+				continue;
+			}
+			const id = typeof rec.id === "string" ? rec.id.trim() : "";
+			const status = typeof rec.status === "string" && validStatuses.has(rec.status)
+				? (rec.status as GetWfJsonVerificationRun["status"])
+				: undefined;
+			if (!id || !status) continue;
+			const startedAt = typeof rec.startedAt === "number" && Number.isFinite(rec.startedAt) ? rec.startedAt : now;
+			const finishedAt = typeof rec.finishedAt === "number" && Number.isFinite(rec.finishedAt) ? rec.finishedAt : undefined;
+			const taskId = typeof rec.taskId === "string" && rec.taskId.trim() ? rec.taskId.trim() : undefined;
+			const dirLabel = typeof rec.dirLabel === "string" && rec.dirLabel.trim() ? rec.dirLabel.trim() : "workspace";
+			const label = typeof rec.label === "string" && rec.label.trim() ? redactCommandSecrets(rec.label.trim()) : undefined;
+			const command = typeof rec.command === "string" && rec.command.trim() ? redactCommandSecrets(rec.command.trim()) : undefined;
+			const commit =
+				typeof rec.endCommit === "string" && rec.endCommit.trim()
+					? rec.endCommit.trim()
+					: typeof rec.startCommit === "string" && rec.startCommit.trim()
+						? rec.startCommit.trim()
+						: undefined;
+			mine.push({
+				id,
+				status,
+				...(label ? { label } : {}),
+				...(command ? { command } : {}),
+				target: taskId ?? dirLabel,
+				...(taskId ? { taskId } : {}),
+				startedAt,
+				...(finishedAt !== undefined ? { finishedAt } : {}),
+				...(commit ? { commit } : {}),
+				...(rec.taintedByMerge === true ? { tainted: true } : {}),
+			});
+		}
+		const running = mine.filter((t) => t.status === "running").sort((a, b) => a.startedAt - b.startedAt);
+		const finished = mine
+			.filter((t) => t.status !== "running")
+			.sort((a, b) => (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt))
+			.slice(0, Math.max(0, maxCompleted));
+		return [...running, ...finished].map((t) => {
+			let tree: string | undefined;
+			if (t.taskId?.startsWith("snap-")) {
+				const wtEntry = readDiskWorktreeIndexEntry(stewardRoot, t.taskId);
+				if (wtEntry?.snapshotTreeSha) tree = wtEntry.snapshotTreeSha;
+			}
+			const elapsedMs = Math.max(0, (t.status === "running" ? now : (t.finishedAt ?? now)) - t.startedAt);
+			return {
+				id: t.id,
+				status: t.status,
+				...(t.label ? { label: t.label } : {}),
+				...(t.command ? { command: t.command } : {}),
+				target: t.target,
+				elapsedMs,
+				...(tree ? { tree } : {}),
+				...(t.commit ? { commit: t.commit } : {}),
+				...(t.tainted ? { tainted: true } : {}),
+			};
+		});
+	} catch {
+		return [];
+	}
+}
+
 /** Count currently running `bg_task` records from `<stewardRoot>/bg-tasks.json` (optionally filtered to `visibleOwners`). */
 export function countDiskRunningBgTasks(
 	stewardRoot: string,
@@ -1023,7 +1124,7 @@ export function sampleDiskLiveDigest(
 export function readDiskWorktreeIndexEntry(
 	stewardRoot: string,
 	wtId: string,
-): { taskId?: string; kind?: string; department?: string; root?: string; path?: string; branch?: string; base?: string; parentPath?: string } | undefined {
+): { taskId?: string; kind?: string; department?: string; root?: string; path?: string; branch?: string; base?: string; parentPath?: string; snapshotTreeSha?: string } | undefined {
 	const rel = worktreeIndexFileRel(wtId);
 	if (!rel) return undefined;
 	const text = readRegularFileSync(join(stewardRoot, rel));
@@ -1040,6 +1141,8 @@ export function readDiskWorktreeIndexEntry(
 		const path = containedPath(parsed.path);
 		const parentPath = containedPath(parsed.parentPath);
 		const root = resolveDiskIndexProjectRoot(stewardRoot, parsed.root);
+		const snapshotMeta = parsed.snapshotMeta && typeof parsed.snapshotMeta === "object" ? (parsed.snapshotMeta as { treeSha?: unknown }) : undefined;
+		const snapshotTreeSha = typeof snapshotMeta?.treeSha === "string" && snapshotMeta.treeSha.trim() ? snapshotMeta.treeSha.trim() : undefined;
 		return {
 			...(typeof parsed.taskId === "string" ? { taskId: parsed.taskId } : {}),
 			...(typeof parsed.kind === "string" ? { kind: parsed.kind } : {}),
@@ -1049,6 +1152,7 @@ export function readDiskWorktreeIndexEntry(
 			...(typeof parsed.branch === "string" ? { branch: parsed.branch } : {}),
 			...(typeof parsed.base === "string" ? { base: parsed.base } : {}),
 			...(parentPath ? { parentPath } : {}),
+			...(snapshotTreeSha ? { snapshotTreeSha } : {}),
 		};
 	} catch {
 		return undefined;

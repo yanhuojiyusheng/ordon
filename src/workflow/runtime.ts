@@ -856,6 +856,7 @@ export class StewardRuntime {
 			hasRunningBgTasks: (owner) => rt.bgTasks.hasRunning(owner),
 			runningBgTaskIdsOf: (owner) => rt.bgTasks.runningIdsOf(owner),
 			runningBgTasksOf: (owner) => rt.bgTasks.runningSummariesOf(owner),
+			recentBgTasksOf: (owner, maxCompleted) => rt.bgTasks.recentViewsOf(owner, maxCompleted),
 			get acknowledgedBgTasks() {
 				return rt.acknowledgedBgTasks;
 			},
