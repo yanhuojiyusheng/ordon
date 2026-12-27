@@ -13,29 +13,41 @@
 
 import { existsSync } from "node:fs";
 import {
+	deliveryEvidenceOf,
 	extractUnitTrailers,
 	formatDepartmentDeliveryUnits,
 	formatDepartmentOutputsForReady,
 	gitTrim,
 	inspectDepartmentDeliveryUnits,
 	runGit,
+	serializeDepartmentUnitsForJson,
 	STEWARD_UNIT_TRAILER,
+	type DeliveryEvidenceConfidence,
+	type DeliveryEvidenceSource,
+	type DeliveryUnitEvidence,
 	type DepartmentDeliveryReport,
 	type DepartmentDeliveryUnit,
 	type DepartmentDependencyEdge,
+	type SerializedDepartmentUnit,
 } from "./dept-unit-inspect.js";
 import type { GraphWorkflowHistoryRecord } from "./graph-model.js";
 import { redactCommandSecrets } from "./report.js";
 
 export {
+	deliveryEvidenceOf,
 	formatDepartmentDeliveryUnits,
 	formatDepartmentOutputsForReady,
 	gitTrim,
 	inspectDepartmentDeliveryUnits,
+	serializeDepartmentUnitsForJson,
 	STEWARD_UNIT_TRAILER,
+	type DeliveryEvidenceConfidence,
+	type DeliveryEvidenceSource,
+	type DeliveryUnitEvidence,
 	type DepartmentDeliveryReport,
 	type DepartmentDeliveryUnit,
 	type DepartmentDependencyEdge,
+	type SerializedDepartmentUnit,
 };
 import {
 	canonicalDir,

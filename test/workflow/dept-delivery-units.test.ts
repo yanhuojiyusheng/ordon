@@ -8,6 +8,7 @@ import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
 import {
 	formatDepartmentDeliveryUnits,
 	inspectDepartmentDeliveryUnits,
+	serializeDepartmentUnitsForJson,
 	type DepartmentDeliveryReport,
 } from "../../src/workflow/dept-delivery-units.js";
 import { parseDiffSections } from "../../src/workflow/dept-unit-inspect.js";
@@ -2916,5 +2917,147 @@ describe("department delivery units, dependency inference, and linear/selective 
 		);
 		expect(merge.isError).toBe(true);
 		expect(git(dir, ["rev-parse", "HEAD"])).toBe(baseHeadBefore);
+	});
+});
+
+describe("five-state delivery unit evidence provenance (confirmed / inferred / pending / stale / unknown)", () => {
+	it("distinguishes confirmed (landing-receipt & trailer), inferred (git-patch-id), pending, and stale receipts in both report text and Host get_wf JSON", async () => {
+		const dir = freshTemplateRepo("dept-evidence", {
+			branch: "master",
+			files: { "base.ts": "export const base = 0;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "m1", codename: "Lead", role: "manager", department: "eng" }]);
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+		const deptRes = rt.ensureDepartmentWorktree("eng", { owner: "m1" });
+		expect(deptRes.ok, deptRes.message).toBe(true);
+		const deptWt = deptRes.ok ? deptRes.record : undefined;
+		expect(deptWt).toBeDefined();
+
+		const addDeptCommit = (file: string, content: string, msg: string) => {
+			writeFileSync(join(deptWt!.path, file), content, "utf8");
+			git(deptWt!.path, ["add", file]);
+			git(deptWt!.path, ["commit", "-m", msg]);
+			return git(deptWt!.path, ["rev-parse", "HEAD"]);
+		};
+		addDeptCommit("pending.ts", "export const q = 1;\n", "feat: pending unit\n\nSteward-Unit: wf-pending1");
+		addDeptCommit("receipt.ts", "export const r = 1;\n", "feat: receipt unit\n\nSteward-Unit: wf-receipt1");
+		addDeptCommit("trailer.ts", "export const t = 1;\n", "feat: trailer unit\n\nSteward-Unit: wf-trailer1");
+		const patchSha = addDeptCommit("patch.ts", "export const p = 1;\n", "feat: direct patch unit");
+
+		// 1) Land wf-receipt1 via linearMergeDepartmentWorktree -> confirmed via landing-receipt
+		const linearRes = await rt.linearMergeDepartmentWorktree(deptWt!.taskId, {
+			units: ["wf-receipt1"],
+			keepWorktree: true,
+		});
+		expect(linearRes.ok, linearRes.message).toBe(true);
+		const receiptTargetCommit = git(dir, ["rev-parse", "HEAD"]);
+
+		// 2) Land wf-trailer1 manually on master with Steward-Unit trailer (no landing receipt) -> confirmed via steward-unit-trailer
+		writeFileSync(join(dir, "trailer.ts"), "export const t = 1;\n", "utf8");
+		git(dir, ["add", "trailer.ts"]);
+		git(dir, ["commit", "-m", "feat: trailer unit\n\nSteward-Unit: wf-trailer1"]);
+		const trailerTargetCommit = git(dir, ["rev-parse", "HEAD"]);
+
+		// 3) Land patch.ts manually on master WITHOUT trailer or receipt -> inferred via git-patch-id
+		writeFileSync(join(dir, "patch.ts"), "export const p = 1;\n", "utf8");
+		git(dir, ["add", "patch.ts"]);
+		git(dir, ["commit", "-m", "feat: manual cherry-pick without trailer"]);
+		const patchTargetCommit = git(dir, ["rev-parse", "HEAD"]);
+
+		// Inspect reloaded dept record (which carries the persisted landing receipt for wf-receipt1)
+		const liveDept = rt.worktreeOf(deptWt!.taskId)!;
+		const report = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: liveDept,
+			departmentName: "eng",
+		});
+		expect(report.ok, report.error).toBe(true);
+		expect(report.readyUnits.map((u) => u.unitId)).toEqual(["wf-pending1"]);
+		expect(report.readyUnits[0]?.evidence).toEqual({
+			confidence: "pending",
+			source: "git-log",
+			commit: report.readyUnits[0]!.sha,
+			verified: true,
+		});
+
+		const byLandedId = new Map(report.landedUnits.map((u) => [u.unitId, u] as const));
+		expect(byLandedId.get("wf-receipt1")?.evidence).toEqual({
+			confidence: "confirmed",
+			source: "landing-receipt",
+			commit: receiptTargetCommit,
+			verified: true,
+		});
+		expect(byLandedId.get("wf-trailer1")?.evidence).toEqual({
+			confidence: "confirmed",
+			source: "steward-unit-trailer",
+			commit: trailerTargetCommit,
+			verified: true,
+		});
+		expect(byLandedId.get(patchSha.slice(0, 7))?.evidence).toEqual({
+			confidence: "inferred",
+			source: "git-patch-id",
+			commit: patchTargetCommit,
+			verified: true,
+		});
+
+		// Formatted text surfaces pending + confirmed/inferred landed breakdown clearly
+		const formatted = formatDepartmentDeliveryUnits(report, { compact: true });
+		expect(formatted).toContain("[clean on master] [pending]");
+		expect(formatted).toContain("Landed (2 confirmed, 1 inferred):");
+		expect(formatted).toContain(`[confirmed: landing-receipt@${receiptTargetCommit.slice(0, 7)}]`);
+		expect(formatted).toContain(`[confirmed: steward-unit-trailer@${trailerTargetCommit.slice(0, 7)}]`);
+		expect(formatted).toContain(`[inferred: git-patch-id@${patchTargetCommit.slice(0, 7)}]`);
+
+		// Host get_wf({ format: "json" }) exposes departments[].units[] with identical structured evidence
+		const jsonRaw = rt.getWfText("boss", { format: "json" });
+		const snap = JSON.parse(jsonRaw) as {
+			departments?: Array<{
+				name: string;
+				units?: Array<{
+					unit: string;
+					status: string;
+					confidence: string;
+					evidence: { source: string; commit?: string; verified: boolean };
+				}>;
+			}>;
+		};
+		const engDept = snap.departments?.find((d) => d.name === "eng");
+		expect(engDept?.units).toEqual(serializeDepartmentUnitsForJson(report));
+		expect(engDept?.units?.find((u) => u.unit === "wf-receipt1")).toEqual({
+			unit: "wf-receipt1",
+			status: "landed",
+			confidence: "confirmed",
+			evidence: { source: "landing-receipt", commit: receiptTargetCommit, verified: true },
+		});
+
+		// 4) Rewind master before wf-receipt1 -> wf-receipt1 becomes ready again with explicit `stale` evidence
+		git(dir, ["reset", "--hard", `${receiptTargetCommit}~1`]);
+		const rewoundReport = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: liveDept,
+			departmentName: "eng",
+		});
+		const staleUnit = rewoundReport.readyUnits.find((u) => u.unitId === "wf-receipt1");
+		expect(staleUnit?.evidence?.confidence).toBe("stale");
+		expect(staleUnit?.evidence?.source).toBe("landing-receipt");
+		expect(staleUnit?.evidence?.commit).toBe(receiptTargetCommit);
+		expect(staleUnit?.evidence?.verified).toBe(false);
+		expect(staleUnit?.evidence?.reason).toContain("no longer an ancestor");
+		const rewoundText = formatDepartmentDeliveryUnits(rewoundReport, { compact: true });
+		expect(rewoundText).toContain(`[stale: landing-receipt@${receiptTargetCommit.slice(0, 7)}]`);
 	});
 });

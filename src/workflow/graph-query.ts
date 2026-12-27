@@ -17,7 +17,7 @@ import { probeWorktreeCleanState } from "./worktree-fingerprint.js";
 import { deriveTaskTitle } from "./brief.js";
 import { formatOrgOverviewTree } from "./capacity.js";
 import { readContainedDeliverableBody } from "./deliverable.js";
-import { formatDepartmentOutputsForReady } from "./dept-delivery-units.js";
+import { formatDepartmentOutputsForReady, serializeDepartmentUnitsForJson } from "./dept-delivery-units.js";
 import {
 	formatWorktreeSummaryLine,
 	renderGraph,
@@ -679,6 +679,7 @@ function buildHostOverviewJsonSnapshot(
 				? allocatedTaskByMember.has(mgrName) || activeWfOwners.owners.has(mgrName) || activeWfOwners.departments.has(d.name)
 				: undefined;
 		const rep = reportByDept.get(d.name);
+		const serializedUnits = rep && detail !== "compact" ? serializeDepartmentUnitsForJson(rep) : [];
 		return {
 			name: d.name,
 			parent: d.parent ?? "",
@@ -695,6 +696,7 @@ function buildHostOverviewJsonSnapshot(
 			readyUnitIds: rep ? rep.readyUnits.map((u) => u.unitId) : [],
 			...(rep?.dirtyWorkingTree ? { dirtyWorkingTree: true } : {}),
 			...(rep?.unknownUnits?.length ? { unknownUnitIds: [...rep.unknownUnits] } : {}),
+			...(serializedUnits.length > 0 ? { units: serializedUnits } : {}),
 			...(rep?.dependencies.length
 				? {
 						dependencies: rep.dependencies.map((dep) => ({

@@ -14,7 +14,7 @@ import { PAUSE_STATE_FILE, verificationFileRel } from "../project/state-paths.ts
 import { isSameOrDescendantDepartmentLike } from "../team/dept-tree.ts";
 import { deriveTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER } from "../workflow/brief.ts";
 import { readContainedDeliverableBody } from "../workflow/deliverable.ts";
-import { formatDepartmentOutputsForReady } from "../workflow/dept-unit-inspect.ts";
+import { formatDepartmentOutputsForReady, serializeDepartmentUnitsForJson } from "../workflow/dept-unit-inspect.ts";
 import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../workflow/graph-model.ts";
 import { renderWorkflowSummaryLine } from "../workflow/graph-render.ts";
 import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../workflow/member-profile.ts";
@@ -458,6 +458,7 @@ function buildDiskOverviewJsonSnapshot(input: {
 					: undefined;
 			const rep = inspectDiskSubDeptDeliveryReport(stewardRoot, myDept, dName, wfHistory);
 			const readyUnits = rep?.ok ? rep.readyUnits : [];
+			const serializedUnits = rep?.ok && detail !== "compact" ? serializeDepartmentUnitsForJson(rep) : [];
 			return {
 				name: dName,
 				parent: myDept,
@@ -474,6 +475,7 @@ function buildDiskOverviewJsonSnapshot(input: {
 				readyUnitIds: readyUnits.map((u) => u.unitId),
 				...(rep?.ok && rep.dirtyWorkingTree ? { dirtyWorkingTree: true } : {}),
 				...(rep?.ok && rep.unknownUnits?.length ? { unknownUnitIds: [...rep.unknownUnits] } : {}),
+				...(serializedUnits.length > 0 ? { units: serializedUnits } : {}),
 				...(rep?.ok && rep.dependencies.length
 					? {
 							dependencies: rep.dependencies.map((dep) => ({

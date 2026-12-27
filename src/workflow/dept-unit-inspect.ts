@@ -464,6 +464,29 @@ function stripDefaultStewardSubject(subject: string): string {
 	return (m?.[1]?.trim() || cleaned).trim();
 }
 
+export type DeliveryEvidenceConfidence = "confirmed" | "inferred" | "pending" | "unknown" | "stale";
+
+export type DeliveryEvidenceSource =
+	| "landing-receipt"
+	| "branch-landing-receipt"
+	| "steward-unit-trailer"
+	| "git-patch-id"
+	| "git-patch-id-moved"
+	| "git-log"
+	| "git-merge-tree"
+	| "git-patch-id-replay";
+
+export interface DeliveryUnitEvidence {
+	confidence: DeliveryEvidenceConfidence;
+	source: DeliveryEvidenceSource;
+	/** Relevant commit SHA (targetCommit for landed/stale evidence, or unit SHA for pending/unknown). */
+	commit?: string;
+	/** True when positively verified (`confirmed`, `inferred`, or confirmed `pending`); false for `stale` or `unknown`. */
+	verified: boolean;
+	/** Objective reason when evidence is `stale` or `unknown`. */
+	reason?: string;
+}
+
 export interface DepartmentDeliveryUnit {
 	/** Stable identifier (`wf-*` when tagged/merged from a workflow, otherwise short commit SHA). */
 	unitId: string;
@@ -481,6 +504,8 @@ export interface DepartmentDeliveryUnit {
 	deleted: number;
 	touchedFiles: string[];
 	landed: boolean;
+	/** Explicit delivery evidence classification and provenance (`confirmed` / `inferred` / `pending` / `unknown` / `stale`). */
+	evidence?: DeliveryUnitEvidence;
 	/** Unified tri-state base verification outcome (`clean` | `conflict` | `unknown`). */
 	baseCheckStatus: IntegrationCheckVerdict;
 	/** Reason when `baseCheckStatus === "unknown"` (verification could not complete). */
@@ -588,9 +613,11 @@ export function inspectDepartmentDeliveryUnits(options: {
 		};
 	}
 
-	const landedUnitIds = new Set<string>();
-	const verifiedLandedSourceCommits = new Set<string>();
-	const verifiedBranchLandingCommits: string[] = [];
+	const verifiedLandedByUnitId = new Map<string, string>();
+	const verifiedLandedBySourceCommit = new Map<string, string>();
+	const verifiedBranchLandings: Array<{ sourceCommit: string; targetCommit: string }> = [];
+	const staleLandingByUnitId = new Map<string, string>();
+	const staleLandingBySourceCommit = new Map<string, string>();
 	if (Array.isArray(deptRecord.landings) && deptRecord.landings.length > 0) {
 		const ancestorCache = new Map<string, boolean>();
 		for (const landing of deptRecord.landings) {
@@ -600,13 +627,19 @@ export function inspectDepartmentDeliveryUnits(options: {
 				stillOnBase = runGit(targetDir, ["merge-base", "--is-ancestor", landing.targetCommit, baseHead]).status === 0;
 				ancestorCache.set(landing.targetCommit, stillOnBase);
 			}
-			if (!stillOnBase) continue;
-			verifiedLandedSourceCommits.add(landing.sourceCommit);
+			if (!stillOnBase) {
+				staleLandingBySourceCommit.set(landing.sourceCommit, landing.targetCommit);
+				if (landing.unitId && landing.scope !== "branch") {
+					staleLandingByUnitId.set(landing.unitId, landing.targetCommit);
+				}
+				continue;
+			}
+			verifiedLandedBySourceCommit.set(landing.sourceCommit, landing.targetCommit);
 			if (landing.unitId && landing.scope !== "branch") {
-				landedUnitIds.add(landing.unitId);
+				verifiedLandedByUnitId.set(landing.unitId, landing.targetCommit);
 			}
 			if (landing.scope === "branch") {
-				verifiedBranchLandingCommits.push(landing.sourceCommit);
+				verifiedBranchLandings.push({ sourceCommit: landing.sourceCommit, targetCommit: landing.targetCommit });
 			}
 		}
 	}
@@ -628,17 +661,27 @@ export function inspectDepartmentDeliveryUnits(options: {
 		const mergeBase = gitTrim(targetDir, ["merge-base", baseHead, deptHead]);
 		if (mergeBase && mergeBase !== baseHead) baseScanFrom = mergeBase;
 	}
+	const trailerLandedByUnitId = new Map<string, string>();
 	if (baseScanFrom && baseScanFrom !== baseHead) {
 		const baseBodies = runGit(targetDir, [
 			"log",
-			"--format=%B",
+			"--format=%H%x1f%B%x1e",
 			"-n",
 			String(BASE_LANDED_SCAN_LIMIT),
 			`${baseScanFrom}..${baseHead}`,
 		]);
 		if (baseBodies.status === 0) {
-			for (const id of extractUnitTrailers(baseBodies.stdout)) {
-				landedUnitIds.add(id);
+			for (const entry of baseBodies.stdout.split("\x1e")) {
+				const trimmed = entry.trim();
+				if (!trimmed) continue;
+				const sepIdx = trimmed.indexOf("\x1f");
+				if (sepIdx <= 0) continue;
+				const commitSha = trimmed.slice(0, sepIdx).trim();
+				const msgBody = trimmed.slice(sepIdx + 1);
+				if (!commitSha) continue;
+				for (const id of extractUnitTrailers(msgBody)) {
+					if (!trailerLandedByUnitId.has(id)) trailerLandedByUnitId.set(id, commitSha);
+				}
 			}
 		}
 	}
@@ -704,15 +747,48 @@ export function inspectDepartmentDeliveryUnits(options: {
 		if (stat.files === 0 && !trailers.length && !wfId) continue;
 
 		let moveUnknownReason: string | undefined;
-		let landed =
-			verifiedLandedSourceCommits.has(sha) ||
-			landedUnitIds.has(unitId) ||
-			landedUnitIds.has(sha) ||
-			landedUnitIds.has(shortSha);
-		if (!landed && verifiedBranchLandingCommits.length > 0) {
-			for (const branchCommit of verifiedBranchLandingCommits) {
-				if (runGit(targetDir, ["merge-base", "--is-ancestor", sha, branchCommit]).status === 0) {
+		let landed = false;
+		let evidence: DeliveryUnitEvidence | undefined;
+
+		const receiptTarget =
+			verifiedLandedBySourceCommit.get(sha) ??
+			verifiedLandedByUnitId.get(unitId) ??
+			verifiedLandedByUnitId.get(sha) ??
+			verifiedLandedByUnitId.get(shortSha);
+		if (receiptTarget) {
+			landed = true;
+			evidence = {
+				confidence: "confirmed",
+				source: "landing-receipt",
+				commit: receiptTarget,
+				verified: true,
+			};
+		}
+		if (!landed) {
+			const trailerTarget =
+				trailerLandedByUnitId.get(unitId) ??
+				trailerLandedByUnitId.get(sha) ??
+				trailerLandedByUnitId.get(shortSha);
+			if (trailerTarget) {
+				landed = true;
+				evidence = {
+					confidence: "confirmed",
+					source: "steward-unit-trailer",
+					commit: trailerTarget,
+					verified: true,
+				};
+			}
+		}
+		if (!landed && verifiedBranchLandings.length > 0) {
+			for (const branchLanding of verifiedBranchLandings) {
+				if (runGit(targetDir, ["merge-base", "--is-ancestor", sha, branchLanding.sourceCommit]).status === 0) {
 					landed = true;
+					evidence = {
+						confidence: "confirmed",
+						source: "branch-landing-receipt",
+						commit: branchLanding.targetCommit,
+						verified: true,
+					};
 					break;
 				}
 			}
@@ -725,21 +801,63 @@ export function inspectDepartmentDeliveryUnits(options: {
 				if (forwardSha) {
 					// Patch-ID is content evidence only (no trailer/landing identity): the identical patch may have landed on base and
 					// later been reverted or moved. Replay the unit with its parent1 three-way base:
-					// - clean replay identical to baseHead, or conflict/unknown -> conservative landed;
-					// - clean replay that would change baseHead -> assess missing vs moved: all moved keeps landed; all missing stays a
-					//   normal ready unit; a mixed or failed assessment keeps it ready but blocks automatic replay as unknown.
+					// - clean replay identical to baseHead, or conflict/unknown -> conservative landed (inferred);
+					// - clean replay that would change baseHead -> assess missing vs moved: all moved keeps landed (inferred);
+					//   all missing stays a normal ready unit; a mixed or failed assessment keeps it ready as unknown.
 					const replay = simulateGitMergeTree(targetDir, baseHead, sha, parent1);
 					if (replay.verdict === "clean" && Boolean(baseHeadTree) && replay.treeSha !== baseHeadTree) {
 						const assessment = assessReplayMoves(targetDir, forwardSha, baseHead, replay.treeSha);
 						if (assessment.status === "moved") {
 							landed = true;
+							evidence = {
+								confidence: "inferred",
+								source: "git-patch-id-moved",
+								commit: forwardSha,
+								verified: true,
+							};
 						} else if (assessment.status === "mixed" || assessment.status === "unknown") {
 							moveUnknownReason = assessment.error ?? "move assessment blocks automatic replay";
+							evidence = {
+								confidence: "unknown",
+								source: "git-patch-id-replay",
+								commit: forwardSha,
+								verified: false,
+								reason: moveUnknownReason,
+							};
 						}
 					} else {
 						landed = true;
+						evidence = {
+							confidence: "inferred",
+							source: "git-patch-id",
+							commit: forwardSha,
+							verified: true,
+						};
 					}
 				}
+			}
+		}
+		if (!evidence) {
+			const staleTarget =
+				staleLandingBySourceCommit.get(sha) ??
+				staleLandingByUnitId.get(unitId) ??
+				staleLandingByUnitId.get(sha) ??
+				staleLandingByUnitId.get(shortSha);
+			if (staleTarget) {
+				evidence = {
+					confidence: "stale",
+					source: "landing-receipt",
+					commit: staleTarget,
+					verified: false,
+					reason: `previous landing commit ${staleTarget.slice(0, 7)} is no longer an ancestor of ${baseBranch}`,
+				};
+			} else {
+				evidence = {
+					confidence: "pending",
+					source: "git-log",
+					commit: sha,
+					verified: true,
+				};
 			}
 		}
 
@@ -759,6 +877,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 			deleted: stat.deleted,
 			touchedFiles: stat.touchedFiles,
 			landed,
+			evidence,
 			baseCheckStatus: landed ? "clean" : "unknown",
 			...(moveUnknownReason ? { baseCheckError: moveUnknownReason } : {}),
 			cleanOnBase: landed,
@@ -804,6 +923,15 @@ export function inspectDepartmentDeliveryUnits(options: {
 			u.baseCheckStatus = "unknown";
 			u.baseCheckError = solo.error;
 			u.cleanOnBase = false;
+			if (!u.evidence || u.evidence.confidence === "pending") {
+				u.evidence = {
+					confidence: "unknown",
+					source: "git-merge-tree",
+					commit: u.sha,
+					verified: false,
+					...(solo.error ? { reason: solo.error } : {}),
+				};
+			}
 			continue;
 		}
 		if (solo.verdict === "clean") {
@@ -955,6 +1083,78 @@ export function inspectDepartmentDeliveryUnits(options: {
 	};
 }
 
+export function deliveryEvidenceOf(unit: DepartmentDeliveryUnit): DeliveryUnitEvidence {
+	if (unit.evidence) return unit.evidence;
+	if (unit.landed) {
+		return { confidence: "inferred", source: "git-log", commit: unit.sha, verified: true };
+	}
+	if (unit.baseCheckStatus === "unknown") {
+		return {
+			confidence: "unknown",
+			source: "git-merge-tree",
+			commit: unit.sha,
+			verified: false,
+			...(unit.baseCheckError ? { reason: unit.baseCheckError } : {}),
+		};
+	}
+	return { confidence: "pending", source: "git-log", commit: unit.sha, verified: true };
+}
+
+export interface SerializedDepartmentUnit {
+	unit: string;
+	status: "landed" | "ready";
+	confidence: DeliveryEvidenceConfidence;
+	evidence: {
+		source: DeliveryEvidenceSource;
+		commit?: string;
+		verified: boolean;
+		reason?: string;
+	};
+}
+
+/** Shared Host/Rack JSON serializer for department delivery-unit evidence provenance. */
+export function serializeDepartmentUnitsForJson(report: DepartmentDeliveryReport): SerializedDepartmentUnit[] {
+	const out: SerializedDepartmentUnit[] = [];
+	const push = (u: DepartmentDeliveryUnit, status: "landed" | "ready"): void => {
+		const ev = deliveryEvidenceOf(u);
+		out.push({
+			unit: u.unitId,
+			status,
+			confidence: ev.confidence,
+			evidence: {
+				source: ev.source,
+				...(ev.commit ? { commit: ev.commit } : {}),
+				verified: ev.verified,
+				...(ev.reason ? { reason: ev.reason } : {}),
+			},
+		});
+	};
+	for (const u of report.readyUnits) push(u, "ready");
+	for (const u of report.landedUnits) push(u, "landed");
+	return out;
+}
+
+function formatLandedEvidenceLines(landedUnits: readonly DepartmentDeliveryUnit[]): string[] {
+	if (landedUnits.length === 0) return [];
+	const confirmed = landedUnits.filter((u) => deliveryEvidenceOf(u).confidence === "confirmed").length;
+	const inferred = landedUnits.length - confirmed;
+	const breakdown: string[] = [];
+	if (confirmed > 0) breakdown.push(`${confirmed} confirmed`);
+	if (inferred > 0) breakdown.push(`${inferred} inferred`);
+	const lines = [`Landed (${breakdown.join(", ")}):`];
+	const visible = landedUnits.slice(0, 8);
+	const idWidth = Math.max(8, ...visible.map((u) => u.unitId.length));
+	for (const u of visible) {
+		const ev = deliveryEvidenceOf(u);
+		const commitTag = ev.commit ? `@${ev.commit.slice(0, 7)}` : "";
+		lines.push(`  ${u.unitId.padEnd(idWidth)}  [${ev.confidence}: ${ev.source}${commitTag}]`);
+	}
+	if (landedUnits.length > visible.length) {
+		lines.push(`  ... (+${landedUnits.length - visible.length} more landed)`);
+	}
+	return lines;
+}
+
 export function formatDepartmentDeliveryUnits(report: DepartmentDeliveryReport, options: { compact?: boolean } = {}): string {
 	if (!report.ok) {
 		return `[Department: ${report.department} (${report.deptWorktreeId})]\nERROR: ${report.error ?? "inspection failed"}`;
@@ -975,6 +1175,8 @@ export function formatDepartmentDeliveryUnits(report: DepartmentDeliveryReport, 
 	}
 	if (report.readyUnits.length === 0) {
 		lines.push("Ready outputs: (none — all commits are already landed on base)");
+		const landedLines = formatLandedEvidenceLines(report.landedUnits);
+		if (landedLines.length > 0) lines.push("", ...landedLines);
 		return lines.join("\n");
 	}
 
@@ -999,8 +1201,18 @@ export function formatDepartmentDeliveryUnits(report: DepartmentDeliveryReport, 
 		} else {
 			statusTag = `[clean on ${report.baseBranch}]`;
 		}
-		lines.push(`  ${idLabel}${shaTag}  ${title}  ·  ${diff}  ${statusTag}`);
+		const ev = deliveryEvidenceOf(u);
+		const evidenceTag =
+			ev.confidence === "stale"
+				? ` [stale: ${ev.source}${ev.commit ? `@${ev.commit.slice(0, 7)}` : ""}]`
+				: ev.confidence === "pending"
+					? " [pending]"
+					: "";
+		lines.push(`  ${idLabel}${shaTag}  ${title}  ·  ${diff}  ${statusTag}${evidenceTag}`);
 	}
+
+	const landedLines = formatLandedEvidenceLines(report.landedUnits);
+	if (landedLines.length > 0) lines.push("", ...landedLines);
 
 	const unknownIdSet = new Set<string>([
 		...(report.unknownUnits ?? []),

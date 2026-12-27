@@ -10,6 +10,7 @@
 import { isAbsolute, relative } from "node:path";
 import { isBiliToolName, isMcpToolName } from "../rack/rack-protocol.ts";
 import type { WriteScopeEntry } from "./brief.ts";
+import type { SerializedDepartmentUnit } from "./dept-unit-inspect.ts";
 import {
 	readContainedDeliverableBody,
 	sanitizeDeliverableDecisionBrief,
@@ -410,6 +411,7 @@ export interface GetWfJsonDepartment {
 	readyUnitIds: string[];
 	dirtyWorkingTree?: boolean;
 	unknownUnitIds?: string[];
+	units?: SerializedDepartmentUnit[];
 	dependencies?: Array<{ from: string; to: string; provenance: "observed" | "derived"; reason: "workflow" | "patch" }>;
 }
 
