@@ -1,4 +1,5 @@
 
+import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -107,4 +108,97 @@ it("workflow node verification is recorded under the step taskId and cleared wit
 	expect(readTaskVerification(paths, stepTaskId).entries).toHaveLength(0);
 	expect(existsSync(verificationFileOf(paths.root, stepTaskId))).toBe(false);
 	expect(existsSync(verificationFileOf(paths.root, wfId))).toBe(false);
+});
+
+function gitIn(dir: string, ...args: string[]): string {
+	return execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+}
+
+it("worktree show reports stale provenance for a workflow step verification after the pipeline tree changes", async () => {
+	const dir = initGitRepo("steward-wf-verify-stale-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+
+	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "[REDACTED]",
+		idleCoalesceMs: 0,
+		useConfigNotifyCoalesce: false,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+	rt.pool.abort = async () => {};
+	rt.pool.runTask = async (member) => {
+		return await new Promise<{ status: "done" | "failed"; text: string; error?: string }>((resolve) => {
+			gates.set(member, resolve);
+		});
+	};
+	rt.start();
+
+	const created = await rt.createWf("boss", { target: "w1", goal: "Update a.ts", writeScope: ["a.ts"] });
+	expect(created.ok, created.message).toBe(true);
+	const wfId = created.wfId!;
+	await waitFor(() => gates.has("w1"), 10_000, "w1 running");
+	const stepTaskId = readWorkflowLedger(paths).workflows[wfId]!.nodes.step!.taskId!;
+	const wtPath = rt.worktreeOf(wfId)!.path;
+
+	// Clean tree T1: member shell verification lands under the step taskId with a git:<T1> digest.
+	writeFileSync(join(wtPath, "a.ts"), "export const a = 2;\n", "utf8");
+	gitIn(wtPath, "add", "a.ts");
+	gitIn(wtPath, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "step 1");
+	const observe = (
+		rt as unknown as {
+			observeMemberVerification: (
+				member: string,
+				active: (typeof rt.team.members)[string],
+				event: { command: string; cwd: string; ok: boolean; durationMs: number; outputTail?: string },
+			) => void;
+		}
+	).observeMemberVerification.bind(rt);
+	observe("w1", rt.team.members.w1!, {
+		command: "pnpm vitest run test/a.test.ts",
+		cwd: wtPath,
+		ok: true,
+		durationMs: 420,
+		outputTail: "Tests  12 passed (12)\n",
+	});
+	expect(readTaskVerification(paths, stepTaskId).entries[0]?.contentDigest).toMatch(/^git:/);
+
+	const currentShow = rt.inspectWorktree(wfId, { detail: "summary" }) as {
+		message: string;
+		provenance?: { freshness?: string; verificationIds?: string[] };
+	};
+	expect(currentShow.provenance?.freshness).toBe("current");
+	expect(currentShow.message).toContain("Verification: current");
+
+	// Tree advances to T2: the step-keyed verification ledger must surface as stale, matching get_wf provenance.
+	writeFileSync(join(wtPath, "a.ts"), "export const a = 3;\n", "utf8");
+	gitIn(wtPath, "add", "a.ts");
+	gitIn(wtPath, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "step 2");
+	const staleShow = rt.inspectWorktree(wfId, { detail: "summary" }) as {
+		message: string;
+		provenance?: { freshness?: string; staleFrom?: { verificationIds?: string[] } };
+	};
+	expect(staleShow.provenance?.freshness).toBe("stale");
+	expect(staleShow.provenance?.staleFrom?.verificationIds?.[0]).toContain(stepTaskId);
+	expect(staleShow.message).toContain("Verification: stale — last verified tree");
+
+	const json = JSON.parse(rt.getWfText("boss", { wfId, format: "json", include: ["diff"] })) as {
+		workflow?: { settlement?: { provenance?: { freshness?: string } } };
+	};
+	expect(json.workflow?.settlement?.provenance?.freshness).toBe("stale");
+
+	const finPromise = rt.finishWf("boss", { wfId, outcome: "cancelled" });
+	gates.get("w1")?.({ status: "done", text: "cancelled" });
+	const fin = await finPromise;
+	expect(fin.ok, fin.message).toBe(true);
 });

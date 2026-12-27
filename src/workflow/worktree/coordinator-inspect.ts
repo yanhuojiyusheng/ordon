@@ -6,7 +6,8 @@ import {
 	inspectDepartmentDeliveryUnits,
 	previewDepartmentLinearUnits,
 } from "../dept-delivery-units.js";
-import { readWorkflowHistoryMap } from "../graph-store.js";
+import { ownWorkflow, readWorkflowHistoryMap, readWorkflowLedgerDegraded } from "../graph-store.js";
+import { collectWorkflowVerificationIds } from "../settlement-summary.js";
 import { readTaskLedger } from "../task-store.js";
 import {
 	formatDeliveryTreeProvenanceLines,
@@ -52,6 +53,23 @@ import {
 	type CoordinatorState,
 	type CreateIntegrationSnapshotResult,
 } from "./coordinator-shared.js";
+
+/**
+ * Verification-ledger subject ids for a non-snapshot worktree. Workflow pipeline worktrees (`wf-*`) record member shell
+ * verifications under the step taskId, so they join `get_wf`'s workflow verification ids to detect stale trees.
+ */
+function worktreeProvenanceSubjectIds(state: CoordinatorState, taskId: string): string[] {
+	const ids = new Set<string>([taskId]);
+	try {
+		const wf = ownWorkflow(readWorkflowLedgerDegraded(state.paths).ledger, taskId);
+		if (wf) {
+			for (const id of collectWorkflowVerificationIds(wf)) ids.add(id);
+		}
+	} catch {
+		// Best-effort: fall back to the worktree id alone.
+	}
+	return [...ids];
+}
 
 export function inspectWorktree(
 	state: CoordinatorState,
@@ -241,7 +259,7 @@ export function inspectWorktree(
 				resultTree: liveTree,
 				baseRevision: baseRev,
 				sourceRevision: sourceRev,
-				subjectIds: [record.taskId],
+				subjectIds: worktreeProvenanceSubjectIds(state, record.taskId),
 				...(!dirtiness.ok
 					? { unknownReason: "working tree status unreadable" }
 					: dirtiness.count > 0
