@@ -879,6 +879,13 @@ function totalRoundLoopRuns(
 	return sum;
 }
 
+/** Distinct loop-budget units among `edges` (a shared loop group counts once, each standalone edge once). */
+function loopBudgetUnitCount(edges: readonly GraphEdge[]): number {
+	const units = new Set<string>();
+	for (const e of edges) units.add(e.loopGroup ? `group:${e.loopGroup}` : `edge:${e.id}`);
+	return units.size;
+}
+
 export function flushPendingLoopReentries(ctx: TransitionCtx, wf: GraphWorkflowRecord, fx: Effects): boolean {
 	if (!wf.pendingLoopReentries) return false;
 	const { fwd, rev } = buildForwardAdjacency(wf);
@@ -921,6 +928,14 @@ export function flushPendingLoopReentries(ctx: TransitionCtx, wf: GraphWorkflowR
 		if (Object.keys(pendingMap).length === 0) delete wf.pendingLoopReentries;
 
 		const roundSpent = totalRoundLoopRuns(wf);
+		const chargeableEntries = validEntries.filter((v) => {
+			if (v.entry.exhausted === true) return false;
+			const prog = effectiveEdgeProgress(wf, v.edge);
+			return prog.max === undefined || prog.runs < prog.max;
+		});
+		const pendingUnits = loopBudgetUnitCount(chargeableEntries.map((v) => v.edge));
+		const projectedRoundSpent = roundSpent + pendingUnits;
+		const roundCeiling = projectedRoundSpent > MAX_TOTAL_LOOP_RUNS;
 		const exhaustedItems: Array<{ entry: GraphPendingLoopEntry; edge: GraphEdge; runs: number; effMax: number }> = [];
 		for (const item of validEntries) {
 			const prog = effectiveEdgeProgress(wf, item.edge);
@@ -930,15 +945,15 @@ export function flushPendingLoopReentries(ctx: TransitionCtx, wf: GraphWorkflowR
 					runs: prog.runs,
 					effMax: prog.max ?? prog.runs,
 				});
-			} else if (roundSpent >= MAX_TOTAL_LOOP_RUNS) {
+			} else if (roundCeiling) {
 				exhaustedItems.push({
 					...item,
 					entry: {
 						...item.entry,
 						exhausted: true,
-						exhaustedReason: `round loop ceiling reached (${roundSpent}/${MAX_TOTAL_LOOP_RUNS}) on ${item.edge.from} -> ${item.edge.to}`,
+						exhaustedReason: `round loop ceiling reached (${projectedRoundSpent}/${MAX_TOTAL_LOOP_RUNS}) on ${item.edge.from} -> ${item.edge.to}`,
 					},
-					runs: roundSpent,
+					runs: projectedRoundSpent,
 					effMax: MAX_TOTAL_LOOP_RUNS,
 				});
 			}
@@ -1074,12 +1089,26 @@ export function routeCompletion(
 						if (Object.keys(wf.pendingLoopReentries).length === 0) delete wf.pendingLoopReentries;
 					}
 				}
+				const allFiring = [
+					...pendingItems.map((p) => ({ edge: p.edge, detail: p.detail, sender: p.sender })),
+					{ edge: back, detail, sender: triggerSender },
+				];
 				const anyPendingExhausted = pendingItems.some((item) => item.exhausted === true);
-				if (isExhausted || anyPendingExhausted) {
+				const chargeableFiringEdges = [
+					...pendingItems.filter((item) => item.exhausted !== true).map((item) => item.edge),
+					...(edgeExhausted ? [] : [back]),
+				];
+				const projectedRoundSpent = roundSpent + loopBudgetUnitCount(chargeableFiringEdges);
+				const roundCeiling = projectedRoundSpent > MAX_TOTAL_LOOP_RUNS;
+				if (isExhausted || anyPendingExhausted || roundCeiling) {
 					preemptRunningSiblings(ctx, wf, siblings.running, fx);
-					const reason = exhaustedReason ?? `loop limit reached on ${back.from} -> ${back.to}`;
+					const reason =
+						exhaustedReason ??
+						(roundCeiling
+							? `round loop ceiling reached on ${back.from} -> ${back.to} (${projectedRoundSpent}/${MAX_TOTAL_LOOP_RUNS})${detail ? `: ${detail}` : ""}`
+							: `loop limit reached on ${back.from} -> ${back.to}`);
 					for (const item of pendingItems) {
-						if (!item.exhausted) continue;
+						if (!item.exhausted && !roundCeiling) continue;
 						const src = ownNodeEntry(wf, item.fromNodeId);
 						if (src) {
 							src.state = "blocked";
@@ -1094,10 +1123,6 @@ export function routeCompletion(
 					fx.blocked.push({ nodeId: node.id, reason });
 					return;
 				}
-				const allFiring = [
-					...pendingItems.map((p) => ({ edge: p.edge, detail: p.detail, sender: p.sender })),
-					{ edge: back, detail, sender: triggerSender },
-				];
 				const chargedGroups = new Set<string>();
 				let effectiveSender: string | undefined;
 				for (const item of allFiring) {
@@ -1141,7 +1166,16 @@ export function routeCompletion(
 						});
 					}
 				}
-				if (!pendingItems.some((item) => item.exhausted === true)) {
+				const allFiring = [
+					...pendingItems.map((p) => ({ edge: p.edge, detail: p.detail, sender: p.sender })),
+					{ edge: back, detail, sender: triggerSender },
+				];
+				const chargeableFiringEdges = [
+					...pendingItems.filter((item) => item.exhausted !== true).map((item) => item.edge),
+					...(edgeExhausted ? [] : [back]),
+				];
+				const projectedRoundSpent = roundSpent + loopBudgetUnitCount(chargeableFiringEdges);
+				if (!pendingItems.some((item) => item.exhausted === true) && projectedRoundSpent <= MAX_TOTAL_LOOP_RUNS) {
 					if (existingPending && wf.pendingLoopReentries) {
 						delete wf.pendingLoopReentries[back.to];
 						if (Object.keys(wf.pendingLoopReentries).length === 0) delete wf.pendingLoopReentries;
@@ -1157,10 +1191,6 @@ export function routeCompletion(
 						detail,
 						fx,
 					);
-					const allFiring = [
-						...pendingItems.map((p) => ({ edge: p.edge, detail: p.detail, sender: p.sender })),
-						{ edge: back, detail, sender: triggerSender },
-					];
 					const chargedGroups = new Set<string>();
 					let effectiveSender: string | undefined;
 					for (const item of allFiring) {
@@ -1248,10 +1278,12 @@ export function routeCompletion(
 	}
 
 	// Check cycle budget on EVERY matched forward edge that carries `max=N` (e.g. `audit -> fix (fail, max=2)`).
+	const boundedMatched: GraphEdge[] = [];
 	const exhausted: Array<{ edge: GraphEdge; runs: number; effMax: number }> = [];
 	for (const e of matched) {
 		const prog = effectiveEdgeProgress(wf, e);
 		if (prog.max === undefined) continue;
+		boundedMatched.push(e);
 		if (prog.runs >= prog.max) {
 			exhausted.push({ edge: e, runs: prog.runs, effMax: prog.max });
 		}
@@ -1268,6 +1300,18 @@ export function routeCompletion(
 		node.blockedLoopEdges = exhausted.map((x) => x.edge.id);
 		fx.blocked.push({ nodeId: node.id, reason });
 		return;
+	}
+	if (boundedMatched.length > 0) {
+		const projectedRoundSpent = totalRoundLoopRuns(wf) + loopBudgetUnitCount(boundedMatched);
+		if (projectedRoundSpent > MAX_TOTAL_LOOP_RUNS) {
+			const first = boundedMatched[0]!;
+			const reason = `round loop ceiling reached on ${first.from} -> ${first.to} (${projectedRoundSpent}/${MAX_TOTAL_LOOP_RUNS})${failReason ? `: ${failReason}` : ""}`;
+			node.state = "blocked";
+			node.blockReason = reason;
+			node.blockedLoopEdges = boundedMatched.map((e) => e.id);
+			fx.blocked.push({ nodeId: node.id, reason });
+			return;
+		}
 	}
 
 	const isStandaloneReadOnlyEval =
@@ -1298,6 +1342,7 @@ export function routeCompletion(
 		return;
 	}
 
+	const chargedGroups = new Set<string>();
 	for (const e of outs) {
 		const st = edgeState(wf, e);
 		if (e.back) {
@@ -1309,7 +1354,8 @@ export function routeCompletion(
 		if (matched.includes(e)) {
 			st.token = "fired";
 			st.runs += 1;
-			if (e.loopGroup && e.max !== undefined) {
+			if (e.loopGroup && e.max !== undefined && !chargedGroups.has(e.loopGroup)) {
+				chargedGroups.add(e.loopGroup);
 				loopGroupState(wf, e.loopGroup).runs += 1;
 			}
 		} else {

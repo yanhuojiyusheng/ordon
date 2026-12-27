@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
-import type { GraphNodeInput } from "../../src/workflow/graph-model.ts";
+import { compileWorkflowGraph } from "../../src/workflow/graph-compiler.ts";
+import type { GraphNodeInput, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { flushPendingLoopReentries, newEffects, routeCompletion } from "../../src/workflow/graph/transitions.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
@@ -500,6 +502,95 @@ describe("loop-reentry-branch-reset", () => {
 			expect(plainWf.edges.find((e) => e.from === "gate" && e.to === "work")?.back).toBe(false);
 			expect(await previewFromDefinition(plainCreated.wfId!)).toBe(plainRaw.message.replaceAll(" [default]", ""));
 		});
+
+		it("charges a shared loopGroup once per forward fan-out failure instead of once per sibling edge", async () => {
+			const h = makeHarness("steward-loopgroup-fanout-", [
+				{ name: "w1", codename: "Ada", role: "worker" },
+				{ name: "r1", codename: "Mira", role: "reviewer" },
+			]);
+			const created = await h.rt.createWf("boss", {
+				nodes: {
+					gate: { run: ["node -e 'process.exit(1)'"] },
+					fix: { target: "w1", goal: "Fix a.ts", writeScope: ["a.ts"] },
+					note: { target: "r1", goal: "Triage", readOnly: true },
+				},
+				edges: ["{gate} -> {fix, note} (fail, max=2)", "fix -> gate (always)", "note -> gate (always)"],
+				output: ["gate"],
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+			// Round 1: gate fails once and fans out to both siblings -> the shared group spends exactly 1 unit.
+			await h.waitForMemberRunning("w1");
+			await h.waitForMemberRunning("r1");
+			expect(wf().loopGroupStates?.g1?.runs).toBe(1);
+			expect(h.deliverAs("w1", wf().nodes.fix!.taskId!, "fix 1").ok).toBe(true);
+			expect(h.deliverAs("r1", wf().nodes.note!.taskId!, "note 1").ok).toBe(true);
+
+			// Round 2: gate fails a second time -> shared group reaches 2/2 and rework still runs once more.
+			await h.waitForMemberRunning("w1");
+			await h.waitForMemberRunning("r1");
+			expect(wf().loopGroupStates?.g1?.runs).toBe(2);
+			expect(h.deliverAs("w1", wf().nodes.fix!.taskId!, "fix 2").ok).toBe(true);
+			expect(h.deliverAs("r1", wf().nodes.note!.taskId!, "note 2").ok).toBe(true);
+
+			// Round 3: gate fails again -> shared budget 2/2 is exhausted and blocks instead of charging a 3rd round.
+			await waitFor(() => wf().status === "blocked", 10_000, "shared fan-out loop budget blocked");
+			expect(wf().nodes.gate!.state).toBe("blocked");
+			expect(wf().nodes.gate!.blockReason).toContain("(2/2)");
+			expect(wf().loopGroupStates?.g1?.runs).toBe(2);
+		});
+
+		it("caps MAX_TOTAL_LOOP_RUNS across parallel back-edges without overshooting on a combined charge", async () => {
+			const reviewerIds = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"];
+			const h = makeHarness(
+				"steward-round-ceiling-",
+				reviewerIds.map((id, i) => ({ name: id, codename: `Rev${i + 1}`, role: "reviewer" as const })),
+			);
+			const nodes: Record<string, GraphNodeInput> = {
+				r: { run: ["node -e 'process.exit(0)'"] },
+			};
+			for (const id of reviewerIds) nodes[id] = { target: id, goal: `Review ${id}`, readOnly: true };
+			const created = await h.rt.createWf("boss", {
+				nodes,
+				edges: [
+					`r -> {${reviewerIds.join(", ")}} (pass)`,
+					...reviewerIds.map((id) => `${id} -> r (fail, max=5)`),
+				],
+				output: reviewerIds,
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+			const spentRuns = () => {
+				const w = wf();
+				return reviewerIds.reduce((sum, id) => {
+					const edge = w.edges.find((e) => e.from === id && e.to === "r")!;
+					return sum + (w.edgeStates[edge.id]?.runs ?? 0);
+				}, 0);
+			};
+			const failAll = async (round: number) => {
+				for (const id of reviewerIds) await h.waitForMemberRunning(id);
+				for (const id of reviewerIds) {
+					expect(h.deliverAs(id, wf().nodes[id]!.taskId!, `${id} fail ${round}`, { verdict: "fail" }).ok).toBe(true);
+				}
+			};
+
+			await failAll(1);
+			await waitFor(() => spentRuns() === 7, 10_000, "round 1 spent 7 loop runs");
+			await failAll(2);
+			await waitFor(() => spentRuns() === 14, 10_000, "round 2 spent 14 loop runs");
+			await failAll(3);
+
+			// Round 3 would need 14 + 7 = 21 > 20: block before charging so the hard ceiling is never exceeded.
+			await waitFor(() => wf().status === "blocked", 10_000, "round loop ceiling blocked");
+			expect(spentRuns()).toBe(14);
+			for (const id of reviewerIds) {
+				expect(wf().nodes[id]!.state).toBe("blocked");
+				expect(wf().nodes[id]!.blockReason).toContain("20");
+			}
+		});
 	});
 });
 
@@ -664,5 +755,150 @@ describe("loop-reentry-cancel-failure", () => {
 		} finally {
 			rt.stop();
 		}
+	});
+});
+
+describe("loop-budget-projection", () => {
+	const ctx = { now: 100, lookupExternal: () => ({}), codenameOf: (member: string) => member };
+
+	function makeBudgetWf(failFast = false): GraphWorkflowRecord {
+		const reviewerIds = ["s1", "s2", "s3", "s4"];
+		const nodes: Record<string, GraphNodeInput> = { r: { run: ["true"] } };
+		for (const id of reviewerIds) nodes[id] = { target: id, goal: `Review ${id}`, readOnly: true };
+		const comp = compileWorkflowGraph(
+			{
+				nodes,
+				edges: [
+					`r -> {${reviewerIds.join(", ")}} (pass)`,
+					...reviewerIds.map((id) => `${id} -> r (fail, max=5${failFast ? ", failFast" : ""})`),
+				],
+				output: reviewerIds,
+			},
+			{ now: 1, isReadOnlyTarget: () => true },
+		);
+		const now = 1_700_000_000_000;
+		const edgeStates: GraphWorkflowRecord["edgeStates"] = {};
+		for (const e of comp.edges) edgeStates[e.id] = { token: "none", runs: 0 };
+		return {
+			version: 3,
+			id: "wf-budget",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			entryNodes: comp.entryNodes,
+			outputNodes: comp.outputNodes,
+			status: "running",
+			nodes: comp.nodes,
+			nodeOrder: comp.nodeOrder,
+			edges: comp.edges,
+			edgeStates,
+			edgeSeq: comp.edgeSeq,
+			activitySeq: 1,
+			createdAt: now,
+			roundStartedAt: now,
+			updatedAt: now,
+		};
+	}
+
+	function backEdge(wf: GraphWorkflowRecord, from: string) {
+		return wf.edges.find((e) => e.from === from && e.to === "r")!;
+	}
+
+	it("excludes already-exhausted pending entries from the round ceiling projection", () => {
+		const wf = makeBudgetWf();
+		const e1 = backEdge(wf, "s1");
+		const e2 = backEdge(wf, "s2");
+		const e3 = backEdge(wf, "s3");
+		const e4 = backEdge(wf, "s4");
+		wf.edgeStates[e1.id]!.runs = 5;
+		wf.edgeStates[e2.id]!.runs = 5;
+		wf.edgeStates[e3.id]!.runs = 5;
+		wf.edgeStates[e4.id]!.runs = 4; // roundSpent = 19; only s4 is still chargeable (+1 -> 20 <= 20).
+		for (const id of ["s1", "s2", "s3", "s4"]) wf.nodes[id]!.state = "failed";
+		wf.pendingLoopReentries = {
+			r: {
+				targetNodeId: "r",
+				sinceAt: 1,
+				entries: [
+					{ edgeId: e1.id, fromNodeId: "s1", feedback: "s1 fail", exhausted: true, exhaustedReason: "loop limit reached on s1 -> r (5/5)", at: 1 },
+					{ edgeId: e2.id, fromNodeId: "s2", feedback: "s2 fail", exhausted: true, exhaustedReason: "loop limit reached on s2 -> r (5/5)", at: 1 },
+					{ edgeId: e3.id, fromNodeId: "s3", feedback: "s3 fail", exhausted: true, exhaustedReason: "loop limit reached on s3 -> r (5/5)", at: 1 },
+					{ edgeId: e4.id, fromNodeId: "s4", feedback: "s4 fail", at: 1 },
+				],
+			},
+		};
+		const fx = newEffects();
+		expect(flushPendingLoopReentries(ctx, wf, fx)).toBe(true);
+		expect(wf.nodes.s1!.state).toBe("blocked");
+		expect(wf.nodes.s2!.state).toBe("blocked");
+		expect(wf.nodes.s3!.state).toBe("blocked");
+		// s4 (4/5) is not exhausted and 19 + 1 = 20 stays within the ceiling: it must not be blocked by a phantom overshoot.
+		expect(wf.nodes.s4!.state).toBe("failed");
+		expect(wf.nodes.s4!.blockReason).toBeUndefined();
+		expect(wf.edgeStates[e4.id]!.runs).toBe(4);
+	});
+
+	it("still enforces MAX_TOTAL_LOOP_RUNS when chargeable pending units would exceed the ceiling", () => {
+		const wf = makeBudgetWf();
+		const e1 = backEdge(wf, "s1");
+		const e2 = backEdge(wf, "s2");
+		const e3 = backEdge(wf, "s3");
+		const e4 = backEdge(wf, "s4");
+		wf.retiredLoopRuns = 1;
+		wf.edgeStates[e1.id]!.runs = 5;
+		wf.edgeStates[e2.id]!.runs = 5;
+		wf.edgeStates[e3.id]!.runs = 5;
+		wf.edgeStates[e4.id]!.runs = 4; // roundSpent = 20; the single chargeable unit projects to 21 > 20.
+		for (const id of ["s1", "s2", "s3", "s4"]) wf.nodes[id]!.state = "failed";
+		wf.pendingLoopReentries = {
+			r: {
+				targetNodeId: "r",
+				sinceAt: 1,
+				entries: [
+					{ edgeId: e1.id, fromNodeId: "s1", feedback: "s1 fail", exhausted: true, exhaustedReason: "loop limit reached on s1 -> r (5/5)", at: 1 },
+					{ edgeId: e2.id, fromNodeId: "s2", feedback: "s2 fail", exhausted: true, exhaustedReason: "loop limit reached on s2 -> r (5/5)", at: 1 },
+					{ edgeId: e3.id, fromNodeId: "s3", feedback: "s3 fail", exhausted: true, exhaustedReason: "loop limit reached on s3 -> r (5/5)", at: 1 },
+					{ edgeId: e4.id, fromNodeId: "s4", feedback: "s4 fail", at: 1 },
+				],
+			},
+		};
+		const fx = newEffects();
+		flushPendingLoopReentries(ctx, wf, fx);
+		expect(wf.nodes.s4!.state).toBe("blocked");
+		expect(wf.nodes.s4!.blockReason).toContain("21/20");
+	});
+
+	it("excludes exhausted pending entries from failFast merged charge projection", () => {
+		const wf = makeBudgetWf(true);
+		const e1 = backEdge(wf, "s1");
+		const e2 = backEdge(wf, "s2");
+		const e3 = backEdge(wf, "s3");
+		wf.retiredLoopRuns = 5;
+		wf.edgeStates[e1.id]!.runs = 5;
+		wf.edgeStates[e2.id]!.runs = 4;
+		wf.edgeStates[e3.id]!.runs = 4; // roundSpent = 18; chargeable units are s2 + s3 -> 20 <= 20.
+		for (const id of ["s1", "s2", "s3"]) wf.nodes[id]!.state = "failed";
+		wf.nodes.s3!.verdict = "fail";
+		wf.nodes.s3!.outputSummary = "s3 fail";
+		wf.pendingLoopReentries = {
+			r: {
+				targetNodeId: "r",
+				sinceAt: 1,
+				entries: [
+					{ edgeId: e1.id, fromNodeId: "s1", feedback: "s1 fail", exhausted: true, exhaustedReason: "loop limit reached on s1 -> r (5/5)", at: 1 },
+					{ edgeId: e2.id, fromNodeId: "s2", feedback: "s2 fail", at: 1 },
+				],
+			},
+		};
+		const fx = newEffects();
+		routeCompletion(ctx, wf, wf.nodes.s3!, fx, "s3 fail");
+		expect(wf.nodes.s3!.state).toBe("blocked");
+		// Only s1's edge is individually exhausted; the 18 + 2 chargeable projection stays within the ceiling.
+		expect(wf.nodes.s3!.blockReason).toBe("loop limit reached on s3 -> r");
+		expect(wf.nodes.s3!.blockReason).not.toContain("ceiling");
+		expect(wf.nodes.s1!.state).toBe("blocked");
+		expect(wf.nodes.s2!.state).toBe("failed");
 	});
 });
