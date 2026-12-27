@@ -1,5 +1,4 @@
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
@@ -18,6 +17,7 @@ import {
 	normalizeWorktreeShowInclude,
 	WORKTREE_SHOW_EXPLICIT_FILE_LINE_CHARS,
 } from "../../src/workflow/worktree.ts";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 afterEach(() => {
@@ -36,22 +36,21 @@ function textOf(result: { content: ReadonlyArray<{ type: string; text?: string }
 function initGitRepo(prefix: string): string {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
 	tmpDirs.push(dir);
-	const git = (args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
-	git(["init", "-b", "master"]);
-	git(["config", "user.email", "test@example.com"]);
-	git(["config", "user.name", "Tester"]);
-	mkdirSync(join(dir, "src/workflow"), { recursive: true });
-	mkdirSync(join(dir, "test/workflow"), { recursive: true });
-	mkdirSync(join(dir, "docs"), { recursive: true });
-	writeFileSync(join(dir, "src/workflow/status.ts"), "export const status = 'init';\n", "utf8");
-	writeFileSync(join(dir, "src/workflow/runtime.ts"), "export const runtime = 'init';\n", "utf8");
-	writeFileSync(join(dir, "test/workflow/status.test.ts"), "export const testInit = true;\n", "utf8");
-	writeFileSync(join(dir, "package.json"), '{\n  "name": "demo",\n  "version": "1.0.0"\n}\n', "utf8");
-	writeFileSync(join(dir, "README.md"), "# Demo\n\nInitial docs.\n", "utf8");
-	writeFileSync(join(dir, "docs/DESIGN.md"), "# Design\n\nInitial design.\n", "utf8");
-	writeFileSync(join(dir, ".gitignore"), ".pi/\n", "utf8");
-	git(["add", "."]);
-	git(["commit", "-m", "initial"]);
+	copyTemplateRepoInto(dir, {
+		branch: "master",
+		files: {
+			"src/workflow/status.ts": "export const status = 'init';\n",
+			"src/workflow/runtime.ts": "export const runtime = 'init';\n",
+			"test/workflow/status.test.ts": "export const testInit = true;\n",
+			"package.json": '{\n  "name": "demo",\n  "version": "1.0.0"\n}\n',
+			"README.md": "# Demo\n\nInitial docs.\n",
+			"docs/DESIGN.md": "# Design\n\nInitial design.\n",
+			".gitignore": ".pi/\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Tester",
+		commitMessage: "initial",
+	});
 	return dir;
 }
 

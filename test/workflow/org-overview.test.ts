@@ -18,6 +18,7 @@ import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { writeTaskLedger } from "../../src/workflow/task-store.js";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.js";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -137,12 +138,13 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 
 	it("omits redundant [ORG] in outbound footer for a simple flat team, while get_wf() surfaces [ORG] with live department ready outputs", () => {
 		const dir = freshTeamDir();
-		execFileSync("git", ["init", "-b", "master"], { cwd: dir });
-		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
-		execFileSync("git", ["add", "."], { cwd: dir });
-		execFileSync("git", ["commit", "-m", "init"], { cwd: dir });
+		copyTemplateRepoInto(dir, {
+			branch: "master",
+			files: { "a.ts": "export const a = 1;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
 
 		const paths = stewardPaths(dir);
 		ensureDirs(paths);
@@ -196,12 +198,13 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 
 	it("keeps [ORG] and [TEAM STATUS] consistent by separating Allocation (assigned/available) from Execution (starting/running)", async () => {
 		const dir = freshTeamDir();
-		execFileSync("git", ["init", "-b", "master"], { cwd: dir });
-		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
-		execFileSync("git", ["add", "."], { cwd: dir });
-		execFileSync("git", ["commit", "-m", "init"], { cwd: dir });
+		copyTemplateRepoInto(dir, {
+			branch: "master",
+			files: { "a.ts": "export const a = 1;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
 
 		const paths = stewardPaths(dir);
 		ensureDirs(paths);
@@ -273,12 +276,13 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 
 	it("keeps Tier-2 default get_wf compact (1-line workflows, no duplicate step tasks) and reserves full ASCII topology for Tier-3 wfId lookups on both Boss and Manager", async () => {
 		const dir = freshTeamDir();
-		execFileSync("git", ["init", "-b", "master"], { cwd: dir });
-		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
-		execFileSync("git", ["add", "."], { cwd: dir });
-		execFileSync("git", ["commit", "-m", "init"], { cwd: dir });
+		copyTemplateRepoInto(dir, {
+			branch: "master",
+			files: { "a.ts": "export const a = 1;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
 
 		const paths = stewardPaths(dir);
 		ensureDirs(paths);

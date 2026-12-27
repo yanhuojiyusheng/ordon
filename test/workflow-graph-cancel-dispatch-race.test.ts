@@ -1,5 +1,4 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -8,6 +7,7 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../src/team/team.ts
 import { readWorkflowLedger } from "../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../src/workflow/runtime.ts";
 import { readTaskHistory } from "../src/workflow/task-history.ts";
+import { copyTemplateRepoInto } from "./helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -26,12 +26,13 @@ afterEach(async () => {
 it("cancels the task created by an in-flight dispatch when its workflow was cancelled before dispatch returned", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-wf-cancel-dispatch-race-"));
 	tmpDirs.push(dir);
-	execFileSync("git", ["init", "-b", "master"], { cwd: dir, stdio: "ignore" });
-	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-	execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-	writeFileSync(join(dir, "app.ts"), "export const v = 1;\n", "utf8");
-	execFileSync("git", ["add", "."], { cwd: dir });
-	execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+	copyTemplateRepoInto(dir, {
+		branch: "master",
+		files: { "app.ts": "export const v = 1;\n" },
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);

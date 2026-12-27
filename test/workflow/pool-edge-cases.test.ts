@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +12,7 @@ import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { type PoolSchedulerHooks, sweepTemporaryPoolsForHost } from "../../src/workflow/tasks/pool-scheduler.ts";
-import { freshProject, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+import { copyTemplateRepoInto, freshProject, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 describe("pool-action-generation-guard", () => {
 	/**
@@ -158,10 +157,6 @@ describe("pool-action-generation-guard", () => {
 });
 
 describe("pool-default-distilled-context", () => {
-	function git(cwd: string, args: string[]): string {
-		return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-	}
-
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
 		const deadline = Date.now() + timeoutMs;
 		while (Date.now() < deadline) {
@@ -173,14 +168,17 @@ describe("pool-default-distilled-context", () => {
 
 	function makePoolHarness(prefix: string) {
 		const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
-		git(dir, ["init", "-b", "master"]);
-		git(dir, ["config", "user.email", "test@example.com"]);
-		git(dir, ["config", "user.name", "Test"]);
-		writeFileSync(join(dir, "a.ts"), "export const a = 0;\n", "utf8");
-		writeFileSync(join(dir, "b.ts"), "export const b = 0;\n", "utf8");
-		writeFileSync(join(dir, "c.ts"), "export const c = 0;\n", "utf8");
-		git(dir, ["add", "."]);
-		git(dir, ["commit", "-m", "init"]);
+		copyTemplateRepoInto(dir, {
+			branch: "master",
+			files: {
+				"a.ts": "export const a = 0;\n",
+				"b.ts": "export const b = 0;\n",
+				"c.ts": "export const c = 0;\n",
+			},
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
 
 		const paths = stewardPaths(dir);
 		ensureDirs(paths);
@@ -383,10 +381,6 @@ describe("pool-default-distilled-context", () => {
 });
 
 describe("pool-pinned-queue-reclaim", () => {
-	function git(cwd: string, args: string[]): string {
-		return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-	}
-
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
 		const deadline = Date.now() + timeoutMs;
 		while (Date.now() < deadline) {
@@ -398,13 +392,16 @@ describe("pool-pinned-queue-reclaim", () => {
 
 	function makeHarness(prefix: string) {
 		const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
-		git(dir, ["init", "-b", "master"]);
-		git(dir, ["config", "user.email", "test@example.com"]);
-		git(dir, ["config", "user.name", "Test"]);
-		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-		writeFileSync(join(dir, "b.ts"), "export const b = 1;\n", "utf8");
-		git(dir, ["add", "."]);
-		git(dir, ["commit", "-m", "init"]);
+		copyTemplateRepoInto(dir, {
+			branch: "master",
+			files: {
+				"a.ts": "export const a = 1;\n",
+				"b.ts": "export const b = 1;\n",
+			},
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
 
 		const paths = stewardPaths(dir);
 		ensureDirs(paths);

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
 import { spawnProbe } from "../helpers/child-probe.ts";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.js";
@@ -53,15 +54,17 @@ function gitIn(dir: string, ...args: string[]): string {
 function freshGitRepo(prefix: string): string {
 	const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
 	tmpDirs.push(dir);
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.name", "Test User");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	mkdirSync(join(dir, "src"), { recursive: true });
-	writeFileSync(join(dir, "package.json"), '{"name":"demo","version":"1.0.0"}\n', "utf8");
-	writeFileSync(join(dir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
-	writeFileSync(join(dir, "src/store.ts"), "export const version = 1;\n", "utf8");
-	gitIn(dir, "add", ".");
-	gitIn(dir, "commit", "-m", "init");
+	copyTemplateRepoInto(dir, {
+		branch: "master",
+		files: {
+			"package.json": '{"name":"demo","version":"1.0.0"}\n',
+			"pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+			"src/store.ts": "export const version = 1;\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Test User",
+		commitMessage: "init",
+	});
 	return dir;
 }
 

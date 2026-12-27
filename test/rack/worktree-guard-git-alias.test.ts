@@ -9,19 +9,20 @@ import {
 	containsRawGitWorktreeMutateCommand,
 	containsWorktreeDepInstallCommand,
 } from "../../src/rack/worktree-guard.ts";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const fixtures: string[] = [];
 
 function makeRepo(): string {
 	const dir = mkdtempSync(join(tmpdir(), "guard-alias-"));
 	fixtures.push(dir);
-	const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
-	execFileSync("git", ["init", "-q", "-b", "main", dir], { env });
-	execFileSync("git", ["-C", dir, "config", "user.email", "guard@example.com"], { env });
-	execFileSync("git", ["-C", dir, "config", "user.name", "guard"], { env });
-	writeFileSync(join(dir, "tracked.txt"), "one\n");
-	execFileSync("git", ["-C", dir, "add", "tracked.txt"], { env });
-	execFileSync("git", ["-C", dir, "commit", "-q", "-m", "init"], { env });
+	copyTemplateRepoInto(dir, {
+		branch: "main",
+		files: { "tracked.txt": "one\n" },
+		userEmail: "guard@example.com",
+		userName: "guard",
+		commitMessage: "init",
+	});
 	return dir;
 }
 

@@ -6,9 +6,7 @@
  * These cases stage broken ledgers by hand and assert a named refusal with the original bytes intact.
  */
 
-import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import type { StewardPaths } from "../src/project/paths.ts";
 import type { GraphWorkflowRecord } from "../src/workflow/graph-model.ts";
@@ -25,7 +23,7 @@ import {
 } from "../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../src/workflow/runtime.ts";
 import { hireMembers, saveTeam } from "../src/team/team.ts";
-import { freshProject, trackRuntime } from "./helpers/fixture.ts";
+import { copyTemplateRepoInto, freshProject, trackRuntime } from "./helpers/fixture.ts";
 import { sha256 } from "./workflow/_ledger-fixture.ts";
 
 function workflowRecord(id: string): GraphWorkflowRecord {
@@ -285,12 +283,13 @@ it("runtime.start() degrades on a corrupt workflows.json without throwing or ove
 
 it("a member deliver event on a workflow task degrades instead of throwing on a corrupt workflows.json", async () => {
 	const { dir, paths, team } = freshProject("wf-deliver-corrupt");
-	execFileSync("git", ["init", "-b", "master"], { cwd: dir, stdio: "ignore" });
-	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-	execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-	writeFileSync(join(dir, "app.ts"), "export const v = 1;\n", "utf8");
-	execFileSync("git", ["add", "app.ts"], { cwd: dir });
-	execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+	copyTemplateRepoInto(dir, {
+		branch: "master",
+		files: { "app.ts": "export const v = 1;\n" },
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 

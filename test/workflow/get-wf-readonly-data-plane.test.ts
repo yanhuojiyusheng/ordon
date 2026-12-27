@@ -15,6 +15,7 @@ import { recordTaskVerification } from "../../src/workflow/verification-store.js
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { computeWorktreeContentFingerprint, probeWorktreeCleanState } from "../../src/workflow/worktree-fingerprint.js";
 import { createWorktree } from "../../src/workflow/worktree.js";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -39,12 +40,13 @@ function git(cwd: string, args: string[]): string {
 function initRepo(): string {
 	const dir = mkdtempSync(join(tmpdir(), "steward-getwf-dataplane-"));
 	tempDirs.push(dir);
-	git(dir, ["init", "-b", "master"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	writeFileSync(join(dir, "shared.txt"), ["line-1", "line-2", "line-3", ""].join("\n"));
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
+	copyTemplateRepoInto(dir, {
+		branch: "master",
+		files: { "shared.txt": ["line-1", "line-2", "line-3", ""].join("\n") },
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 	return dir;
 }
 

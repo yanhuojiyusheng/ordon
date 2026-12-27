@@ -20,6 +20,7 @@ import {
 	sandboxAvailable,
 	worktreeSandboxCommand,
 } from "../../src/workflow/readonly.ts";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 
@@ -177,14 +178,14 @@ describe("Linux bwrap writable worktree sandbox", () => {
 		tmpDirs.push(base);
 		const repo = join(base, "repo");
 		const outside = join(base, "outside");
-		mkdirSync(join(repo, "src"), { recursive: true });
 		mkdirSync(outside, { recursive: true });
-		writeFileSync(join(repo, "src", "a.ts"), "export const a = 1;\n", "utf8");
-		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
-		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
-		execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
-		execFileSync("git", ["add", "-A"], { cwd: repo });
-		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+		copyTemplateRepoInto(repo, {
+			branch: "main",
+			files: { "src/a.ts": "export const a = 1;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
 
 		const paths = stewardPaths(repo);
 		const wt1 = join(paths.root, "worktrees", "wf-1");
@@ -303,13 +304,13 @@ describe("Linux bwrap writable worktree sandbox", () => {
 		const base = mkdtempSync(join(tmpdir(), "steward-wt-kernel-split-"));
 		tmpDirs.push(base);
 		const repo = join(base, "repo");
-		mkdirSync(join(repo, "src"), { recursive: true });
-		writeFileSync(join(repo, "src", "a.ts"), "export const a = 1;\n", "utf8");
-		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
-		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
-		execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
-		execFileSync("git", ["add", "-A"], { cwd: repo });
-		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+		copyTemplateRepoInto(repo, {
+			branch: "main",
+			files: { "src/a.ts": "export const a = 1;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
 
 		const paths = stewardPaths(repo);
 		const wt = join(paths.root, "worktrees", "wf-split");

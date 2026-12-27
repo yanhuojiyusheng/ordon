@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +27,7 @@ import {
 	recordMemberTaskCompletion,
 } from "../../src/workflow/member-profile.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const runtimes: StewardRuntime[] = [];
 const cleanups: Array<() => void> = [];
@@ -66,25 +66,13 @@ function makeTempDir(prefix: string): string {
 }
 
 function initGitRepo(cwd: string): void {
-	const git = (...args: string[]) =>
-		execFileSync("git", args, {
-			cwd,
-			stdio: "pipe",
-			env: {
-				...process.env,
-				GIT_AUTHOR_NAME: "Test",
-				GIT_AUTHOR_EMAIL: "test@example.com",
-				GIT_COMMITTER_NAME: "Test",
-				GIT_COMMITTER_EMAIL: "test@example.com",
-			},
-		});
-	git("init", "-b", "main");
-	git("config", "user.name", "Test");
-	git("config", "user.email", "test@example.com");
-	mkdirSync(join(cwd, "src", "workflow"), { recursive: true });
-	writeFileSync(join(cwd, "src", "workflow", "sample.ts"), "export const v = 1;\n", "utf8");
-	git("add", ".");
-	git("commit", "-m", "init");
+	copyTemplateRepoInto(cwd, {
+		branch: "main",
+		files: { "src/workflow/sample.ts": "export const v = 1;\n" },
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 }
 
 function makeSampleSessionJsonl(sessionPath: string, opts?: { taskTurns?: number; compactions?: number; contextTokens?: number }): void {

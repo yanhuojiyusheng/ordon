@@ -9,7 +9,6 @@
  * - parallel gate + write.
  */
 
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,15 +22,7 @@ import {
 } from "../../src/team/team.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
-
-function git(cwd: string, args: string[]): string {
-	return execFileSync("git", args, {
-		cwd,
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-	}).trim();
-}
+import { copyTemplateRepoInto, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 async function waitFor(
 	predicate: () => boolean,
@@ -62,14 +53,16 @@ interface Harness {
 
 function makeHarness(prefix: string): Harness {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
-	const gitArgs = (args: string[]) => git(dir, args);
-	gitArgs(["init", "-b", "master"]);
-	gitArgs(["config", "user.email", "test@example.com"]);
-	gitArgs(["config", "user.name", "Test"]);
-	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-	writeFileSync(join(dir, "b.ts"), "export const b = 1;\n", "utf8");
-	gitArgs(["add", "."]);
-	gitArgs(["commit", "-m", "init"]);
+	copyTemplateRepoInto(dir, {
+		branch: "master",
+		files: {
+			"a.ts": "export const a = 1;\n",
+			"b.ts": "export const b = 1;\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);

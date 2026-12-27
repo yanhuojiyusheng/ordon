@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -14,6 +14,7 @@ import {
 } from "../../src/workflow/deliverable.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import { formatDeliverWorktreeDiffDetailed } from "../../src/workflow/worktree-show.ts";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 afterEach(() => {
@@ -147,17 +148,17 @@ it("createDeliverTool forwards structured rootCause, verification array, risks[]
 it("formatDeliverWorktreeDiffDetailed populates byCategory stats and tasks.json round-trips deliverableDecision + byCategory", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-decision-card-"));
 	tmpDirs.push(dir);
-	execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
-	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-	execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
-	mkdirSync(join(dir, "src"), { recursive: true });
-	mkdirSync(join(dir, "test"), { recursive: true });
-	mkdirSync(join(dir, "docs"), { recursive: true });
-	writeFileSync(join(dir, "src", "app.ts"), "export const v = 1;\n");
-	writeFileSync(join(dir, "test", "app.test.ts"), "export const t = 1;\n");
-	writeFileSync(join(dir, "docs", "guide.md"), "# Guide\n");
-	execFileSync("git", ["add", "."], { cwd: dir });
-	execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+	copyTemplateRepoInto(dir, {
+		branch: "main",
+		files: {
+			"src/app.ts": "export const v = 1;\n",
+			"test/app.test.ts": "export const t = 1;\n",
+			"docs/guide.md": "# Guide\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 	const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
 
 	// Modify source, tests, and docs

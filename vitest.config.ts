@@ -104,6 +104,7 @@ export default defineConfig({
 	test: {
 		globals: false,
 		environment: "node",
+		globalSetup: ["test/helpers/vitest-global-setup.ts"],
 		setupFiles: ["test/helpers/setup.ts"],
 		// forks: SQLite file locks, process.chdir, spawn, and signal races are most stable in isolated worker processes.
 		pool: "forks",

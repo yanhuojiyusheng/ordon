@@ -10,7 +10,7 @@ import { createBoardTool } from "../../src/tools/boss/board.ts";
 import { readTaskMetrics } from "../../src/workflow/metrics.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { hasActiveGitMergeConflict } from "../../src/workflow/worktree.ts";
-import { freshProject, trackRuntime } from "../helpers/fixture.ts";
+import { copyTemplateRepoInto, freshProject, trackRuntime } from "../helpers/fixture.ts";
 
 function runGit(cwd: string, args: string[]): string {
 	return execFileSync("git", args, {
@@ -29,12 +29,13 @@ function runGit(cwd: string, args: string[]): string {
 it("boss-worktree-guard: blocks direct root repo edits while active worktrees exist, with tmp and active-conflict exemptions", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-boss-wt-guard-"));
 	try {
-		runGit(dir, ["init", "-b", "master"]);
-		runGit(dir, ["config", "user.name", "Test"]);
-		runGit(dir, ["config", "user.email", "test@example.com"]);
-		writeFileSync(join(dir, "app.ts"), "export const v = 1;\n", "utf8");
-		runGit(dir, ["add", "app.ts"]);
-		runGit(dir, ["commit", "-m", "init"]);
+		copyTemplateRepoInto(dir, {
+			branch: "master",
+			files: { "app.ts": "export const v = 1;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
 
 		const active = [{ taskId: "t-1", branch: "steward/t-1" }];
 		const editApp = { toolName: "edit", input: { path: "app.ts" } };

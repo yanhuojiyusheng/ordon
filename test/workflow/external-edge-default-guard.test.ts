@@ -7,8 +7,7 @@
  * workflow topology and task history now decide the guard, and unknown legacy rows keep the old `always`.
  */
 
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -18,21 +17,18 @@ import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
-import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
-
-function git(cwd: string, args: string[]): string {
-	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
+import { copyTemplateRepoInto, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function initProject(prefix: string, withGit: boolean): string {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
 	if (withGit) {
-		git(dir, ["init", "-b", "master"]);
-		git(dir, ["config", "user.email", "test@example.com"]);
-		git(dir, ["config", "user.name", "Test"]);
-		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-		git(dir, ["add", "."]);
-		git(dir, ["commit", "-m", "init"]);
+		copyTemplateRepoInto(dir, {
+			branch: "master",
+			files: { "a.ts": "export const a = 1;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
 	}
 	return dir;
 }

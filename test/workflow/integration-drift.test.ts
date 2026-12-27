@@ -14,6 +14,7 @@ import {
 } from "../../src/workflow/acceptance-runner.js";
 import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -44,23 +45,18 @@ function gitIn(dir: string, ...args: string[]): string {
 function freshGitRepo(prefix: string): string {
 	const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
 	tmpDirs.push(dir);
-	gitIn(dir, "init", "-b", "master");
-	gitIn(dir, "config", "user.name", "Test User");
-	gitIn(dir, "config", "user.email", "test@example.com");
-	mkdirSync(join(dir, "src", "workflow"), { recursive: true });
-	writeFileSync(join(dir, "README.md"), "# Demo\n", "utf8");
-	writeFileSync(
-		join(dir, "src", "workflow", "api.mjs"),
-		'export function resolveTarget(host, taskId) {\n\treturn `${host}:${taskId}`;\n}\n',
-		"utf8",
-	);
-	writeFileSync(
-		join(dir, "src", "workflow", "caller.mjs"),
-		'import { resolveTarget } from "./api.mjs";\nconst out = resolveTarget("root", "t-0");\nif (out !== "root:t-0") throw new Error(`unexpected: ${out}`);\n',
-		"utf8",
-	);
-	gitIn(dir, "add", ".");
-	gitIn(dir, "commit", "-m", "init");
+	copyTemplateRepoInto(dir, {
+		branch: "master",
+		files: {
+			"README.md": "# Demo\n",
+			"src/workflow/api.mjs": 'export function resolveTarget(host, taskId) {\n\treturn `${host}:${taskId}`;\n}\n',
+			"src/workflow/caller.mjs":
+				'import { resolveTarget } from "./api.mjs";\nconst out = resolveTarget("root", "t-0");\nif (out !== "root:t-0") throw new Error(`unexpected: ${out}`);\n',
+		},
+		userEmail: "test@example.com",
+		userName: "Test User",
+		commitMessage: "init",
+	});
 	return dir;
 }
 

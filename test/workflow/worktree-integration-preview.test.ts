@@ -16,6 +16,7 @@ import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { createWorktree } from "../../src/workflow/worktree.js";
 import { previewWorktreeIntegration } from "../../src/workflow/worktree-integration-preview.js";
+import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -40,38 +41,35 @@ function git(cwd: string, args: string[]): string {
 function initRepo(): string {
 	const dir = mkdtempSync(join(tmpdir(), "steward-integration-preview-"));
 	tempDirs.push(dir);
-	git(dir, ["init", "-b", "master"]);
-	git(dir, ["config", "user.email", "test@example.com"]);
-	git(dir, ["config", "user.name", "Test"]);
-	writeFileSync(
-		join(dir, "README.md"),
-		[
-			"# Project",
-			"",
-			"## Top Section",
-			"top-line-1",
-			"top-line-2",
-			"top-line-3",
-			"",
-			"## Middle Section",
-			"mid-line-1",
-			"mid-line-2",
-			"mid-line-3",
-			"",
-			"## Bottom Section",
-			"bot-line-1",
-			"bot-line-2",
-			"bot-line-3",
-			"",
-		].join("\n"),
-	);
-	writeFileSync(
-		join(dir, "TASK-MODEL.md"),
-		["# Task Model", "", "line-1", "line-2", "line-3", "line-4", "line-5", ""].join("\n"),
-	);
-	writeFileSync(join(dir, "extra.txt"), "initial\n");
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "init"]);
+	copyTemplateRepoInto(dir, {
+		branch: "master",
+		files: {
+			"README.md": [
+				"# Project",
+				"",
+				"## Top Section",
+				"top-line-1",
+				"top-line-2",
+				"top-line-3",
+				"",
+				"## Middle Section",
+				"mid-line-1",
+				"mid-line-2",
+				"mid-line-3",
+				"",
+				"## Bottom Section",
+				"bot-line-1",
+				"bot-line-2",
+				"bot-line-3",
+				"",
+			].join("\n"),
+			"TASK-MODEL.md": ["# Task Model", "", "line-1", "line-2", "line-3", "line-4", "line-5", ""].join("\n"),
+			"extra.txt": "initial\n",
+		},
+		userEmail: "test@example.com",
+		userName: "Test",
+		commitMessage: "init",
+	});
 	return dir;
 }
 

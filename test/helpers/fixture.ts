@@ -9,7 +9,8 @@
  */
 
 import { type ChildProcess, execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { afterEach } from "vitest";
@@ -112,9 +113,19 @@ function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 	const cached = templateRepos.get(key);
 	if (cached && existsSync(cached)) return cached;
 
-	const dir = mkdtempSync(join(tmpdir(), `steward-git-tpl-${process.pid}-`));
+	const sharedRoot = process.env.STEWARD_GIT_TEMPLATE_CACHE_DIR?.trim();
+	const hash = createHash("sha256").update(key).digest("hex").slice(0, 16);
+	const sharedDir = sharedRoot && existsSync(sharedRoot) ? join(sharedRoot, hash) : undefined;
+	if (sharedDir && existsSync(sharedDir)) {
+		templateRepos.set(key, sharedDir);
+		return sharedDir;
+	}
+
+	const stagingDir = sharedDir
+		? mkdtempSync(join(sharedRoot!, `.tmp-${hash}-${process.pid}-`))
+		: mkdtempSync(join(tmpdir(), `steward-git-tpl-${process.pid}-`));
 	for (const [relPath, content] of Object.entries(files)) {
-		const abs = join(dir, relPath);
+		const abs = join(stagingDir, relPath);
 		mkdirSync(dirname(abs), { recursive: true });
 		writeFileSync(abs, content, "utf8");
 	}
@@ -127,23 +138,42 @@ function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 		GIT_CONFIG_NOSYSTEM: "1",
 	};
 	const runGit = (args: string[]) => {
-		execFileSync("git", args, { cwd: dir, env: gitEnv, stdio: ["ignore", "pipe", "pipe"] });
+		execFileSync("git", args, { cwd: stagingDir, env: gitEnv, stdio: ["ignore", "pipe", "pipe"] });
 	};
 	runGit(["init", "-q", "-b", branch]);
-	runGit(["config", "user.email", userEmail]);
-	runGit(["config", "user.name", userName]);
-	runGit(["config", "commit.gpgsign", "false"]);
+	// Write local git config directly instead of spawning 3 synchronous `git config` subprocesses.
+	const esc = (v: string): string => v.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+	appendFileSync(
+		join(stagingDir, ".git", "config"),
+		`\n[user]\n\temail = "${esc(userEmail)}"\n\tname = "${esc(userName)}"\n[commit]\n\tgpgsign = false\n`,
+		"utf8",
+	);
 	// Keep `trackTempDir`'s `.steward-tmp-owner.json` marker invisible to git status without polluting `.gitignore` or commit history.
-	const excludeFile = join(dir, ".git", "info", "exclude");
+	const excludeFile = join(stagingDir, ".git", "info", "exclude");
 	mkdirSync(dirname(excludeFile), { recursive: true });
 	writeFileSync(excludeFile, ".steward-tmp-owner.json\n", { encoding: "utf8", flag: "a" });
 	if (Object.keys(files).length > 0) runGit(["add", "-A"]);
 	runGit(["commit", "-q", ...(allowEmpty ? ["--allow-empty"] : []), "-m", commitMessage]);
-	templateRepos.set(key, dir);
+
+	if (sharedDir) {
+		try {
+			renameSync(stagingDir, sharedDir);
+		} catch {
+			// Another concurrent Vitest worker published the exact same immutable template first.
+			rmSync(stagingDir, { recursive: true, force: true });
+		}
+		if (existsSync(sharedDir)) {
+			templateRepos.set(key, sharedDir);
+			return sharedDir;
+		}
+	}
+
+	templateRepos.set(key, stagingDir);
 	if (!templateCleanupRegistered) {
 		templateCleanupRegistered = true;
 		process.once("exit", () => {
 			for (const tplDir of templateRepos.values()) {
+				if (sharedRoot && tplDir.startsWith(sharedRoot)) continue;
 				try {
 					rmSync(tplDir, { recursive: true, force: true });
 				} catch {
@@ -153,7 +183,7 @@ function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 			templateRepos.clear();
 		});
 	}
-	return dir;
+	return stagingDir;
 }
 
 /**
