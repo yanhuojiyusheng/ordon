@@ -608,6 +608,46 @@ function normalizeCommitFilePaths(
 }
 
 /**
+ * Parse `git status --porcelain -z` output into the full changed path list: both sides of renames/copies are kept,
+ * so writeScope validation covers every path the commit will touch.
+ */
+function parsePorcelainZPaths(raw: string): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const tokens = splitNul(raw);
+	for (let i = 0; i < tokens.length; i += 1) {
+		const tok = tokens[i]!;
+		if (!tok || tok.length < 4) continue;
+		const statusCode = tok.slice(0, 2);
+		const add = (path: string | undefined) => {
+			if (path && !seen.has(path)) {
+				seen.add(path);
+				out.push(path);
+			}
+		};
+		add(tok.slice(3));
+		if (statusCode.includes("R") || statusCode.includes("C")) {
+			add(tokens[i + 1]);
+			i += 1;
+		}
+	}
+	return out;
+}
+
+/**
+ * Full dirty project file list (no display cap, `-uall` expands untracked directories): the validation set must equal
+ * the actual files the commit lands, including pending merge completion.
+ */
+function fullDirtyProjectFiles(
+	worktreePath: string,
+	pathspecs: readonly string[] = PROJECT_PATHS,
+): { ok: true; files: string[] } | { ok: false; stderr: string } {
+	const status = git(worktreePath, ["status", "--porcelain", "-z", "-uall", "--", ...pathspecs]);
+	if (!status.ok) return { ok: false, stderr: status.stderr };
+	return { ok: true, files: parsePorcelainZPaths(status.stdout) };
+}
+
+/**
  * Create an explicit host-proxied commit inside a Steward-managed worktree (`wf-*`, `dept-*`, or `scratch-*`),
  * allowing sandboxed workers and managers to make clean atomic commits on their own branch without ever opening
  * shared `.git/objects` or `.git/refs` inside Linux `bwrap`.
@@ -682,12 +722,12 @@ export function commitWorktreeChanges(
 			};
 		}
 		if (options.validateFiles) {
-			const dirty = dirtyProjectFiles(worktreePath);
+			const dirty = fullDirtyProjectFiles(worktreePath);
 			if (!dirty.ok) {
 				return {
 					ok: false,
-					reason: "cannot verify dirty files before completing merge.",
-					reasonZh: "完成合并前无法校验待提交文件列表。",
+					reason: `cannot verify dirty files before completing merge: ${dirty.stderr}`,
+					reasonZh: `完成合并前无法校验待提交文件列表：${dirty.stderr}`,
 				};
 			}
 			const scopeErr = options.validateFiles(dirty.files, worktreePath);
@@ -727,58 +767,21 @@ export function commitWorktreeChanges(
 		};
 	}
 
-	const dirtyBefore = dirtyProjectFiles(worktreePath);
-	if (!dirtyBefore.ok) {
+	// Explicit files are literal paths (never Git pathspec patterns), so a glob cannot expand past the validated set.
+	const literalPathspecs = normalizedFiles?.map((file) => `:(literal)${file}`);
+	const dirty = fullDirtyProjectFiles(worktreePath, literalPathspecs ?? PROJECT_PATHS);
+	if (!dirty.ok) {
 		return {
 			ok: false,
-			reason: "cannot read worktree status before commit.",
-			reasonZh: "提交前无法读取工作树状态。",
+			reason: literalPathspecs
+				? `cannot read worktree status for specified file(s): ${dirty.stderr}`
+				: `cannot enumerate full dirty file list for writeScope validation: ${dirty.stderr}`,
+			reasonZh: literalPathspecs
+				? `读不到指定文件的 worktree 状态：${dirty.stderr}`
+				: `无法列出完整改动文件列表以校验 writeScope：${dirty.stderr}`,
 		};
 	}
-	if (options.validateFiles) {
-		const pathsToCheck = normalizedFiles ?? dirtyBefore.files;
-		if (!normalizedFiles && dirtyBefore.more > 0) {
-			// Check the full porcelain list when dirtyProjectFiles truncated past its display cap.
-			const fullStatus = git(worktreePath, ["status", "--porcelain", "-z", "-uall", "--", ...PROJECT_PATHS]);
-			if (!fullStatus.ok) {
-				return {
-					ok: false,
-					reason: `cannot enumerate full dirty file list for writeScope validation: ${fullStatus.stderr}`,
-					reasonZh: `无法列出完整改动文件列表以校验 writeScope：${fullStatus.stderr}`,
-				};
-			}
-			const allPaths: string[] = [];
-			const tokens = fullStatus.stdout.split("\0");
-			for (let i = 0; i < tokens.length; i += 1) {
-				const tok = tokens[i]!;
-				if (!tok || tok.length < 4) continue;
-				const statusCode = tok.slice(0, 2);
-				const file = tok.slice(3);
-				if (file) allPaths.push(file);
-				if (statusCode.includes("R") || statusCode.includes("C")) {
-					const orig = tokens[i + 1];
-					if (orig) allPaths.push(orig);
-					i += 1;
-				}
-			}
-			const scopeErr = options.validateFiles(allPaths, worktreePath);
-			if (scopeErr) return { ok: false, reason: scopeErr, reasonZh: scopeErr };
-		} else {
-			const scopeErr = options.validateFiles(pathsToCheck, worktreePath);
-			if (scopeErr) return { ok: false, reason: scopeErr, reasonZh: scopeErr };
-		}
-	}
-
-	const pathspecs = normalizedFiles ?? [...PROJECT_PATHS];
-	const status = git(worktreePath, ["status", "--porcelain", "--", ...pathspecs]);
-	if (!status.ok) {
-		return {
-			ok: false,
-			reason: status.stderr || "cannot read worktree status",
-			reasonZh: status.stderr || "读不到 worktree 状态",
-		};
-	}
-	if (!status.stdout.trim()) {
+	if (dirty.files.length === 0) {
 		return {
 			ok: false,
 			reason: normalizedFiles
@@ -789,6 +792,12 @@ export function commitWorktreeChanges(
 				: "没有可提交的改动（工作区干净）。",
 		};
 	}
+	if (options.validateFiles) {
+		const scopeErr = options.validateFiles(dirty.files, worktreePath);
+		if (scopeErr) return { ok: false, reason: scopeErr, reasonZh: scopeErr };
+	}
+	// Explicit files commit exactly the literal changed paths that were validated; omitting files commits all project changes.
+	const pathspecs = literalPathspecs ? dirty.files.map((file) => `:(literal)${file}`) : [...PROJECT_PATHS];
 	const added = git(worktreePath, ["add", "-A", "--", ...pathspecs]);
 	if (!added.ok) {
 		return {

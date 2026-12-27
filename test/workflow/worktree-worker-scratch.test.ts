@@ -14,6 +14,7 @@ import {
 } from "../../src/rack/worktree-guard.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createMemberWorktreeTool } from "../../src/tools/member/worktree.ts";
+import { findOutOfScopePaths } from "../../src/workflow/brief.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { DeliveryController } from "../../src/workflow/runtime-delivery.ts";
 import { TaskController } from "../../src/workflow/runtime-tasks.ts";
@@ -662,6 +663,113 @@ describe("worker experimental scratch worktrees", () => {
 		expect(mgrCommit.ok, mgrCommit.text).toBe(true);
 		expect(gitIn(ensured.record.path, "log", "-1", "--pretty=%s")).toBe("feat(eng): commit directly on department branch");
 		expect(wt.dirtyProjectFiles(ensured.record.path).files).toEqual([]);
+	});
+
+	it("worktree commit: writeScope validation sees the complete actual file list (untracked dirs expanded, merge completion untruncated) and explicit files stay literal", () => {
+		const repo = freshRepo("wt-commit-scope-parity");
+		const gitIn = (dir: string, ...args: string[]) =>
+			execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+		const paths = stewardPaths(repo);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+		const worker = loadTeam(paths).members.w1!;
+
+		// Seed tracked files for the merge-completion case (>10 dirty files).
+		mkdirSync(join(repo, "src"), { recursive: true });
+		for (let i = 1; i <= 10; i += 1) {
+			writeFileSync(join(repo, "src", `a${String(i).padStart(2, "0")}.ts`), `export const a${i} = 1;\n`);
+		}
+		writeFileSync(join(repo, "conflict.ts"), "export const c = 'base';\n");
+		gitIn(repo, "add", "-A");
+		gitIn(repo, "commit", "-m", "seed tracked files");
+
+		const wfWt = wt.createWorktree({
+			root: repo,
+			taskId: "wf-scope-parity",
+			owner: "w1",
+			ownerGeneration: 1,
+			ownerSessionFile: worker.sessionFile,
+			department: "",
+			assigner: "boss",
+			kind: "task",
+		});
+		const validate = (scope: string[], seen: string[][]) => (files: readonly string[]) => {
+			seen.push([...files]);
+			const bad = findOutOfScopePaths(files, scope);
+			return bad.length > 0 ? `Write blocked: ${bad.join(", ")} is outside this task's declared writeScope (${scope.join(", ")})` : undefined;
+		};
+
+		// 1) An untracked directory is expanded to its real files before validation (no collapsed "newdir/" false rejection)
+		mkdirSync(join(wfWt.path, "newdir"), { recursive: true });
+		writeFileSync(join(wfWt.path, "newdir", "a.ts"), "export const a = 1;\n");
+		const untrackedSeen: string[][] = [];
+		const untracked = wt.commitWorktreeChanges(wfWt.path, "feat: untracked dir file", {
+			validateFiles: validate(["newdir/*.ts"], untrackedSeen),
+		});
+		expect(untracked.ok, untracked.ok ? "" : untracked.reason).toBe(true);
+		expect(untrackedSeen, "validation must receive expanded file paths, not the collapsed directory").toEqual([["newdir/a.ts"]]);
+		expect(untracked.ok ? untracked.filesCommitted : []).toEqual(["newdir/a.ts"]);
+
+		// 2) Explicit files are literal paths: a glob never expands past the validated set
+		mkdirSync(join(wfWt.path, "pkg", "sub"), { recursive: true });
+		writeFileSync(join(wfWt.path, "pkg", "top.ts"), "export const top = 1;\n");
+		writeFileSync(join(wfWt.path, "pkg", "sub", "deep.ts"), "export const deep = 1;\n");
+		expect(wt.commitWorktreeChanges(wfWt.path, "chore: seed pkg").ok).toBe(true);
+		writeFileSync(join(wfWt.path, "pkg", "top.ts"), "export const top = 2;\n");
+		writeFileSync(join(wfWt.path, "pkg", "sub", "deep.ts"), "export const deep = 2;\n");
+		const headBeforeGlob = wt.headCommitOf(wfWt.path);
+		const globSeen: string[][] = [];
+		const globCommit = wt.commitWorktreeChanges(wfWt.path, "feat: glob", {
+			files: ["pkg/*.ts"],
+			validateFiles: validate(["pkg/*.ts"], globSeen),
+		});
+		expect(globCommit.ok, "a glob in files must be read literally, not as a Git pathspec").toBe(false);
+		expect(globCommit.ok ? "" : globCommit.reason).toContain("nothing to commit in specified file(s)");
+		expect(wt.headCommitOf(wfWt.path), "a literal glob path must not create a commit").toBe(headBeforeGlob);
+		expect(globSeen, "no out-of-scope expansion is validated or committed").toEqual([]);
+		expect(wt.dirtyProjectFiles(wfWt.path).files).toContain("pkg/sub/deep.ts");
+		const literal = wt.commitWorktreeChanges(wfWt.path, "feat: literal top", {
+			files: ["pkg/top.ts"],
+			validateFiles: validate(["pkg/*.ts"], []),
+		});
+		expect(literal.ok, literal.ok ? "" : literal.reason).toBe(true);
+		expect(literal.ok ? literal.filesCommitted : []).toEqual(["pkg/top.ts"]);
+		expect(wt.dirtyProjectFiles(wfWt.path).files).toContain("pkg/sub/deep.ts");
+		expect(wt.commitWorktreeChanges(wfWt.path, "chore: deep").ok).toBe(true);
+
+		// 3) Merge completion validates the full dirty list (more than the 10-file display cap) before committing
+		writeFileSync(join(wfWt.path, "conflict.ts"), "export const c = 'worktree';\n");
+		expect(wt.commitWorktreeChanges(wfWt.path, "feat: worktree conflict change").ok).toBe(true);
+		writeFileSync(join(repo, "conflict.ts"), "export const c = 'main';\n");
+		gitIn(repo, "add", "conflict.ts");
+		gitIn(repo, "commit", "-m", "main conflict change");
+		try {
+			gitIn(wfWt.path, "merge", "main");
+		} catch {
+			// expected conflict on conflict.ts
+		}
+		writeFileSync(join(wfWt.path, "conflict.ts"), "export const c = 'resolved';\n");
+		for (let i = 1; i <= 10; i += 1) {
+			writeFileSync(join(wfWt.path, "src", `a${String(i).padStart(2, "0")}.ts`), `export const a${i} = 2;\n`);
+		}
+		writeFileSync(join(wfWt.path, "zzz-outside.ts"), "export const z = 1;\n");
+		const mergeSeen: string[][] = [];
+		const mergeRefused = wt.commitWorktreeChanges(wfWt.path, "merge: resolve", {
+			validateFiles: validate(["src/**", "conflict.ts"], mergeSeen),
+		});
+		expect(mergeRefused.ok, "merge completion must reject an out-of-scope file beyond the 10-file display cap").toBe(false);
+		expect(mergeRefused.ok ? "" : mergeRefused.reason).toContain("zzz-outside.ts");
+		expect(mergeSeen[0]?.length, "validation must see every dirty file, including the 11th+").toBe(12);
+		expect(mergeSeen[0]).toContain("zzz-outside.ts");
+		execFileSync("rm", ["-f", join(wfWt.path, "zzz-outside.ts")]);
+		const mergeDone = wt.commitWorktreeChanges(wfWt.path, "merge: resolve", {
+			validateFiles: validate(["src/**", "conflict.ts"], []),
+		});
+		expect(mergeDone.ok, mergeDone.ok ? "" : mergeDone.reason).toBe(true);
+		expect(mergeDone.ok && mergeDone.mergeCompleted).toBe(true);
+		expect(gitIn(wfWt.path, "rev-list", "--parents", "-n", "1", "HEAD").split(" ")).toHaveLength(3);
 	});
 
 	it("linear replay preserves merge-commit content or fails atomically keeping the scene (clean sync, manual merge extras, first-commit conflict)", () => {
