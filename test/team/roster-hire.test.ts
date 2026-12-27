@@ -673,3 +673,39 @@ it("session files: an out-of-root recorded path falls back to canonical with a v
 		join(paths.members, "w1", "session.jsonl"),
 	);
 });
+
+it("hire persona: an unwritable persona file degrades with a warning instead of half-committing an unwired member", async () => {
+	const { mkdirSync, rmSync } = await import("node:fs");
+	const { join } = await import("node:path");
+	const { StewardRuntime } = runtimeModule;
+	const { dir, paths } = freshProject("hire-persona-degrade");
+	const warnings: string[] = [];
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => {},
+		onChange: () => {},
+		onWarning: (message) => void warnings.push(message),
+	});
+	const bound: string[] = [];
+	const origBindRole = runtime.pool.bindRole.bind(runtime.pool);
+	runtime.pool.bindRole = ((name: string, role: string, prompt?: string, identity?: unknown) => {
+		bound.push(name);
+		origBindRole(name, role, prompt, identity as never);
+	}) as unknown as typeof runtime.pool.bindRole;
+	try {
+		// Occupy agents/w1.md with a directory: writeMemberPersona's atomic rename fails after the roster is already saved.
+		mkdirSync(join(paths.agents, "w1.md"), { recursive: true });
+		const res = await runtime.hire([
+			{ name: "w1", codename: "Wen", role: "worker", persona: "Prefer small, reviewable diffs." },
+		]);
+		expect(res.ok, `a persona write failure must not turn the committed hire into an error: ${res.message}`).toBeTruthy();
+		expect(loadTeam(paths).members.w1, "the admitted member must exist on the roster").toBeTruthy();
+		expect(bound.includes("w1"), "the admitted member must still be wired into the pool, never left half-committed").toBeTruthy();
+		expect(res.message.includes("[persona warning]") && res.message.includes("w1"), `the hire receipt must report the persona degradation accurately: ${res.message}`).toBeTruthy();
+		expect(warnings.some((warning) => warning.includes("[persona warning]") && warning.includes("w1")), `the degradation must also surface through onWarning: ${warnings.join(" | ")}`).toBeTruthy();
+		expect(res.status, "the hire is still admitted even though the persona addendum is missing").toBe("admitted");
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

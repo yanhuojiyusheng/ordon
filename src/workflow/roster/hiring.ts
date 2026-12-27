@@ -402,26 +402,36 @@ function admit(
 	}
 	const personas = new Map(pending.map((p) => [p.name, p.persona?.trim()]));
 	const pendingByName = new Map(pending.map((p) => [p.name, p]));
-	const cloneNotes: string[] = [];
+	const notes: string[] = [];
 	for (const member of hired) {
 		const persona = personas.get(member.name);
-		if (persona) writeMemberPersona(host.paths, member.name, persona);
+		if (persona) {
+			// The roster/approval are already committed: an unwritable persona file (e.g. agents directory degraded per ensureDirs semantics)
+			// must degrade to the built-in role prompt with a warning instead of throwing out of the lock and leaving the member unwired.
+			try {
+				writeMemberPersona(host.paths, member.name, persona);
+			} catch (error) {
+				const note = `[persona warning] Failed to write persona for ${member.codename}(${member.name}); degraded to the built-in role prompt: ${(error as Error).message}`;
+				host.onWarning(note);
+				notes.push(note);
+			}
+		}
 		const reqItem = pendingByName.get(member.name);
 		if (reqItem?.cloneFrom) {
 			const note = seedClonedMemberSession(host, team, member, reqItem.cloneFrom, reqItem.cloneFocus);
-			if (note) cloneNotes.push(note);
+			if (note) notes.push(note);
 		}
 	}
 	const who = hired.map((m) => `${m.codename}(${m.name})`).join(", ");
 	// The model-facing receipt (hire's message) must be English: `departmentLabel` defaults to zh, so "en" is passed explicitly.
 	const deptLabels = [...new Set(pending.map((p) => departmentLabel({ department: p.department ?? "" }, "en")))];
 	const targetSummary = deptLabels.join(" / ");
-	const cloneSuffix = cloneNotes.length > 0 ? `\n${cloneNotes.join("\n")}` : "";
+	const noteSuffix = notes.length > 0 ? `\n${notes.join("\n")}` : "";
 	const result: HireResult = {
 		ok: true,
 		status: "admitted",
 		requestId: request?.id,
-		message: `hired ${hired.length}: ${who} → ${targetSummary} (${detail})${cloneSuffix}`,
+		message: `hired ${hired.length}: ${who} → ${targetSummary} (${detail})${noteSuffix}`,
 		members: hired,
 	};
 	if (rebindNames.length > 0) pendingHireRebinds.set(result, rebindNames);
