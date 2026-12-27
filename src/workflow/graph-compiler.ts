@@ -963,9 +963,13 @@ type InternalCompilingEdge = GraphEdge & { autoLoopGroupKey?: string };
  * source SCC carries marked loop edges (`drain` / `failFast` / shared `loopGroup` failure edges) the entry must be a
  * root that classifies every one of them as a back-edge (only back-edges honor those flags). A lone agent rework
  * marker names the loop header directly, so its target wins; shared loop groups and run-gate markers can belong to a
- * nested loop, where the declared-order head already classifies every marker as back and keeps the outer entry. An SCC
- * without marked loop edges keeps its declared-order head. The rule is purely structural (independent of whether a
- * default `when` was spelled out) so definition serialization / recompilation never flips it.
+ * nested loop, where the declared-order head already classifies every marker as back and keeps the outer entry. In an
+ * SCC without marked loop edges, if the declared-order head is a 0-token `run` gate (e.g. because JSON key sorting
+ * placed `check` ahead of `repair`) that is not the source of the first declared bounded-fail edge in the SCC, the
+ * compiler picks the non-`run` target of its bounded failure edge so `repair -> check; check -> repair (fail, max=2)`
+ * starts at `repair` instead of prematurely running the gate. Otherwise an SCC without marked loop edges keeps its
+ * declared-order head. The rule is purely structural (independent of whether a default `when` was spelled out) so
+ * definition serialization / recompilation never flips it.
  */
 function sourceComponentEntryNodes(
 	compNodeOrder: readonly string[],
@@ -1029,7 +1033,32 @@ function sourceComponentEntryNodes(
 		const isMarkedLoopEdge = (e: GraphEdge): boolean =>
 			e.drain === true || e.failFast === true || (e.loopGroup !== undefined && e.when === "fail");
 		const marked = inScc.filter(isMarkedLoopEdge);
-		if (marked.length === 0) return members[0]!;
+		if (marked.length === 0) {
+			const head = members[0]!;
+			if (nodes[head]?.kind === "run") {
+				const firstEdge = inScc[0];
+				const explicitRunFirst =
+					firstEdge !== undefined && firstEdge.from === head && firstEdge.when === "fail" && firstEdge.max !== undefined;
+				if (!explicitRunFirst) {
+					const isBoundedRunFail = (e: GraphEdge): boolean =>
+						nodes[e.from]?.kind === "run" && e.when === "fail" && e.max !== undefined;
+					const runFailBounded = inScc.filter(isBoundedRunFail);
+					if (runFailBounded.length > 0) {
+						const runFailQualifies = (root: string): boolean => {
+							const flags = classifyBackEdges(members, inScc, [root]);
+							return inScc.every((e, i) => !isBoundedRunFail(e) || flags[i] === true);
+						};
+						const targets = [...new Set(runFailBounded.map((e) => e.to))]
+							.filter((id) => nodes[id]?.kind !== "run")
+							.sort((a, b) => orderIndex.get(a)! - orderIndex.get(b)!);
+						for (const target of targets) {
+							if (runFailQualifies(target)) return target;
+						}
+					}
+				}
+			}
+			return head;
+		}
 		// `routeCompletion` honors `drain`/`failFast` only on edges classified `back`, so the entry must be a DFS root that
 		// turns every marked loop edge of the SCC into a back-edge.
 		const qualifies = (root: string): boolean => {

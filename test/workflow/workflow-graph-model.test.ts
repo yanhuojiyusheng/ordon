@@ -615,6 +615,64 @@ describe("v3 edge parser & connected component compiler", () => {
 				expect(entry, order).toBe(order.split(",")[0] === "audit" ? "audit" : "fix");
 			}
 		}
+		// 5) Regression (context-loom 1227 wf-897d2a98): alphabetical JSON key sorting puts a 0-token `run` gate
+		//    (`check`) ahead of its writer (`repair`) in `nodes`, even though `edges` declares `repair -> check (always)`
+		//    followed by `check -> repair (fail, max=2)`. The entry must stay `repair` with `check -> repair` as back-edge,
+		//    while an explicit gate-first loop (`["check -> repair (fail, max=2)", "repair -> check"]`) still starts at `check`.
+		{
+			const workFirst = compileWorkflowComponents(
+				{
+					nodes: {
+						check: { run: ["echo gate"] },
+						repair: { target: "w1", goal: "Fix bugs", writeScope: ["a.ts"] },
+					},
+					edges: ["repair -> check (always)", "check -> repair (fail, max=2)"],
+				},
+				compileOpts(),
+			)[0]!;
+			expect(workFirst.entryNodes).toEqual(["repair"]);
+			expect(workFirst.outputNodes).toEqual(["check"]);
+			expect(workFirst.edges.find((e) => e.from === "repair" && e.to === "check")?.back).toBe(false);
+			expect(workFirst.edges.find((e) => e.from === "check" && e.to === "repair")?.back).toBe(true);
+
+			// 3-node work -> check (run) -> review loop with alphabetical node order `{ check, repair, review }`
+			const threeNode = compileWorkflowComponents(
+				{
+					nodes: {
+						check: { run: ["echo gate"] },
+						repair: { target: "w1", goal: "Fix bugs", writeScope: ["a.ts"] },
+						review: { target: "r1", goal: "Review fix" },
+					},
+					edges: [
+						"repair -> check",
+						"check -> repair (fail, max=2)",
+						"check -> review (pass)",
+						"review -> repair (fail, max=2)",
+					],
+				},
+				compileOpts(),
+			)[0]!;
+			expect(threeNode.entryNodes).toEqual(["repair"]);
+			expect(threeNode.outputNodes).toEqual(["review"]);
+			expect(threeNode.edges.find((e) => e.from === "check" && e.to === "repair")?.back).toBe(true);
+			expect(threeNode.edges.find((e) => e.from === "review" && e.to === "repair")?.back).toBe(true);
+
+			// Explicit baseline-gate-first loop (`check -> repair (fail, max=2)` declared first) still starts at `check`.
+			const gateFirst = compileWorkflowComponents(
+				{
+					nodes: {
+						check: { run: ["echo baseline"] },
+						repair: { target: "w1", goal: "Fix only if baseline fails", writeScope: ["a.ts"] },
+					},
+					edges: ["check -> repair (fail, max=2)", "repair -> check"],
+				},
+				compileOpts(),
+			)[0]!;
+			expect(gateFirst.entryNodes).toEqual(["check"]);
+			expect(gateFirst.outputNodes).toEqual(["check"]);
+			expect(gateFirst.edges.find((e) => e.from === "check" && e.to === "repair")?.back).toBe(false);
+			expect(gateFirst.edges.find((e) => e.from === "repair" && e.to === "check")?.back).toBe(true);
+		}
 	});
 
 	it("enforces exact arbitrary-edge cycle bounds: rejects unbounded cycles, missing inner bounds, and non-cycle max", () => {
