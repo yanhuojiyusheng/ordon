@@ -38,6 +38,19 @@
 
 ### Fixed
 
+- Manager capacity summaries no longer count other departments' staff as a manager's own direct staff while a manager seat is vacant.
+- Manager board receipts and tool hints now correctly say that a manager's own department board preview shows 400 characters instead of 800.
+- Suspending or dissolving an empty department is now refused while undelivered handover messages remain in it.
+- If a persona file cannot be written, hiring now completes with a warning and uses the built-in role prompt.
+- Resuming no longer reports tasks owned by another foreground session as this session's retry failures.
+- Member and manager waits with an idle timeout now correctly wake the waiting member when the watched work stops making progress, including after a reload.
+- Replacement managers can now wait on inherited workflows, and managers covering vacant departments can wait on delegated work there.
+- Newly created named teams now keep their snapshotted configuration isolated from later global or project config edits and from corrupt lower-layer files, while hand-written team config still inherits them.
+- Messages parked during context reset or compaction are now delivered before any resuming handover or prompt can overtake them.
+- Replaying a cached status block within a rack no longer repeats a one-time state refresh, and routine updates preserve pending refreshes.
+- Host-proxied worktree commits now validate the complete actual file list and treat explicitly listed files literally, so scope checks cover exactly what is committed.
+- An explicit worktree commit that completes a pending sync merge now clears the stale sync-conflict status in workflow views just like a normal delivery.
+- Worktree inspection now detects stale verification results recorded against individual workflow steps.
 - Fixed linear worktree replay (`src/workflow/worktree/merge.ts`) silently dropping file changes that exist only in merge commits (e.g. a `worktree sync` whose manual conflict resolution carries extra edits, or a manual merge commit adding files) while still reporting success and cleaning up the source branch: merge commits are no longer assumed to contribute nothing — after replaying the non-merge commits, the resulting target tree is verified against the real three-way merge result (`git merge-tree --write-tree`), and any incomplete or conflicting replay rolls the target back cleanly and fails explicitly while keeping the source worktree and branch intact; linear conflicts (including the first commit) now also roll back atomically with verified HEAD restoration instead of leaving a half-applied target or an unfinished cherry-pick, while clean sync merges and normal linear commit replays keep succeeding and cleaning up as before.
 - Refused bare `wait()` (without explicit `targets`/`workflowId`/`events` and without an unanswered `talk`) for Boss (`checkBossWaitForHost` in `src/workflow/delivery/wait-barriers.ts`) and Managers (`checkMemberWait` in `src/rack/rack-protocol.ts` and `src/rack/rack.ts`) whenever they directly own `awaiting_settlement` or `blocked` workflows needing attention, listing the exact workflow IDs and guiding callers either to settle/unblock them first or to pass explicit `targets` (idle members alone never block `wait()`).
 - Fixed loop-budget accounting in `src/workflow/graph/transitions.ts`: forward fan-out edges sharing a `loopGroup` now charge the group once per failure instead of once per sibling edge, and every combined charge path (deferred pending re-entries, `failFast`/`drain` merged re-entries, and bounded forward edges) now checks `MAX_TOTAL_LOOP_RUNS` against the projected combined charge so parallel loop edges can no longer overshoot the hard per-round ceiling.
