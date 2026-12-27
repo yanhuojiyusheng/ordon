@@ -663,4 +663,104 @@ describe("worker experimental scratch worktrees", () => {
 		expect(gitIn(ensured.record.path, "log", "-1", "--pretty=%s")).toBe("feat(eng): commit directly on department branch");
 		expect(wt.dirtyProjectFiles(ensured.record.path).files).toEqual([]);
 	});
+
+	it("linear replay preserves merge-commit content or fails atomically keeping the scene (clean sync, manual merge extras, first-commit conflict)", () => {
+		const repo = freshRepo("wt-linear-merge-integrity");
+		const paths = stewardPaths(repo);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "Lead", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
+			{ name: "w2", codename: "Bo", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+		const rt = new StewardRuntime({ cwd: repo, deliverToBoss: () => {} });
+		trackRuntime(rt);
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		const gitIn = (dir: string, ...args: string[]) =>
+			execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+		const w2 = loadTeam(paths).members.w2!;
+		const makeWf = (taskId: string) => {
+			const record = wt.createWorktree({
+				root: repo,
+				taskId,
+				owner: "w2",
+				ownerGeneration: 1,
+				ownerSessionFile: w2.sessionFile,
+				department: "",
+				assigner: "boss",
+				kind: "task",
+			});
+			seedActiveTask(rt, { taskId: `t-${taskId}`, target: "w2", worktreeId: taskId, workflowId: taskId });
+			return record;
+		};
+
+		// 1) A clean sync merge commit (no unique changes of its own) still replays linearly and cleans up
+		const clean = makeWf("wf-linear-clean-sync");
+		writeFileSync(join(clean.path, "branch-work.ts"), "export const branchWork = 1;\n");
+		gitIn(clean.path, "add", "branch-work.ts");
+		gitIn(clean.path, "commit", "-m", "feat: branch work");
+		writeFileSync(join(repo, "root-work.ts"), "export const rootWork = 1;\n");
+		gitIn(repo, "add", "root-work.ts");
+		gitIn(repo, "commit", "-m", "feat: root work");
+		gitIn(clean.path, "merge", "--no-edit", "main");
+		const cleanMergeHead = gitIn(repo, "rev-parse", "HEAD");
+		const cleanRes = rt.mergeWorktree("wf-linear-clean-sync", { strategy: "linear" });
+		expect(cleanRes.ok, cleanRes.message).toBe(true);
+		expect(gitIn(repo, "rev-list", "--merges", `${cleanMergeHead}..HEAD`)).toBe("");
+		expect(existsSync(join(repo, "branch-work.ts"))).toBe(true);
+		expect(existsSync(join(repo, "root-work.ts"))).toBe(true);
+		expect(existsSync(clean.path)).toBe(false);
+
+		// 2) A merge commit with unique changes (manual merge/sync adding a file) must not be dropped silently:
+		// fail explicitly, roll the target back cleanly, and keep the worktree and branch intact.
+		const extra = makeWf("wf-linear-merge-extra");
+		writeFileSync(join(extra.path, "extra-branch.ts"), "export const extraBranch = 1;\n");
+		gitIn(extra.path, "add", "extra-branch.ts");
+		gitIn(extra.path, "commit", "-m", "feat: branch change");
+		writeFileSync(join(repo, "root-second.ts"), "export const rootSecond = 1;\n");
+		gitIn(repo, "add", "root-second.ts");
+		gitIn(repo, "commit", "-m", "feat: root second");
+		gitIn(extra.path, "merge", "--no-commit", "--no-ff", "main");
+		writeFileSync(join(extra.path, "merge-extra.ts"), "export const mergeExtra = 1;\n");
+		gitIn(extra.path, "add", "merge-extra.ts");
+		gitIn(extra.path, "commit", "-m", "steward: sync with extra file");
+		const extraBranch = gitIn(repo, "rev-parse", "--verify", `refs/heads/${extra.branch}`);
+		const rootBeforeExtra = gitIn(repo, "rev-parse", "HEAD");
+		const extraRes = rt.mergeWorktree("wf-linear-merge-extra", { strategy: "linear" });
+		expect(extraRes.ok).toBe(false);
+		expect(extraRes.message).toMatch(/merge commit|complete|merge tree|lose content/i);
+		expect(gitIn(repo, "rev-parse", "HEAD")).toBe(rootBeforeExtra);
+		expect(wt.dirtyProjectFiles(repo).files).toEqual([]);
+		expect(wt.pendingGitState(repo)).toBeUndefined();
+		expect(existsSync(extra.path)).toBe(true);
+		expect(gitIn(repo, "rev-parse", "--verify", `refs/heads/${extra.branch}`)).toBe(extraBranch);
+		expect(existsSync(join(repo, "merge-extra.ts"))).toBe(false);
+		// Falling back to a three-way no-ff merge lands the complete content including the merge-only file.
+		const fallback = rt.mergeWorktree("wf-linear-merge-extra", { strategy: "no-ff" });
+		expect(fallback.ok, fallback.message).toBe(true);
+		expect(existsSync(join(repo, "merge-extra.ts"))).toBe(true);
+		expect(existsSync(join(repo, "extra-branch.ts"))).toBe(true);
+		expect(existsSync(extra.path)).toBe(false);
+
+		// 3) A first-commit conflict rolls back atomically just like a mid-sequence conflict (clean target, scene kept)
+		const conflict = makeWf("wf-linear-first-conflict");
+		writeFileSync(join(conflict.path, "shared.ts"), "export const shared = 'branch';\n");
+		gitIn(conflict.path, "add", "shared.ts");
+		gitIn(conflict.path, "commit", "-m", "feat: branch shared");
+		writeFileSync(join(repo, "shared.ts"), "export const shared = 'root';\n");
+		gitIn(repo, "add", "shared.ts");
+		gitIn(repo, "commit", "-m", "feat: root shared");
+		const rootBeforeConflict = gitIn(repo, "rev-parse", "HEAD");
+		const conflictRes = rt.mergeWorktree("wf-linear-first-conflict", { strategy: "linear" });
+		expect(conflictRes.ok).toBe(false);
+		expect(conflictRes.conflictAborted).toBe(true);
+		expect(gitIn(repo, "rev-parse", "HEAD")).toBe(rootBeforeConflict);
+		expect(wt.dirtyProjectFiles(repo).files).toEqual([]);
+		expect(wt.pendingGitState(repo)).toBeUndefined();
+		expect(existsSync(conflict.path)).toBe(true);
+	});
 });

@@ -19,7 +19,7 @@ import {
 	probeWorktreeBranch,
 	resolveWorktreeBranchIdentity,
 } from "./git-ops.js";
-import { resolveIntegrationMergeTarget } from "../worktree-integration-preview.js";
+import { resolveIntegrationMergeTarget, simulateGitMergeTree } from "../worktree-integration-preview.js";
 import { isDepartmentWorktree, isScratchWorktree, isSnapshotWorktree } from "./paths.js";
 import {
 	STATE_PATHSPECS,
@@ -576,7 +576,17 @@ export function mergeWorktree(
 	}
 
 	if (effectiveStrategy === "linear") {
-		const revList = git(targetDir, ["rev-list", "--reverse", "--no-merges", `HEAD..${mergeRef}`]);
+		// Linear replay needs the pre-merge commit for atomic rollback and completeness verification;
+		// without a readable HEAD neither can be guaranteed, so refuse before touching the target.
+		if (!preOid) {
+			return {
+				ok: false,
+				reason: `cannot read the current HEAD of ${targetLabel}; refusing linear replay because atomic rollback and content verification cannot be guaranteed.`,
+				reasonZh: `读不到${targetLabelZh}当前 HEAD，无法保证原子回滚与内容完整性校验，已拒绝线性重放。`,
+				conflicting: [],
+			};
+		}
+		const revList = git(targetDir, ["rev-list", "--reverse", "--topo-order", "--parents", `HEAD..${mergeRef}`]);
 		if (!revList.ok) {
 			return {
 				ok: false,
@@ -584,11 +594,79 @@ export function mergeWorktree(
 				reasonZh: `无法列出 ${mergeRef} 待线性重放的提交：${revList.stderr || revList.stdout}`,
 			};
 		}
-		const commits = revList.stdout
+		const enumerated = revList.stdout
 			.split(/\r?\n/)
-			.map((s) => s.trim())
-			.filter(Boolean);
+			.map((line) => line.trim())
+			.filter(Boolean)
+			.map((line) => {
+				const parts = line.split(/\s+/);
+				return { sha: parts[0]!, parents: parts.slice(1) };
+			});
+		// Merge commits are skipped during replay: their combined diff carries the base-side changes too, so it cannot be
+		// applied safely onto an already-updated target. Completeness is verified against the real three-way merge result
+		// below, so unique content inside a merge commit (manual conflict resolution, extra files) fails explicitly instead
+		// of being silently dropped while the source branch is cleaned up.
+		const commits = enumerated.filter((c) => c.parents.length <= 1).map((c) => c.sha);
+		const mergeCommits = enumerated.filter((c) => c.parents.length > 1).map((c) => c.sha);
+		const mergeNote =
+			mergeCommits.length > 0
+				? ` (the branch range contains ${mergeCommits.length} merge commit(s), e.g. ${mergeCommits[0]!.slice(0, 7)}, whose unique changes a linear replay cannot safely apply)`
+				: "";
+		const mergeNoteZh =
+			mergeCommits.length > 0
+				? `（分支范围内含 ${mergeCommits.length} 个合并提交，例如 ${mergeCommits[0]!.slice(0, 7)}，其独有改动无法安全线性重放）`
+				: "";
+		const rollbackLinear = (): boolean => {
+			const after = pendingState(targetDir);
+			if (after?.kind === "cherry-pick") git(targetDir, ["cherry-pick", "--abort"]);
+			else if (after) git(targetDir, ["reset", "--merge"]);
+			const reset = git(targetDir, ["reset", "--hard", preOid]);
+			const headNow = git(targetDir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+			return reset.ok && headNow.ok && headNow.stdout.trim() === preOid && !pendingState(targetDir);
+		};
+		const unverifiedRollback = (detailEn: string, detailZh: string): { reason: string; reasonZh: string } => ({
+			reason: `${detailEn}; rollback to ${preOid.slice(0, 7)} could NOT be verified, so ${targetLabel} may still hold partially replayed commits or an unfinished cherry-pick — inspect and clean it manually before retrying (task branch ${record.branch} and worktree ${record.path} kept intact).`,
+			reasonZh: `${detailZh}；未能确认回滚至 ${preOid.slice(0, 7)}，${targetLabelZh}可能仍残留部分重放提交或未完成的 cherry-pick，请手动检查清理后再重试（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。`,
+		});
+		const failCompleteness = (detailEn: string, detailZh: string): ReturnType<typeof mergeWorktree> => {
+			if (rollbackLinear()) {
+				return {
+					ok: false,
+					reason: `${detailEn}; rolled back ${targetLabel} cleanly to ${preOid.slice(0, 7)} (task branch ${record.branch} and worktree ${record.path} kept intact).`,
+					reasonZh: `${detailZh}；已将${targetLabelZh}干净回滚至 ${preOid.slice(0, 7)}（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。`,
+					conflicting: [],
+				};
+			}
+			return { ok: false, ...unverifiedRollback(detailEn, detailZh), conflicting: [] };
+		};
+		const verifyLinearCompleteness = (): ReturnType<typeof mergeWorktree> | undefined => {
+			const expectedMerge = simulateGitMergeTree(targetDir, preOid, mergeRef);
+			if (expectedMerge.verdict !== "clean") {
+				const whyEn =
+					expectedMerge.verdict === "conflict"
+						? `a three-way merge of ${targetLabel} and ${mergeRef} conflicts`
+						: `a three-way merge of ${targetLabel} and ${mergeRef} could not be simulated (${expectedMerge.error})`;
+				const whyZh =
+					expectedMerge.verdict === "conflict"
+						? `${targetLabelZh}与 ${mergeRef} 的三路合并存在冲突`
+						: `无法模拟${targetLabelZh}与 ${mergeRef} 的三路合并（${expectedMerge.error}）`;
+				return failCompleteness(
+					`cannot verify that linear replay preserves the complete content of ${mergeRef}: ${whyEn}${mergeNote}`,
+					`无法校验线性重放是否完整保留 ${mergeRef} 的内容：${whyZh}${mergeNoteZh}`,
+				);
+			}
+			const actualTree = headTreeOf(targetDir);
+			if (!actualTree || actualTree !== expectedMerge.treeSha) {
+				return failCompleteness(
+					`linear replay would lose content of ${mergeRef}${mergeNote}: replayed tree ${actualTree?.slice(0, 12) ?? "unknown"} does not match the complete three-way merge tree ${expectedMerge.treeSha.slice(0, 12)}`,
+					`线性重放会丢失 ${mergeRef} 的内容${mergeNoteZh}：重放结果树 ${actualTree?.slice(0, 12) ?? "未知"} 与完整三路合并树 ${expectedMerge.treeSha.slice(0, 12)} 不一致`,
+				);
+			}
+			return undefined;
+		};
 		if (commits.length === 0) {
+			const incomplete = verifyLinearCompleteness();
+			if (incomplete) return incomplete;
 			const treeMismatch = verifySnapshotTreeOrRollback(headTreeOf(targetDir));
 			if (treeMismatch) return treeMismatch;
 			const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
@@ -603,27 +681,23 @@ export function mergeWorktree(
 				ignoredOk: ignored.ok,
 			};
 		}
-		let appliedCount = 0;
 		for (const sha of commits) {
 			const picked = git(targetDir, ["cherry-pick", sha]);
 			if (!picked.ok) {
 				const detail = (picked.stderr || picked.stdout || "cherry-pick failed").trim();
 				const after = pendingState(targetDir);
 				const conflicting = after?.conflicting ?? [];
-				// Always roll back cleanly on conflict/error when batch-aborting OR after partial replay so we never leave half-applied commits on the target branch.
-				if (options.abortOnConflict === true || appliedCount > 0) {
-					if (after?.kind === "cherry-pick") git(targetDir, ["cherry-pick", "--abort"]);
-					if (preOid) git(targetDir, ["reset", "--hard", preOid]);
-					if (!pendingState(targetDir)) {
-						const filesNote = conflicting.length > 0 ? ` (${conflicting.join(", ")})` : "";
-						return {
-							ok: false,
-							conflictAborted: true,
-							reason: `linear cherry-pick conflict on commit ${sha.slice(0, 7)} in ${targetLabel}${filesNote}; rolled back cleanly to ${preOid?.slice(0, 7) ?? "previous HEAD"} (task branch ${record.branch} and worktree ${record.path} kept intact).\nraw output: ${detail}`,
-							reasonZh: `在 ${targetLabelZh} 线性重放提交 ${sha.slice(0, 7)} 时发生冲突${filesNote}；已干净回滚至 ${preOid?.slice(0, 7) ?? "原 HEAD"}（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。\n原始信息：${detail}`,
-							conflicting,
-						};
-					}
+				const filesNote = conflicting.length > 0 ? ` (${conflicting.join(", ")})` : "";
+				// Linear replay is atomic: any failure (first commit or mid-sequence) rolls the target back cleanly,
+				// so a conflict never leaves half-applied commits or an unfinished cherry-pick behind.
+				if (rollbackLinear()) {
+					return {
+						ok: false,
+						conflictAborted: true,
+						reason: `linear cherry-pick conflict on commit ${sha.slice(0, 7)} in ${targetLabel}${filesNote}${mergeNote}; rolled back cleanly to ${preOid.slice(0, 7)} (task branch ${record.branch} and worktree ${record.path} kept intact).\nraw output: ${detail}`,
+						reasonZh: `在${targetLabelZh}线性重放提交 ${sha.slice(0, 7)} 时发生冲突${filesNote}${mergeNoteZh}；已干净回滚至 ${preOid.slice(0, 7)}（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。\n原始信息：${detail}`,
+						conflicting,
+					};
 				}
 				if (after) {
 					return {
@@ -639,10 +713,18 @@ export function mergeWorktree(
 						conflicting,
 					};
 				}
-				return { ok: false, reason: detail, conflicting: [] };
+				return {
+					ok: false,
+					...unverifiedRollback(
+						`linear cherry-pick failed on commit ${sha.slice(0, 7)} in ${targetLabel}: ${detail}`,
+						`在${targetLabelZh}线性重放提交 ${sha.slice(0, 7)} 时失败：${detail}`,
+					),
+					conflicting: [],
+				};
 			}
-			appliedCount += 1;
 		}
+		const incomplete = verifyLinearCompleteness();
+		if (incomplete) return incomplete;
 		const targetTreeFull = headTreeOf(targetDir);
 		const treeMismatch = verifySnapshotTreeOrRollback(targetTreeFull);
 		if (treeMismatch) return treeMismatch;
