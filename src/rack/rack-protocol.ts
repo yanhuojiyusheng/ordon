@@ -487,6 +487,8 @@ export function checkMemberWait(input: {
 	hasRunningBgTasks?: boolean;
 	runningBgTaskIds?: ReadonlySet<string>;
 	activeWorkflowIds?: ReadonlySet<string>;
+	awaitingSettlementWorkflowIds?: readonly string[];
+	blockedWorkflowIds?: readonly string[];
 	requestedTasks?: readonly string[];
 	requestedBgTasks?: readonly string[];
 	requestedWorkflowId?: string;
@@ -584,7 +586,24 @@ export function checkMemberWait(input: {
 	if (wantedTasks?.length || wantedBgTasks?.length) {
 		return { allowed: true };
 	}
-	if ((isManager && (outgoingActive.length > 0 || hasRunningBg || hasRunningWf)) || input.awaitingReply) {
+	const hasManagerInFlight = isManager && (outgoingActive.length > 0 || hasRunningBg || hasRunningWf);
+	if (isManager && !input.awaitingReply) {
+		const awaitingIds = input.awaitingSettlementWorkflowIds ?? [];
+		const blockedIds = input.blockedWorkflowIds ?? [];
+		if (awaitingIds.length > 0 || blockedIds.length > 0) {
+			const parts: string[] = [];
+			if (awaitingIds.length > 0) parts.push(`awaiting_settlement: ${awaitingIds.join(", ")}`);
+			if (blockedIds.length > 0) parts.push(`blocked: ${blockedIds.join(", ")}`);
+			const bypassHint = hasManagerInFlight
+				? ' Settle/unblock them first via finish_wf / update_wf / create_wf, or pass explicit targets (e.g. wait({ targets: ["<in-flight-id>"], mode: "all" })) to keep waiting on specific in-flight work.'
+				: " Settle/unblock them via finish_wf / update_wf / create_wf, or deliver and end this turn.";
+			return {
+				allowed: false,
+				reason: `Refused bare wait(): you own unhandled workflow(s) needing attention (${parts.join("; ")}).${bypassHint}`,
+			};
+		}
+	}
+	if (hasManagerInFlight || input.awaitingReply) {
 		return { allowed: true };
 	}
 	if (isManager && outgoingReview.length > 0) {

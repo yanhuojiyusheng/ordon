@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
+import { freshTemplateRepo } from "../helpers/fixture.ts";
 import { BossDeliveryRecord, MemberMessage, TOOL_CTX, deferred, eventOfKind, hireStaff, internals, isWellFormed, mustGet, mustIndex, toolDetails } from "./_receipt-fixture.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
@@ -846,6 +847,142 @@ it("boss wait timers: timeout/stall wakes mark boss running before Pi preflight 
 		StewardRuntime.prototype.start = origStart;
 		if (savedWaitSec === undefined) delete process.env.PI_STEWARD_WAIT_SECONDS;
 		else process.env.PI_STEWARD_WAIT_SECONDS = savedWaitSec;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("bare wait() refuses when Boss or Manager owns awaiting_settlement or blocked workflows, while explicit targets/events/talk bypass cleanly", async () => {
+	const { checkMemberWait } = __load5;
+	const dir = freshTemplateRepo("wait-unhandled-wf");
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Mia", role: "manager", department: "eng" },
+			{ name: "e1", codename: "Eli", role: "worker", department: "eng" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "" },
+			{ name: "w2", codename: "Bo", role: "worker", department: "" },
+			{ name: "w3", codename: "Cy", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const gate2 = deferred();
+		runtime.pool.runTask = async (member) => {
+			if (member === "w2") {
+				await gate2.promise;
+				return { status: "done", text: "done" };
+			}
+			if (member === "w3") {
+				const active = runtime.assignedTasksOf("w3").find((t) => t.state === "active");
+				if (active) {
+					await runtime.handleMemberRpc("w3", {
+						kind: "deliver",
+						requestId: `del-${active.taskId}`,
+						generation: 1,
+						taskId: active.taskId,
+						fields: { summary: "Implemented C" },
+						body: "Done C",
+					});
+				}
+			}
+			return { status: "done", text: "done" };
+		};
+
+		// 1) Boss launches wf1 (no deliver -> blocked), wf3 (delivers on git worktree -> awaiting_settlement), and wf2 (still running).
+		const wf1 = await runtime.createWf("boss", { target: "w1", goal: "Write A" });
+		expect(wf1.ok && wf1.wfId, wf1.message).toBeTruthy();
+		const wf3 = await runtime.createWf("boss", { target: "w3", goal: "Write C" });
+		expect(wf3.ok && wf3.wfId, wf3.message).toBeTruthy();
+		const wf2 = await runtime.createWf("boss", { target: "w2", goal: "Write B" });
+		expect(wf2.ok && wf2.wfId, wf2.message).toBeTruthy();
+
+		// Wait until wf1 reaches blocked and wf3 reaches awaiting_settlement while wf2 stays running.
+		const deadline = Date.now() + 4000;
+		let bothFlagged = false;
+		while (Date.now() < deadline) {
+			const res = runtime.checkBossWait({ mode: "any" }, false);
+			if (!res.allowed && res.reason.includes(wf1.wfId!) && res.reason.includes(wf3.wfId!)) {
+				bothFlagged = true;
+				break;
+			}
+			await new Promise((r) => setTimeout(r, 20));
+		}
+		expect(bothFlagged, "bare wait() must refuse once Boss owns blocked and awaiting_settlement workflows").toBe(true);
+
+		const bareRefused = runtime.checkBossWait({ mode: "any" }, false);
+		expect(bareRefused.allowed).toBe(false);
+		if (!bareRefused.allowed) {
+			expect(bareRefused.reason).toContain(`awaiting_settlement: ${wf3.wfId!}`);
+			expect(bareRefused.reason).toContain(`blocked: ${wf1.wfId!}`);
+			expect(bareRefused.reason).toContain("wait({ targets:");
+		}
+
+		// Explicit targets / events / awaitingReply MUST still be allowed.
+		expect(runtime.checkBossWait({ mode: "all", tasks: [wf2.wfId!] }, false).allowed).toBe(true);
+		expect(runtime.checkBossWait({ mode: "any", tasks: [wf2.wfId!] }, false).allowed).toBe(true);
+		expect(runtime.checkBossWait({ mode: "any", events: ["delivery"] }, false).allowed).toBe(true);
+		expect(runtime.checkBossWait({ mode: "any" }, true).allowed).toBe(true);
+
+		// Once wf1 and wf3 are settled, bare wait() is allowed again while wf2 runs (even though w1 and w3 are now idle!).
+		const fin1 = await runtime.finishWf("boss", { wfId: wf1.wfId!, outcome: "cancelled" });
+		expect(fin1.ok, fin1.message).toBe(true);
+		const fin3 = await runtime.finishWf("boss", { wfId: wf3.wfId!, outcome: "done" });
+		expect(fin3.ok, fin3.message).toBe(true);
+		expect(runtime.checkBossWait({ mode: "any" }, false).allowed, "idle members must never block bare wait() once unhandled workflows are settled").toBe(true);
+
+		gate2.resolve();
+		await runtime.settlePending(3000);
+		runtime.stop();
+
+		// 2) Manager checkMemberWait: bare wait() refuses when awaiting_settlement or blocked workflows exist, even with other work in flight.
+		const mgrBareBlocked = checkMemberWait({
+			role: "manager",
+			awaitingReply: false,
+			activeWorkflowIds: new Set(["wf-run"]),
+			awaitingSettlementWorkflowIds: ["wf-ready"],
+			blockedWorkflowIds: ["wf-stuck"],
+			delegatedTasks: [{ taskId: "t-run", state: "active" }],
+		});
+		expect(mgrBareBlocked.allowed).toBe(false);
+		if (!mgrBareBlocked.allowed) {
+			expect(mgrBareBlocked.reason).toContain("awaiting_settlement: wf-ready");
+			expect(mgrBareBlocked.reason).toContain("blocked: wf-stuck");
+			expect(mgrBareBlocked.reason).toContain("wait({ targets:");
+		}
+
+		// Manager explicit targets, events, or awaitingReply bypass cleanly.
+		expect(
+			checkMemberWait({
+				role: "manager",
+				awaitingReply: false,
+				activeWorkflowIds: new Set(["wf-run"]),
+				awaitingSettlementWorkflowIds: ["wf-ready"],
+				blockedWorkflowIds: ["wf-stuck"],
+				requestedTasks: ["wf-run"],
+				delegatedTasks: [{ taskId: "t-run", state: "active" }],
+			}).allowed,
+		).toBe(true);
+		expect(
+			checkMemberWait({
+				role: "manager",
+				awaitingReply: false,
+				activeWorkflowIds: new Set(["wf-run"]),
+				awaitingSettlementWorkflowIds: ["wf-ready"],
+				requestedEvents: ["delivery"],
+				delegatedTasks: [{ taskId: "t-run", state: "active" }],
+			}).allowed,
+		).toBe(true);
+		expect(
+			checkMemberWait({
+				role: "manager",
+				awaitingReply: true,
+				activeWorkflowIds: new Set(["wf-run"]),
+				awaitingSettlementWorkflowIds: ["wf-ready"],
+				delegatedTasks: [{ taskId: "t-run", state: "active" }],
+			}).allowed,
+		).toBe(true);
+	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

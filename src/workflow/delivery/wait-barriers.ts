@@ -11,6 +11,7 @@ import { messageFrom, type RuntimeHost } from "../runtime-types.js";
 import { formatDependencySummary } from "../task-deps.js";
 import { planCounts } from "../task-plan.js";
 import { formatBarrierBatch, resolveWaitMode, type BufferedReceipt, type WaitRequest } from "../wait-barrier.js";
+import { computeActorReadScope } from "../wf-read-model.js";
 
 export interface WaitBarrierHooks {
 	cancelIdleCoalesce(owner?: string): void;
@@ -150,18 +151,17 @@ export function checkBossWaitForHost(
 	const hasActiveMember = host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
 	const hasPendingApproval = Boolean(host.pendingApproval());
 	const hasActiveWorkflow = host.hasActiveWorkflowForOwner?.("boss") === true;
-	const hasActiveDepartmentWorkflow = (() => {
-		if (!host.paths?.workflows) return false;
+	const liveWorkflows = (() => {
+		if (!host.paths?.workflows) return [];
 		const read = readWorkflowLedgerDegraded(host.paths);
-		if (!read.ok) return false;
-		const workflows = Object.values(read.ledger.workflows);
-		return workflows.some(
-			(wf) =>
-				wf.status === "running" &&
-				wf.owner !== "boss" &&
-				Object.values(wf.nodes).some((n) => n.state === "running"),
-		);
+		return read.ok ? Object.values(read.ledger.workflows) : [];
 	})();
+	const hasActiveDepartmentWorkflow = liveWorkflows.some(
+		(wf) =>
+			wf.status === "running" &&
+			wf.owner !== "boss" &&
+			Object.values(wf.nodes).some((n) => n.state === "running"),
+	);
 	const hasWaitingPoolTask = [...host.assignedTasks.values()].some(
 		(rec) => rec.waitingPool === true && (rec.assigner === "boss" || rec.assigner === "user"),
 	);
@@ -200,7 +200,8 @@ export function checkBossWaitForHost(
 	}
 
 	if (requestedTasks?.length || requestedBgTasks?.length) return { allowed: true };
-	if (
+
+	const hasAnyInFlight =
 		host.pending.size > 0 ||
 		awaitingReply ||
 		hasRunningBg ||
@@ -208,8 +209,32 @@ export function checkBossWaitForHost(
 		hasPendingApproval ||
 		hasActiveWorkflow ||
 		hasActiveDepartmentWorkflow ||
-		hasWaitingPoolTask
-	) {
+		hasWaitingPoolTask;
+
+	if (!awaitingReply && !hasPendingApproval && liveWorkflows.length > 0) {
+		const bossScope = computeActorReadScope(host.team, "boss", "boss");
+		const ownedWfs = liveWorkflows.filter((wf) => bossScope.isDirectlyOwnedWorkflow(wf));
+		const awaitingSettlementIds = ownedWfs.filter((wf) => wf.status === "awaiting_settlement").map((wf) => wf.id);
+		const blockedIds = ownedWfs.filter((wf) => wf.status === "blocked").map((wf) => wf.id);
+		if (awaitingSettlementIds.length > 0 || blockedIds.length > 0) {
+			const parts: string[] = [];
+			if (awaitingSettlementIds.length > 0) {
+				parts.push(`awaiting_settlement: ${awaitingSettlementIds.join(", ")}`);
+			}
+			if (blockedIds.length > 0) {
+				parts.push(`blocked: ${blockedIds.join(", ")}`);
+			}
+			const bypassHint = hasAnyInFlight
+				? ' Settle/unblock them first via finish_wf / update_wf / create_wf, or pass explicit targets (e.g. wait({ targets: ["<in-flight-id>"], mode: "all" })) to keep waiting on specific in-flight work.'
+				: " Settle/unblock them via finish_wf / update_wf / create_wf, or end this turn.";
+			return {
+				allowed: false,
+				reason: `Refused bare wait(): you own unhandled workflow(s) needing attention (${parts.join("; ")}).${bypassHint}`,
+			};
+		}
+	}
+
+	if (hasAnyInFlight) {
 		return { allowed: true };
 	}
 

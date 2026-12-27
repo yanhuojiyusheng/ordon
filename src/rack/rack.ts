@@ -1985,13 +1985,23 @@ async function openMemberSession(
 			const actingDepts = role === "manager" ? actingVacantDeptsOf(stewardRoot, name, role) : new Set<string>();
 			const delegatedTasks =
 				role === "manager" ? diskTasks.filter((r) => isDelegatedDiskTask(r, name, actingDepts)) : [];
+			const ownedWorkflows =
+				role === "manager"
+					? Object.values(readDiskWorkflows(stewardRoot)).filter(
+							(wf) => wf.owner === name || (wf.ownerDepartment && actingDepts.has(wf.ownerDepartment)),
+						)
+					: [];
 			const activeWorkflowIds =
 				role === "manager"
-					? new Set(
-							Object.values(readDiskWorkflows(stewardRoot))
-								.filter((wf) => wf.status === "running" && (wf.owner === name || (wf.ownerDepartment && actingDepts.has(wf.ownerDepartment))))
-								.map((wf) => wf.id),
-						)
+					? new Set(ownedWorkflows.filter((wf) => wf.status === "running").map((wf) => wf.id))
+					: undefined;
+			const awaitingSettlementWorkflowIds =
+				role === "manager"
+					? ownedWorkflows.filter((wf) => wf.status === "awaiting_settlement").map((wf) => wf.id)
+					: undefined;
+			const blockedWorkflowIds =
+				role === "manager"
+					? ownedWorkflows.filter((wf) => wf.status === "blocked").map((wf) => wf.id)
 					: undefined;
 			const runningBgTaskIds = readDiskRunningBgTaskIds(stewardRoot, name, generation);
 			const verdict = checkMemberWait({
@@ -2000,6 +2010,8 @@ async function openMemberSession(
 				hasRunningBgTasks: runningBgTaskIds.size > 0,
 				runningBgTaskIds,
 				...(activeWorkflowIds && activeWorkflowIds.size > 0 ? { activeWorkflowIds } : {}),
+				...(awaitingSettlementWorkflowIds && awaitingSettlementWorkflowIds.length > 0 ? { awaitingSettlementWorkflowIds } : {}),
+				...(blockedWorkflowIds && blockedWorkflowIds.length > 0 ? { blockedWorkflowIds } : {}),
 				requestedTasks: request.tasks,
 				requestedBgTasks: request.bgTasks,
 				requestedWorkflowId: request.workflowId,
