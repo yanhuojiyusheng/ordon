@@ -793,4 +793,13 @@ it("org axioms & wf controls distinguish single-thread leaf workers from composi
 	expect(ROLE_PROMPTS.manager).toContain("[PIPELINE WORKTREE]");
 	expect(ROLE_PROMPTS.explorer).toContain("[WORKFLOW WORKTREE]");
 	expect(ROLE_PROMPTS.explorer).toContain("session `[CWD]`");
+
+	// wf-controls must not use function-call edge pseudocode; member.md guides finishing unblocked work before wait().
+	for (const text of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
+		expect(text).not.toContain("produce(<dept>)");
+		expect(text).toContain("`nodes` target `<dept>`/`<pool>`");
+		expect(text).toContain("(0 wakeups)");
+	}
+	const memberTemplate = readFileSync(join(process.cwd(), "src/prompts/member.md"), "utf8");
+	expect(memberTemplate).toContain("Finish all unblocked work in your scope first");
 });

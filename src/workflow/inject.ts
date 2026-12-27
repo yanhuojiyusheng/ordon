@@ -512,12 +512,12 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 			next.push("The first employment request was not approved; the team is still empty. Confirm the reason with the user, adjust the roster and call hire again; do not bypass approval to modify files.");
 		} else {
 			next.push(
-				"The team is currently empty (direct file edits and assigning work are blocked; bash runs in a read-only sandbox): answer casual chat directly; for a substantive request, thoroughly inspect the workspace read-only first, call create_wf({ target: \"boss\", goal: \"...\" }) to create the root task (call plan when ≥3 steps), then size and recruit your initial team in one hire batch (hires within maxTeamSize join directly).",
+				"The team is currently empty (direct file edits and assigning work are blocked; bash runs in a read-only sandbox): answer casual chat directly; for a substantive request, thoroughly inspect the workspace read-only first, call create_wf({ target: \"boss\", goal: \"...\" }) to create the root task (call plan when ≥3 steps), then recruit your initial team in one hire batch (using members, departments, and/or pools as needed; hires within maxTeamSize join directly).",
 			);
 		}
 	} else if (!tasksFault && bossTasks.length === 0 && (taskText || (input.tasks?.size ?? 0) > 0)) {
 		next.push(
-			"The team is ready but no root task exists yet: reply to chat directly; for a substantive request, first call create_wf({ target: \"boss\", goal: \"...\" }) to create the root task (use update_wf({ wfId, ... }) when requirements change), then delegate down the direct chain with create_wf and settle with finish_wf once all child tasks are accepted and closed.",
+			"The team is ready but no root task exists yet: reply to chat directly; for a substantive request, first call create_wf({ target: \"boss\", goal: \"...\" }) to create the root task (use update_wf({ wfId, ... }) when requirements change), then delegate down the direct chain via create_wf workflows and settle with finish_wf once all workflows are closed.",
 		);
 	}
 	for (const stall of stalled) next.push(stall);
