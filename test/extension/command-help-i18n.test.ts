@@ -91,7 +91,7 @@ const ZH_GOLDEN_SHA: Record<string, string> = {
 	bg: "8a0ad9bde41969fc219384554edb00f42643bb1c566c423adc1af57ec8ca6871",
 	doctor: "cff517f76a39add1307cf4af7ad55c59367cd9fb6e1c6a9367836f23f9872da7",
 	reconcile: "069a3e8307022dcd3b5b8a04301429bacb89aa6030576546aac58508df592a7f",
-	team: "8246263a9788c6d9d7108602321d6992a1246924556df1185212e307c7ae7e6f",
+	team: "666781925d7d1e32c9472b97f2d6508d3d7b1f2d6986b56f6ea334b351d16e88",
 	clear: "673df4e24948cacb705824659fdcd50ec49d39a6ab4eb43781a10b8db4cbba16",
 	wipe: "42c53a4c838ea7b44aeb5c156a19a2a459b4e79ee253a99fbc8aa231c3d8b9bb",
 	reset: "c9dbbb1e47d3e1713a590071996349db037374b80bcefef8bdef13a10eaf5bf3",
@@ -167,6 +167,19 @@ describe("command-help: bilingual help", () => {
 		expect(zh, "zh view help must describe five tabs").toContain("五页签");
 		expect(zh, "zh view help must list the 5th workflows tab").toContain("5 工作流");
 		expect(zh, "zh view help must not still claim four tabs").not.toContain("四页签");
+	});
+
+	it("team help documents the self-contained configSnapshot isolation instead of claiming new teams keep merging project/global", () => {
+		const en = helpOf("team");
+		const zh = helpOf("team", "zh");
+		expect(en, "en team help must name configSnapshot").toContain("configSnapshot");
+		expect(en, "en team help must state snapshot teams stay isolated from later project/global edits").toContain("stays isolated from later project/global edits");
+		expect(en, "en team help must keep the hand-written three-layer merge note").toContain("hand-written team configs keep the incremental three-layer merge");
+		expect(en, "en team help must not claim reads always merge the three layers").not.toContain("always merge");
+		expect(zh, "zh team help must name configSnapshot").toContain("configSnapshot");
+		expect(zh, "zh team help must state snapshot teams stay isolated").toContain("不受后续项目/全局配置改动影响");
+		expect(zh, "zh team help must keep the hand-written three-layer merge note").toContain("手写或无该标记的团队配置仍按原三层继承增量合并");
+		expect(zh, "zh team help must not claim reads always merge").not.toContain("始终");
 	});
 
 	/**

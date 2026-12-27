@@ -534,8 +534,8 @@ const HELP_ENTRIES = {
 				"所有团队统一保存在 `.pi/steward/teams/<名称>/`（未取名的默认团队在 `.pi/steward/teams/default/`），各自独立记录 `logs/`。",
 			),
 			h(
-				"Config precedence is team > project > global > default; creating a new team snapshots the merged project+global config (falling back to defaults) into `.pi/steward/teams/<name>/config.json`. Several terminals can bind different teams with `PI_STEWARD_TEAM=<name>`.",
-				"配置优先级为「团队 > 项目 > 全局 > 默认」；新建团队时自动将当时生效的项目+全局配置（若均不存在则写入默认配置）复制到 `.pi/steward/teams/<名称>/config.json`。多终端可用 `PI_STEWARD_TEAM=<名称>` 各自绑定不同团队。",
+				"Config precedence is team > project > global > default; a team created via `/steward team create` writes a self-contained `configSnapshot` (current merged project+global resolved onto defaults) into `.pi/steward/teams/<name>/config.json` and stays isolated from later project/global edits, while hand-written team configs keep the incremental three-layer merge. Several terminals can bind different teams with `PI_STEWARD_TEAM=<name>`.",
+				"配置优先级为「团队 > 项目 > 全局 > 默认」；通过 `/steward team create` 新建的团队会在 `.pi/steward/teams/<名称>/config.json` 写入基于默认配置解析的自包含 `configSnapshot` 快照（取当时的项目+全局合并结果），不受后续项目/全局配置改动影响，手写或无该标记的团队配置仍按原三层继承增量合并。多终端可用 `PI_STEWARD_TEAM=<名称>` 各自绑定不同团队。",
 			),
 			h(
 				"`/steward team clear` only wipes the target team's state and logs and never the project-level `config.json` or other teams; it is blocked by default while isolated worktrees await review.",

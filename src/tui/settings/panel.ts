@@ -175,8 +175,8 @@ export class StewardSettingsComponent extends Container {
 				label: pickLang(lang, { en: "Config Save Scope", zh: "配置保存层级" }),
 				description:
 					pickLang(lang, {
-						en: "Choose which config.json receives edits (reads always merge Global → Project → Team)",
-						zh: "决定本次修改写入哪个 config.json（读取始终按 全局 → 项目 → 团队 三层合并）",
+						en: "Choose which config.json receives edits (reads merge Global → Project → Team; teams created via /steward team create read only their own snapshot)",
+						zh: "决定本次修改写入哪个 config.json（读取按 全局 → 项目 → 团队 合并；/steward team create 新建的快照团队仅读自身快照）",
 					}),
 				currentValue: scopeDisplayLabel(this.scope, lang),
 				values: scopeValues,

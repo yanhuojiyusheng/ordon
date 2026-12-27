@@ -411,3 +411,14 @@ it("settings/waitTimeoutMs: supports CLI/TUI editing, config layering, member ra
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("settings/scope copy: the panel states snapshot teams read only their own config instead of claiming reads always merge three layers", () => {
+	const enScreen = createPanelHarness({ language: "en" }).panel.render(200).join("\n");
+	const zhScreen = createPanelHarness({ language: "zh" }).panel.render(200).join("\n");
+	expect(enScreen, "en scope description must mention the snapshot-team exception").toContain("read only their own snapshot");
+	expect(enScreen, "en scope description must still describe the normal merge order").toContain("reads merge Global → Project → Team");
+	expect(enScreen, "en scope description must not claim reads always merge").not.toContain("always merge");
+	expect(zhScreen, "zh scope description must mention the snapshot-team exception").toContain("仅读自身快照");
+	expect(zhScreen, "zh scope description must still describe the normal merge order").toContain("读取按 全局 → 项目 → 团队 合并");
+	expect(zhScreen, "zh scope description must not claim reads always merge").not.toContain("始终");
+});
