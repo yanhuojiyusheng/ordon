@@ -48,6 +48,7 @@ import {
 	PROJECT_PATHS,
 	recordWorktreeLandings,
 	shouldKeepWorktree,
+	type SnapshotMergeVerification,
 	type WorktreeLandingRecord,
 	type WorktreeRecord,
 } from "./worktree.js";
@@ -65,6 +66,8 @@ export interface LinearDepartmentMergeResult {
 	heldBackUnits: string[];
 	keepWorktree: boolean;
 	diffEmptyAfterMerge: boolean;
+	baseHead?: string;
+	resultTree?: string;
 	message: string;
 	messageZh: string;
 }
@@ -344,8 +347,9 @@ export function linearMergeDepartmentUnits(options: {
 	allowDirtyMain?: boolean;
 	teamName?: string;
 	wfHistory?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
+	snapshotVerification?: SnapshotMergeVerification;
 }): LinearDepartmentMergeResult {
-	const { targetDir, deptRecord, departmentName, wfHistory } = options;
+	const { targetDir, deptRecord, departmentName, wfHistory, snapshotVerification } = options;
 	const fail = (message: string, messageZh: string): LinearDepartmentMergeResult => ({
 		ok: false,
 		landedUnits: [],
@@ -418,9 +422,29 @@ export function linearMergeDepartmentUnits(options: {
 		const err = report.error ?? "failed to inspect department delivery units";
 		return fail(`Linear merge failed for ${deptRecord.taskId}: ${err}`, `${deptRecord.taskId} 的 linear 合并失败：${err}`);
 	}
+	if (snapshotVerification) {
+		if (report.baseHead !== snapshotVerification.expectedBaseCommit) {
+			return fail(
+				`Refused: snapshot ${snapshotVerification.snapshotId} is stale — target ${report.baseBranch} moved (${snapshotVerification.expectedBaseCommit.slice(0, 8)} → ${report.baseHead.slice(0, 8)}). Recreate the snapshot and re-verify before merging.`,
+				`拒绝：快照 ${snapshotVerification.snapshotId} 已过期——目标分支 ${report.baseBranch} 已变化（${snapshotVerification.expectedBaseCommit.slice(0, 8)} → ${report.baseHead.slice(0, 8)}），请重新生成快照并验证后再合入。`,
+			);
+		}
+		if (snapshotVerification.expectedSourceCommit && report.deptHead !== snapshotVerification.expectedSourceCommit) {
+			return fail(
+				`Refused: snapshot ${snapshotVerification.snapshotId} is stale — department branch ${deptRecord.taskId} moved (${snapshotVerification.expectedSourceCommit.slice(0, 8)} → ${report.deptHead.slice(0, 8)}). Recreate the snapshot and re-verify before merging.`,
+				`拒绝：快照 ${snapshotVerification.snapshotId} 已过期——部门分支 ${deptRecord.taskId} 已变化（${snapshotVerification.expectedSourceCommit.slice(0, 8)} → ${report.deptHead.slice(0, 8)}），请重新生成快照并验证后再合入。`,
+			);
+		}
+	}
 	const resolved = resolveSelectedDepartmentUnits(report, deptRecord.taskId, options.units);
 	if (!resolved.ok) return fail(resolved.message, resolved.messageZh);
 	if (report.readyUnits.length === 0) {
+		if (snapshotVerification) {
+			return fail(
+				`Refused: snapshot ${snapshotVerification.snapshotId} no longer has pending units to replay on ${deptRecord.taskId} (units may have already landed).`,
+				`拒绝：快照 ${snapshotVerification.snapshotId} 在 ${deptRecord.taskId} 上已无待重放单元（可能已合入）。`,
+			);
+		}
 		const keepOpen = options.keepWorktree === true || deptHasIgnoredArtifacts;
 		const ignoredNote = deptHasIgnoredArtifacts
 			? " Ignored deliverables detected; department worktree kept open."
@@ -439,6 +463,18 @@ export function linearMergeDepartmentUnits(options: {
 		};
 	}
 	const { selected, heldBackUnits } = resolved;
+	if (snapshotVerification?.expectedUnitShas) {
+		const expectedUnits = snapshotVerification.expectedUnitShas;
+		const mismatch =
+			selected.length !== expectedUnits.length ||
+			selected.some((u, idx) => u.unitId !== expectedUnits[idx]!.unitId || u.sha !== expectedUnits[idx]!.sha);
+		if (mismatch) {
+			return fail(
+				`Refused: snapshot ${snapshotVerification.snapshotId} is stale — selected units on ${deptRecord.taskId} no longer match the snapshotted commits. Recreate the snapshot and re-verify before merging.`,
+				`拒绝：快照 ${snapshotVerification.snapshotId} 已过期——${deptRecord.taskId} 上选定单元与快照记录的提交不再一致，请重新生成快照并验证后再合入。`,
+			);
+		}
+	}
 	const effectiveKeepWorktree = options.keepWorktree === true || heldBackUnits.length > 0 || deptHasIgnoredArtifacts;
 
 	// Zero-side-effect atomic preflight using the EXACT SAME shared sequential simulator as `worktree show --integration`!
@@ -480,6 +516,13 @@ export function linearMergeDepartmentUnits(options: {
 		return fail(
 			`Linear merge preflight conflict at unit ${failedUnit.unitId} (${failedUnit.shortSha})${depHint}; target ${report.baseBranch} was NOT modified:\nconflicting files:\n${filesBlock}`,
 			`linear 合并预检在单元 ${failedUnit.unitId}（${failedUnit.shortSha}）发生冲突${depHintZh}，目标分支 ${report.baseBranch} 未作任何修改：\n冲突文件：\n${filesBlock}`,
+		);
+	}
+
+	if (snapshotVerification && preflight.finalTreeSha !== snapshotVerification.expectedFinalTreeSha) {
+		return fail(
+			`Refused: preflight tree (${preflight.finalTreeSha?.slice(0, 12) ?? "unknown"}) does not match verified snapshot ${snapshotVerification.snapshotId} tree (${snapshotVerification.expectedFinalTreeSha.slice(0, 12)}); target ${report.baseBranch} was NOT modified.`,
+			`拒绝：预检结果树（${preflight.finalTreeSha?.slice(0, 12) ?? "未知"}）与已验证快照 ${snapshotVerification.snapshotId} 的树（${snapshotVerification.expectedFinalTreeSha.slice(0, 12)}）不一致，目标分支 ${report.baseBranch} 未作任何修改。`,
 		);
 	}
 
@@ -554,6 +597,15 @@ export function linearMergeDepartmentUnits(options: {
 		landed.push({ unitId: unit.unitId, title: unit.title, commit: newSha });
 	}
 
+	const finalTree = headTreeOf(targetDir);
+	if (snapshotVerification && (!finalTree || finalTree !== snapshotVerification.expectedFinalTreeSha)) {
+		rollback();
+		return fail(
+			`Refused: landed tree (${finalTree?.slice(0, 12) ?? "unknown"}) diverged from verified snapshot ${snapshotVerification.snapshotId} tree (${snapshotVerification.expectedFinalTreeSha.slice(0, 12)}); rolled back ${report.baseBranch} cleanly to ${headBefore.slice(0, 7)} without updating delivery records.`,
+			`拒绝：实际落地树（${finalTree?.slice(0, 12) ?? "未知"}）与已验证快照 ${snapshotVerification.snapshotId} 的树（${snapshotVerification.expectedFinalTreeSha.slice(0, 12)}）不一致；已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}，未更新交付记录。`,
+		);
+	}
+
 	if (landingRecords.length > 0) {
 		try {
 			recordWorktreeLandings(deptRecord, landingRecords, {
@@ -595,6 +647,8 @@ export function linearMergeDepartmentUnits(options: {
 		heldBackUnits,
 		keepWorktree: effectiveKeepWorktree,
 		diffEmptyAfterMerge,
+		baseHead: headBefore,
+		...(finalTree ? { resultTree: finalTree } : {}),
 		message: `Linearly merged ${landed.length} unit(s) from ${departmentName} (${deptRecord.taskId}) onto ${report.baseBranch}: ${landedSummary}.${heldNote}`,
 		messageZh: `已将部门 ${departmentName}（${deptRecord.taskId}）的 ${landed.length} 个交付单元线性合入 ${report.baseBranch}：${landedSummary}。${heldNoteZh}`,
 	};

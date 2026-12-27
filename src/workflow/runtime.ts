@@ -180,6 +180,7 @@ import {
 	isSnapshotWorktree,
 	pendingGitState,
 	resolveMergeTarget,
+	type SnapshotMergeVerification,
 	type WorktreeMergeStrategy,
 	type WorktreeRecord,
 	type WorktreeShowOptions,
@@ -818,6 +819,7 @@ export class StewardRuntime {
 			createIntegrationSnapshot: (ids, options) => rt.createIntegrationSnapshot(ids, options),
 			listDepartmentDeliveryReports: (options) => rt.listDepartmentDeliveryReports(options),
 			linearMergeDepartmentWorktree: (taskId, options) => rt.linearMergeDepartmentWorktree(taskId, options),
+			mergeDepartmentSnapshot: (snapshotId, options) => rt.mergeDepartmentSnapshot(snapshotId, options),
 			discardWorktree: (taskId, options) => rt.discardWorktree(taskId, options),
 			pruneWorktrees: (options) => rt.pruneWorktrees(options),
 			resolveWorktreeDepartment: (record) => rt.resolveWorktreeDepartment(record),
@@ -3493,6 +3495,7 @@ export class StewardRuntime {
 			skipTempSweep?: boolean;
 			deferMergedRecord?: boolean;
 			abortOnConflict?: boolean;
+			snapshotVerification?: SnapshotMergeVerification;
 		} = {},
 	): Promise<{ ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string }> {
 		const waitPromises: Promise<unknown>[] = [];
@@ -3561,6 +3564,7 @@ export class StewardRuntime {
 							...(commit ? { commit } : {}),
 							...(options.deferMergedRecord ? { deferMergedRecord: true } : {}),
 							...(options.abortOnConflict ? { abortOnConflict: true } : {}),
+							...(options.snapshotVerification ? { snapshotVerification: options.snapshotVerification } : {}),
 						})
 					: this.discardWorktree(taskId, { force }),
 			{
@@ -3722,12 +3726,20 @@ export class StewardRuntime {
 
 	async linearMergeDepartmentWorktree(
 		taskId: string,
-		options: { targetDir?: string; units?: readonly string[]; keepWorktree?: boolean; requester?: string } = {},
+		options: {
+			targetDir?: string;
+			units?: readonly string[];
+			keepWorktree?: boolean;
+			requester?: string;
+			snapshotVerification?: SnapshotMergeVerification;
+		} = {},
 	): Promise<{
 		ok: boolean;
 		landedUnits: Array<{ unitId: string; title: string; commit: string }>;
 		heldBackUnits: string[];
 		keepWorktree: boolean;
+		baseHead?: string;
+		resultTree?: string;
 		message: string;
 		messageZh?: string;
 	}> {
@@ -3768,6 +3780,8 @@ export class StewardRuntime {
 						landedUnits: res.landedUnits,
 						heldBackUnits: res.heldBackUnits,
 						keepWorktree: false,
+						...(res.baseHead ? { baseHead: res.baseHead } : {}),
+						...(res.resultTree ? { resultTree: res.resultTree } : {}),
 						message: `${res.message} Department worktree ${taskId} cleaned up.`,
 						messageZh: `${res.messageZh} 部门工作树 ${taskId} 已清理。`,
 					};
@@ -3790,6 +3804,8 @@ export class StewardRuntime {
 						landedUnits: res.landedUnits,
 						heldBackUnits: res.heldBackUnits,
 						keepWorktree: true,
+						...(res.baseHead ? { baseHead: res.baseHead } : {}),
+						...(res.resultTree ? { resultTree: res.resultTree } : {}),
 						message: `${res.message} Realigned ${taskId} branch baseline to ${shortAligned} (0 ahead).`,
 						messageZh: `${res.messageZh} 已将 ${taskId} 分支基线对齐到 ${shortAligned}（领先 0 个提交）。`,
 					};
@@ -3804,8 +3820,145 @@ export class StewardRuntime {
 			landedUnits: res.landedUnits,
 			heldBackUnits: res.heldBackUnits,
 			keepWorktree: true,
+			...(res.baseHead ? { baseHead: res.baseHead } : {}),
+			...(res.resultTree ? { resultTree: res.resultTree } : {}),
 			message: res.message,
 			messageZh: res.messageZh,
+		};
+	}
+
+	/**
+	 * Atomically land a verified department integration snapshot (`snap-*`):
+	 * validates liveness, zero baseline/source drift, and bit-for-bit final tree equality against
+	 * `snapshotMeta.treeSha` (rolling back cleanly on any mismatch), then auto-cleans the consumed snapshot.
+	 */
+	async mergeDepartmentSnapshot(
+		snapshotId: string,
+		options: { targetDir?: string; message?: string; keepWorktree?: boolean; requester?: string } = {},
+	): Promise<{
+		ok: boolean;
+		snapshotId: string;
+		sourceId?: string;
+		strategy?: "squash" | "no-ff" | "linear";
+		baseHead?: string;
+		resultTree?: string;
+		commits?: number;
+		landedUnits: Array<{ unitId: string; title: string; commit: string }>;
+		heldBackUnits: string[];
+		keepWorktree: boolean;
+		snapshotCleaned?: boolean;
+		message: string;
+		messageZh?: string;
+	}> {
+		const liveness = this.snapshotLiveness();
+		const plan = this.worktrees.resolveDepartmentSnapshotMergePlan(snapshotId, {
+			busySnapshotIds: liveness.busy,
+			workflowSnapshotIds: liveness.workflow,
+		});
+		if (!plan.ok) {
+			return {
+				ok: false,
+				snapshotId,
+				landedUnits: [],
+				heldBackUnits: [],
+				keepWorktree: true,
+				message: plan.message,
+				messageZh: plan.messageZh,
+			};
+		}
+
+		const { deptRecord, mode, units, snapshotVerification } = plan;
+		let mergeOk = false;
+		let mergeMessage = "";
+		let mergeMessageZh: string | undefined;
+		let landedUnits: Array<{ unitId: string; title: string; commit: string }> = [];
+		let heldBackUnits: string[] = [];
+		let keepWorktree = options.keepWorktree === true;
+		let commits = mode === "linear" ? 0 : 1;
+
+		if (mode === "linear") {
+			const res = await this.linearMergeDepartmentWorktree(deptRecord.taskId, {
+				...(options.targetDir ? { targetDir: options.targetDir } : {}),
+				...(units ? { units } : {}),
+				...(options.keepWorktree === true ? { keepWorktree: true } : {}),
+				...(options.requester ? { requester: options.requester } : {}),
+				snapshotVerification,
+			});
+			mergeOk = res.ok;
+			mergeMessage = res.message;
+			mergeMessageZh = res.messageZh;
+			landedUnits = res.landedUnits;
+			heldBackUnits = res.heldBackUnits;
+			keepWorktree = res.keepWorktree;
+			commits = res.landedUnits.length;
+		} else {
+			const res = await this.settleWorktree(deptRecord.taskId, "merge", {
+				force: false,
+				strategy: mode,
+				...(options.targetDir ? { targetDir: options.targetDir } : {}),
+				...(options.message?.trim() ? { message: options.message.trim() } : {}),
+				...(options.keepWorktree === true ? { keepWorktree: true } : {}),
+				...(options.requester ? { requester: options.requester } : {}),
+				snapshotVerification,
+			});
+			mergeOk = res.ok;
+			mergeMessage = res.message;
+			mergeMessageZh = res.messageZh;
+			keepWorktree = options.keepWorktree === true || Boolean(this.worktreeOf(deptRecord.taskId));
+		}
+
+		if (!mergeOk) {
+			return {
+				ok: false,
+				snapshotId,
+				sourceId: deptRecord.taskId,
+				strategy: mode,
+				baseHead: snapshotVerification.expectedBaseCommit,
+				resultTree: snapshotVerification.expectedFinalTreeSha,
+				landedUnits,
+				heldBackUnits,
+				keepWorktree,
+				message: mergeMessage,
+				...(mergeMessageZh ? { messageZh: mergeMessageZh } : {}),
+			};
+		}
+
+		let snapshotCleaned = false;
+		let snapCleanupNoteEn = "";
+		let snapCleanupNoteZh = "";
+		try {
+			const dropSnap = await this.settleWorktree(snapshotId, "drop", {
+				force: true,
+				skipTempSweep: true,
+				...(options.requester ? { requester: options.requester } : {}),
+			});
+			snapshotCleaned = dropSnap.ok;
+			if (dropSnap.ok) {
+				snapCleanupNoteEn = ` Verified snapshot ${snapshotId} (tree ${snapshotVerification.expectedFinalTreeSha.slice(0, 12)}) matched and cleaned up.`;
+				snapCleanupNoteZh = ` 已核验快照 ${snapshotId}（tree ${snapshotVerification.expectedFinalTreeSha.slice(0, 12)}）一致并自动清理。`;
+			} else {
+				snapCleanupNoteEn = ` Verified snapshot ${snapshotId} (tree ${snapshotVerification.expectedFinalTreeSha.slice(0, 12)}) matched; snapshot cleanup note: ${dropSnap.message}`;
+				snapCleanupNoteZh = ` 已核验快照 ${snapshotId}（tree ${snapshotVerification.expectedFinalTreeSha.slice(0, 12)}）一致；快照清理提示：${dropSnap.messageZh ?? dropSnap.message}`;
+			}
+		} catch {
+			snapCleanupNoteEn = ` Verified snapshot ${snapshotId} (tree ${snapshotVerification.expectedFinalTreeSha.slice(0, 12)}) matched; clean it up later with worktree({ action: "drop", id: "${snapshotId}" }).`;
+			snapCleanupNoteZh = ` 已核验快照 ${snapshotId}（tree ${snapshotVerification.expectedFinalTreeSha.slice(0, 12)}）一致；请稍后通过 worktree({ action: "drop", id: "${snapshotId}" }) 清理。`;
+		}
+
+		return {
+			ok: true,
+			snapshotId,
+			sourceId: deptRecord.taskId,
+			strategy: mode,
+			baseHead: snapshotVerification.expectedBaseCommit,
+			resultTree: snapshotVerification.expectedFinalTreeSha,
+			commits,
+			landedUnits,
+			heldBackUnits,
+			keepWorktree,
+			snapshotCleaned,
+			message: `${mergeMessage}${snapCleanupNoteEn}`,
+			...(mergeMessageZh ? { messageZh: `${mergeMessageZh}${snapCleanupNoteZh}` } : {}),
 		};
 	}
 
@@ -3869,7 +4022,16 @@ export class StewardRuntime {
 
 	mergeWorktree(
 		taskId: string,
-		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string; deferMergedRecord?: boolean; abortOnConflict?: boolean },
+		options?: {
+			targetDir?: string;
+			strategy?: WorktreeMergeStrategy;
+			message?: string;
+			keepWorktree?: boolean;
+			commit?: string;
+			deferMergedRecord?: boolean;
+			abortOnConflict?: boolean;
+			snapshotVerification?: SnapshotMergeVerification;
+		},
 	): { ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string } {
 		const record = this.worktrees.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `Task ${taskId} has no isolated checkout`, messageZh: `任务 ${taskId} 没有隔离 checkout` };
@@ -3892,6 +4054,7 @@ export class StewardRuntime {
 			...(options?.keepWorktree ? { keepWorktree: true } : {}),
 			...(options?.commit?.trim() ? { commit: options.commit.trim() } : {}),
 			...(options?.abortOnConflict ? { abortOnConflict: true } : {}),
+			...(options?.snapshotVerification ? { snapshotVerification: options.snapshotVerification } : {}),
 		});
 		if (result.ok) {
 			const tainted = this.bgTasks.markDirectoryMutated(resolved.plan.targetDir, `merged ${taskId}`);

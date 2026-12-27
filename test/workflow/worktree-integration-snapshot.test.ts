@@ -6,11 +6,13 @@ import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { bossActiveWorktreeEditGuard } from "../../src/extension/steward.js";
 import { stewardPaths } from "../../src/project/paths.js";
+import { createDepartment } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.js";
 import { createFinishWfTool } from "../../src/tools/boss/finish-wf.js";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
 import { captureBgGitSnapshot } from "../../src/workflow/bg-tasks.js";
+import { linearMergeDepartmentUnits } from "../../src/workflow/dept-delivery-units.js";
 import { executeMemberWorktree } from "../../src/workflow/delivery/member-rpc.js";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
@@ -1336,5 +1338,405 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 		const drift = inspectSnapshotDrift(snapRec, (id) => rt.worktreeOf(id));
 		expect(drift.exact).toBe(false);
 		expect(drift.driftedInputs).toContain(`wf-b (${cleanCommit.slice(0, 8)} → ${movedCommit.slice(0, 8)})`);
+	});
+});
+
+describe("snapshot-verified atomic department merge (worktree merge snapshotId)", () => {
+	function setupDeptWithThreeLinearUnits(dir: string) {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "m1", codename: "Lead", role: "manager", department: "eng" }]);
+		saveTeam(paths, team);
+
+		const bossMessages: string[] = [];
+		const rt = createRuntime(dir, bossMessages);
+		const deptRes = rt.ensureDepartmentWorktree("eng", { owner: "m1" });
+		expect(deptRes.ok, deptRes.message).toBe(true);
+		const deptWt = deptRes.ok ? deptRes.record : undefined;
+		expect(deptWt).toBeDefined();
+
+		const addUnit = (wfId: string, file: string, content: string, subject: string) => {
+			writeFileSync(join(deptWt!.path, file), content, "utf8");
+			git(deptWt!.path, ["add", file]);
+			git(deptWt!.path, ["commit", "-m", `${subject}\n\nSteward-Unit: ${wfId}`]);
+		};
+		addUnit("wf-u1", "u1.txt", "unit-1\n", "feat: add u1");
+		addUnit("wf-u2", "u2.txt", "unit-2\n", "feat: add u2");
+		addUnit("wf-u3", "u3.txt", "unit-3\n", "feat: add u3");
+
+		return { paths, rt, deptWt: deptWt!, bossMessages };
+	}
+
+	it("materializes linear dept snapshot, verifies via bg_task, lands atomically with tree CAS + trailers, and auto-cleans snap-*", async () => {
+		const dir = initRepo();
+		const { rt, deptWt, bossMessages } = setupDeptWithThreeLinearUnits(dir);
+		const wtTool = createWorktreeTool(() => rt);
+		const bgTool = createBgTaskTool(() => rt);
+
+		// 1) Snapshot subset [wf-u1, wf-u2] linearly
+		const snapRes = await wtTool.execute(
+			"snap-dept-linear",
+			{ action: "snapshot", id: deptWt.taskId, strategy: "linear", units: ["wf-u1", "wf-u2"] },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(snapRes.isError).toBeFalsy();
+		const snapText = snapRes.content.map((p) => (p.type === "text" ? p.text : "")).join("\n");
+		const snapDetails = snapRes.details as {
+			snapshotId: string;
+			baseHead: string;
+			resultTree: string;
+			commits: number;
+			status: string;
+			conflicts: string[];
+		};
+		expect(snapDetails.snapshotId).toMatch(/^snap-/);
+		expect(snapDetails.commits).toBe(2);
+		expect(snapDetails.status).toBe("clean");
+		expect(snapDetails.conflicts).toEqual([]);
+		expect(snapDetails.resultTree).toMatch(/^[0-9a-f]{40}$/);
+		expect(snapText).toContain("commits: 2");
+		expect(snapText).toContain(`worktree({ action: "merge", snapshotId: "${snapDetails.snapshotId}" })`);
+
+		// 2) Verify inside snapshot via bg_task (confirming u1 & u2 exist while u3 is absent)
+		const bgRes = await bgTool.execute(
+			"bg-dept-snap",
+			{
+				action: "start",
+				snapshotId: snapDetails.snapshotId,
+				command:
+					'node -e "const fs = require(\'fs\'); if (!fs.existsSync(\'u1.txt\') || !fs.existsSync(\'u2.txt\') || fs.existsSync(\'u3.txt\')) process.exit(1)"',
+				label: "verify-linear-subset",
+			},
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(bgRes.isError).toBeFalsy();
+		const bgId = (bgRes.details as { id: string }).id;
+		await waitFor(() => bossMessages.some((m) => m.includes(bgId)));
+
+		// 3) Land atomically using worktree({ action: "merge", snapshotId })
+		const mergeRes = await wtTool.execute(
+			"merge-dept-snap",
+			{ action: "merge", snapshotId: snapDetails.snapshotId },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(mergeRes.isError, JSON.stringify(mergeRes.content)).toBeFalsy();
+		const mergeDetails = mergeRes.details as {
+			ok: boolean;
+			snapshotId: string;
+			sourceId: string;
+			strategy: string;
+			baseHead: string;
+			resultTree: string;
+			commits: number;
+			landedUnits: Array<{ unitId: string }>;
+			heldBackUnits: string[];
+			keepWorktree: boolean;
+			snapshotCleaned: boolean;
+		};
+		expect(mergeDetails.ok).toBe(true);
+		expect(mergeDetails.snapshotId).toBe(snapDetails.snapshotId);
+		expect(mergeDetails.sourceId).toBe(deptWt.taskId);
+		expect(mergeDetails.strategy).toBe("linear");
+		expect(mergeDetails.baseHead).toBe(snapDetails.baseHead);
+		expect(mergeDetails.resultTree).toBe(snapDetails.resultTree);
+		expect(mergeDetails.commits).toBe(2);
+		expect(mergeDetails.landedUnits.map((u) => u.unitId)).toEqual(["wf-u1", "wf-u2"]);
+		expect(mergeDetails.heldBackUnits).toEqual(["wf-u3"]);
+		expect(mergeDetails.keepWorktree).toBe(true);
+		expect(mergeDetails.snapshotCleaned).toBe(true);
+
+		// Target tree matches verified snapshot tree bit-for-bit, linear commits keep Steward-Unit trailers, and snap-* is gone.
+		expect(headTreeOf(dir)).toBe(snapDetails.resultTree);
+		expect(existsSync(join(dir, "u1.txt"))).toBe(true);
+		expect(existsSync(join(dir, "u2.txt"))).toBe(true);
+		expect(existsSync(join(dir, "u3.txt"))).toBe(false);
+		expect(git(dir, ["log", "-n", "2", "--format=%B"])).toContain("Steward-Unit: wf-u1");
+		expect(git(dir, ["log", "-n", "2", "--format=%B"])).toContain("Steward-Unit: wf-u2");
+		expect(rt.worktreeOf(snapDetails.snapshotId)).toBeUndefined();
+		expect(rt.worktreeOf(deptWt.taskId)?.landings?.map((l) => l.unitId)).toEqual(["wf-u1", "wf-u2"]);
+
+		// 4) Remaining unit wf-u3 can also be snapshotted and landed via worktree({ action: "merge", id: snapId })
+		const snap2 = await wtTool.execute(
+			"snap-dept-u3",
+			{ action: "snapshot", id: deptWt.taskId, strategy: "linear", units: ["wf-u3"] },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(snap2.isError).toBeFalsy();
+		const snap2Id = (snap2.details as { snapshotId: string }).snapshotId;
+		const snap2Tree = (snap2.details as { resultTree: string }).resultTree;
+		const merge2 = await wtTool.execute(
+			"merge-dept-snap-by-id",
+			{ action: "merge", id: snap2Id },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(merge2.isError, JSON.stringify(merge2.content)).toBeFalsy();
+		expect(headTreeOf(dir)).toBe(snap2Tree);
+		expect(existsSync(join(dir, "u3.txt"))).toBe(true);
+		expect(rt.worktreeOf(snap2Id)).toBeUndefined();
+		expect(rt.worktreeOf(deptWt.taskId)).toBeUndefined();
+	});
+
+	it("fails closed when target baseHead drifts, source dept branch drifts, or a bg_task is still running on the snapshot", async () => {
+		const dir = initRepo();
+		const { rt, deptWt } = setupDeptWithThreeLinearUnits(dir);
+		const wtTool = createWorktreeTool(() => rt);
+		const bgTool = createBgTaskTool(() => rt);
+
+		// 1) Busy bg_task refuses merge while running
+		const snapBusyRes = await wtTool.execute(
+			"snap-busy",
+			{ action: "snapshot", id: deptWt.taskId, strategy: "linear", units: ["wf-u1"] },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		const snapBusyId = (snapBusyRes.details as { snapshotId: string }).snapshotId;
+		const runningBg = await bgTool.execute(
+			"bg-slow",
+			{ action: "start", snapshotId: snapBusyId, command: 'node -e "setTimeout(() => {}, 30000)"', label: "slow-check" },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(runningBg.isError).toBeFalsy();
+		const slowBgId = (runningBg.details as { id: string }).id;
+		const busyMerge = await wtTool.execute(
+			"merge-while-busy",
+			{ action: "merge", snapshotId: snapBusyId },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(busyMerge.isError).toBe(true);
+		expect(busyMerge.content.map((p) => (p.type === "text" ? p.text : "")).join("\n")).toContain("running bg_task");
+		await bgTool.execute("cancel-slow", { action: "cancel", id: slowBgId }, undefined, undefined, fakeCtx());
+
+		// 2) Base drift refuses merge without modifying master
+		const baseBefore = git(dir, ["rev-parse", "HEAD"]);
+		writeFileSync(join(dir, "other.txt"), "moved-base\n", "utf8");
+		git(dir, ["add", "other.txt"]);
+		git(dir, ["commit", "-m", "advance master"]);
+		const movedBase = git(dir, ["rev-parse", "HEAD"]);
+		expect(movedBase).not.toBe(baseBefore);
+
+		const driftedBaseMerge = await wtTool.execute(
+			"merge-base-drifted",
+			{ action: "merge", snapshotId: snapBusyId },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(driftedBaseMerge.isError).toBe(true);
+		expect(driftedBaseMerge.content.map((p) => (p.type === "text" ? p.text : "")).join("\n")).toContain("no longer an exact match");
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(movedBase);
+		expect(existsSync(join(dir, "u1.txt"))).toBe(false);
+		expect(rt.worktreeOf(snapBusyId)).toBeDefined();
+
+		// 3) Source department commit drift refuses merge cleanly
+		const snapFresh = await wtTool.execute(
+			"snap-fresh",
+			{ action: "snapshot", id: deptWt.taskId, strategy: "linear", units: ["wf-u1"] },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		const snapFreshId = (snapFresh.details as { snapshotId: string }).snapshotId;
+		writeFileSync(join(deptWt.path, "u4.txt"), "unit-4\n", "utf8");
+		git(deptWt.path, ["add", "u4.txt"]);
+		git(deptWt.path, ["commit", "-m", "feat: u4\n\nSteward-Unit: wf-u4"]);
+
+		const driftedSrcMerge = await wtTool.execute(
+			"merge-src-drifted",
+			{ action: "merge", snapshotId: snapFreshId },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(driftedSrcMerge.isError).toBe(true);
+		expect(driftedSrcMerge.content.map((p) => (p.type === "text" ? p.text : "")).join("\n")).toContain("no longer an exact match");
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(movedBase);
+		expect(existsSync(join(dir, "u1.txt"))).toBe(false);
+	});
+
+	it("rolls back cleanly without recording landings if the post-replay tree ever mismatches expectedFinalTreeSha", () => {
+		const dir = initRepo();
+		const { rt, deptWt } = setupDeptWithThreeLinearUnits(dir);
+		const headBefore = git(dir, ["rev-parse", "HEAD"]);
+		const deptHead = git(deptWt.path, ["rev-parse", "HEAD"]);
+
+		const res = linearMergeDepartmentUnits({
+			targetDir: dir,
+			deptRecord: deptWt,
+			departmentName: "eng",
+			units: ["wf-u1", "wf-u2"],
+			teamName: rt.paths.teamName,
+			snapshotVerification: {
+				snapshotId: "snap-fake-mismatch",
+				expectedBaseCommit: headBefore,
+				expectedSourceCommit: deptHead,
+				expectedFinalTreeSha: "0".repeat(40),
+			},
+		});
+		expect(res.ok).toBe(false);
+		expect(res.message).toContain("does not match verified snapshot snap-fake-mismatch");
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(headBefore);
+		expect(existsSync(join(dir, "u1.txt"))).toBe(false);
+		expect(rt.worktreeOf(deptWt.taskId)?.landings ?? []).toEqual([]);
+	});
+
+	it("refuses workflow-combination snapshots, conflicting parameter overrides, and dirty squash snapshots; supports clean squash dept snapshots and nested manager RPC snapshots", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m_eng", codename: "EngLead", role: "manager", department: "eng" },
+			{ name: "m_sub", codename: "SubLead", role: "worker", department: "eng" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "" },
+		]);
+		createDepartment(team, paths, { name: "sub", parent: "eng", manager: "m_sub" });
+		saveTeam(paths, team);
+
+		const rt = createRuntime(dir);
+		const wtTool = createWorktreeTool(() => rt);
+
+		// 1) Workflow snapshot refused with finish_wf guidance
+		const wtA = createWorktree({ root: dir, taskId: "wf-a", owner: "w1" });
+		writeFileSync(join(wtA.path, "a.txt"), "alpha\n", "utf8");
+		git(wtA.path, ["add", "a.txt"]);
+		git(wtA.path, ["commit", "-m", "wf-a"]);
+		const wfSnap = await wtTool.execute("snap-wf", { action: "snapshot", id: "wf-a" }, undefined, undefined, fakeCtx());
+		const wfSnapId = (wfSnap.details as { snapshotId: string }).snapshotId;
+
+		const wfSnapMerge = await wtTool.execute(
+			"merge-wf-snap",
+			{ action: "merge", snapshotId: wfSnapId },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(wfSnapMerge.isError).toBe(true);
+		expect(wfSnapMerge.content.map((p) => (p.type === "text" ? p.text : "")).join("\n")).toContain("finish_wf");
+
+		// 2) Parameter conflicts refused
+		const badCombine = await wtTool.execute(
+			"merge-bad-combine",
+			{ action: "merge", id: wfSnapId, snapshotId: wfSnapId },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(badCombine.isError).toBe(true);
+		const badOverride = await wtTool.execute(
+			"merge-bad-override",
+			{ action: "merge", snapshotId: wfSnapId, strategy: "linear" },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(badOverride.isError).toBe(true);
+		const badAction = await wtTool.execute(
+			"show-bad-snap",
+			{ action: "show", snapshotId: wfSnapId },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(badAction.isError).toBe(true);
+
+		// 3) Nested sub-department linear snapshot merged via Manager RPC onto eng department branch
+		const engRes = rt.ensureDepartmentWorktree("eng", { owner: "m_eng" });
+		expect(engRes.ok).toBe(true);
+		const subRes = rt.ensureDepartmentWorktree("sub", { owner: "m_sub" });
+		expect(subRes.ok).toBe(true);
+		const engWt = engRes.ok ? engRes.record : undefined;
+		const subWt = subRes.ok ? subRes.record : undefined;
+		writeFileSync(join(subWt!.path, "sub1.txt"), "sub-1\n", "utf8");
+		git(subWt!.path, ["add", "sub1.txt"]);
+		git(subWt!.path, ["commit", "-m", "feat: sub1\n\nSteward-Unit: wf-sub1"]);
+
+		const host = (rt as unknown as { host: Parameters<typeof executeMemberWorktree>[0] }).host;
+		const mEngMember = rt.reload().members.m_eng!;
+		const mgrSnap = await executeMemberWorktree(host, mEngMember, {
+			kind: "worktree",
+			requestId: "req-mgr-snap",
+			generation: mEngMember.generation ?? 1,
+			action: "snapshot",
+			taskId: subWt!.taskId,
+			strategy: "linear",
+			units: ["wf-sub1"],
+		});
+		expect(mgrSnap.ok, mgrSnap.text).toBe(true);
+		const mgrSnapId = (mgrSnap.details as { snapshotId: string }).snapshotId;
+		const mgrSnapTree = (mgrSnap.details as { resultTree: string }).resultTree;
+
+		const mgrMerge = await executeMemberWorktree(host, mEngMember, {
+			kind: "worktree",
+			requestId: "req-mgr-merge",
+			generation: mEngMember.generation ?? 1,
+			action: "merge",
+			snapshotId: mgrSnapId,
+			keepWorktree: true,
+		});
+		expect(mgrMerge.ok, mgrMerge.text).toBe(true);
+		expect(headTreeOf(engWt!.path)).toBe(mgrSnapTree);
+		expect(existsSync(join(engWt!.path, "sub1.txt"))).toBe(true);
+		expect(rt.worktreeOf(mgrSnapId)).toBeUndefined();
+
+		// 4) Clean squash department snapshot from eng onto master lands atomically & cleans up snap-*
+		const engSnap = await wtTool.execute(
+			"snap-eng-squash",
+			{ action: "snapshot", id: engWt!.taskId, strategy: "squash" },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(engSnap.isError).toBeFalsy();
+		const engSnapId = (engSnap.details as { snapshotId: string }).snapshotId;
+		const engSnapTree = (engSnap.details as { resultTree: string }).resultTree;
+		const engMerge = await wtTool.execute(
+			"merge-eng-squash-snap",
+			{ action: "merge", snapshotId: engSnapId, keepWorktree: true, message: "feat(eng): land verified snapshot" },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(engMerge.isError, JSON.stringify(engMerge.content)).toBeFalsy();
+		expect(headTreeOf(dir)).toBe(engSnapTree);
+		expect(existsSync(join(dir, "sub1.txt"))).toBe(true);
+		expect(git(dir, ["log", "-1", "--format=%s"])).toBe("feat(eng): land verified snapshot");
+		expect(rt.worktreeOf(engSnapId)).toBeUndefined();
+
+		// 5) Dirty-captured squash department snapshot is refused fail-closed
+		writeFileSync(join(engWt!.path, "dirty.txt"), "uncommitted\n", "utf8");
+		const dirtySnap = await wtTool.execute(
+			"snap-eng-dirty",
+			{ action: "snapshot", id: engWt!.taskId, strategy: "squash" },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(dirtySnap.isError).toBeFalsy();
+		const dirtySnapId = (dirtySnap.details as { snapshotId: string }).snapshotId;
+		const dirtyMerge = await wtTool.execute(
+			"merge-eng-dirty-snap",
+			{ action: "merge", snapshotId: dirtySnapId },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(dirtyMerge.isError).toBe(true);
+		expect(dirtyMerge.content.map((p) => (p.type === "text" ? p.text : "")).join("\n")).toContain("uncommitted changes");
 	});
 });

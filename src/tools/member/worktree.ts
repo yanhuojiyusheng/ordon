@@ -7,10 +7,16 @@ import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type E
 const managerParameters = Type.Object({
 	action: Type.Enum(["list", "show", "snapshot", "init", "merge", "sync", "drop", "prune"], {
 		description:
-			"list=dept worktrees, show=diffs or integration conflict preview, snapshot=materialize clean combined checkout (snap-*) for bg_task verification, init=create dept worktree, merge=merge sub-dept branch into dept branch (use finish_wf for wf-*), sync=pull latest baseline into own dept-* (omit id) or idle dept wf-* worktree(s), drop=remove snapshot/scratch/orphan, prune=clean stale/idle snapshots",
+			"list=dept worktrees, show=diffs or integration conflict preview, snapshot=materialize clean combined checkout (snap-*) for bg_task verification, init=create dept worktree, merge=merge sub-dept branch or verified sub-dept snap-* snapshot into dept branch (use finish_wf for wf-*), sync=pull latest baseline into own dept-* (omit id) or idle dept wf-* worktree(s), drop=remove snapshot/scratch/orphan, prune=clean stale/idle snapshots",
 	}),
 	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, snap-*, or scratch-* (show/snapshot/merge/sync/drop; sync omits id for own dept-*)" })),
 	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/snapshot/sync/drop only)" })),
+	snapshotId: Type.Optional(
+		Type.String({
+			description:
+				"merge: verified sub-department integration snapshot id (snap-*) to land atomically with baseline/tree CAS verification and auto-cleanup",
+		}),
+	),
 	...worktreeShowFields,
 	integration: Type.Optional(
 		Type.Boolean({
@@ -122,16 +128,23 @@ export function createMemberWorktreeTool(
 				if (action === "sync" && params.abort === true && params.onConflict !== undefined) {
 					return refused("worktree sync cannot combine abort: true with onConflict.");
 				}
+				if (action !== "merge" && params.snapshotId !== undefined) {
+					return refused('worktree snapshotId is only supported with action: "merge".');
+				}
 				const legacySingle = typeof rawParams.taskId === "string" ? rawParams.taskId : undefined;
 				const legacyBatch = Array.isArray(rawParams.taskIds) ? (rawParams.taskIds as string[]) : undefined;
 				const singleParam = params.id !== undefined ? params.id : legacySingle;
 				const batchParam = params.ids !== undefined ? params.ids : legacyBatch;
+				const snapshotParam = params.snapshotId?.trim() || undefined;
 				if (singleParam !== undefined && batchParam !== undefined) {
 					return refused("worktree cannot combine id and ids in the same call; pick one.");
 				}
+				if (snapshotParam !== undefined && (singleParam !== undefined || batchParam !== undefined)) {
+					return refused("worktree cannot combine snapshotId with id or ids; pass snapshotId alone.");
+				}
 				if (action === "merge" && batchParam !== undefined) {
 					return refused(
-						"worktree merge only accepts a single id (for sub-department branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
+						"worktree merge only accepts a single id or snapshotId (for sub-department branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
 					);
 				}
 				if (action === "sync" && batchParam !== undefined && params.abort === true) {
@@ -140,13 +153,22 @@ export function createMemberWorktreeTool(
 				if (action === "sync" && batchParam !== undefined && params.onConflict === "keep") {
 					return refused('batch worktree sync (ids) always rolls back conflicts cleanly; pass a single id to use onConflict: "keep".');
 				}
-				const taskId = singleParam?.trim();
+				const taskId = snapshotParam ?? singleParam?.trim();
 				const taskIds = batchParam !== undefined ? dedupeWorktreeIds(batchParam) : undefined;
 				if (taskIds !== undefined && taskIds.length === 0) {
 					return refused(`worktree ${action} ids must contain at least one non-empty id.`);
 				}
 				if (action === "merge" && !taskId) {
-					return refused('worktree merge requires id (for sub-department branches; use finish_wf for wf-* pipelines)');
+					return refused('worktree merge requires id or snapshotId (for sub-department branches; use finish_wf for wf-* pipelines)');
+				}
+				if (
+					action === "merge" &&
+					(snapshotParam || taskId?.startsWith("snap-")) &&
+					(params.strategy !== undefined || params.units !== undefined || params.commit !== undefined)
+				) {
+					return refused(
+						"merging via a verified snapshot already locks strategy and units; omit strategy, units, and commit (optional keepWorktree is supported).",
+					);
 				}
 				if ((action === "show" || action === "snapshot" || action === "drop") && !taskId && !taskIds) {
 					return refused(`worktree ${action} requires id or ids (use action: "list" to see the list of this department first)`);
@@ -181,6 +203,7 @@ export function createMemberWorktreeTool(
 						action,
 						...(taskId ? { taskId } : {}),
 						...(taskIds ? { taskIds } : {}),
+						...(snapshotParam ? { snapshotId: snapshotParam } : {}),
 						...(action === "show" && params.integration === true ? { integration: true } : {}),
 						...(action === "show" && params.detail ? { detail: params.detail } : {}),
 						...(action === "show" && params.files !== undefined ? { files: params.files } : {}),

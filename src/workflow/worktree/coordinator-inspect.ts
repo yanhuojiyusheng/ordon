@@ -442,13 +442,24 @@ export function createIntegrationSnapshot(
 		const inputList = preview.resolvedInputs.map((item) => `${item.id}@${item.commit.slice(0, 8)}`).join(", ");
 		const evictedNote = evictedSnapshotId ? `\nevicted oldest idle snapshot: ${evictedSnapshotId}` : "";
 		const dirtyBaseNote = preview.baseDirty ? " (target has uncommitted changes; snapshot uses committed HEAD)" : "";
+		const commitsCount = preview.mode === "linear" ? preview.resolvedInputs.length : 1;
+		const singleInputRecord =
+			preview.mode !== "linear" && preview.resolvedInputs.length === 1 && !preview.resolvedInputs[0]?.treeOid
+				? state.worktreeOf(preview.resolvedInputs[0]!.id)
+				: undefined;
+		const isDeptDeliverySnapshot =
+			(preview.mode === "linear" && Boolean(subjectWorktree && isDepartmentWorktree(subjectWorktree))) ||
+			Boolean(singleInputRecord && isDepartmentWorktree(singleInputRecord));
+		const nextHint = isDeptDeliverySnapshot
+			? `Next: run bg_task({ snapshotId: "${record.taskId}", command: "..." }) to verify without touching ${preview.baseBranch}; then land atomically with worktree({ action: "merge", snapshotId: "${record.taskId}" }) (or discard with worktree({ action: "drop", id: "${record.taskId}" })).`
+			: `Next: run bg_task({ snapshotId: "${record.taskId}", command: "..." }) to verify the combined result without touching ${preview.baseBranch}; clean up with worktree({ action: "drop", id: "${record.taskId}" }) or worktree({ action: "prune" }) when done.`;
 		const message = [
 			`Created integration snapshot ${record.taskId} (${preview.mode}, detached HEAD — no git branch created)`,
 			`path: ${record.path}`,
 			`base: ${preview.baseBranch}@${preview.baseHead.slice(0, 8)}${dirtyBaseNote}`,
 			`inputs (${preview.resolvedInputs.length}): ${inputList}`,
-			`tree: ${preview.finalTreeSha.slice(0, 12)}`,
-			`Next: run bg_task({ snapshotId: "${record.taskId}", command: "..." }) to verify the combined result without touching ${preview.baseBranch}; clean up with worktree({ action: "drop", id: "${record.taskId}" }) or worktree({ action: "prune" }) when done.${evictedNote}`,
+			`commits: ${commitsCount} · tree: ${preview.finalTreeSha.slice(0, 12)}`,
+			`${nextHint}${evictedNote}`,
 		].join("\n");
 		return {
 			ok: true,

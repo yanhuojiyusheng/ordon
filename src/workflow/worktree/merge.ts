@@ -21,7 +21,13 @@ import {
 } from "./git-ops.js";
 import { resolveIntegrationMergeTarget } from "../worktree-integration-preview.js";
 import { isDepartmentWorktree, isScratchWorktree, isSnapshotWorktree } from "./paths.js";
-import { STATE_PATHSPECS, type MergeTargetPlan, type WorktreeMergeStrategy, type WorktreeRecord } from "./types.js";
+import {
+	STATE_PATHSPECS,
+	type MergeTargetPlan,
+	type SnapshotMergeVerification,
+	type WorktreeMergeStrategy,
+	type WorktreeRecord,
+} from "./types.js";
 
 /**
  * Single-source judgement of merge target and strategy: the actual merge, boss tool/runtime prechecks and CLI prechecks must all go through here,
@@ -130,6 +136,8 @@ export function mergeWorktree(
 		 * non-conflicting tasks in the same batch can proceed while keeping this task's worktree and branch untouched.
 		 */
 		abortOnConflict?: boolean;
+		/** Compare-And-Swap verification contract when landing a verified department integration snapshot (`snap-*`). */
+		snapshotVerification?: SnapshotMergeVerification;
 	} = {},
 ): {
 	ok: boolean;
@@ -367,6 +375,13 @@ export function mergeWorktree(
 			return { ok: false, reason: status.stderr || "cannot read worktree status", reasonZh: status.stderr || "读不到 worktree 状态" };
 		}
 		if (status.stdout) {
+			if (options.snapshotVerification) {
+				return {
+					ok: false,
+					reason: `Refused: snapshot ${options.snapshotVerification.snapshotId} is stale — ${record.taskId} has uncommitted changes that were not part of the verified snapshot. Commit/settle them and recreate the snapshot before merging.`,
+					reasonZh: `拒绝：快照 ${options.snapshotVerification.snapshotId} 已过期——${record.taskId} 存在未提交改动，请先提交收口并重新生成快照后再合入。`,
+				};
+			}
 			const added = git(record.path, ["add", "-A", "--", ...PROJECT_PATHS]);
 			if (!added.ok) {
 				return { ok: false, reason: `git add failed: ${added.stderr}`, reasonZh: `git add 失败：${added.stderr}` };
@@ -409,12 +424,59 @@ export function mergeWorktree(
 	// Whether squash really happened is decided entirely by locally visible state (staged difference / commit exit code); only no-ff needs a full OID comparison before and after.
 	// Reading HEAD is only for display and the no-ff comparison; an unreadable HEAD never blocks the merge and takes no part in the squash judgement.
 	const preOid =
-		effectiveStrategy === "no-ff"
+		effectiveStrategy === "no-ff" || Boolean(options.snapshotVerification)
 			? (() => {
-					const headBefore = git(targetDir, ["rev-parse", "HEAD"]);
+					const headBefore = git(targetDir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
 					return headBefore.ok ? headBefore.stdout.trim() : undefined;
 				})()
 			: undefined;
+	if (options.snapshotVerification) {
+		const sv = options.snapshotVerification;
+		if (!preOid || preOid !== sv.expectedBaseCommit) {
+			return {
+				ok: false,
+				reason: `Refused: snapshot ${sv.snapshotId} is stale — target ${record.base} moved (${sv.expectedBaseCommit.slice(0, 8)} → ${preOid?.slice(0, 8) ?? "unknown"}). Recreate the snapshot and re-verify before merging.`,
+				reasonZh: `拒绝：快照 ${sv.snapshotId} 已过期——目标分支 ${record.base} 已变化（${sv.expectedBaseCommit.slice(0, 8)} → ${preOid?.slice(0, 8) ?? "未知"}），请重新生成快照并验证后再合入。`,
+			};
+		}
+		if (sv.expectedSourceCommit && sourceCommitFull !== sv.expectedSourceCommit) {
+			return {
+				ok: false,
+				reason: `Refused: snapshot ${sv.snapshotId} is stale — source ${record.taskId} moved (${sv.expectedSourceCommit.slice(0, 8)} → ${sourceCommitFull?.slice(0, 8) ?? "unknown"}). Recreate the snapshot and re-verify before merging.`,
+				reasonZh: `拒绝：快照 ${sv.snapshotId} 已过期——源分支 ${record.taskId} 已变化（${sv.expectedSourceCommit.slice(0, 8)} → ${sourceCommitFull?.slice(0, 8) ?? "未知"}），请重新生成快照并验证后再合入。`,
+			};
+		}
+		if (incremental && existsSync(record.path)) {
+			const srcDirty = dirtyProjectFiles(record.path);
+			if (!srcDirty.ok || srcDirty.files.length > 0) {
+				return {
+					ok: false,
+					reason: `Refused: snapshot ${sv.snapshotId} is stale — ${record.taskId} has uncommitted changes. Commit/settle them and recreate the snapshot before merging.`,
+					reasonZh: `拒绝：快照 ${sv.snapshotId} 已过期——${record.taskId} 存在未提交改动，请先提交收口并重新生成快照后再合入。`,
+				};
+			}
+		}
+	}
+	const verifySnapshotTreeOrRollback = (
+		actualTree: string | undefined,
+	): { ok: false; reason: string; reasonZh: string; conflicting: string[] } | undefined => {
+		const sv = options.snapshotVerification;
+		if (!sv) return undefined;
+		if (actualTree && actualTree === sv.expectedFinalTreeSha) return undefined;
+		if (preOid) {
+			git(targetDir, ["reset", "--hard", preOid]);
+			const squashMsgPath = git(targetDir, ["rev-parse", "--git-path", "SQUASH_MSG"]);
+			if (squashMsgPath.ok && squashMsgPath.stdout.trim()) {
+				rmSync(resolve(targetDir, squashMsgPath.stdout.trim()), { force: true });
+			}
+		}
+		return {
+			ok: false,
+			reason: `Refused: landed tree (${actualTree?.slice(0, 12) ?? "unknown"}) diverged from verified snapshot ${sv.snapshotId} tree (${sv.expectedFinalTreeSha.slice(0, 12)}); rolled back ${record.base} cleanly to ${preOid?.slice(0, 7) ?? "previous HEAD"}.`,
+			reasonZh: `拒绝：实际落地树（${actualTree?.slice(0, 12) ?? "未知"}）与已验证快照 ${sv.snapshotId} 的树（${sv.expectedFinalTreeSha.slice(0, 12)}）不一致；已将 ${record.base} 干净回滚至 ${preOid?.slice(0, 7) ?? "原 HEAD"}。`,
+			conflicting: [],
+		};
+	};
 	// Commits the isolated branch still has uniquely after the merge: lets callers distinguish "the branch was empty/already merged" from "unique history remains, such as empty commits or net-zero changes".
 	// squash never makes branch commits ancestors of the baseline, so this must be queried again after the merge and cannot reuse the pre-merge value.
 	const unmergedCommits = (): number | undefined =>
@@ -433,6 +495,8 @@ export function mergeWorktree(
 				if (squashMsgPath.ok && squashMsgPath.stdout.trim()) {
 					rmSync(resolve(targetDir, squashMsgPath.stdout.trim()), { force: true });
 				}
+				const treeMismatch = verifySnapshotTreeOrRollback(headTreeOf(targetDir));
+				if (treeMismatch) return treeMismatch;
 				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
 				return {
 					ok: true,
@@ -447,10 +511,12 @@ export function mergeWorktree(
 			}
 			const committed = git(targetDir, ["commit", "--only", "-m", commitMessage, "--", ...PROJECT_PATHS]);
 			if (committed.ok) {
+				const targetTreeFull = headTreeOf(targetDir);
+				const treeMismatch = verifySnapshotTreeOrRollback(targetTreeFull);
+				if (treeMismatch) return treeMismatch;
 				const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
 				const headAfter = git(targetDir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
 				const targetCommitFull = headAfter.ok ? headAfter.stdout.trim() || undefined : undefined;
-				const targetTreeFull = headTreeOf(targetDir);
 				return {
 					ok: true,
 					commit: sha.stdout || undefined,
@@ -511,12 +577,14 @@ export function mergeWorktree(
 
 	const merged = git(targetDir, ["merge", "--no-ff", "-m", commitMessage, mergeRef]);
 	if (merged.ok) {
+		const targetTreeFull = headTreeOf(targetDir);
+		const treeMismatch = verifySnapshotTreeOrRollback(targetTreeFull);
+		if (treeMismatch) return treeMismatch;
 		const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
 		// Only conclude when a complete OID was read both before and after; any unreadable state (e.g. a corrupt repo) means "unknown".
 		const headAfter = git(targetDir, ["rev-parse", "HEAD"]);
 		const afterOid = headAfter.ok ? headAfter.stdout.trim() : undefined;
 		const newCommit = preOid && afterOid ? afterOid !== preOid : undefined;
-		const targetTreeFull = newCommit ? headTreeOf(targetDir) : undefined;
 		return {
 			ok: true,
 			commit: sha.stdout || undefined,

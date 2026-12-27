@@ -5,6 +5,7 @@ import { ownWorkflow, readWorkflowHistoryMap, readWorkflowLedgerStrict } from ".
 import { readTaskLedger } from "../task-store.js";
 import {
 	acquireWorktreeLock,
+	inspectSnapshotDrift,
 	isDepartmentWorktree,
 	isScratchWorktree,
 	isSnapshotWorktree,
@@ -17,6 +18,7 @@ import {
 	worktreeGitLockFile,
 	worktreeLockFile,
 	type BilingualMessage,
+	type SnapshotMergeVerification,
 	type WorktreeMergeStrategy,
 	type WorktreeRecord,
 } from "../worktree.js";
@@ -294,6 +296,133 @@ export async function executeSettleWorktree(
 	};
 }
 
+export type DepartmentSnapshotMergePlan =
+	| {
+			ok: true;
+			snapRecord: WorktreeRecord;
+			deptRecord: WorktreeRecord;
+			mode: "squash" | "no-ff" | "linear";
+			units?: string[];
+			snapshotVerification: SnapshotMergeVerification;
+	  }
+	| { ok: false; message: string; messageZh: string };
+
+/**
+ * Validate and resolve an integration snapshot (`snap-*`) into an atomic CAS merge plan for its
+ * originating department worktree (`dept-*`). Strictly refuses busy snapshots, workflow-combination
+ * snapshots (which must settle through `finish_wf`), dirty-captured snapshots, and any drifted
+ * baseline or source input.
+ */
+export function resolveDepartmentSnapshotMergePlan(
+	state: CoordinatorState,
+	snapshotId: string,
+	options: {
+		busySnapshotIds?: ReadonlySet<string>;
+		workflowSnapshotIds?: ReadonlySet<string>;
+	} = {},
+): DepartmentSnapshotMergePlan {
+	const fail = (message: string, messageZh: string): DepartmentSnapshotMergePlan => ({
+		ok: false,
+		message,
+		messageZh,
+	});
+	const snapRecord = state.worktreeOf(snapshotId);
+	if (!snapRecord) {
+		return fail(
+			`Refused: integration snapshot ${snapshotId} does not exist (use worktree({ action: "list" }) to see active snapshots).`,
+			`拒绝：集成快照 ${snapshotId} 不存在（请先用 worktree({ action: "list" }) 查看活跃快照）。`,
+		);
+	}
+	if (!isSnapshotWorktree(snapRecord) || !snapRecord.snapshotMeta) {
+		return fail(
+			`Refused: ${snapshotId} is not an integration snapshot worktree.`,
+			`拒绝：${snapshotId} 不是集成验证快照工作树。`,
+		);
+	}
+	if (options.busySnapshotIds?.has(snapshotId)) {
+		if (options.workflowSnapshotIds?.has(snapshotId)) {
+			return fail(
+				`Refused: integration snapshot ${snapshotId} is currently in use by a running workflow step or draining task; wait for it to finish before merging.`,
+				`拒绝：集成快照 ${snapshotId} 正被运行中的工作流步骤或排空任务使用，请等待完成后再合入。`,
+			);
+		}
+		return fail(
+			`Refused: integration snapshot ${snapshotId} still has a running bg_task; wait for verification to finish before merging.`,
+			`拒绝：集成快照 ${snapshotId} 中仍有运行中的后台任务（bg_task），请等待验证完成后再合入。`,
+		);
+	}
+	const meta = snapRecord.snapshotMeta;
+	if (!snapRecord.baseCommit || !meta.treeSha) {
+		return fail(
+			`Refused: snapshot ${snapshotId} is missing baseCommit or treeSha metadata and cannot be merged atomically; recreate the snapshot and retry.`,
+			`拒绝：快照 ${snapshotId} 缺少基线提交或结果树元数据，无法原子合入；请重新生成快照后重试。`,
+		);
+	}
+
+	let sourceDeptId: string | undefined;
+	if (meta.mode === "linear") {
+		sourceDeptId = meta.subjectId;
+	} else if (meta.inputs.length === 1) {
+		const candidate = state.worktreeOf(meta.inputs[0]!.id);
+		if (candidate && isDepartmentWorktree(candidate)) {
+			sourceDeptId = candidate.taskId;
+		}
+	}
+	if (!sourceDeptId) {
+		return fail(
+			`Refused: integration snapshot ${snapshotId} combines workflow worktree(s) rather than a standing department branch; settle/merge those workflows via finish_wf({ items: [...], merge: true }) and drop ${snapshotId}.`,
+			`拒绝：集成快照 ${snapshotId} 对应的是工作流工作树组合而非部门主分支；请通过 finish_wf({ items: [...], merge: true }) 结算合入源工作流，再 drop 清理 ${snapshotId}。`,
+		);
+	}
+	const deptRecord = state.worktreeOf(sourceDeptId);
+	if (!deptRecord || !isDepartmentWorktree(deptRecord)) {
+		return fail(
+			`Refused: source department worktree ${sourceDeptId} for snapshot ${snapshotId} is gone or no longer a department branch.`,
+			`拒绝：快照 ${snapshotId} 对应的源部门工作树 ${sourceDeptId} 已不存在或不再是部门分支。`,
+		);
+	}
+	if (meta.mode !== "linear" && meta.inputs[0]?.treeOid) {
+		return fail(
+			`Refused: snapshot ${snapshotId} captured uncommitted changes in ${sourceDeptId}; commit/settle them in ${sourceDeptId} and recreate the snapshot before merging via snapshotId.`,
+			`拒绝：快照 ${snapshotId} 捕获了 ${sourceDeptId} 中的未提交改动；请先在 ${sourceDeptId} 提交收口并重新生成快照后再凭快照合入。`,
+		);
+	}
+	if (meta.mode === "linear" && meta.inputs.length === 0) {
+		return fail(
+			`Refused: linear snapshot ${snapshotId} has no recorded delivery units to replay.`,
+			`拒绝：linear 快照 ${snapshotId} 未记录可重放的交付单元。`,
+		);
+	}
+
+	const drift = inspectSnapshotDrift(snapRecord, (id) => state.worktreeOf(id));
+	if (!drift.exact) {
+		return fail(
+			`Refused: snapshot ${snapshotId} is no longer an exact match (${drift.summary}). Recreate the snapshot with worktree({ action: "snapshot", id: "${sourceDeptId}"${meta.mode === "linear" ? `, strategy: "linear", units: ${JSON.stringify(meta.inputs.map((i) => i.id))}` : ""} }) and re-verify before merging.`,
+			`拒绝：快照 ${snapshotId} 已与当前状态漂移（${drift.summary}），请重新生成快照并复验后再合入。`,
+		);
+	}
+
+	const snapshotVerification: SnapshotMergeVerification = {
+		snapshotId,
+		expectedBaseCommit: snapRecord.baseCommit,
+		expectedFinalTreeSha: meta.treeSha,
+		...(meta.mode === "linear"
+			? {
+					...(meta.subjectCommit ? { expectedSourceCommit: meta.subjectCommit } : {}),
+					expectedUnitShas: meta.inputs.map((i) => ({ unitId: i.id, sha: i.commit })),
+				}
+			: { expectedSourceCommit: meta.inputs[0]!.commit }),
+	};
+	return {
+		ok: true,
+		snapRecord,
+		deptRecord,
+		mode: meta.mode,
+		...(meta.mode === "linear" ? { units: meta.inputs.map((i) => i.id) } : {}),
+		snapshotVerification,
+	};
+}
+
 export function linearMergeDepartmentWorktree(
 	state: CoordinatorState,
 	taskId: string,
@@ -304,6 +433,7 @@ export function linearMergeDepartmentWorktree(
 		requester?: string;
 		mainWriter?: string;
 		isMemberActive?: (member: string) => boolean;
+		snapshotVerification?: SnapshotMergeVerification;
 	} = {},
 ): LinearDepartmentMergeResult & { record?: WorktreeRecord; targetDir?: string } {
 	const record = state.worktreeOf(taskId);
@@ -394,6 +524,7 @@ export function linearMergeDepartmentWorktree(
 			departmentName: record.department,
 			...(options.units !== undefined ? { units: options.units } : {}),
 			...(options.keepWorktree === true ? { keepWorktree: true } : {}),
+			...(options.snapshotVerification ? { snapshotVerification: options.snapshotVerification } : {}),
 			teamName: state.paths.teamName,
 			wfHistory,
 		});
@@ -416,6 +547,7 @@ export function mergeWorktree(
 		keepWorktree?: boolean;
 		commit?: string;
 		abortOnConflict?: boolean;
+		snapshotVerification?: SnapshotMergeVerification;
 	} = {},
 ): { ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string } {
 	const record = state.worktreeOf(taskId);
@@ -510,6 +642,7 @@ export function mergeWorktree(
 					...(options.keepWorktree ? { keepWorktree: true } : {}),
 					...(requestedCommit ? { commit: requestedCommit } : {}),
 					...(options.abortOnConflict ? { abortOnConflict: true } : {}),
+					...(options.snapshotVerification ? { snapshotVerification: options.snapshotVerification } : {}),
 				});
 				const mergeDestination = resolved.plan.targetDir;
 				if (!merged.ok) {

@@ -924,6 +924,7 @@ export type RackEvent =
 			action: "list" | "show" | "snapshot" | "init" | "create" | "merge" | "sync" | "drop" | "prune";
 			taskId?: string;
 			taskIds?: string[];
+			snapshotId?: string;
 			integration?: boolean;
 			detail?: "summary" | "full";
 			files?: string[];

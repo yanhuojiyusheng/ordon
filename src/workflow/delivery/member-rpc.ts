@@ -988,10 +988,16 @@ export async function executeMemberWorktree(
 							snapshotId: snap.record.taskId,
 							path: snap.record.path,
 							treeSha: snap.record.snapshotMeta?.treeSha,
+							resultTree: snap.record.snapshotMeta?.treeSha,
+							commits:
+								snap.preview.mode === "linear"
+									? (snap.record.snapshotMeta?.inputs.length ?? 0)
+									: 1,
 							inputs: snap.record.snapshotMeta?.inputs,
 						}
 					: {}),
 				...(snap.evictedSnapshotId ? { evictedSnapshotId: snap.evictedSnapshotId } : {}),
+				conflicts: snap.preview.heldBack,
 				cleanOrder: snap.preview.cleanOrder,
 				heldBack: snap.preview.heldBack,
 			},
@@ -1115,12 +1121,16 @@ export async function executeMemberWorktree(
 		if (event.taskIds !== undefined) {
 			return {
 				ok: false,
-				text: "Refused: worktree merge only accepts a single taskId (for sub-department branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
+				text: "Refused: worktree merge only accepts a single taskId or snapshotId (for sub-department branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
 			};
 		}
-		const taskId = event.taskId?.trim();
+		const snapshotParam = event.snapshotId?.trim() || undefined;
+		const taskId = snapshotParam ?? event.taskId?.trim();
 		if (!taskId) {
-			return { ok: false, text: "worktree merge requires taskId (for sub-department branches; use finish_wf for wf-* pipelines)" };
+			return {
+				ok: false,
+				text: "worktree merge requires taskId or snapshotId (for sub-department branches; use finish_wf for wf-* pipelines)",
+			};
 		}
 		const wfOwned = workflowWorktreeOwnershipBlockReason(host.paths, taskId);
 		if (wfOwned) return { ok: false, text: wfOwned };
@@ -1145,10 +1155,76 @@ export async function executeMemberWorktree(
 				text: `Refused: ${record.taskId} is an experimental scratch worktree and cannot be merged directly; ask the worker to move desired changes into their task worktree, or drop the scratch worktree.`,
 			};
 		}
+		const deptWt = host.departmentWorktreeOf(dept);
 		if (isSnapshotWorktree(record)) {
+			if (event.strategy !== undefined || event.units !== undefined || event.commit !== undefined) {
+				return {
+					ok: false,
+					text: "Refused: merging via a verified snapshot already locks strategy and units; omit strategy, units, and commit (optional keepWorktree is supported).",
+				};
+			}
+			const meta = record.snapshotMeta;
+			const sourceDeptId =
+				meta?.mode === "linear"
+					? meta.subjectId
+					: meta && meta.inputs.length === 1
+						? meta.inputs[0]?.id
+						: undefined;
+			const sourceRec = sourceDeptId ? host.worktreeOf(sourceDeptId) : undefined;
+			if (!sourceRec || !isDepartmentWorktree(sourceRec)) {
+				return {
+					ok: false,
+					text: `Refused: ${record.taskId} is a workflow integration snapshot rather than a sub-department branch snapshot; merge the source workflows via finish_wf and drop the snapshot.`,
+				};
+			}
+			const sourceDept = host.resolveWorktreeDepartment(sourceRec);
+			const sourceVerdict = authorize(team, {
+				from: actor.name,
+				action: "worktree",
+				department: sourceDept,
+			});
+			if (!sourceVerdict.ok) {
+				return { ok: false, text: sourceVerdict.reason ?? "worktree refused" };
+			}
+			if (sourceRec.department === dept) {
+				return {
+					ok: false,
+					text: `Refused: you cannot merge your own department main branch ${sourceRec.branch} into a parent main branch yourself; keep the work and call deliver for the superior to accept and merge.`,
+				};
+			}
+			if (!deptWt) {
+				return {
+					ok: false,
+					text: `Refused: department "${dept}" has no main branch yet, so ${record.taskId} cannot be merged inside the department (if its base is the root main branch, hand the merge to a superior).`,
+				};
+			}
+			if (sourceRec.base !== deptWt.branch) {
+				return {
+					ok: false,
+					text: `Refused: the base of ${sourceRec.taskId} is ${sourceRec.base || "unknown"}, not the "${dept}" department main branch ${deptWt.branch}; merging a parent main branch would overstep your authority, so it was refused — hand it to the owner of that base.`,
+				};
+			}
+			const merged = await host.mergeDepartmentSnapshot(record.taskId, {
+				targetDir: deptWt.path,
+				requester: actor.name,
+				...(event.keepWorktree === true ? { keepWorktree: true } : {}),
+			});
 			return {
-				ok: false,
-				text: `Refused: ${record.taskId} is an integration snapshot and cannot be merged directly; merge the source workflows via finish_wf and drop the snapshot.`,
+				ok: merged.ok,
+				text: merged.message,
+				details: {
+					action: "merge",
+					snapshotId: merged.snapshotId,
+					...(merged.sourceId ? { sourceId: merged.sourceId, taskId: merged.sourceId } : { taskId }),
+					...(merged.strategy ? { strategy: merged.strategy } : {}),
+					...(merged.baseHead ? { baseHead: merged.baseHead } : {}),
+					...(merged.resultTree ? { resultTree: merged.resultTree } : {}),
+					...(merged.commits !== undefined ? { commits: merged.commits } : {}),
+					landedUnits: merged.landedUnits,
+					heldBackUnits: merged.heldBackUnits,
+					keepWorktree: merged.keepWorktree,
+					...(merged.snapshotCleaned !== undefined ? { snapshotCleaned: merged.snapshotCleaned } : {}),
+				},
 			};
 		}
 		if (isDepartmentWorktree(record) && record.department === dept) {
@@ -1157,7 +1233,6 @@ export async function executeMemberWorktree(
 				text: `Refused: you cannot merge your own department main branch ${record.branch} into a parent main branch yourself; keep the work and call deliver for the superior to accept and merge.`,
 			};
 		}
-		const deptWt = host.departmentWorktreeOf(dept);
 		if (!deptWt) {
 			return {
 				ok: false,

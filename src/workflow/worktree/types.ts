@@ -55,6 +55,19 @@ export interface WorktreeSnapshotMeta {
 	subjectCommit?: string;
 }
 
+/**
+ * Compare-And-Swap verification contract binding a real merge (`linear` or `squash`/`no-ff`)
+ * to a previously materialized integration snapshot (`snap-*`), guaranteeing that the target
+ * baseline, source commits, and final committed Git tree match the verified snapshot bit-for-bit.
+ */
+export interface SnapshotMergeVerification {
+	snapshotId: string;
+	expectedBaseCommit: string;
+	expectedFinalTreeSha: string;
+	expectedSourceCommit?: string;
+	expectedUnitShas?: ReadonlyArray<{ unitId: string; sha: string }>;
+}
+
 export interface WorktreeRecord {
 	taskId: string;
 	/** Git repository root (every git command runs here). */

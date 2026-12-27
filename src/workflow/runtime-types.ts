@@ -628,6 +628,26 @@ export interface RuntimeHost {
 		landedUnits: Array<{ unitId: string; title: string; commit: string }>;
 		heldBackUnits: string[];
 		keepWorktree: boolean;
+		baseHead?: string;
+		resultTree?: string;
+		message: string;
+		messageZh?: string;
+	}>;
+	mergeDepartmentSnapshot(
+		snapshotId: string,
+		options?: { targetDir?: string; message?: string; keepWorktree?: boolean; requester?: string },
+	): Promise<{
+		ok: boolean;
+		snapshotId: string;
+		sourceId?: string;
+		strategy?: "squash" | "no-ff" | "linear";
+		baseHead?: string;
+		resultTree?: string;
+		commits?: number;
+		landedUnits: Array<{ unitId: string; title: string; commit: string }>;
+		heldBackUnits: string[];
+		keepWorktree: boolean;
+		snapshotCleaned?: boolean;
 		message: string;
 		messageZh?: string;
 	}>;

@@ -45,6 +45,7 @@ export {
 	type RepoProbe,
 	type SnapshotBaseState,
 	type SnapshotDriftReport,
+	type SnapshotMergeVerification,
 	type WorktreeArtifactPruneResult,
 	type WorktreeBranchProbe,
 	type WorktreeChangeState,

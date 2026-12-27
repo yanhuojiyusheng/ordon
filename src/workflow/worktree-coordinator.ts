@@ -24,6 +24,7 @@ import {
 	loadWorktreesDetailed,
 	type BilingualMessage,
 	type needsIsolation,
+	type SnapshotMergeVerification,
 	type WorktreeListResult,
 	type WorktreeMergeStrategy,
 	type WorktreeRecord,
@@ -68,6 +69,8 @@ import {
 	linearMergeDepartmentWorktree,
 	mergeWorktree,
 	precheckSettle,
+	resolveDepartmentSnapshotMergePlan,
+	type DepartmentSnapshotMergePlan,
 } from "./worktree/coordinator-merge.js";
 import {
 	checkpointSharedWorktreeForStep,
@@ -395,6 +398,13 @@ export class WorktreeCoordinator {
 		return listDepartmentDeliveryReports(this.state, options);
 	}
 
+	resolveDepartmentSnapshotMergePlan(
+		snapshotId: string,
+		options: { busySnapshotIds?: ReadonlySet<string>; workflowSnapshotIds?: ReadonlySet<string> } = {},
+	): DepartmentSnapshotMergePlan {
+		return resolveDepartmentSnapshotMergePlan(this.state, snapshotId, options);
+	}
+
 	linearMergeDepartmentWorktree(
 		taskId: string,
 		options: {
@@ -404,6 +414,7 @@ export class WorktreeCoordinator {
 			requester?: string;
 			mainWriter?: string;
 			isMemberActive?: (member: string) => boolean;
+			snapshotVerification?: SnapshotMergeVerification;
 		} = {},
 	): LinearDepartmentMergeResult & { record?: WorktreeRecord; targetDir?: string } {
 		return linearMergeDepartmentWorktree(this.state, taskId, options);
@@ -428,6 +439,7 @@ export class WorktreeCoordinator {
 			keepWorktree?: boolean;
 			commit?: string;
 			abortOnConflict?: boolean;
+			snapshotVerification?: SnapshotMergeVerification;
 		} = {},
 	): { ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string } {
 		return mergeWorktree(this.state, taskId, options);

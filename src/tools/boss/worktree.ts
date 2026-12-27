@@ -4,16 +4,22 @@ import type { WorktreeFileCategory } from "../../rack/rack-protocol.js";
 import { activeManagerOfDepartment } from "../../team/department.js";
 import { ownWorkflow, readWorkflowLedgerStrict, workflowWorktreeOwnershipBlockReason } from "../../workflow/graph-store.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
-import { inspectWorktreeDeliveryState, isDepartmentWorktree } from "../../workflow/worktree.js";
+import { inspectWorktreeDeliveryState, isDepartmentWorktree, isSnapshotWorktree } from "../../workflow/worktree.js";
 import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.js";
 
 export const bossWorktreeParametersSchema = Type.Object({
 	action: Type.Enum(["list", "show", "snapshot", "merge", "sync", "drop", "prune"], {
 		description:
-			"list=active worktrees, show=diffs or integration conflict preview, snapshot=materialize clean combined integration checkout (snap-*) for bg_task verification, merge=merge standing dept-* branch into base (use finish_wf for wf-*), sync=pull latest base branch commits into idle wf-*/dept-* worktree, drop=discard snapshot/orphan/non-workflow worktree, prune=clean stale/merged/idle snapshots",
+			"list=active worktrees, show=diffs or integration conflict preview, snapshot=materialize clean combined integration checkout (snap-*) for bg_task verification, merge=merge standing dept-* branch or verified dept snap-* snapshot into base (use finish_wf for wf-*), sync=pull latest base branch commits into idle wf-*/dept-* worktree, drop=discard snapshot/orphan/non-workflow worktree, prune=clean stale/merged/idle snapshots",
 	}),
 	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, snap-*, or scratch-* (show/snapshot/merge/sync/drop)" })),
 	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/snapshot/sync/drop only)" })),
+	snapshotId: Type.Optional(
+		Type.String({
+			description:
+				"merge: verified department integration snapshot id (snap-*) to land atomically with baseline/tree CAS verification and auto-cleanup",
+		}),
+	),
 	...worktreeShowFields,
 	integration: Type.Optional(
 		Type.Boolean({
@@ -87,9 +93,9 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"[model-only] Inspect worktrees/diffs or preview batch merge conflicts (list/show, show + integration=true), materialize clean disposable integration verification checkouts (snapshot -> snap-* for bg_task), sync idle wf-*/dept-* worktrees with their latest base branch (sync), prune stale/merged branches, merge standing dept-* branches, or drop snapshots/non-workflow worktrees (local-only, never git push). For settling/merging wf-* pipelines use finish_wf.",
+			"[model-only] Inspect worktrees/diffs or preview batch merge conflicts (list/show, show + integration=true), materialize clean disposable integration verification checkouts (snapshot -> snap-* for bg_task), sync idle wf-*/dept-* worktrees with their latest base branch (sync), prune stale/merged branches, merge standing dept-* branches or verified department snap-* snapshots atomically (merge), or drop snapshots/non-workflow worktrees (local-only, never git push). For settling/merging wf-* pipelines use finish_wf.",
 		promptSnippet:
-			"Inspect diffs / integration preview (list/show), materialize combined verification snapshot (snapshot), sync idle wf-*/dept-* against base (sync), prune stale branches, merge standing dept-* branches, or drop non-workflow worktrees (use finish_wf to settle wf-*).",
+			"Inspect diffs / integration preview (list/show), materialize combined verification snapshot (snapshot), sync idle wf-*/dept-* against base (sync), prune stale branches, merge standing dept-* branches or verified dept snap-* snapshots, or drop non-workflow worktrees (use finish_wf to settle wf-*).",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
@@ -163,6 +169,14 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				};
 			}
 
+			if (params.action !== "merge" && params.snapshotId !== undefined) {
+				return {
+					content: [{ type: "text", text: 'Refused: snapshotId is only supported with action: "merge".' }],
+					details: { ok: false, action: params.action },
+					isError: true,
+				};
+			}
+
 			if (params.action === "list") {
 				const records = runtime.worktreeList();
 				const text =
@@ -218,10 +232,18 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 			const legacyBatch = Array.isArray(rawParams.taskIds) ? (rawParams.taskIds as string[]) : undefined;
 			const singleParam = params.id !== undefined ? params.id : legacySingle;
 			const batchParam = params.ids !== undefined ? params.ids : legacyBatch;
+			const snapshotParam = params.snapshotId?.trim() || undefined;
 
 			if (singleParam !== undefined && batchParam !== undefined) {
 				return {
 					content: [{ type: "text", text: "Refused: worktree cannot combine id and ids in the same call; pick one." }],
+					details: { ok: false, action: params.action },
+					isError: true,
+				};
+			}
+			if (snapshotParam !== undefined && (singleParam !== undefined || batchParam !== undefined)) {
+				return {
+					content: [{ type: "text", text: "Refused: worktree cannot combine snapshotId with id or ids; pass snapshotId alone." }],
 					details: { ok: false, action: params.action },
 					isError: true,
 				};
@@ -268,6 +290,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 					details: {
 						ok: snap.ok,
 						action: "snapshot",
+						status: snap.preview.verdict,
 						verdict: snap.preview.verdict,
 						mode: snap.preview.mode,
 						ids,
@@ -279,6 +302,11 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 									snapshotId: snap.record.taskId,
 									path: snap.record.path,
 									treeSha: snap.record.snapshotMeta?.treeSha,
+									resultTree: snap.record.snapshotMeta?.treeSha,
+									commits:
+										snap.preview.mode === "linear"
+											? (snap.record.snapshotMeta?.inputs.length ?? 0)
+											: 1,
 									inputs: snap.record.snapshotMeta?.inputs,
 								}
 							: {}),
@@ -286,6 +314,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 						...(!snap.ok && snap.preview.verdict === "conflict"
 							? { code: "SNAPSHOT_CONFLICT" as const, related: snap.preview.heldBack }
 							: {}),
+						conflicts: snap.preview.heldBack,
 						cleanOrder: snap.preview.cleanOrder,
 						heldBack: snap.preview.heldBack,
 					},
@@ -442,19 +471,64 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 						content: [
 							{
 								type: "text",
-								text: "Refused: worktree merge only accepts a single id (for standing dept-* branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
+								text: "Refused: worktree merge only accepts a single id or snapshotId (for standing dept-* branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
 							},
 						],
 						details: { ok: false, action: "merge" },
 						isError: true,
 					};
 				}
-				const taskId = singleParam?.trim();
+				const taskId = snapshotParam ?? singleParam?.trim();
 				if (!taskId) {
 					return {
-						content: [{ type: "text", text: 'worktree merge requires id (use action: "list" to see standing dept-* branches; use finish_wf for wf-* pipelines)' }],
+						content: [
+							{
+								type: "text",
+								text: 'worktree merge requires id or snapshotId (use action: "list" to see standing dept-* branches or snap-* snapshots; use finish_wf for wf-* pipelines)',
+							},
+						],
 						details: { ok: false, action: "merge" },
 						isError: true,
+					};
+				}
+				const existingRecord = runtime.worktreeOf(taskId);
+				const isSnapshotMerge = Boolean(
+					snapshotParam || (existingRecord && isSnapshotWorktree(existingRecord)) || taskId.startsWith("snap-"),
+				);
+				if (isSnapshotMerge) {
+					if (params.strategy !== undefined || params.units !== undefined || params.commit !== undefined) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Refused: merging via a verified snapshot already locks strategy and units; omit strategy, units, and commit (optional keepWorktree/message are supported).",
+								},
+							],
+							details: { ok: false, action: "merge", snapshotId: taskId },
+							isError: true,
+						};
+					}
+					const result = await runtime.mergeDepartmentSnapshot(taskId, {
+						...(params.keepWorktree === true ? { keepWorktree: true } : {}),
+						...(params.message?.trim() ? { message: params.message.trim() } : {}),
+					});
+					return {
+						content: [{ type: "text", text: result.message }],
+						details: {
+							ok: result.ok,
+							action: "merge",
+							snapshotId: result.snapshotId,
+							...(result.sourceId ? { sourceId: result.sourceId, id: result.sourceId, taskId: result.sourceId } : { id: taskId, taskId }),
+							...(result.strategy ? { strategy: result.strategy } : {}),
+							...(result.baseHead ? { baseHead: result.baseHead } : {}),
+							...(result.resultTree ? { resultTree: result.resultTree } : {}),
+							...(result.commits !== undefined ? { commits: result.commits } : {}),
+							landedUnits: result.landedUnits,
+							heldBackUnits: result.heldBackUnits,
+							keepWorktree: result.keepWorktree,
+							...(result.snapshotCleaned !== undefined ? { snapshotCleaned: result.snapshotCleaned } : {}),
+						},
+						isError: !result.ok,
 					};
 				}
 				const wfOwned = workflowWorktreeOwnershipBlockReason(runtime.paths, taskId);

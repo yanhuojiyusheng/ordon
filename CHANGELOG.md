@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **Snapshot-Verified Atomic Department Delivery (`worktree({ action: "merge", snapshotId: "snap-..." })`)**: Closed the `worktree snapshot` → `bg_task({ snapshotId })` → `worktree merge` loop for standing department (`dept-*`) branches across both Boss and nested Manager RPCs (`src/workflow/worktree/types.ts`, `src/workflow/dept-delivery-units.ts`, `src/workflow/worktree/merge.ts`, `src/workflow/worktree/coordinator-inspect.ts`, `src/workflow/worktree/coordinator-merge.ts`, `src/workflow/runtime.ts`, `src/tools/boss/worktree.ts`, `src/tools/member/worktree.ts`, `src/workflow/delivery/member-rpc.ts`):
+  - Enforces strict Compare-And-Swap verification before and after landing: refuses snapshots with active `bg_task`/workflow holders, dirty-captured non-linear snapshots, workflow-combination snapshots (which continue settling through `finish_wf`), or any drifted target `baseHead`/source department commit/unit SHA;
+  - Asserts bit-for-bit equality between the landed `HEAD^{tree}` and the verified `snapshotMeta.treeSha` before recording `landings` provenance, cleanly rolling back with `git reset --hard` on any mismatch, preserving atomic commits and `Steward-Unit:` trailers, and automatically cleaning up the consumed `snap-*` worktree on success;
+  - Enriches `worktree({ action: "snapshot" })` receipts and structured `details` with `commits`, `resultTree`, `status`, `conflicts`, and the exact `worktree({ action: "merge", snapshotId })` closeout hint for department snapshots.
+
 ## [0.8.12] - 2026-12-27
 
 ### New Features
