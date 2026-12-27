@@ -1,5 +1,5 @@
 import type { RackPool, RackProcess } from "../../src/rack/host.ts";
-import type { RackEvent } from "../../src/rack/rack-protocol.ts";
+import type { MemberContextBlock, RackEvent } from "../../src/rack/rack-protocol.ts";
 import type { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { DeliveryController } from "../../src/workflow/runtime-delivery.ts";
 
@@ -52,6 +52,7 @@ export type PoolInternals = {
 	racks: Map<string, RackProcess>;
 	memberRack: Map<string, string>;
 	memberDirs: Map<string, unknown>;
+	memberContexts: Map<string, (MemberContextBlock & { reanchorSeq?: number }) | null>;
 	eventHandlers: Array<(member: string, event: RackEvent) => void>;
 };
 

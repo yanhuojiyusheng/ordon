@@ -404,8 +404,12 @@ function clearTracesOf(name: string): void {
 		if (key.startsWith(prefix)) memberTraces.delete(key);
 	}
 }
+/** A stored `[STEWARD ACTIVE]` block also carries the host's monotonic one-shot `reanchorSeq`. */
+type StoredContext = FreshBlock & { reanchorSeq?: number };
 /** Member's latest `[STEWARD ACTIVE]` block (pushed by the foreground, not persisted, frozen within one run). */
-const memberContexts = new Map<string, FreshBlock | null>();
+const memberContexts = new Map<string, StoredContext | null>();
+/** Member → highest `reanchorSeq` already consumed by a model request, so a replayed cached block cannot re-arm it. */
+const consumedReanchorSeq = new Map<string, number>();
 /** Whether the member's current task is a read-only analysis task (`create_task({ readOnly: true })`, toggled live without rebuilding the session). */
 const memberReadOnlyTasks = new Map<string, boolean>();
 /** Member → declared `writeScope` patterns of the current task (synced via `spawn`/`rebind`/`task-mode`). */
@@ -470,9 +474,9 @@ function callHostRpc(name: string, generation: number, request: MemberRpcPayload
 	});
 }
 
-function normalizeContextBlock(raw: unknown): FreshBlock | null {
+function normalizeContextBlock(raw: unknown): StoredContext | null {
 	if (!raw || typeof raw !== "object") return null;
-	const rec = raw as Partial<MemberContextBlock>;
+	const rec = raw as Partial<MemberContextBlock> & { reanchorSeq?: unknown };
 	if (typeof rec.state !== "string" || typeof rec.scope !== "string") return null;
 	let taskScopeEntries: Record<string, string> | undefined;
 	if (rec.taskScopeEntries && typeof rec.taskScopeEntries === "object" && !Array.isArray(rec.taskScopeEntries)) {
@@ -481,6 +485,10 @@ function normalizeContextBlock(raw: unknown): FreshBlock | null {
 			if (typeof v === "string") taskScopeEntries[k] = v;
 		}
 	}
+	const reanchorSeq =
+		typeof rec.reanchorSeq === "number" && Number.isFinite(rec.reanchorSeq) && rec.reanchorSeq > 0
+			? Math.floor(rec.reanchorSeq)
+			: undefined;
 	return {
 		state: rec.state,
 		scope: rec.scope,
@@ -489,7 +497,29 @@ function normalizeContextBlock(raw: unknown): FreshBlock | null {
 		...(taskScopeEntries !== undefined ? { taskScopeEntries } : {}),
 		...(typeof rec.notesSig === "string" ? { notesSig: rec.notesSig } : {}),
 		...(rec.reanchor === true ? { reanchor: true } : {}),
+		...(reanchorSeq !== undefined ? { reanchorSeq } : {}),
 	};
+}
+
+/**
+ * Normalize an incoming context frame and apply the one-shot reanchor sequence rules:
+ * - a sequence already consumed by a model request is a replay of the host's cached block, so strip the marker;
+ * - an unconsumed one-shot reanchor must not be silently wiped by a later broadcast (reanchor: false).
+ */
+function incomingMemberContext(name: string, raw: unknown): StoredContext | null {
+	const next = normalizeContextBlock(raw);
+	if (!next) return null;
+	const consumed = consumedReanchorSeq.get(name) ?? 0;
+	if (next.reanchor === true && next.reanchorSeq !== undefined && next.reanchorSeq <= consumed) {
+		delete next.reanchor;
+		delete next.reanchorSeq;
+	}
+	const prev = memberContexts.get(name) ?? null;
+	if (prev?.reanchor && next.reanchor !== true) {
+		next.reanchor = true;
+		if (prev.reanchorSeq !== undefined) next.reanchorSeq = prev.reanchorSeq;
+	}
+	return next;
 }
 
 function extractToolResultText(content: unknown, maxChars = 16_384): string {
@@ -550,6 +580,9 @@ function createMemberContextExtension(
 			trace.onContext(messages, frozen ? false : memberLive.didReanchor(name));
 			// reanchor is a one-shot signal: reset right after the first consumption, while lazyScope and the pure task-convergence metadata are kept so the next turn is not misjudged as dirty.
 			if (!isDistilling && rawFresh?.reanchor) {
+				if (rawFresh.reanchorSeq !== undefined) {
+					consumedReanchorSeq.set(name, Math.max(consumedReanchorSeq.get(name) ?? 0, rawFresh.reanchorSeq));
+				}
 				memberContexts.set(name, {
 					state: rawFresh.state,
 					scope: rawFresh.scope,
@@ -1780,7 +1813,7 @@ async function openMemberSession(
 	const agentDir = getAgentDir();
 	const settingsManager = createMemberSettingsManager(cwd, agentDir, effectiveCompaction, allowBili);
 	if ("initialContext" in cmd) {
-		memberContexts.set(name, normalizeContextBlock(cmd.initialContext));
+		memberContexts.set(name, incomingMemberContext(name, cmd.initialContext));
 	}
 	if ("readOnlyTask" in cmd) {
 		if (cmd.readOnlyTask === true) memberReadOnlyTasks.set(name, true);
@@ -2572,13 +2605,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 			}
 			case "context": {
 				const name = String(cmd.name);
-				const prev = memberContexts.get(name);
-				const next = normalizeContextBlock(cmd.context);
-				// An unconsumed one-shot reanchor signal must not be silently wiped by a broadcast that arrives later (reanchor: false).
-				if (prev?.reanchor && next && !next.reanchor) {
-					next.reanchor = true;
-				}
-				memberContexts.set(name, next);
+				memberContexts.set(name, incomingMemberContext(name, cmd.context));
 				reply(id, true);
 				return;
 			}

@@ -486,6 +486,9 @@ export class RackNotSentError extends Error {
 	}
 }
 
+/** A `[STEWARD ACTIVE]` block plus the host's monotonic one-shot `reanchorSeq` marker (ignored by older racks). */
+type SequencedContext = MemberContextBlock & { reanchorSeq?: number };
+
 export class RackProcess {
 	readonly name: string;
 	private child: ChildProcess | undefined;
@@ -538,7 +541,7 @@ export class RackProcess {
 	/** Member → working directory (defaults to the pool's cwd). Points at a temporary worktree during parallel write tasks. */
 	private dirs = new Map<string, MemberDirectory>();
 	/** Member → latest `[STEWARD ACTIVE]` dynamic status block. */
-	private contexts = new Map<string, MemberContextBlock | null>();
+	private contexts = new Map<string, SequencedContext | null>();
 	/** Member → read-only analysis guard for the current task (passed through spawn/rebind so a child-process relaunch does not lose it). */
 	private readOnlyTasks = new Map<string, boolean>();
 	/** Member → declared `writeScope` patterns for the current task (passed through spawn/rebind so a child-process relaunch does not lose it). */
@@ -1115,7 +1118,7 @@ export class RackProcess {
 	}
 
 	/** Cache the member's latest dynamic status block; push to the rack immediately when the member is already spawned in this process and the process is alive. */
-	async pushContext(name: string, context: MemberContextBlock | null): Promise<void> {
+	async pushContext(name: string, context: SequencedContext | null): Promise<void> {
 		this.contexts.set(name, context);
 		if (!this.isUp || !this.spawned.has(name)) return;
 		await this.send({ type: "context", name, context }, 15_000);
@@ -2007,7 +2010,9 @@ export class RackPool implements Host {
 	/** Member → task-level working directory (the worktree of a parallel write task). */
 	private memberDirs = new Map<string, MemberDirectory>();
 	/** Member → latest `[STEWARD ACTIVE]` dynamic status block (used by lazy spawn and hot push). */
-	private memberContexts = new Map<string, MemberContextBlock | null>();
+	private memberContexts = new Map<string, SequencedContext | null>();
+	/** Monotonic sequence assigned to each explicit one-shot reanchor so the rack can consume it exactly once. */
+	private reanchorSeq = 0;
 	/** Member → read-only analysis flag of the current task (`create_task({ readOnly: true })`). */
 	private memberReadOnlyTasks = new Map<string, boolean>();
 	/** Member → declared `writeScope` patterns of the current task (`create_task` / `update_task`). */
@@ -2803,12 +2808,21 @@ export class RackPool implements Host {
 	 * Only record it in the pool and hot-push it when the member session is online, never cold-starting an idle child process just to refresh status.
 	 */
 	async setContext(member: string, context: MemberContextBlock | null): Promise<void> {
-		this.memberContexts.set(member, context);
+		const prev = this.memberContexts.get(member);
+		let next: SequencedContext | null = context;
+		if (context?.reanchor === true) {
+			// Each explicit reanchor gets a fresh sequence so a replayed cached block cannot re-consume it, while a failed push can retry the same sequence.
+			next = { ...context, reanchor: true, reanchorSeq: ++this.reanchorSeq };
+		} else if (context && prev?.reanchor === true) {
+			// A later broadcast (reanchor: false) must not wipe an unconsumed one-shot; the rack ignores the sequence once consumed.
+			next = { ...context, reanchor: true, ...(prev.reanchorSeq !== undefined ? { reanchorSeq: prev.reanchorSeq } : {}) };
+		}
+		this.memberContexts.set(member, next);
 		const rackName = this.memberRack.get(member);
 		const rack = rackName ? this.racks.get(rackName) : undefined;
 		if (!rack) return;
 		try {
-			await rack.pushContext(member, context);
+			await rack.pushContext(member, next);
 		} catch {
 			// Discard this push while the child is respawning or exiting; the next ensureMember/spawn carries the latest block.
 		}
