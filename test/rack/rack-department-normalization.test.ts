@@ -11,6 +11,7 @@ import { expect, it } from "vitest";
 import {
 	actingVacantDeptsOf,
 	isDelegatedDiskTask,
+	readDiskManagerWaitOwnership,
 	readDiskTaskLedger,
 	readMemberTasksFromDisk,
 } from "../../src/rack/member-tasks.ts";
@@ -300,4 +301,147 @@ it("get_task and wait see delegated tasks by canonical department key from padde
 		isDelegatedDiskTask({ target: "w2", assigner: "oldlead", assignerDepartment: " Sub " }, "l1", acting),
 		"delegated comparison trims the task's assignerDepartment",
 	).toBe(true);
+});
+
+it("rack wait ownership inherits same-department workflows after manager replacement and acting-vacant workflows/tasks", () => {
+	const { paths } = freshProject("rack-wait-ownership-inheritance");
+	const root = paths.root;
+	mkdirSync(root, { recursive: true });
+	writeFileSync(
+		join(root, "team.json"),
+		JSON.stringify({
+			version: 1,
+			departments: [
+				{ name: "Core", manager: "l1", members: ["l1"] },
+				{ name: "Sub", parent: "Core", manager: "", members: ["w2"] },
+				{ name: "Eng", manager: "m2", members: ["m2", "w1"] },
+				{ name: "Other", manager: "o1", members: ["o1"] },
+			],
+			members: {
+				l1: { name: "l1", codename: "L1", role: "manager", department: "Core" },
+				m2: { name: "m2", codename: "M2", role: "manager", department: "Eng" },
+				o1: { name: "o1", codename: "O1", role: "manager", department: "Other" },
+				w1: { name: "w1", codename: "W1", role: "worker", department: "Eng" },
+				w2: { name: "w2", codename: "W2", role: "worker", department: "Sub" },
+			},
+		}),
+	);
+	const wf = (id: string, owner: string, ownerDepartment: string, status: string) => ({
+		version: 3,
+		id,
+		owner,
+		ownerDepartment,
+		status,
+		nodes: {},
+		edges: [],
+	});
+	writeFileSync(
+		join(root, "workflows.json"),
+		JSON.stringify({
+			version: 3,
+			workflows: {
+				"wf-inherited-running": wf("wf-inherited-running", "m1", "Eng", "running"),
+				"wf-inherited-settle": wf("wf-inherited-settle", "m1", "Eng", "awaiting_settlement"),
+				"wf-sub-running": wf("wf-sub-running", "oldlead", "Sub", "running"),
+				"wf-sub-blocked": wf("wf-sub-blocked", "oldlead", "Sub", "blocked"),
+				"wf-foreign": wf("wf-foreign", "o1", "Other", "running"),
+			},
+		}),
+	);
+	writeFileSync(
+		join(root, "tasks.json"),
+		JSON.stringify({
+			version: 2,
+			tasks: [
+				{
+					taskId: "t-sub",
+					target: "w2",
+					assigner: "oldlead",
+					assignerLabel: "OldLead",
+					assignerDepartment: " Sub ",
+					text: "acting-vacant delegated",
+					state: "active",
+				},
+				{
+					taskId: "t-eng",
+					target: "w1",
+					assigner: "m2",
+					assignerLabel: "M2",
+					assignerDepartment: "Eng",
+					text: "direct delegated",
+					state: "active",
+				},
+				{
+					taskId: "t-other",
+					target: "w1",
+					assigner: "o1",
+					assignerLabel: "O1",
+					assignerDepartment: "Other",
+					text: "foreign delegated",
+					state: "active",
+				},
+			],
+		}),
+	);
+	const read = readDiskTaskLedger(root);
+	expect(read.ok).toBe(true);
+	if (!read.ok) return;
+
+	// m2 replaced m1 as Eng's manager: the workflow m1 owned (ownerDepartment Eng) stays in m2's wait scope.
+	const eng = readDiskManagerWaitOwnership(root, "m2", "manager", read.tasks);
+	expect(eng.ownedWorkflows.map((w) => w.id).sort()).toEqual(["wf-inherited-running", "wf-inherited-settle"]);
+	expect(eng.delegatedTasks.map((t) => t.taskId).sort()).toEqual(["t-eng"]);
+	expect(
+		checkMemberWait({
+			role: "manager",
+			awaitingReply: false,
+			delegatedTasks: eng.delegatedTasks,
+			activeWorkflowIds: new Set(eng.ownedWorkflows.filter((w) => w.status === "running").map((w) => w.id)),
+			awaitingSettlementWorkflowIds: eng.ownedWorkflows
+				.filter((w) => w.status === "awaiting_settlement")
+				.map((w) => w.id),
+			requestedTasks: ["wf-inherited-running"],
+		}).allowed,
+		"an inherited running workflow is a valid explicit wait target for the replacement manager",
+	).toBe(true);
+	expect(
+		checkMemberWait({
+			role: "manager",
+			awaitingReply: false,
+			delegatedTasks: eng.delegatedTasks,
+			awaitingSettlementWorkflowIds: eng.ownedWorkflows
+				.filter((w) => w.status === "awaiting_settlement")
+				.map((w) => w.id),
+		}).allowed,
+		"an inherited awaiting_settlement workflow still blocks a bare wait()",
+	).toBe(false);
+
+	// l1 heads Core and backstops its vacant child Sub: oldlead's Sub workflows and delegated task belong to l1.
+	const core = readDiskManagerWaitOwnership(root, "l1", "manager", read.tasks);
+	expect(core.ownedWorkflows.map((w) => w.id).sort()).toEqual(["wf-sub-blocked", "wf-sub-running"]);
+	expect(core.delegatedTasks.map((t) => t.taskId)).toEqual(["t-sub"]);
+	expect(
+		checkMemberWait({
+			role: "manager",
+			awaitingReply: false,
+			delegatedTasks: core.delegatedTasks,
+			activeWorkflowIds: new Set(core.ownedWorkflows.filter((w) => w.status === "running").map((w) => w.id)),
+			requestedWorkflowId: "wf-sub-running",
+		}).allowed,
+		"the acting-vacant manager can wait on the vacant department's running workflow",
+	).toBe(true);
+	expect(
+		checkMemberWait({
+			role: "manager",
+			awaitingReply: false,
+			delegatedTasks: core.delegatedTasks,
+			activeWorkflowIds: new Set(core.ownedWorkflows.filter((w) => w.status === "running").map((w) => w.id)),
+			blockedWorkflowIds: core.ownedWorkflows.filter((w) => w.status === "blocked").map((w) => w.id),
+		}).allowed,
+		"the acting-vacant manager's bare wait() is refused while an inherited workflow is blocked",
+	).toBe(false);
+	expect(
+		readDiskManagerWaitOwnership(root, "w1", "worker", read.tasks),
+		"non-managers never gain wait ownership",
+	).toEqual({ actingVacantDepts: new Set(), delegatedTasks: [], ownedWorkflows: [] });
 });

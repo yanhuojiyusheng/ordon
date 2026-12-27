@@ -11,7 +11,7 @@ import { messageFrom, type RuntimeHost } from "../runtime-types.js";
 import { formatDependencySummary } from "../task-deps.js";
 import { planCounts } from "../task-plan.js";
 import { formatBarrierBatch, resolveWaitMode, type BufferedReceipt, type WaitRequest } from "../wait-barrier.js";
-import { computeActorReadScope } from "../wf-read-model.js";
+import { computeActorReadScope, managerOwnsDelegatedTask } from "../wf-read-model.js";
 
 export interface WaitBarrierHooks {
 	cancelIdleCoalesce(owner?: string): void;
@@ -24,6 +24,23 @@ export interface WaitBarrierHooks {
 	routeReceipt(route: string, text: string, meta?: ReceiptMeta): ReceiptDelivery;
 }
 
+const EMPTY_ACTING_VACANT_DEPTS: ReadonlySet<string> = new Set<string>();
+
+/** Vacant (sub-)departments `owner` currently backstops; empty for non-managers without a vacancy chain. */
+function actingVacantDeptsOfOwner(host: RuntimeHost, owner: string): ReadonlySet<string> {
+	return computeActorReadScope(host.team, owner, host.team.members?.[owner]?.role).actingVacantDepts;
+}
+
+/** Whether `task` belongs to `owner`'s wait scope: directly dispatched tasks plus tasks inherited from an acting-vacant department. */
+function waitBarrierTaskOwnedBy(
+	owner: string,
+	task: { target?: string; assigner?: string; assignerDepartment?: string } | undefined,
+	actingVacantDepts: ReadonlySet<string>,
+): boolean {
+	if (waitBarrierOwnedBy(owner, task)) return true;
+	return managerOwnsDelegatedTask(task, owner, actingVacantDepts);
+}
+
 /**
  * True when `taskId` is waiting on dependencies owned by `owner` and can still auto-activate without human/superior
  * intervention (every unmet edge is `delivered` on a live in-flight upstream or transitively auto-runnable upstream).
@@ -33,11 +50,15 @@ function isAutoRunnableDependentTask(
 	owner: string,
 	taskId: string,
 	visited = new Set<string>(),
+	actingVacantDepts: ReadonlySet<string> = EMPTY_ACTING_VACANT_DEPTS,
 ): boolean {
 	if (visited.has(taskId)) return false;
 	const rec = host.assignedTasks.get(taskId);
 	if (!rec || !rec.waitingDependency || rec.dependencyBlock) return false;
-	const owned = owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner;
+	const owned =
+		owner === "boss"
+			? rec.assigner === "boss" || rec.assigner === "user" || managerOwnsDelegatedTask(rec, owner, actingVacantDepts)
+			: managerOwnsDelegatedTask(rec, owner, actingVacantDepts);
 	if (!owned || !rec.dependsOn?.length) return false;
 	// Keep `visited` scoped to the current ancestry path: a shared upstream in a diamond DAG must stay reachable from
 	// every sibling branch, while a node already on the path still signals a real cycle.
@@ -52,7 +73,7 @@ function isAutoRunnableDependentTask(
 		}
 		// `accepted` / `merged` gates require superior action, so waiting solely on them cannot self-progress.
 		if (dep.condition !== "delivered") return false;
-		if (host.pending.has(dep.taskId) || isAutoRunnableDependentTask(host, owner, dep.taskId, path)) {
+		if (host.pending.has(dep.taskId) || isAutoRunnableDependentTask(host, owner, dep.taskId, path, actingVacantDepts)) {
 			hasActiveUpstream = true;
 			continue;
 		}
@@ -82,6 +103,7 @@ export function checkBossWaitForHost(
 	const requestedWorkflowId = request.workflowId?.trim() || undefined;
 	const requestedEvents = request.events?.filter(Boolean);
 	const ownRunningBgIds = new Set(host.runningBgTaskIdsOf("boss"));
+	const bossActingVacantDepts = actingVacantDeptsOfOwner(host, "boss");
 	if (requestedWorkflowId) {
 		if (host.hasActiveWorkflowForOwner?.("boss", requestedWorkflowId) !== true) {
 			return {
@@ -95,8 +117,8 @@ export function checkBossWaitForHost(
 	const hasOwnActiveTask = Boolean(
 		requestedTasks?.some(
 			(id) =>
-				waitBarrierOwnedBy("boss", host.pending.get(id)) ||
-				isAutoRunnableDependentTask(host, "boss", id) ||
+				waitBarrierTaskOwnedBy("boss", host.pending.get(id), bossActingVacantDepts) ||
+				isAutoRunnableDependentTask(host, "boss", id, new Set(), bossActingVacantDepts) ||
 				host.hasActiveWorkflowForOwner?.("boss", id) === true,
 		),
 	);
@@ -267,9 +289,10 @@ export function armWaitBarrierForHost(
 	const hasEventFilter = Boolean(requestedEvents && requestedEvents.length > 0);
 	const hasExplicitTargets = Boolean(requestedTasks?.length || requestedBgTasks?.length);
 	// Explicit targets and the no-targets fallback use the same ownership rule: only aggregate in-flight workflows, standalone member tasks, and running bg_tasks owned by the caller.
+	const actingVacantDepts = actingVacantDeptsOfOwner(host, owner);
 	const ownedByOwner = (id: string) =>
-		waitBarrierOwnedBy(owner, host.pending.get(id)) ||
-		isAutoRunnableDependentTask(host, owner, id) ||
+		waitBarrierTaskOwnedBy(owner, host.pending.get(id), actingVacantDepts) ||
+		isAutoRunnableDependentTask(host, owner, id, new Set(), actingVacantDepts) ||
 		host.hasActiveWorkflowForOwner?.(owner, id) === true;
 	const ownBgIds = new Set(host.runningBgTaskIdsOf(owner));
 	if (mode !== "all") {
@@ -292,7 +315,8 @@ export function armWaitBarrierForHost(
 				...(host.activeWorkflowIdsForOwner?.(owner) ?? []),
 				...[...host.pending.keys()].filter(
 					(id) =>
-						(waitBarrierOwnedBy(owner, host.pending.get(id)) || isAutoRunnableDependentTask(host, owner, id)) &&
+						(waitBarrierTaskOwnedBy(owner, host.pending.get(id), actingVacantDepts) ||
+							isAutoRunnableDependentTask(host, owner, id, new Set(), actingVacantDepts)) &&
 						!host.assignedTasks.get(id)?.workflowId,
 				),
 			];
@@ -387,11 +411,11 @@ export function formatActiveProgressForHost(
 	const now = Date.now();
 	const lines: string[] = [];
 	const coveredWfIds = new Set<string>();
+	const actingVacantDepts = actingVacantDeptsOfOwner(host, owner);
 	for (const [taskId, task] of host.pending) {
 		const rec = host.assignedTasks.get(taskId);
 		if (onlyTaskIds && !onlyTaskIds.has(taskId) && !(rec?.workflowId && onlyTaskIds.has(rec.workflowId))) continue;
-		const belongs = owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
-		if (!belongs) continue;
+		if (!waitBarrierTaskOwnedBy(owner, task, actingVacantDepts)) continue;
 		if (ledgerReadable && (!rec || rec.state === "pending_review" || rec.reportedDone === true)) continue;
 		if (rec?.workflowId) coveredWfIds.add(rec.workflowId);
 		const status = host.tracker.get(task.target);
@@ -727,12 +751,12 @@ export function findIdleStalledTargetsForHost(
 	const ledgerReadable = host.taskStore.readFault === undefined;
 	const seenMembers = new Set<string>();
 	const stalled: StalledTargetDiagnostic[] = [];
+	const actingVacantDepts = actingVacantDeptsOfOwner(host, owner);
 
 	for (const [taskId, task] of host.pending) {
 		const rec = host.assignedTasks.get(taskId);
 		if (filterSet && !filterSet.has(taskId) && !(rec?.workflowId && filterSet.has(rec.workflowId))) continue;
-		const belongs = owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
-		if (!belongs) continue;
+		if (!waitBarrierTaskOwnedBy(owner, task, actingVacantDepts)) continue;
 		if (ledgerReadable && (!rec || rec.state === "pending_review" || rec.reportedDone === true)) continue;
 		if (seenMembers.has(task.target)) continue;
 		const status = host.tracker.get(task.target);

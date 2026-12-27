@@ -177,12 +177,10 @@ import {
 	teamNameFromStewardRoot,
 } from "./member-cwd.ts";
 import {
-	actingVacantDeptsOf,
-	isDelegatedDiskTask,
 	MEMBER_TASK_LEDGER_UNREADABLE_PREFIX,
+	readDiskManagerWaitOwnership,
 	readDiskRunningBgTaskIds,
 	readDiskTaskLedger,
-	readDiskWorkflows,
 	resetDiskMemberWfChangesBaseline,
 } from "./member-tasks.ts";
 import { disposeMemberTasksWorker, readMemberTasksAsync } from "./member-tasks-async.ts";
@@ -1994,15 +1992,7 @@ async function openMemberSession(
 				};
 			}
 			const diskTasks = disk.tasks;
-			const actingDepts = role === "manager" ? actingVacantDeptsOf(stewardRoot, name, role) : new Set<string>();
-			const delegatedTasks =
-				role === "manager" ? diskTasks.filter((r) => isDelegatedDiskTask(r, name, actingDepts)) : [];
-			const ownedWorkflows =
-				role === "manager"
-					? Object.values(readDiskWorkflows(stewardRoot)).filter(
-							(wf) => wf.owner === name || (wf.ownerDepartment && actingDepts.has(wf.ownerDepartment)),
-						)
-					: [];
+			const { delegatedTasks, ownedWorkflows } = readDiskManagerWaitOwnership(stewardRoot, name, role, diskTasks);
 			const activeWorkflowIds =
 				role === "manager"
 					? new Set(ownedWorkflows.filter((wf) => wf.status === "running").map((wf) => wf.id))

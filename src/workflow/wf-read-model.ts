@@ -6,6 +6,8 @@
  * - Actor workflow ownership & visibility scope (`computeActorReadScope`), honoring sitting
  *   department inheritance (`ownerDepartment === ownerDept`) and Option A vacant-sub-department
  *   acting backstop (`actingVacantDepts.has(ownerDepartment)`).
+ * - Manager task-delegation ownership (`managerOwnsDelegatedTask`), matching the same direct-assigner
+ *   and acting-vacant department rules across Host wait barriers and Rack disk readers.
  * - Live workflow step-row classification (`classifyWorkflowStepRow`) so terminal/superseded
  *   and auto-closing delivered steps never diverge across Host queues, JSON snapshots, and Rack.
  */
@@ -68,6 +70,31 @@ export function poolsOfMemberLike(team: TeamLike, actor: string): Set<string> {
 	return names;
 }
 
+export interface TaskOwnershipLike {
+	target?: string;
+	assigner?: string;
+	assignerDepartment?: string;
+}
+
+/**
+ * Whether a manager owns a delegated task: it dispatched the task itself, or the task's `assignerDepartment`
+ * belongs to a vacant (sub-)department the manager currently backstops. Shared by Rack `isDelegatedDiskTask`
+ * and Host wait ownership so both processes apply one rule (canonical trimmed keys).
+ */
+export function managerOwnsDelegatedTask(
+	task: TaskOwnershipLike | undefined,
+	manager: string,
+	actingVacantDepts: ReadonlySet<string>,
+): boolean {
+	if (!task) return false;
+	const target = typeof task.target === "string" ? task.target.trim() : "";
+	if (target === manager) return false;
+	const assigner = typeof task.assigner === "string" ? task.assigner.trim() : "";
+	if (assigner === manager) return true;
+	const dept = typeof task.assignerDepartment === "string" ? task.assignerDepartment.trim() : "";
+	return Boolean(dept) && actingVacantDepts.has(dept);
+}
+
 /** Whether a workflow node references `actor` directly or via one of `actor`'s pools (`pool:` prefix allowed). */
 export function nodeNamesActor(
 	node: { assignedMember?: string; target?: string } | undefined,
@@ -83,11 +110,20 @@ export function nodeNamesActor(
 	return Boolean(poolName) && memberPools.has(poolName);
 }
 
+/** Vacant departments whose acting superior is `boss` (no on-duty manager along their ancestor chain). */
+function bossBackedVacantDepts(team: TeamLike): Set<string> {
+	const out = new Set<string>();
+	for (const dept of normalizeDepts(team)) {
+		if (actingSuperiorOfDepartmentLike(team, dept.name) === "boss") out.add(dept.name);
+	}
+	return out;
+}
+
 /**
  * Compute an actor's canonical workflow ownership & visibility scope from any `TeamLike` roster.
  *
  * Option A vacancy semantics:
- * - `boss` owns all workflows.
+ * - `boss` owns all workflows and backstops vacant departments with no on-duty manager along their chain.
  * - A sitting `manager` owns workflows where `wf.owner === actor`, where `wf.ownerDepartment` matches
  *   their own department (post-replacement inheritance), or where `wf.ownerDepartment` is a vacant
  *   descendant department they currently backstop (`actingVacantDepts`).
@@ -99,7 +135,11 @@ export function computeActorReadScope(team: TeamLike, actor: string, explicitRol
 	const role = isBoss ? "boss" : (explicitRole ?? selfMeta?.role ?? "member");
 	const isManager = role === "manager";
 	const ownerDept = isBoss ? "" : (selfMeta?.department ?? "").trim();
-	const actingVacantDepts = isManager ? actingVacantDeptsOfActor(team, actor, role) : new Set<string>();
+	const actingVacantDepts = isBoss
+		? bossBackedVacantDepts(team)
+		: isManager
+			? actingVacantDeptsOfActor(team, actor, role)
+			: new Set<string>();
 	const directChildDepts = isBoss
 		? childDepartmentsLike(team, "")
 		: isManager && ownerDept

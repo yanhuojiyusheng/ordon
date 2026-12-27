@@ -2,11 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
+import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { createWaitTool } from "../../src/tools/wait.ts";
 import { formatStalledCard } from "../../src/workflow/delivery/wait-barriers.ts";
+import { mutateWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { redactStatus, StatusTracker } from "../../src/workflow/status.ts";
 import { writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
@@ -250,6 +252,174 @@ it("formatStalledCard, findIdleStalledTargets, and get_task live [TEAM STATUS] d
 		});
 		expect(toolStallCard).toContain("tool running (bash pnpm vitest)");
 		expect(toolStallCard).toContain("no model request open");
+	} finally {
+		await rt.stopAndWait();
+	}
+});
+
+it("acting-vacant wait ownership covers manager-backed and boss-backed delegated tasks across arm, stall, and progress", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-acting-vacant-wait-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "l1", codename: "Lead", role: "manager", department: "eng" },
+		{ name: "w1", codename: "Won", role: "worker", department: "fe", parentDepartment: "eng" },
+		{ name: "w2", codename: "Top", role: "worker", department: "top" },
+		{ name: "om", codename: "Other", role: "manager", department: "ops" },
+	]);
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({ cwd: dir, idleCoalesceMs: 0, deliverToBoss: () => true, onChange: () => {}, onWarning: () => {} });
+	try {
+		const now = Date.now();
+		const record = (
+			taskId: string,
+			target: string,
+			assigner: string,
+			assignerDepartment: string,
+			text: string,
+		): UnifiedTaskRecord => ({
+			taskId,
+			target,
+			assigner,
+			assignerLabel: "OldLead",
+			assignerDepartment,
+			state: "active",
+			text,
+			reportPath: join(dir, `${taskId}.md`),
+			createdAt: now - 600_000,
+			startedAt: now - 600_000,
+		});
+		writeTaskLedger(
+			paths,
+			new Map([
+				["t-padded", record("t-padded", "w1", "oldlead", "fe", "delegated by the departed fe lead")],
+				["t-top", record("t-top", "w2", "oldlead", "top", "delegated by the departed top lead")],
+			]),
+		);
+		const host = (rt as unknown as { host: { pending: Map<string, unknown> } }).host;
+		const pending = (taskId: string, target: string, assignerDepartment: string, text: string) => ({
+			taskId,
+			target,
+			assigner: "oldlead",
+			sender: "OldLead",
+			assignerDepartment,
+			text,
+			acceptedAt: now - 600_000,
+			started: { at: now - 600_000 },
+			cancellation: new AbortController(),
+		});
+		host.pending.set("t-padded", pending("t-padded", "w1", "fe", "delegated by the departed fe lead"));
+		host.pending.set("t-top", pending("t-top", "w2", "top", "delegated by the departed top lead"));
+		rt.tracker.begin("w1", "t-padded");
+		rt.tracker.observe("w1", { kind: "request_start" });
+		rt.tracker.begin("w2", "t-top");
+		rt.tracker.observe("w2", { kind: "request_start" });
+		rt.tracker.get("w1")!.lastEventAt = now - 400_000;
+		rt.tracker.get("w2")!.lastEventAt = now - 400_000;
+
+		// fe is vacant under eng, so l1 (not boss) acts as its supervisor and owns the departed fe lead's task.
+		expect(rt.armWaitBarrier("l1", { tasks: ["t-padded"], mode: "all" })).toMatchObject({
+			armed: true,
+			tracking: ["t-padded"],
+		});
+		rt.releaseWaitBarrier("l1", "interrupted", false);
+		expect(rt.armWaitBarrier("l1", { mode: "all" })).toMatchObject({ armed: true, tracking: ["t-padded"] });
+		rt.releaseWaitBarrier("l1", "interrupted", false);
+		expect(rt.armWaitBarrier("l1", { tasks: ["t-top"], mode: "all" })).toEqual({
+			armed: false,
+			skipped: true,
+			tracking: [],
+		});
+		expect(rt.findIdleStalledTargets("l1", { idleTimeoutMs: 300_000, now }).targets.map((t) => t.taskId)).toEqual([
+			"t-padded",
+		]);
+		expect(rt.formatActiveProgress("l1")).toContain("t-padded");
+		expect(rt.formatActiveProgress("l1")).not.toContain("t-top");
+
+		// top is a vacant top-level department, so boss acts as its supervisor and owns the departed top lead's task.
+		expect(rt.checkBossWait({ tasks: ["t-top"], mode: "all" }).allowed).toBe(true);
+		expect(rt.checkBossWait({ tasks: ["t-padded"], mode: "all" }).allowed).toBe(false);
+		expect(rt.armWaitBarrier("boss", { tasks: ["t-top"], mode: "all" })).toMatchObject({
+			armed: true,
+			tracking: ["t-top"],
+		});
+		rt.releaseWaitBarrier("boss", "interrupted", false);
+		expect(rt.armWaitBarrier("boss", { tasks: ["t-padded"], mode: "all" })).toEqual({
+			armed: false,
+			skipped: true,
+			tracking: [],
+		});
+		expect(rt.findIdleStalledTargets("boss", { idleTimeoutMs: 300_000, now }).targets.map((t) => t.taskId)).toEqual([
+			"t-top",
+		]);
+		expect(rt.formatActiveProgress("boss")).toContain("t-top");
+		expect(rt.formatActiveProgress("boss")).not.toContain("t-padded");
+
+		// A manager outside the vacancy chain keeps its narrow wait scope.
+		expect(rt.armWaitBarrier("om", { tasks: ["t-padded"], mode: "all" })).toEqual({
+			armed: false,
+			skipped: true,
+			tracking: [],
+		});
+		expect(rt.findIdleStalledTargets("om", { idleTimeoutMs: 300_000, now }).targets).toEqual([]);
+	} finally {
+		await rt.stopAndWait();
+	}
+});
+
+it("stall inspection treats a workflow inherited by a replacement manager as its own wait target", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-inherited-wf-stall-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "m2", codename: "Milo", role: "manager", department: "eng" }]);
+	saveTeam(paths, team);
+	const now = Date.now();
+	const wfId = "wf-inherited-run";
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows[wfId] = {
+			version: 3,
+			id: wfId,
+			name: "Inherited run gate",
+			owner: "m1",
+			ownerDepartment: "eng",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			entryNodes: ["gate"],
+			outputNodes: ["gate"],
+			status: "running",
+			nodes: {
+				gate: { id: "gate", kind: "run", state: "running", pipe: "summary", activations: 1, updatedAt: now, run: ["true"] },
+			},
+			nodeOrder: ["gate"],
+			edges: [],
+			edgeStates: Object.create(null),
+			edgeSeq: 0,
+			activitySeq: 1,
+			createdAt: now,
+			roundStartedAt: now,
+			updatedAt: now,
+		};
+		markDirty();
+	});
+	const rt = new StewardRuntime({ cwd: dir, idleCoalesceMs: 0, deliverToBoss: () => true, onChange: () => {}, onWarning: () => {} });
+	const wakes: Array<{ name: string; text: string }> = [];
+	try {
+		rt.pool.insert = async (name, text) => {
+			wakes.push({ name, text });
+			return "";
+		};
+		rt.pool.say = async () => {};
+		rt.tracker.observe("m2", { kind: "waiting", generation: 1 } as RackEvent);
+		rt.checkWaitStalls();
+		expect(
+			wakes.filter((w) => w.name === "m2" && w.text.includes("WAIT OVER")),
+			"the inherited running workflow keeps m2's wait alive instead of an orphan WAIT OVER wake",
+		).toEqual([]);
 	} finally {
 		await rt.stopAndWait();
 	}

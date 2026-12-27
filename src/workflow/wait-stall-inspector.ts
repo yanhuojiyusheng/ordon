@@ -14,6 +14,7 @@ import type { GraphWorkflowRecord } from "./graph-model.js";
 import { readWorkflowLedgerDegraded } from "./graph-store.js";
 import type { AssignedTaskRecord, QueuedTask, ReloadWaitState, ReloadWaitingMember } from "./runtime-types.js";
 import type { StatusTracker } from "./status.js";
+import { computeActorReadScope, managerOwnsDelegatedTask, type ActorReadScope } from "./wf-read-model.js";
 import {
 	detectWaitStalls,
 	resolveWaitSeconds,
@@ -290,10 +291,17 @@ export class WaitStallInspector {
 		for (const task of this.host.pending.values()) pendingTargets.add(task.target);
 		for (const wm of waitingByMember.values()) {
 			if (pendingTargets.has(wm.member)) continue;
+			const memberScope = computeActorReadScope(
+				this.host.team,
+				wm.member,
+				this.host.team.members[wm.member]?.role,
+			);
 			const hasSubordinateWork =
 				this.host.waitBarriers.has(wm.member) ||
 				this.host.hasActiveWorkflowForOwner(wm.member) ||
-				[...this.host.pending.values()].some((t) => t.assigner === wm.member);
+				[...this.host.pending.values()].some((t) =>
+					managerOwnsDelegatedTask(t, wm.member, memberScope.actingVacantDepts),
+				);
 			if (!hasSubordinateWork) continue;
 			void this.host.pool.restoreBareWait?.(wm.member, wm.remainingSeconds, wm.notifyHost).catch(() => {});
 		}
@@ -535,6 +543,7 @@ export class WaitStallInspector {
 		const targets = new Set<string>();
 		const bgSet = new Set(bgIds);
 		const canWaitApproval = Boolean(pendingApp && (owner === "boss" || pendingApp.applicant?.name === owner));
+		const ownerScope = this.ownerScopeOf(owner);
 		const explicitTargets =
 			barrier && barrier.mode === "all" && barrier.remaining.size > 0
 				? [...barrier.remaining]
@@ -572,7 +581,7 @@ export class WaitStallInspector {
 		const includeBg = !hasEventFilter || events!.has("bg_complete") || events!.has("bg_failed");
 		const includeApproval = !hasEventFilter || events!.has("approval");
 		if (includeMembers) {
-			for (const target of this.waitTargetsOf(owner)) targets.add(target);
+			for (const target of this.waitTargetsOf(owner, ownerScope)) targets.add(target);
 			for (const [wfId, fxState] of this.workflowEffectsInFlight) {
 				if (fxState.count > 0 && (fxState.owner === owner || owner === "boss")) {
 					targets.add(`__wf_fx__:${wfId}`);
@@ -580,7 +589,13 @@ export class WaitStallInspector {
 			}
 			for (const wf of Object.values(liveWorkflows)) {
 				if (wf.status !== "running") continue;
-				if (wf.owner === owner) {
+				const wfDept = (wf.ownerDepartment ?? "").trim();
+				const ownsWf =
+					wf.owner === owner ||
+					(owner === "boss"
+						? Boolean(wfDept && ownerScope.actingVacantDepts.has(wfDept))
+						: ownerScope.canOwnWorkflow(wf));
+				if (ownsWf) {
 					this.collectWorkflowStallTargets(wf.id, liveWorkflows, activeNodes, targets);
 					continue;
 				}
@@ -613,8 +628,13 @@ export class WaitStallInspector {
 		return [...targets];
 	}
 
+	/** Owner workflow/delegation scope, including boss-backed and manager-backed vacant departments. */
+	private ownerScopeOf(owner: string): ActorReadScope {
+		return computeActorReadScope(this.host.team, owner, this.host.team.members[owner]?.role);
+	}
+
 	/** Real member/boss wait targets used by visualization views (never emits synthetic `__bg__:` or `__approval__` nodes). */
-	private waitTargetsOf(owner: string): string[] {
+	private waitTargetsOf(owner: string, ownerScope: ActorReadScope = this.ownerScopeOf(owner)): string[] {
 		const targets = new Set<string>();
 		const barrier = this.host.waitBarriers.get(owner);
 		if (barrier && barrier.mode === "all" && barrier.remaining.size > 0) {
@@ -626,7 +646,11 @@ export class WaitStallInspector {
 		}
 		for (const job of this.host.pending.values()) {
 			const jobOwner = job.assigner || "boss";
-			if (jobOwner === owner && this.host.team.members[job.target]) targets.add(job.target);
+			const ownsJob =
+				owner === "boss"
+					? jobOwner === owner || managerOwnsDelegatedTask(job, owner, ownerScope.actingVacantDepts)
+					: managerOwnsDelegatedTask(job, owner, ownerScope.actingVacantDepts);
+			if (ownsJob && this.host.team.members[job.target]) targets.add(job.target);
 		}
 		for (const target of this.awaitingReplyTargets.get(owner) ?? []) {
 			if (target === "boss" || this.host.team.members[target]) targets.add(target);

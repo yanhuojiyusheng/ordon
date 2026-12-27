@@ -23,6 +23,7 @@ import type { TaskDependency, TaskDependencyBlock } from "../workflow/task-deps.
 import { normalizeVerificationLedgerLenient } from "../workflow/verification.ts";
 import { collectWorkflowVerificationIds } from "../workflow/settlement-summary.ts";
 import type { GetWfJsonVerificationRun } from "../workflow/wf-snapshot.ts";
+import { computeActorReadScope, managerOwnsDelegatedTask } from "../workflow/wf-read-model.ts";
 import { computeWorktreeContentDigest } from "../workflow/worktree-fingerprint.ts";
 import { projectRootFromStewardRoot } from "./member-cwd.ts";
 
@@ -842,11 +843,34 @@ export function isDelegatedDiskTask(
 	memberName: string,
 	actingVacantDepts: ReadonlySet<string>,
 ): boolean {
-	const target = typeof record.target === "string" ? record.target.trim() : "";
-	if (target === memberName) return false;
-	const assigner = typeof record.assigner === "string" ? record.assigner.trim() : "";
-	if (assigner === memberName) return true;
-	return typeof record.assignerDepartment === "string" && actingVacantDepts.has(record.assignerDepartment.trim());
+	return managerOwnsDelegatedTask(record, memberName, actingVacantDepts);
+}
+
+/**
+ * Manager wait ownership read from disk for the rack: the same `canOwnWorkflow` scope the host uses
+ * (direct owner, same-department inheritance after a manager replacement, and the acting-vacant backstop),
+ * plus delegated tasks matched through the canonical department key.
+ */
+export function readDiskManagerWaitOwnership(
+	stewardRoot: string,
+	memberName: string,
+	role: string,
+	diskTasks: readonly DiskTaskRecord[],
+): {
+	actingVacantDepts: Set<string>;
+	delegatedTasks: DiskTaskRecord[];
+	ownedWorkflows: GraphWorkflowRecord[];
+} {
+	if (role !== "manager") {
+		return { actingVacantDepts: new Set(), delegatedTasks: [], ownedWorkflows: [] };
+	}
+	const actorScope = computeActorReadScope(readDiskTeamJson(stewardRoot), memberName, role);
+	const actingVacantDepts = actorScope.actingVacantDepts;
+	return {
+		actingVacantDepts,
+		delegatedTasks: diskTasks.filter((record) => isDelegatedDiskTask(record, memberName, actingVacantDepts)),
+		ownedWorkflows: Object.values(readDiskWorkflows(stewardRoot)).filter((wf) => actorScope.canOwnWorkflow(wf)),
+	};
 }
 
 /** Read running `bg_task` IDs owned by `ownerName` directly from `<stewardRoot>/bg-tasks.json` (strip-types safe, non-blocking). */
