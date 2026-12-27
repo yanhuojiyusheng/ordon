@@ -113,7 +113,7 @@ it("receipts use the codename, not the internal name", async () => {
 		},
 	});
 	runtime.start();
-	await hireApproved(runtime, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
+	await hireApproved(runtime, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
 	expect(runtime.codenameOf("w1"), `codenameOf should return the codename, got ${runtime.codenameOf("w1")}`).toBe("Alex");
 	expect(runtime.codenameOf("nobody"), "unknown members should fall back to name").toBe("nobody");
 	runtime.stop();

@@ -273,7 +273,7 @@ it("empty-team bootstrap gate: self-created root task/plan/hire pass, while disp
 	expect(planned.ok && planned.taskId === rootTask.taskId, `in an empty team the Boss-created root task and plan must pass: ${JSON.stringify(planned)}`).toBeTruthy();
 
 	// First-batch hire joins directly within maxTeamSize and unblocks the gate immediately
-	const asked = await runtime.hire([{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
+	const asked = await runtime.hire([{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
 	expect(asked.ok && asked.status === "admitted" && !runtime.pendingApproval(), "the first batch within maxTeamSize joins directly with no pending approval").toBeTruthy();
 	expect(runtime.blockedByDraft(), "after the first batch is registered the gate passes").toBe(undefined);
 	runtime.setTask("next new task");

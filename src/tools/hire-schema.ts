@@ -17,7 +17,7 @@ export const HIRE_ROLE_DESCRIPTION = 'Default "worker" (see Roles in system prom
 export const HIRE_POOLS_DESCRIPTION = "Create or expand homogeneous leaf pools in one call";
 
 export const HIRE_DEPARTMENTS_DESCRIPTION =
-	"Create or expand functional (sub-)departments with a manager, new staff, and/or seated existingMembers in one call";
+	'Create or expand functional (sub-)departments in one call (e.g. [{ name: "delivery", manager: { name: "m1", cloneFrom: "boss" }, members: [{ name: "w1" }] }]; supports existingMembers and temporary: true)';
 
 function makeBaseIdentityFields(describe: boolean, scope: HireToolScope) {
 	const d = (description: string) => (describe ? { description } : {});
@@ -106,7 +106,7 @@ export const bossHireParametersSchema = Type.Object({
 				),
 				department: Type.Optional(
 					Type.String({
-						description: "Existing department name (omit for boss-direct; use departments[] to create sub-departments)",
+						description: "Existing department name to top up (omit for boss-direct; use departments[] to create a new department with a manager)",
 					}),
 				),
 			}),
@@ -301,6 +301,12 @@ export function flattenHireParams(
 			};
 		}
 		const dept = scope === "boss" ? (m as NonNullable<BossHireParams["members"]>[number]).department : undefined;
+		if (scope === "boss" && m.role === "manager" && !dept?.trim()) {
+			return {
+				ok: false,
+				message: `Refused: role "manager" on "${m.name}" requires a department; create a department in one call via hire({ departments: [{ name, manager: { name: "${m.name}", cloneFrom: "boss" }, members: [...] }] }).`,
+			};
+		}
 		inputs.push({
 			name: m.name,
 			...(m.codename !== undefined ? { codename: m.codename } : {}),

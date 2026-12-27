@@ -33,6 +33,7 @@
 
 ### Fixed
 
+- Fixed `hire` silently accepting two invalid department states (`src/team/department.ts`, `src/tools/hire-schema.ts`): hiring `role: "manager"` without a `department` now fails closed with one-call `hire({ departments: [...] })` guidance, and opening a brand-new department (even with a single worker) now always requires a `manager` in the same batch while still permitting managerless top-ups of existing departments.
 - Fixed cycle-only workflow entry inference (`src/workflow/graph-compiler.ts`) picking a 0-token `{ run }` gate as `entryNodes` when JSON object keys are sorted alphabetically (e.g. `{ check: { run }, repair: { target } }` with `["repair -> check (always)", "check -> repair (fail, max=2)"]`): `sourceComponentEntryNodes` now resolves the non-`run` target of bounded failure edges leaving `run` gates as the entry unless the `run` gate is explicitly declared as the source of the SCC's first bounded failure edge.
 - Fixed member/manager `wait()` being silently cancelled when paired with non-terminal tools (e.g. `plan` + `board` + `wait`) in the same assistant turn (`src/rack/rack.ts`, `src/rack/rack-protocol.ts`): `session.agent.finishTurn` now ends the turn cleanly when `entry.wait` is armed and no sibling tool errored (matching terminal `deliver`), preventing a spurious follow-up `turn_start` from wiping `entry.wait` and falsely failing the active workflow step with `"Step turn ended without calling deliver."`, while `flushPendingSteers(..., "turn_end")` also clears `entry.wait` if a steer arrives during the batch.
 

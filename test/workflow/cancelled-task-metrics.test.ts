@@ -282,7 +282,7 @@ it("cancelled-metrics/crash-rehydrated-suspended: cancelling a crash-recovered t
 	const { dir, paths } = freshProject("cancel-crash-rehydrated");
 	try {
 		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-		await hireApproved(rt1, [{ name: "lead", codename: "Lead", role: "manager" }]);
+		await hireApproved(rt1, [{ name: "lead", codename: "Lead", role: "manager", department: "eng" }]);
 		rt1.stop();
 
 		const now = Date.now();

@@ -1231,8 +1231,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		const dir = freshGitRepo("temp-recall-member-marker");
 		const rt = makeRuntime(dir);
 		const seed = await rt.hire([
-			{ name: "perm_anchor", codename: "Anchor", role: "worker", department: "" },
-			{ name: "temp_fix", codename: "TempFix", role: "manager", department: "", temporary: true },
+			{ name: "temp_fix", codename: "TempFix", role: "worker", department: "", temporary: true },
 		]);
 		expect(seed.ok, seed.message).toBe(true);
 		const boundDirs = new Map<string, string>();
@@ -1240,32 +1239,24 @@ describe("Temporary members and temporary task-force departments", () => {
 			if (cwd) boundDirs.set(member, cwd);
 		};
 		rt.pool.runTask = async (member) => {
-			if (member === "perm_anchor") {
+			if (member === "temp_fix") {
 				const wtDir = boundDirs.get(member) ?? dir;
 				writeFileSync(join(wtDir, "app.ts"), "export const v = 3;\n", "utf8");
 				gitIn(wtDir, "add", "app.ts");
-				gitIn(wtDir, "commit", "-m", "anchor fix");
+				gitIn(wtDir, "commit", "-m", "temp fix");
 			}
 			return { status: "done", text: "done" };
 		};
 
-		let bg: ReturnType<typeof rt.runBgTask> | undefined;
-		const anchorTask = await rt.createTask("perm_anchor", "Patch app.ts", "temp_fix", undefined, { isolate: true });
-		rt.pool.runTask = async (member) => {
-			if (member === "perm_anchor") {
-				const wtDir = boundDirs.get(member) ?? dir;
-				writeFileSync(join(wtDir, "app.ts"), "export const v = 3;\n", "utf8");
-				gitIn(wtDir, "add", "app.ts");
-				gitIn(wtDir, "commit", "-m", "anchor fix");
-				// Start the hold bg_task while anchorTask is still active (before delivery freezes its worktree).
-				bg = rt.runBgTask("temp_fix", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "hold", taskId: anchorTask.taskId }, 1);
-			}
-			return { status: "done", text: "done" };
-		};
-		const mgrTask = await rt.createTask("temp_fix", "Coordinate background work", "boss");
+		const fixTask = await rt.createTask("temp_fix", "Patch app.ts", "boss", undefined, { isolate: true });
 		await rt.settlePending(5_000);
-		expect(bg?.ok, bg?.text).toBe(true);
-		const fin = await rt.finishTask("boss", mgrTask.taskId, { outcome: "done" });
+		// Cancel the isolated task while keeping its unmerged worktree, then finish a second non-isolated task
+		// so temp_fix triggers `[temp hold]` on the unmerged worktree.
+		const cancelFix = await rt.finishTask("boss", fixTask.taskId, { outcome: "cancelled" });
+		expect(cancelFix.ok, cancelFix.message).toBe(true);
+		const noteTask = await rt.createTask("temp_fix", "Summarize patch", "boss");
+		await rt.settlePending(5_000);
+		const fin = await rt.finishTask("boss", noteTask.taskId, { outcome: "done" });
 		expect(fin.ok, fin.message).toBe(true);
 		expect(fin.message).toContain("[temp hold]");
 		expect(loadTeam(rt.paths).members.temp_fix?.autoReleasePending).toBe(true);
@@ -1276,8 +1267,8 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(recalled.ok, recalled.message).toBe(true);
 		expect(loadTeam(rt.paths).members.temp_fix?.autoReleasePending).toBeUndefined();
 
-		// Settling an unrelated worktree triggers the deferred-release sweep; a stale hold marker would purge the recalled temp manager here.
-		const merged = await rt.settleWorktree(anchorTask.taskId, "merge");
+		// Settling the unmerged worktree triggers the deferred-release sweep; a stale hold marker would purge the recalled temp member here.
+		const merged = await rt.settleWorktree(fixTask.taskId, "merge");
 		expect(merged.ok, merged.message).toBe(true);
 		const after = loadTeam(rt.paths);
 		expect(after.members.temp_fix).toBeDefined();

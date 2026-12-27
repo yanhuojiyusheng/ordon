@@ -178,7 +178,8 @@ it("departments: multiple members entering a new department require a manager, w
 	]);
 	expect(!many.ok, "multiple members entering a new department without a manager must be rejected").toBeTruthy();
 	expect(/manager/.test(reasonOf(many)), `the rejection reason should name the missing manager: ${reasonOf(many)}`).toBeTruthy();
-	expect(checkDepartments(team, [{ name: "w1", role: "worker", department: "ops" }]).ok, "a single member entering a new department should pass").toBeTruthy();
+	expect(!checkDepartments(team, [{ name: "w1", role: "worker", department: "ops" }]).ok, "even a single member opening a new department without a manager must be rejected").toBeTruthy();
+	expect(!checkDepartments(team, [{ name: "m1", role: "manager", department: "" }]).ok, "a manager without a department must be rejected").toBeTruthy();
 	expect(checkDepartments(team, [{ name: "boss-up", role: "worker", department: "" }]).ok, "boss-direct members are exempt from department rules").toBeTruthy();
 	expect(!checkDepartments(team, [{ name: "w9", role: "worker", department: "general" }]).ok, "general is no longer a valid department name").toBeTruthy();
 // Enrollment (runtime-roster / authz) only passes through checkDepartments, so it must share the same name validation as department creation:
@@ -188,8 +189,8 @@ it("departments: multiple members entering a new department require a manager, w
 		expect(!guard.ok, `an illegal department name ${JSON.stringify(bad)} must be rejected before joining the roster`).toBeTruthy();
 		expect(reasonOf(guard).length, "the rejection reason must not be empty").toBeGreaterThan(0);
 	}
-	expect(checkDepartments(team, [{ name: "w1", role: "worker", department: " 产品 体验 " }]).ok, "a valid department name (with spaces) should pass after trimming").toBeTruthy();
-	expect(checkDepartments(team, [{ name: "w1", role: "worker", department: "部".repeat(24) }]).ok, "24 characters is the valid upper limit").toBeTruthy();
+	expect(checkDepartments(team, [{ name: "m1", role: "manager", department: " 产品 体验 " }]).ok, "a valid department name (with spaces) should pass after trimming").toBeTruthy();
+	expect(checkDepartments(team, [{ name: "m1", role: "manager", department: "部".repeat(24) }]).ok, "24 characters is the valid upper limit").toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
 });
 
@@ -502,7 +503,7 @@ it("M8: a worker joining a new department does not become its manager, and repor
 // Hiring only workers into a department that does not exist yet: the department is created "manager vacant", and workers do not stand in as acting leads
 // (the old implementation grabbed the first person through the door as the lead, so its reports went to itself).
 // A single-person batch may enter a department that does not exist yet (hire the workers first, boss appoints the manager later).
-	expect(checkDepartments(team, [{ name: "w1", role: "worker", department: "docs" }]).ok, "a single member entering a new department should pass").toBeTruthy();
+	expect(!checkDepartments(team, [{ name: "w1", role: "worker", department: "docs" }]).ok, "even a single member opening a new department without a manager must be rejected").toBeTruthy();
 // Multi-person batches require a manager.
 	const noManager = checkDepartments(team, [
 		{ name: "w1", role: "worker", department: "ops" },

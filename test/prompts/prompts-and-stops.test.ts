@@ -250,7 +250,7 @@ it("prompts: hiring with a persona persists it to agents/<name>.md and writes it
 		origBindRole(name, role, prompt, identity as never);
 	}) as unknown as typeof runtime.pool.bindRole;
 	const res = await hireApproved(runtime, [
-		{ name: "r1", codename: "Riley", role: "reviewer", department: "review", persona: "Focus on concurrency races and missed error handling." },
+		{ name: "r1", codename: "Riley", role: "reviewer", department: "", persona: "Focus on concurrency races and missed error handling." },
 	]);
 	expect(res.ok, `hire should succeed: ${res.message}`).toBeTruthy();
 	const file = join(runtime.paths.agents, "r1.md");

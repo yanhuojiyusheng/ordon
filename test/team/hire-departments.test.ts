@@ -640,3 +640,57 @@ it("hire({ pools }) rejects pool name colliding with a same-batch new member cod
 		rt.stop();
 	}
 });
+
+it("hire fails closed on departmentless managers and managerless new departments while still allowing top-ups of existing departments", async () => {
+	const dir = makeTempDir("steward-hire-dept-guard-");
+	const paths = stewardPaths(dir);
+	const rt = makeRuntime(dir, { approve: true });
+	try {
+		const bossTool = createBossHireTool(() => rt);
+
+		// 1) Manager without a department in members[] must be refused cleanly with departments[] guidance.
+		const strayMgr = await bossTool.execute(
+			"stray-mgr",
+			{ members: [{ name: "m0", codename: "M0", role: "manager" }] },
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(strayMgr.isError).toBe(true);
+		expect(textOf(strayMgr)).toContain("departments:");
+		expect(Object.keys(loadTeam(paths).members)).toEqual([]);
+
+		// 2) Opening a brand-new department with 1 staff member and no manager must be refused (no vacant new dept).
+		const vacantNew = await bossTool.execute(
+			"vacant-new-dept",
+			{ departments: [{ name: "eng", members: [{ name: "w1", codename: "Ada" }] }] },
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(vacantNew.isError).toBe(true);
+		expect(textOf(vacantNew)).toContain("must include a manager");
+		expect(loadTeam(paths).departments).toEqual([]);
+
+		// 3) Opening a new department WITH a manager succeeds, and topping up that existing department without repeating manager succeeds.
+		const created = await bossTool.execute(
+			"valid-new-dept",
+			{ departments: [{ name: "eng", manager: { name: "m1", codename: "Mia" }, members: [{ name: "w1", codename: "Ada" }] }] },
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(created.isError, textOf(created)).toBeFalsy();
+		const topup = await bossTool.execute(
+			"valid-topup",
+			{ departments: [{ name: "eng", members: [{ name: "w2", codename: "Bo" }] }] },
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(topup.isError, textOf(topup)).toBeFalsy();
+		expect(Object.keys(loadTeam(paths).members).sort()).toEqual(["m1", "w1", "w2"]);
+	} finally {
+		rt.stop();
+	}
+});

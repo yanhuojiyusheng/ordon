@@ -97,7 +97,7 @@ it("gate: during empty-team bootstrap write/edit are blocked, the first hired ba
 	});
 	expect(rootTask.taskId && !runtime.canEditFiles(), "before the first batch is registered the self-created root task keeps file writes blocked").toBeTruthy();
 
-	const hiredFirst = await runtime.hire([{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
+	const hiredFirst = await runtime.hire([{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
 	expect(hiredFirst.ok && hiredFirst.status === "admitted", "first batch within maxTeamSize joins directly without approval").toBeTruthy();
 	expect(runtime.blockedFromEditing(), "after the first batch is registered file edits pass").toBe(undefined);
 	expect(runtime.canEditFiles(), "canEditFiles must be true after the first batch is registered").toBeTruthy();
@@ -719,7 +719,7 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 	};
 	const hired = await hireTool.execute(
 		"h1",
-		{ members: [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }] },
+		{ members: [{ name: "w1", codename: "Alex", role: "worker", department: "" }] },
 		undefined,
 		undefined,
 		ctx,
@@ -755,13 +755,13 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 		opened++;
 		return choices[1];
 	};
-	await hookOf(handlers, "cmd:steward")("hire w2:Mia --部门 docs", ctx);
+	await hookOf(handlers, "cmd:steward")("hire w2:Mia", ctx);
 	expect(opened === 0 && loadTeam(paths).members.w2, "growing an existing team to 2 members registers directly with no popup").toBeTruthy();
 	const largerBatch = Array.from({ length: 8 }, (_, i) => `w${i + 3}`).join(" ");
-	await hookOf(handlers, "cmd:steward")(`hire ${largerBatch} --部门 docs`, ctx);
+	await hookOf(handlers, "cmd:steward")(`hire ${largerBatch}`, ctx);
 	expect(opened === 0 && loadTeam(paths).members.w3, "growing the team to 10 within maxTeamSize registers directly with no popup").toBeTruthy();
 	const overCapBatch = Array.from({ length: 21 }, (_, i) => `w${i + 11}`).join(" ");
-	await hookOf(handlers, "cmd:steward")(`hire ${overCapBatch} --部门 docs`, ctx);
+	await hookOf(handlers, "cmd:steward")(`hire ${overCapBatch}`, ctx);
 	expect(opened === 0 && !loadTeam(paths).members.w11, "a batch exceeding maxTeamSize is hard-rejected with no popup").toBeTruthy();
 	const finishWfTool = toolOf(handlers, "tool:finish_wf");
 	expect(finishWfTool && !handlers.has("tool:finish") && !handlers.has("tool:finish_task"), "the extension closes work through finish_wf only and no longer registers finish / finish_task").toBeTruthy();
@@ -772,7 +772,7 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 /**
  * Start a fake pi carrying the real extension, purely to drive the hire subcommand via `cmd:steward` (following plan-gate's existing driving style).
  */
-async function hireHarness(tag: string) {
+async function hireHarness(tag: string, seedDepts: readonly string[] = ["docs", "AI Infra", "AI"]) {
 	const { default: install } = __load1;
 	const handlers = new Map<string, Handler>();
 	const heard: string[] = [];
@@ -794,7 +794,11 @@ async function hireHarness(tag: string) {
 	// Preseed one direct manager: with a non-empty team, "fewer than 10 members after hiring" needs no approval (a first batch on an empty team always needs approval and would strand the case on the dialog).
 	const baseTeam = loadTeam(paths);
 	const w0 = { name: "w0", codename: "Stan", role: "manager", department: "", persona: "", createdAt: new Date().toISOString() } as unknown as Member;
-	saveTeam(paths, { ...baseTeam, members: { ...baseTeam.members, w0 } });
+	saveTeam(paths, {
+		...baseTeam,
+		departments: seedDepts.map((name) => ({ name, manager: "", members: [] })),
+		members: { ...baseTeam.members, w0 },
+	});
 	const ctx: HookCtx = {
 		cwd: dir,
 		hasUI: false,
@@ -849,7 +853,7 @@ async function hireHarness(tag: string) {
 }
 
 it("hire params: a multi-word department name must not silently hire a ghost member (P1)", async () => {
-	const h = await hireHarness("hire-dept-space");
+	const h = await hireHarness("hire-dept-space", []);
 	await h.hire("w1:Alex --部门 AI Infra");
 	const last = h.heard.at(-1) ?? "";
 	expect(last.includes("contains a space"), `a multi-word department name must produce an actionable hint: ${last}`).toBeTruthy();

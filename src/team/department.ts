@@ -771,6 +771,12 @@ export function checkDepartments(
 			if (rawParent) {
 				return { ok: false, reason: "Refused: parentDepartment cannot be set without department" };
 			}
+			if (entry.role === "manager") {
+				return {
+					ok: false,
+					reason: `member "${entry.name}" has role "manager" without a department; create a department in one call via hire({ departments: [{ name, manager: { name: "${entry.name}", cloneFrom: "boss" }, members: [...] }] }).`,
+				};
+			}
 			continue;
 		}
 		// Entry points (runtime-roster / authz) only go through here, so they must share the same name validation as department creation:
@@ -949,12 +955,10 @@ export function checkDepartments(
 			}
 			continue;
 		}
-		// A single worker in the whole batch: allowed for standing departments (they become the department's first member and boss fills the manager post later).
-		const solo = pending.length === 1;
-		if (!hasManager && !solo) {
+		if (!hasManager) {
 			return {
 				ok: false,
-				reason: `new department "${dept}" must include a manager (role: "manager") in the same batch: a department without a manager cannot receive reports and nobody runs it; alternatively leave department blank so the member reports directly to boss`,
+				reason: `new department "${dept}" must include a manager (role: "manager") in the same batch: a department without a manager cannot receive reports and nobody runs it; use hire({ departments: [{ name: "${dept}", manager: { name, cloneFrom: "boss" }, members: [...] }] }), or leave department blank so the member reports directly to boss`,
 			};
 		}
 	}
