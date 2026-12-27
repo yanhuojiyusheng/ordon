@@ -21,6 +21,10 @@
   - Asserts bit-for-bit equality between the landed `HEAD^{tree}` and the verified `snapshotMeta.treeSha` before recording `landings` provenance, cleanly rolling back with `git reset --hard` on any mismatch, preserving atomic commits and `Steward-Unit:` trailers, and automatically cleaning up the consumed `snap-*` worktree on success;
   - Enriches `worktree({ action: "snapshot" })` receipts and structured `details` with `commits`, `resultTree`, `status`, `conflicts`, and the exact `worktree({ action: "merge", snapshotId })` closeout hint for department snapshots.
 
+### Changed
+
+- Reordered `create_wf` tool descriptions (`src/tools/wf-schema.ts`) and shared Boss/Manager workflow prompts (`src/prompts/wf-controls.md`, `src/prompts/boss.md`, `src/prompts/manager.md`) around a **Plan → Graph → Adapt** cognitive ladder with zero API changes: leads immediately with the minimal 2-node `{ run }` graph (`{ nodes: { work, check: { run } }, edges: "work -> check" }`) as the basic operation, followed by `work -> evaluate`, fail-back loops, parallel & join / composite departments, demoting the 1-node `{ target, goal }` shortcut behind graph patterns, and emphasizing in-flight modification via `update_wf` without rebuilding.
+
 ## [0.8.12] - 2026-12-27
 
 ### New Features

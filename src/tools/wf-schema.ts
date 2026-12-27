@@ -656,13 +656,20 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 	const noun = scope === "boss" ? "one-shot workflow(s)" : "department workflow(s)";
 	const shortcutNote =
 		scope === "boss"
-			? 'for root (target="boss") or standalone 1-hop dispatch'
-			: "for standalone 1-hop dispatch (direct report/department/peer/pool)";
+			? 'root (target="boss") or standalone 1-hop dispatch'
+			: "standalone 1-hop dispatch (direct report/department/peer/pool)";
 	const snippetPrefix = scope === "boss" ? "Launch/rework workflows" : "Launch/rework department workflows";
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {
-		description: `[model-only] Launch ${noun} or rework/reshape a returned wfId (round N+1 on its wt/<wfId>). Two exclusive forms: (1) graph workspace { nodes, edges?, output?, presets? } (no "owner"/"boss" nodes) — disconnected subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>; use disconnected nodes for parallel write departments), while connected graphs (serial stages, multi-input joins, pass/fail branches, 0-token { run } gates, and max=1..5 bounded cycles) share one wt/<wfId> with 0 superior wake-ups. Reuse repeated Agent defaults/shared instructions via presets + nodes[id].use (works with fresh graphs, rework, and fromWfId clones without affecting { run }/{ join } or other nodes). Any node target may be a member, pool, or whole department whose manager sub-orchestrates inside wt/<wfId>, e.g. { nodes: { produce: { target: "department-a", goal: "Produce and integrate the requested result." }, evaluate: { target: "evaluation-pool", goal: "Independently evaluate the result.", independent: true } }, edges: ["produce -> evaluate", "evaluate -> produce (fail, max=2)"] }; (2) 1-node shortcut { target, goal, ... } ${shortcutNote}.`,
-		promptSnippet: `${snippetPrefix}: { nodes, edges, presets? } graph (parallel subgraphs, composite dept nodes, joins, branches, { run } gates & bounded loops) or { target, goal } shortcut${snippetTail}.`,
+		description:
+			`[model-only] Launch ${noun} as a { nodes, edges?, output?, presets? } graph (default; no "owner"/"boss" nodes; connected nodes share one wt/<wfId> with 0 superior wake-ups; amend mid-flight via update_wf without rebuilding) or rework a returned wfId (round N+1 on wt/<wfId>). ` +
+			`Patterns: ` +
+			`(1) work -> check ({ run } gate): { nodes: { work: { target: "A", goal: "..." }, check: { run: "..." } }, edges: "work -> check" }; ` +
+			`(2) work -> evaluate & (3) fail-back loop (any node target may be a member, pool, or whole department sub-orchestrating inside wt/<wfId>): { nodes: { produce: { target: "department-a", goal: "Produce and integrate the requested result." }, evaluate: { target: "evaluation-pool", goal: "Independently evaluate the result.", independent: true } }, edges: ["produce -> evaluate", "evaluate -> produce (fail, max=2)"] }; ` +
+			`(4) parallel & join: disjoint subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>; use for parallel write departments), or fan-in via "{a, b} -> merge" / { join: "all"|"any"|K, cancelRest?, onFail? }; ` +
+			`(5) 1-node shortcut { target, goal, ... } only for ${shortcutNote}; ` +
+			`(6) advanced: bounded loops (max=1..5, failFast/drain), presets + nodes[id].use (works with fresh graphs, rework, and fromWfId clones without affecting { run }/{ join } or other nodes), refs ("wf-xxx#id"), and preview: true.`,
+		promptSnippet: `${snippetPrefix}: default { nodes, edges } graph (work->check { run }, work->eval, fail-back loops, parallel/join, composite depts, presets) or 1-node { target, goal } shortcut${snippetTail}; adapt mid-flight via update_wf.`,
 	};
 }
 

@@ -208,11 +208,12 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		expect(md).toContain("auto-resets");
 		expect(md).toContain("independent: true");
 		expect(md).toContain("{ run }");
-		expect(md).toContain("Each manual hop burns a full turn");
+		expect(md).toContain("Plan → Graph → Adapt");
 		expect(md).toContain("auto-pipe");
-		expect(md).toContain("draft -> polish");
-		expect(md).toContain("<wfId>[/node|#ref] -> next");
+		expect(md).toContain("work -> check");
+		expect(md).toContain("<wfId>[/node|#id]");
 		expect(md).toContain("work -> check -> eval");
+		expect(md).toContain("Adapt mid-flight");
 		expect(md).toContain("context-aware");
 		expect(md).toContain("zero-bias");
 		expect(md).not.toContain("rework_task");
@@ -226,9 +227,19 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 	expect(nodeProps.target?.description).toContain("internal sub-workflows");
 	for (const scope of ["boss", "member"] as const) {
 		const docs = createWfToolDocs(scope);
-		expect(docs.description).toContain('target: "department-a"');
-		expect(docs.description).toContain('target: "evaluation-pool"');
-		expect(docs.description).toContain("evaluate -> produce (fail, max=2)");
+		const d = docs.description;
+		const iCheck = d.indexOf('edges: "work -> check"');
+		const iEval = d.indexOf('target: "department-a"');
+		const iLoop = d.indexOf("evaluate -> produce (fail, max=2)");
+		const iParallel = d.indexOf("parallel & join");
+		const iShortcut = d.indexOf("1-node shortcut");
+		expect(iCheck).toBeGreaterThan(-1);
+		expect(iEval).toBeGreaterThan(iCheck);
+		expect(iLoop).toBeGreaterThan(iEval);
+		expect(iParallel).toBeGreaterThan(iLoop);
+		expect(iShortcut).toBeGreaterThan(iParallel);
+		expect(d).toContain('target: "evaluation-pool"');
+		expect(d).toContain("amend mid-flight via update_wf");
 	}
 	expect(nodeProps.goal?.description).toBeTruthy();
 	expect(nodeProps.writeScope?.description).toBeTruthy();

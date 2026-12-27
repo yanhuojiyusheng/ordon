@@ -1,4 +1,6 @@
-- **`create_wf` topology**: Each manual hop burns a full turn — encode handoffs in `{ nodes, edges }` (no `owner`/`boss`), dispatch ready work on idle capacity before `wait()`, **auto-pipe** outputs/fail verdicts. Use `{ target, goal }` only for {{singleShortcutScope}}:
-  - **Parallel & composite**: Disjoint subgraphs → parallel `wfId`s (disjoint `writeScope`, incl. write depts); nodes may target `<dept>` (`produce(<dept>) -> eval(<pool>, independent)`, orchestrating in `wt/<wfId>`).
-  - **Chains & loops**: `draft -> polish`; `"{p1, p2} -> synth"`; `{ join: "all"|"any"|K, cancelRest?, onFail? }`; `<wfId>[/node|#ref] -> next` / `refs`; `{ run }` (`work -> check -> eval`, `"{check, eval} -> work (fail, max=2, failFast|drain)"`; slow: `bg_task`).
-  - **Adapt**: `update_wf` amends `nodes`/`addEdges`/`removeEdges`/`extendCycles` or `target` (on repeated failure, split or escalate `target` to `<dept>` keeping `wt/<wfId>`); `wfId` reworks; `fromWfId` clones; `presets`+`use` shares defaults.
+- **Plan → Graph → Adapt**: Plan first (`plan` ≥3 steps; `preview: true` for complex graphs). Default to `{ nodes, edges }` (no `owner`/`boss`) — auto-pipes on `wt/<wfId>` with 0 hops; dispatch ready work on idle capacity before `wait()`:
+  1. **Check/eval**: `work -> check` (`{ run }`), `work -> eval`, `work -> check -> eval`.
+  2. **Fail-back**: `"{check, eval} -> work (fail, max=2, failFast|drain)"` (slow: `bg_task`).
+  3. **Parallel/join**: Disjoint subgraphs → parallel `wfId`s (disjoint `writeScope`, depts); `"{a, b} -> synth"` / `{ join: "all"|"any"|K, cancelRest?, onFail? }`; `<dept>` (`produce(<dept>) -> eval(<pool>, independent)`).
+  4. **Shortcut**: `{ target, goal }` only for {{singleShortcutScope}}.
+- **Adapt mid-flight**: `update_wf` amends nodes/`refs`/`edges`/`extendCycles` or `target` (on repeated failure, split or escalate `target` to `<dept>` keeping `wt/<wfId>`); `wfId` reworks; `fromWfId` clones; `presets`+`use`; `<wfId>[/node|#id]` refs.
