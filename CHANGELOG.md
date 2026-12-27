@@ -44,6 +44,7 @@
 - Suspending or dissolving an empty department is now refused while undelivered handover messages remain in it.
 - If a persona file cannot be written, hiring now completes with a warning and uses the built-in role prompt.
 - Resuming no longer reports tasks owned by another foreground session as this session's retry failures.
+- Fixed `resume` skipping this session's crashed on-disk tasks when the shared pause snapshot lists only another foreground session's tasks (`src/workflow/pause-controller.ts`): the recovery call now receives this session's resumable ledger tasks alongside the shared snapshot ids, so one resume recovers both snapshot and crashed on-disk tasks, leaves foreign tasks untouched and unrepeated, keeps the foreign ids for orphaned-claim cleanup, and no longer falsely reports the skipped task as awaiting retry.
 - Member and manager waits with an idle timeout now correctly wake the waiting member when the watched work stops making progress, including after a reload.
 - Replacement managers can now wait on inherited workflows, and managers covering vacant departments can wait on delegated work there.
 - Newly created named teams now keep their snapshotted configuration isolated from later global or project config edits and from corrupt lower-layer files, while hand-written team config still inherits them.

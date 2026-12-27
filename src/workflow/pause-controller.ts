@@ -610,8 +610,15 @@ export class PauseController {
 		const ownSavedTasks = savedTasks.filter(ownedByThisSession);
 		const beforePending = new Set(this.host.pending.keys());
 		// The recovery layer already filters its pending set by `sessionId`, so passing the shared snapshot only wakes this session's own tasks
-		// (and keeps the foreign ids visible to the orphaned-claim cleanup).
-		const resumedTasks = this.host.resumeTasksCore(savedTasks.length > 0 ? savedTasks : undefined);
+		// (and keeps the foreign ids visible to the orphaned-claim cleanup). This session's crashed on-disk tasks must ride along: a shared
+		// snapshot written by another foreground may list none of ours, and filtering by its ids alone would skip them for this round.
+		let recoveryTasks: ReloadTask[] | undefined;
+		if (savedTasks.length > 0) {
+			const byId = new Map<string, ReloadTask>();
+			for (const task of [...savedTasks, ...diskTasks]) if (!byId.has(task.taskId)) byId.set(task.taskId, task);
+			recoveryTasks = [...byId.values()];
+		}
+		const resumedTasks = this.host.resumeTasksCore(recoveryTasks);
 		const resumedMemberSet = new Set<string>();
 		for (const [taskId, task] of this.host.pending) {
 			if (!beforePending.has(taskId)) resumedMemberSet.add(task.target);
@@ -621,9 +628,11 @@ export class PauseController {
 		// and would also treat a `queued` failure as already resumed and drop it.
 		// The in-memory fallback is only needed without a sessionId: with a sessionId, `resumeOne`'s failure branch has already left the snapshot in tasks.json,
 		// and writing another copy back would make the next `resumeWork` resume the same task twice.
-		// `attempted` is the set of tasks this round actually attempted to resume: this session's snapshot entries, or the on-disk session
-		// fallback when the snapshot holds none of ours. Another foreground session's tasks are left untouched for that session.
-		const attempted = ownSavedTasks.length > 0 ? ownSavedTasks : diskTasks;
+		// `attempted` is the set of tasks this round actually attempted to resume: this session's snapshot entries plus its crashed on-disk
+		// tasks (the on-disk fallback when the snapshot holds none of ours). Another foreground session's tasks are left untouched for that session.
+		const attemptedById = new Map<string, ReloadTask>();
+		for (const task of [...ownSavedTasks, ...diskTasks]) if (!attemptedById.has(task.taskId)) attemptedById.set(task.taskId, task);
+		const attempted = [...attemptedById.values()];
 		const retryTasks = attempted.filter((task) => !this.host.pending.has(task.taskId) && this.host.isCurrentTask(task) && this.ledgerLive(task));
 		// Tasks still live in the ledger but owned by another foreground session: report them by true ownership instead of as our retry failures.
 		const foreignTasks = savedTasks.filter(

@@ -12,7 +12,8 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pauseStateFile } from "../../src/project/paths.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { buildTeam, freshGitProject, runtimeInternals, stubPool } from "./_ledger-fixture.ts";
+import type { ReloadTask } from "../../src/workflow/runtime-types.ts";
+import { appendLedger, buildTeam, freshGitProject, runSnapshot, runtimeInternals, stubPool, type RuntimeInternals } from "./_ledger-fixture.ts";
 
 /** A runtime whose member turn stays "running" until `release()` is called, so the team has real work to pause. */
 function makeBusyRuntime(dir: string, sessionId: string) {
@@ -46,13 +47,33 @@ function makeBusyRuntime(dir: string, sessionId: string) {
 	return { runtime, release: () => release(), started: () => startedRunTask, isRunning: () => runningTurn };
 }
 
-async function busyTeam(dir: string, sessionId: string, prompt: string) {
+async function busyTeam(dir: string, sessionId: string, prompt: string, target = "w1") {
 	const entry = makeBusyRuntime(dir, sessionId);
 	const runtime = entry.runtime;
-	const task = await runtime.createTask("w1", prompt);
+	const task = await runtime.createTask(target, prompt);
 	// Wait until the turn really runs (otherwise pauseWork would answer "all members are idle, nothing to pause").
 	for (let i = 0; i < 2_000 && !entry.started(); i += 1) await new Promise((r) => setImmediate(r));
 	return { runtime, release: entry.release, isRunning: entry.isRunning, taskId: task.taskId };
+}
+
+/** Stub a runtime's turn so resumed tasks stay in flight until `release()`, recording that a turn really started. */
+function holdResumedTurns(runtime: RuntimeInternals): { started: () => boolean; release: () => void } {
+	let release = () => {};
+	const hold = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let started = false;
+	runtime.pool.runTask = async (_target, _prompt, _timeoutMs, signal) => {
+		started = true;
+		if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+		const onAbort = () => release();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		await hold;
+		signal?.removeEventListener("abort", onAbort);
+		if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+		return { status: "done", text: "resumed turn finished" };
+	};
+	return { started: () => started, release: () => release() };
 }
 
 it("a foreground that read a pause drops it once the owning foreground resumes (the file is the truth, memory is only a snapshot)", async () => {
@@ -511,4 +532,123 @@ it("a third foreground resuming a cross-foreground pause does not count other se
 	expect(resumedB.ok && resumedB.resumedTasks === 1, `b resumes its own task: ${JSON.stringify(resumedB)}`).toBe(true);
 	a.release();
 	releaseB();
+});
+
+it("a foreign-only shared pause snapshot still recovers this session's crashed on-disk task in one resume", async () => {
+	const fixture = freshGitProject("pause-foreign-only-disk-own");
+	buildTeam(fixture);
+
+	// This session crashed while its task was in flight: only the ledger row survives, no runtime pending owns it.
+	appendLedger(fixture.paths, [
+		{
+			taskId: "t-own-crashed",
+			target: "w2",
+			assigner: "boss",
+			state: "active",
+			text: "work this session crashed on",
+			run: runSnapshot({ sessionId: "[REDACTED]" }),
+		},
+	]);
+
+	// Another foreground pauses its own running work: the shared pause snapshot lists only its foreign task.
+	const foreign = await busyTeam(fixture.dir, "sess-foreign-only", "work the other foreground pauses");
+	const foreignPaused = await foreign.runtime.pauseWork("foreign-only shared pause");
+	expect(foreignPaused.ok, `precondition: the foreign foreground pauses: ${JSON.stringify(foreignPaused)}`).toBe(true);
+	const snapshot = JSON.parse(readFileSync(pauseStateFile(fixture.paths), "utf8")) as { tasks?: Array<{ taskId?: string }> };
+	expect(snapshot.tasks?.map((t) => t.taskId), "precondition: the shared snapshot lists only the foreign task").toEqual([foreign.taskId]);
+
+	// This session's fresh runtime resumes the team-wide pause: it must recover its own crashed disk task at once, leave the
+	// foreign task untouched, and not claim anything is still awaiting retry.
+	const own = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "[REDACTED]", deliverToBoss: () => {} }));
+	stubPool(own);
+	const turns = holdResumedTurns(own);
+	own.start();
+	expect(own.isPaused, "precondition: the shared pause is visible to this session").toBe(true);
+	expect(own.hasPausedTasks(), "precondition: the crashed disk task awaits resume").toBe(true);
+
+	const resumed = await own.resumeWork();
+	expect(resumed.ok, `the resume succeeds: ${JSON.stringify(resumed)}`).toBe(true);
+	expect(resumed.resumedTasks, `one resume recovers this session's crashed disk task: ${JSON.stringify(resumed)}`).toBe(1);
+	expect(resumed.message, "the recovered task must not be reported as awaiting retry").not.toMatch(/awaiting retry/);
+	expect(resumed.message, "the retry instruction must be gone").not.toMatch(/run resume again/);
+	expect(resumed.message, "the report must still name the foreign task's true owner").toMatch(/another foreground session/);
+	for (let i = 0; i < 300 && !turns.started(); i += 1) await new Promise((r) => setTimeout(r, 10));
+	expect(turns.started(), "the crashed task's turn really restarts").toBe(true);
+	expect(own.pending.has("t-own-crashed"), "the crashed task is in flight in this runtime").toBe(true);
+	expect(own.pending.has(foreign.taskId), "the foreign task must not be taken over").toBe(false);
+	expect(own.hasPausedTasks(), "nothing of this session is left awaiting another resume").toBe(false);
+	expect(existsSync(pauseStateFile(fixture.paths)), "the team-wide pause switch is cleared for everyone").toBe(false);
+
+	// The foreign foreground still recovers its own task itself.
+	const foreignResumed = await foreign.runtime.resumeWork();
+	expect(foreignResumed.ok && foreignResumed.resumedTasks === 1, `the foreign foreground resumes its own task: ${JSON.stringify(foreignResumed)}`).toBe(true);
+	turns.release();
+	foreign.release();
+});
+
+it("one resume recovers this session's snapshot task and crashed disk task while leaving a foreign task untouched", async () => {
+	const fixture = freshGitProject("pause-own-foreign-disk-mix");
+	buildTeam(fixture);
+
+	// Both foregrounds run a task; this session pauses its own first, then the foreign foreground pauses its own:
+	// the shared snapshot lists one own + one foreign task.
+	const ownBefore = await busyTeam(fixture.dir, "[REDACTED]", "own paused work");
+	const foreign = await busyTeam(fixture.dir, "sess-mix-foreign", "foreign paused work", "w2");
+	expect((await ownBefore.runtime.pauseWork("own pause")).ok, "precondition: this session pauses its own task").toBe(true);
+	expect((await foreign.runtime.pauseWork("foreign pause")).ok, "precondition: the foreign foreground pauses its own task").toBe(true);
+	const snapshot = JSON.parse(readFileSync(pauseStateFile(fixture.paths), "utf8")) as { tasks?: Array<{ taskId?: string }> };
+	expect(
+		snapshot.tasks?.map((t) => t.taskId).sort(),
+		"precondition: the snapshot holds one own and one foreign task",
+	).toEqual([ownBefore.taskId, foreign.taskId].sort());
+
+	// The crashed task lives only in the ledger (not in the shared snapshot).
+	appendLedger(fixture.paths, [
+		{
+			taskId: "t-mix-crashed",
+			target: "w2",
+			assigner: "boss",
+			state: "active",
+			text: "crashed disk work",
+			run: runSnapshot({ sessionId: "[REDACTED]" }),
+		},
+	]);
+	// Simulate this session's previous process having exited: release its task-session lock before the fresh runtime takes over.
+	ownBefore.runtime.stop();
+
+	const own = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "[REDACTED]", deliverToBoss: () => {} }));
+	stubPool(own);
+	const turns = holdResumedTurns(own);
+	const passedIds: Array<readonly string[] | undefined> = [];
+	const rawOwn = own as unknown as { resumeTasksCore: (interrupted?: readonly ReloadTask[]) => number };
+	const originalResume = rawOwn.resumeTasksCore.bind(rawOwn);
+	rawOwn.resumeTasksCore = (interrupted) => {
+		passedIds.push(interrupted ? interrupted.map((task) => task.taskId) : undefined);
+		return originalResume(interrupted);
+	};
+	own.start();
+	expect(own.isPaused, "precondition: the shared pause is visible to this session").toBe(true);
+	expect(own.hasPausedTasks(), "precondition: own snapshot task and crashed disk task await resume").toBe(true);
+
+	const resumed = await own.resumeWork();
+	expect(resumed.ok, `the resume succeeds: ${JSON.stringify(resumed)}`).toBe(true);
+	expect(resumed.resumedTasks, `one resume recovers both of this session's tasks: ${JSON.stringify(resumed)}`).toBe(2);
+	expect(resumed.message, "nothing may be reported as awaiting retry").not.toMatch(/awaiting retry/);
+	expect(resumed.message, "the retry instruction must be gone").not.toMatch(/run resume again/);
+	expect(resumed.message, "the report must still name the foreign task's true owner").toMatch(/another foreground session/);
+	expect(
+		passedIds[0],
+		"the recovery call must keep the foreign id for orphaned-claim cleanup while adding the crashed disk task",
+	).toEqual(expect.arrayContaining([ownBefore.taskId, foreign.taskId, "t-mix-crashed"]));
+	for (let i = 0; i < 300 && own.pending.size < 2; i += 1) await new Promise((r) => setTimeout(r, 10));
+	expect(own.pending.has(ownBefore.taskId), "the own snapshot task is in flight").toBe(true);
+	expect(own.pending.has("t-mix-crashed"), "the crashed disk task is in flight").toBe(true);
+	expect(own.pending.has(foreign.taskId), "the foreign task must not be taken over").toBe(false);
+	expect(own.pending.size, "no task is duplicated").toBe(2);
+	expect(own.hasPausedTasks(), "nothing of this session is left awaiting another resume").toBe(false);
+
+	const foreignResumed = await foreign.runtime.resumeWork();
+	expect(foreignResumed.ok && foreignResumed.resumedTasks === 1, `the foreign foreground resumes its own task: ${JSON.stringify(foreignResumed)}`).toBe(true);
+	turns.release();
+	foreign.release();
 });
