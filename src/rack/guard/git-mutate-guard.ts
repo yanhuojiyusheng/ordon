@@ -953,3 +953,60 @@ export function containsSharedGitCommonDirMutateCommand(
 		parsedProgram,
 	);
 }
+
+const ISOLATED_SANDBOX_GIT_WRITE_SUBCOMMANDS = new Set([
+	"add",
+	"commit",
+	"cherry-pick",
+	"revert",
+	"merge",
+	"rebase",
+	"am",
+]);
+
+function gitSubcommandWritesIsolatedGitObjects(
+	sub: string | undefined,
+	subArgs: readonly string[],
+): { mutates: boolean } {
+	if (!sub) return { mutates: false };
+	const lower = sub.toLowerCase();
+	if (!ISOLATED_SANDBOX_GIT_WRITE_SUBCOMMANDS.has(lower)) return { mutates: false };
+	if (lower === "add" && subArgs.some((a) => a === "-n" || a === "--dry-run")) {
+		return { mutates: false };
+	}
+	if (lower === "commit" && subArgs.some((a) => a === "--dry-run")) {
+		return { mutates: false };
+	}
+	return { mutates: true };
+}
+
+/**
+ * Detect `git add` / `git commit` / `git cherry-pick` / `git merge` / `git rebase` / `git revert` / `git am`
+ * targeting the isolated project worktree when running inside the Linux `bwrap` sandbox (where shared
+ * `.git/objects` and `.git/refs/heads` are intentionally mounted read-only). Commands targeting external
+ * `/tmp` repositories (e.g. `git -C /tmp/fixture add . && git -C /tmp/fixture commit`) are ignored.
+ */
+export function containsIsolatedGitCommitCommand(
+	command: string,
+	baseCwd: string,
+	repoRoot?: string,
+	depth = 0,
+	parsedProgram?: ShellProgram,
+): boolean {
+	return scanProjectGitMutations(
+		command,
+		baseCwd,
+		repoRoot,
+		depth,
+		gitSubcommandWritesIsolatedGitObjects,
+		(words) =>
+			words.some((w, i) => {
+				const lower = w.toLowerCase();
+				return (
+					ISOLATED_SANDBOX_GIT_WRITE_SUBCOMMANDS.has(lower) &&
+					gitSubcommandWritesIsolatedGitObjects(lower, words.slice(i + 1)).mutates
+				);
+			}),
+		parsedProgram,
+	);
+}

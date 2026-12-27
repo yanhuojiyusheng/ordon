@@ -6,10 +6,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
 	checkWorktreeToolCall,
 	containsCrossWorktreeWriteCommand,
+	containsIsolatedGitCommitCommand,
 	formatDeliveredFrozenBlockReason,
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 	WORKTREE_DELIVERED_FROZEN_BLOCK_REASON,
 	WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON,
+	WORKTREE_SANDBOX_GIT_COMMIT_BLOCK_REASON,
 	worktreeTaskIdFromCwd,
 } from "../../src/rack/worktree-guard.ts";
 import { copyTemplateRepoInto } from "../helpers/fixture.ts";
@@ -498,5 +500,56 @@ describe("worktree-guard: post-deliver task worktree freeze", () => {
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	it("intercepts direct git add/commit inside kernelWorktreeSandbox with worktree({ action: 'commit' }) guidance while sparing dry-runs and /tmp fixtures", () => {
+		const { repo, ownWt, deptWt } = createWorktreeFixture();
+		for (const cwd of [ownWt, deptWt]) {
+			for (const cmd of [
+				"git add README.md",
+				'git commit -m "fix: bug"',
+				"git cherry-pick HEAD",
+				"git merge master",
+				"git rebase master",
+			]) {
+				expect(containsIsolatedGitCommitCommand(cmd, cwd, repo), cmd).toBe(true);
+				expect(
+					checkWorktreeToolCall(
+						{ toolName: "bash", input: { command: cmd } },
+						cwd,
+						{ isolated: true, repoRoot: repo, role: "worker", kernelWorktreeSandbox: true },
+					),
+					cmd,
+				).toEqual({ block: true, reason: WORKTREE_SANDBOX_GIT_COMMIT_BLOCK_REASON });
+			}
+			for (const allowed of [
+				"git status",
+				"git diff",
+				"git log -5 --oneline",
+				"git add --dry-run .",
+				"git add -n README.md",
+				"git commit --dry-run",
+				'git -C /tmp/unit-test-fixture add . && git -C /tmp/unit-test-fixture commit -m "init"',
+				'cd /tmp/unit-test-fixture && git add . && git commit -m "init"',
+			]) {
+				expect(containsIsolatedGitCommitCommand(allowed, cwd, repo), allowed).toBe(false);
+				expect(
+					checkWorktreeToolCall(
+						{ toolName: "bash", input: { command: allowed } },
+						cwd,
+						{ isolated: true, repoRoot: repo, role: "worker", kernelWorktreeSandbox: true },
+					),
+					allowed,
+				).toBeUndefined();
+			}
+		}
+		// Without kernelWorktreeSandbox (degraded non-bwrap platforms), local git commit inside own worktree stays allowed.
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "bash", input: { command: 'git commit -m "local"' } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker", kernelWorktreeSandbox: false },
+			),
+		).toBeUndefined();
 	});
 });

@@ -92,6 +92,7 @@ export {
 
 export {
 	checkpointWorktreeCommit,
+	commitWorktreeChanges,
 	currentBranch,
 	findUnresolvedMergeConflicts,
 	hasActiveGitMergeConflict,
@@ -109,6 +110,7 @@ export {
 	shouldIsolateTask,
 	shouldKeepWorktree,
 	worktreeChangeState,
+	type CommitWorktreeChangesResult,
 } from "./worktree/git-ops.js";
 
 export {

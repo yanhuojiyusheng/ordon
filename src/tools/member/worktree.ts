@@ -5,12 +5,18 @@ import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const managerParameters = Type.Object({
-	action: Type.Enum(["list", "show", "snapshot", "init", "merge", "sync", "drop", "prune"], {
+	action: Type.Enum(["list", "show", "snapshot", "init", "commit", "merge", "sync", "drop", "prune"], {
 		description:
-			"list=dept worktrees, show=diffs or integration conflict preview, snapshot=materialize clean combined checkout (snap-*) for bg_task verification, init=create dept worktree, merge=merge sub-dept branch or verified sub-dept snap-* snapshot into dept branch (use finish_wf for wf-*), sync=pull latest baseline into own dept-* (omit id) or idle dept wf-* worktree(s), drop=remove snapshot/scratch/orphan, prune=clean stale/idle snapshots",
+			"list=dept worktrees, show=diffs or integration conflict preview, snapshot=materialize clean combined checkout (snap-*) for bg_task verification, init=create dept worktree, commit=create a host-proxied git commit on your own dept-* or bound wf-* worktree (sandboxes mount shared .git read-only), merge=merge sub-dept branch or verified sub-dept snap-* snapshot into dept branch (use finish_wf for wf-*), sync=pull latest baseline into own dept-* (omit id) or idle dept wf-* worktree(s), drop=remove snapshot/scratch/orphan, prune=clean stale/idle snapshots",
 	}),
-	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, snap-*, or scratch-* (show/snapshot/merge/sync/drop; sync omits id for own dept-*)" })),
+	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, snap-*, or scratch-* (show/snapshot/commit/merge/sync/drop; sync/commit omit id for own bound worktree or dept-*)" })),
 	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/snapshot/sync/drop only)" })),
+	message: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: 'commit: git commit message (required for action: "commit"; redacted automatically)',
+		}),
+	),
 	snapshotId: Type.Optional(
 		Type.String({
 			description:
@@ -60,15 +66,22 @@ const managerParameters = Type.Object({
 });
 
 const workerParameters = Type.Object({
-	action: Type.Enum(["list", "show", "create", "drop"], {
-		description: "list=your worktrees, show=diffs, create=scratch worktree in own folder (max 2/task), drop=delete own scratch worktree",
+	action: Type.Enum(["list", "show", "create", "commit", "drop"], {
+		description:
+			"list=your worktrees, show=diffs, create=scratch worktree in own folder (max 2/task), commit=create a host-proxied git commit on your own active task or scratch worktree (sandboxes mount shared .git read-only; omit files to commit all project changes or pass files for atomic per-unit commits), drop=delete own scratch worktree",
 	}),
 	id: Type.Optional(
 		Type.String({
-			description: "Target worktree id: wf-* or scratch-* (show/drop; create auto-binds single active write task)",
+			description: "Target worktree id: wf-* or scratch-* (show/commit/drop; create and commit auto-bind single active write task)",
 		}),
 	),
 	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop)" })),
+	message: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: 'commit: git commit message (required for action: "commit"; redacted automatically)',
+		}),
+	),
 	...worktreeShowFields,
 	tag: Type.Optional(Type.String({ description: "create: short lowercase label (default exp1/exp2)" })),
 	from: Type.Optional(Type.String({ description: "create: starting git ref or SHA (default current HEAD)" })),
@@ -87,9 +100,9 @@ export function createMemberWorktreeTool(
 			exposure: "model-only",
 			executionMode: "sequential",
 			description:
-				"[model-only] Manage this department's main branch (init/sync/sub-dept merge), inspect worktree diffs (list/show), materialize combined verification snapshots (snapshot -> snap-*), and clean snapshots/scratch/orphan worktrees (drop/prune; never drop valid unmerged changes). For wf-* pipelines use finish_wf.",
+				"[model-only] Manage this department's main branch (init/commit/sync/sub-dept merge), inspect worktree diffs (list/show), materialize combined verification snapshots (snapshot -> snap-*), and clean snapshots/scratch/orphan worktrees (drop/prune; never drop valid unmerged changes). For wf-* pipelines use finish_wf.",
 			promptSnippet:
-				"Manage department branch (init/sync/sub-dept merge), inspect diffs / build verification snapshot (list/show/snapshot), or clean snapshots/stale worktrees (use finish_wf for wf-*).",
+				"Manage department branch (init/commit/sync/sub-dept merge), inspect diffs / build verification snapshot (list/show/snapshot), or clean snapshots/stale worktrees (use finish_wf for wf-*).",
 			parameters: managerParameters,
 			async execute(_id, params) {
 				const action = params.action;
@@ -99,15 +112,24 @@ export function createMemberWorktreeTool(
 						'worktree no longer accepts "finish" or "items"; use finish_wf({ wfId / items, merge: true }) to merge and settle workflows.',
 					);
 				}
+				if (action !== "commit" && params.message !== undefined) {
+					return refused('worktree message is only supported with action: "commit".');
+				}
 				if (
 					action !== "show" &&
-					(params.files !== undefined ||
-						params.include !== undefined ||
+					action !== "commit" &&
+					params.files !== undefined
+				) {
+					return refused('worktree files is only supported with action: "show" or action: "commit".');
+				}
+				if (
+					action !== "show" &&
+					(params.include !== undefined ||
 						params.offset !== undefined ||
 						params.limit !== undefined ||
 						params.integration !== undefined)
 				) {
-					return refused('worktree files, include, offset, limit, and integration are only supported with action: "show".');
+					return refused('worktree include, offset, limit, and integration are only supported with action: "show".');
 				}
 				const allowsStrategyOrUnits =
 					action === "merge" || action === "snapshot" || (action === "show" && params.integration === true);
@@ -141,6 +163,14 @@ export function createMemberWorktreeTool(
 				}
 				if (snapshotParam !== undefined && (singleParam !== undefined || batchParam !== undefined)) {
 					return refused("worktree cannot combine snapshotId with id or ids; pass snapshotId alone.");
+				}
+				if (action === "commit") {
+					if (batchParam !== undefined) {
+						return refused('worktree commit only accepts a single id (not batch ids).');
+					}
+					if (!params.message?.trim()) {
+						return refused('worktree commit requires a non-empty message (e.g. worktree({ action: "commit", message: "fix(...): ..." })).');
+					}
 				}
 				if (action === "merge" && batchParam !== undefined) {
 					return refused(
@@ -206,7 +236,8 @@ export function createMemberWorktreeTool(
 						...(snapshotParam ? { snapshotId: snapshotParam } : {}),
 						...(action === "show" && params.integration === true ? { integration: true } : {}),
 						...(action === "show" && params.detail ? { detail: params.detail } : {}),
-						...(action === "show" && params.files !== undefined ? { files: params.files } : {}),
+						...((action === "show" || action === "commit") && params.files !== undefined ? { files: params.files } : {}),
+						...(action === "commit" && params.message?.trim() ? { message: params.message.trim() } : {}),
 						...(action === "show" && showInclude !== undefined ? { include: showInclude } : {}),
 						...(action === "show" && params.offset !== undefined ? { offset: params.offset } : {}),
 						...(action === "show" && params.limit !== undefined ? { limit: params.limit } : {}),
@@ -235,8 +266,8 @@ export function createMemberWorktreeTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"[model-only] Inspect your own worktrees or manage personal scratch worktrees in your member folder (drop scratch checkouts when done; keep final deliverables in your main task worktree; never run raw `git worktree` in bash).",
-		promptSnippet: "Inspect your worktrees or create/drop personal scratch worktrees (list/show/create/drop).",
+			"[model-only] Inspect your own worktrees, create host-proxied commits on your isolated branch (`commit`, since sandboxes mount shared `.git` read-only), or manage personal scratch worktrees in your member folder (drop scratch checkouts when done; keep final deliverables in your main task worktree; never run raw `git worktree` in bash).",
+		promptSnippet: "Inspect worktrees, commit on your isolated branch, or create/drop personal scratch worktrees (list/show/commit/create/drop).",
 		parameters: workerParameters,
 		async execute(_id, params) {
 			const action = params.action;
@@ -248,11 +279,25 @@ export function createMemberWorktreeTool(
 			if (singleParam !== undefined && batchParam !== undefined) {
 				return refused("worktree cannot combine id and ids in the same call; pick one.");
 			}
+			if (action !== "commit" && params.message !== undefined) {
+				return refused('worktree message is only supported with action: "commit".');
+			}
+			if (action !== "show" && action !== "commit" && params.files !== undefined) {
+				return refused('worktree files is only supported with action: "show" or action: "commit".');
+			}
 			if (
 				action !== "show" &&
-				(params.files !== undefined || params.include !== undefined || params.offset !== undefined || params.limit !== undefined)
+				(params.include !== undefined || params.offset !== undefined || params.limit !== undefined)
 			) {
-				return refused('worktree files, include, offset, and limit are only supported with action: "show".');
+				return refused('worktree include, offset, and limit are only supported with action: "show".');
+			}
+			if (action === "commit") {
+				if (batchParam !== undefined) {
+					return refused('worktree commit only accepts a single id (not batch ids).');
+				}
+				if (!params.message?.trim()) {
+					return refused('worktree commit requires a non-empty message (e.g. worktree({ action: "commit", message: "fix(...): ..." })).');
+				}
 			}
 			const taskId = singleParam?.trim();
 			const taskIds = batchParam !== undefined ? dedupeWorktreeIds(batchParam) : undefined;
@@ -279,7 +324,8 @@ export function createMemberWorktreeTool(
 					...(taskId ? { taskId } : {}),
 					...(taskIds ? { taskIds } : {}),
 					...(action === "show" && params.detail ? { detail: params.detail } : {}),
-					...(action === "show" && params.files !== undefined ? { files: params.files } : {}),
+					...((action === "show" || action === "commit") && params.files !== undefined ? { files: params.files } : {}),
+					...(action === "commit" && params.message?.trim() ? { message: params.message.trim() } : {}),
 					...(action === "show" && showInclude !== undefined ? { include: showInclude } : {}),
 					...(action === "show" && params.offset !== undefined ? { offset: params.offset } : {}),
 					...(action === "show" && params.limit !== undefined ? { limit: params.limit } : {}),

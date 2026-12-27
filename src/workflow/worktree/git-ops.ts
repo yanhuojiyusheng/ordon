@@ -1,10 +1,11 @@
 import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { teamStateDirs } from "../../project/paths.js";
 import { redactCommandSecrets } from "../report.js";
 import {
 	dirtyProjectFiles,
 	git,
+	pendingReason,
 	pendingState,
 	PROJECT_PATHS,
 	splitNul,
@@ -537,6 +538,287 @@ export function checkpointWorktreeCommit(
 		};
 	}
 	return { ok: true, committed: true, head: headCommitOf(worktreePath) };
+}
+
+export type CommitWorktreeChangesResult =
+	| {
+			ok: true;
+			commit: string;
+			fullCommit: string;
+			filesCommitted: string[];
+			remainingDirty: string[];
+			remainingMore: number;
+			mergeCompleted?: boolean;
+	  }
+	| { ok: false; reason: string; reasonZh: string };
+
+const FORBIDDEN_COMMIT_PREFIXES = [".pi/steward", ".pi/steward-locks", ".git"];
+const FORBIDDEN_COMMIT_BASENAMES = new Set([".steward-tmp-owner.json"]);
+
+function normalizeCommitFilePaths(
+	worktreePath: string,
+	rawFiles: readonly string[],
+): { ok: true; files: string[] } | { ok: false; reason: string; reasonZh: string } {
+	const rootReal = canonicalDir(worktreePath);
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of rawFiles) {
+		const trimmed = String(raw ?? "").trim();
+		if (!trimmed) {
+			return {
+				ok: false,
+				reason: "commit files list contains an empty path.",
+				reasonZh: "提交文件列表中包含空路径。",
+			};
+		}
+		const resolved = isAbsolute(trimmed) ? resolve(trimmed) : resolve(rootReal, trimmed);
+		const rel = relative(rootReal, resolved).replace(/\\/g, "/").replace(/\/+$/, "");
+		if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
+			return {
+				ok: false,
+				reason: `commit path "${trimmed}" escapes the worktree (${worktreePath}).`,
+				reasonZh: `提交路径「${trimmed}」越出了当前工作树目录（${worktreePath}）。`,
+			};
+		}
+		if (rel.startsWith("-")) {
+			return {
+				ok: false,
+				reason: `invalid commit path "${trimmed}".`,
+				reasonZh: `无效的提交路径「${trimmed}」。`,
+			};
+		}
+		const segments = rel.split("/");
+		const last = segments.at(-1) ?? "";
+		const isForbidden =
+			FORBIDDEN_COMMIT_BASENAMES.has(last) ||
+			FORBIDDEN_COMMIT_PREFIXES.some((prefix) => rel === prefix || rel.startsWith(`${prefix}/`));
+		if (isForbidden) {
+			return {
+				ok: false,
+				reason: `refusing to commit internal Steward/Git state path "${rel}".`,
+				reasonZh: `拒绝提交 Steward/Git 内部状态路径「${rel}」。`,
+			};
+		}
+		if (!seen.has(rel)) {
+			seen.add(rel);
+			out.push(rel);
+		}
+	}
+	return { ok: true, files: out };
+}
+
+/**
+ * Create an explicit host-proxied commit inside a Steward-managed worktree (`wf-*`, `dept-*`, or `scratch-*`),
+ * allowing sandboxed workers and managers to make clean atomic commits on their own branch without ever opening
+ * shared `.git/objects` or `.git/refs` inside Linux `bwrap`.
+ */
+export function commitWorktreeChanges(
+	worktreePath: string,
+	message: string,
+	options: {
+		files?: readonly string[];
+		validateFiles?: (files: readonly string[], worktreePath: string) => string | undefined;
+	} = {},
+): CommitWorktreeChangesResult {
+	if (!worktreePath || !existsSync(worktreePath)) {
+		return {
+			ok: false,
+			reason: `worktree directory does not exist: ${worktreePath}`,
+			reasonZh: `工作树目录不存在：${worktreePath}`,
+		};
+	}
+	const integrity = verifyLinkedWorktreeGitIntegrity(worktreePath);
+	if (!integrity.ok) {
+		return {
+			ok: false,
+			reason: integrity.reason,
+			reasonZh: integrity.reasonZh,
+		};
+	}
+	const cleanMsg = redactCommandSecrets(message).trim();
+	if (!cleanMsg) {
+		return {
+			ok: false,
+			reason: "commit message cannot be empty.",
+			reasonZh: "提交说明不能为空。",
+		};
+	}
+
+	const pending = pendingState(worktreePath);
+	if (pending && pending.kind !== "merge") {
+		const reason = pendingReason(worktreePath, pending, false);
+		return { ok: false, reason: reason.en, reasonZh: reason.zh };
+	}
+
+	let normalizedFiles: string[] | undefined;
+	if (options.files !== undefined) {
+		if (options.files.length === 0) {
+			return {
+				ok: false,
+				reason: "files must contain at least one path (or omit files to commit all project changes).",
+				reasonZh: "files 至少需要包含一个文件路径（或省略 files 以提交全部项目改动）。",
+			};
+		}
+		const norm = normalizeCommitFilePaths(worktreePath, options.files);
+		if (!norm.ok) return norm;
+		normalizedFiles = norm.files;
+	}
+
+	if (pending?.kind === "merge") {
+		if (normalizedFiles) {
+			return {
+				ok: false,
+				reason: "cannot commit a subset of files while a sync merge is in progress; resolve conflicts and omit files to complete the merge commit.",
+				reasonZh: "同步合并进行中不能仅提交部分文件；请解决冲突后省略 files 完成合并提交。",
+			};
+		}
+		const check = findUnresolvedMergeConflicts(worktreePath);
+		if (check.unresolvedFiles.length > 0) {
+			const files = check.unresolvedFiles.join(", ");
+			return {
+				ok: false,
+				reason: `cannot complete pending sync merge: unresolved conflict markers remain in ${files}`,
+				reasonZh: `无法完成待决的同步合并：以下文件仍存在未解决的冲突标记：${files}`,
+			};
+		}
+		if (options.validateFiles) {
+			const dirty = dirtyProjectFiles(worktreePath);
+			if (!dirty.ok) {
+				return {
+					ok: false,
+					reason: "cannot verify dirty files before completing merge.",
+					reasonZh: "完成合并前无法校验待提交文件列表。",
+				};
+			}
+			const scopeErr = options.validateFiles(dirty.files, worktreePath);
+			if (scopeErr) return { ok: false, reason: scopeErr, reasonZh: scopeErr };
+		}
+		const added = git(worktreePath, ["add", "-A", "--", ...PROJECT_PATHS]);
+		if (!added.ok) {
+			return {
+				ok: false,
+				reason: `git add failed while completing merge: ${added.stderr}`,
+				reasonZh: `完成合并时 git add 失败：${added.stderr}`,
+			};
+		}
+		git(worktreePath, ["reset", "-q", "HEAD", "--", ...STATE_PATHSPECS]);
+		const committed = git(worktreePath, ["commit", "-m", cleanMsg]);
+		if (!committed.ok) {
+			return {
+				ok: false,
+				reason: `merge completion commit failed: ${committed.stderr || committed.stdout}`,
+				reasonZh: `完成合并提交失败：${committed.stderr || committed.stdout}`,
+			};
+		}
+		const fullCommit = headCommitOf(worktreePath) ?? "";
+		const filesOut = git(worktreePath, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", "HEAD"]);
+		const filesCommitted = filesOut.ok
+			? filesOut.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+			: [];
+		const rem = dirtyProjectFiles(worktreePath);
+		return {
+			ok: true,
+			commit: fullCommit.slice(0, 7) || "HEAD",
+			fullCommit,
+			filesCommitted,
+			remainingDirty: rem.ok ? rem.files : [],
+			remainingMore: rem.ok ? rem.more : 0,
+			mergeCompleted: true,
+		};
+	}
+
+	const dirtyBefore = dirtyProjectFiles(worktreePath);
+	if (!dirtyBefore.ok) {
+		return {
+			ok: false,
+			reason: "cannot read worktree status before commit.",
+			reasonZh: "提交前无法读取工作树状态。",
+		};
+	}
+	if (options.validateFiles) {
+		const pathsToCheck = normalizedFiles ?? dirtyBefore.files;
+		if (!normalizedFiles && dirtyBefore.more > 0) {
+			// Check the full porcelain list when dirtyProjectFiles truncated past its display cap.
+			const fullStatus = git(worktreePath, ["status", "--porcelain", "-z", "-uall", "--", ...PROJECT_PATHS]);
+			if (!fullStatus.ok) {
+				return {
+					ok: false,
+					reason: `cannot enumerate full dirty file list for writeScope validation: ${fullStatus.stderr}`,
+					reasonZh: `无法列出完整改动文件列表以校验 writeScope：${fullStatus.stderr}`,
+				};
+			}
+			const allPaths: string[] = [];
+			const tokens = fullStatus.stdout.split("\0");
+			for (let i = 0; i < tokens.length; i += 1) {
+				const tok = tokens[i]!;
+				if (!tok || tok.length < 4) continue;
+				const statusCode = tok.slice(0, 2);
+				const file = tok.slice(3);
+				if (file) allPaths.push(file);
+				if (statusCode.includes("R") || statusCode.includes("C")) {
+					const orig = tokens[i + 1];
+					if (orig) allPaths.push(orig);
+					i += 1;
+				}
+			}
+			const scopeErr = options.validateFiles(allPaths, worktreePath);
+			if (scopeErr) return { ok: false, reason: scopeErr, reasonZh: scopeErr };
+		} else {
+			const scopeErr = options.validateFiles(pathsToCheck, worktreePath);
+			if (scopeErr) return { ok: false, reason: scopeErr, reasonZh: scopeErr };
+		}
+	}
+
+	const pathspecs = normalizedFiles ?? [...PROJECT_PATHS];
+	const status = git(worktreePath, ["status", "--porcelain", "--", ...pathspecs]);
+	if (!status.ok) {
+		return {
+			ok: false,
+			reason: status.stderr || "cannot read worktree status",
+			reasonZh: status.stderr || "读不到 worktree 状态",
+		};
+	}
+	if (!status.stdout.trim()) {
+		return {
+			ok: false,
+			reason: normalizedFiles
+				? `nothing to commit in specified file(s): ${normalizedFiles.join(", ")}`
+				: "nothing to commit (working tree is clean).",
+			reasonZh: normalizedFiles
+				? `指定文件没有可提交的改动：${normalizedFiles.join(", ")}`
+				: "没有可提交的改动（工作区干净）。",
+		};
+	}
+	const added = git(worktreePath, ["add", "-A", "--", ...pathspecs]);
+	if (!added.ok) {
+		return {
+			ok: false,
+			reason: `git add failed: ${added.stderr}`,
+			reasonZh: `git add 失败：${added.stderr}`,
+		};
+	}
+	const committed = git(worktreePath, ["commit", "--only", "-m", cleanMsg, "--", ...pathspecs]);
+	if (!committed.ok) {
+		return {
+			ok: false,
+			reason: `commit failed: ${committed.stderr || committed.stdout}`,
+			reasonZh: `提交失败：${committed.stderr || committed.stdout}`,
+		};
+	}
+	const fullCommit = headCommitOf(worktreePath) ?? "";
+	const filesOut = git(worktreePath, ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]);
+	const filesCommitted = filesOut.ok
+		? filesOut.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+		: [];
+	const rem = dirtyProjectFiles(worktreePath);
+	return {
+		ok: true,
+		commit: fullCommit.slice(0, 7) || "HEAD",
+		fullCommit,
+		filesCommitted,
+		remainingDirty: rem.ok ? rem.files : [],
+		remainingMore: rem.ok ? rem.more : 0,
+	};
 }
 
 /** Generated cache files/directories that never count as ignored deliverables. */

@@ -921,7 +921,7 @@ export type RackEvent =
 			kind: "worktree";
 			requestId: string;
 			generation: number;
-			action: "list" | "show" | "snapshot" | "init" | "create" | "merge" | "sync" | "drop" | "prune";
+			action: "list" | "show" | "snapshot" | "init" | "create" | "commit" | "merge" | "sync" | "drop" | "prune";
 			taskId?: string;
 			taskIds?: string[];
 			snapshotId?: string;
@@ -933,6 +933,7 @@ export type RackEvent =
 			limit?: number;
 			tag?: string;
 			from?: string;
+			message?: string;
 			keepWorktree?: boolean;
 			commit?: string;
 			strategy?: "no-ff" | "linear";

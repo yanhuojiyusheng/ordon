@@ -465,7 +465,7 @@ const finishItemBossSchema = Type.Object({
 	),
 	summary: Type.Optional(Type.String()),
 	merge: Type.Optional(Type.Boolean()),
-	strategy: Type.Optional(Type.Enum(["squash", "no-ff"])),
+	strategy: Type.Optional(Type.Enum(["squash", "no-ff", "linear"])),
 	message: Type.Optional(Type.String()),
 });
 
@@ -496,8 +496,8 @@ export const bossFinishWfParametersSchema = Type.Object({
 	summary: Type.Optional(Type.String({ description: "Closing summary or cancellation reason" })),
 	merge: Type.Optional(Type.Boolean({ description: "done: merge each worktree into base branch and clean up" })),
 	strategy: Type.Optional(
-		Type.Enum(["squash", "no-ff"], {
-			description: "merge: root defaults to squash, nested dept is no-ff",
+		Type.Enum(["squash", "no-ff", "linear"], {
+			description: "merge: root defaults to squash (or linear to replay atomic commits linearly, or no-ff); nested dept is no-ff",
 		}),
 	),
 	message: Type.Optional(Type.String({ description: "merge: custom commit message on root branch" })),

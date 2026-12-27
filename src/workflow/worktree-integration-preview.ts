@@ -547,11 +547,11 @@ export function resolveIntegrationMergeTarget(
 	const isNested = canonicalizeDir(targetDir) !== canonicalizeDir(record.root);
 	// Nested targets always use the three-way --no-ff to keep the baseline; an explicit squash cannot satisfy that and must be
 	// refused before any git add/commit/merge or directory cleanup, so the user is never told "flattened" while it was silently changed.
-	if (isNested && options.strategy === "squash") {
+	if (isNested && (options.strategy === "squash" || options.strategy === "linear")) {
 		return {
 			ok: false,
-			reason: `nested department targets (${targetDir}) always use a --no-ff three-way merge to preserve sibling branch baselines; squash is not supported. Retry with --no-ff or without a strategy; isolation directory ${record.path} and branch ${record.branch} are untouched.`,
-			reasonZh: `嵌套部门目标（${targetDir}）固定使用 --no-ff 三路合并以保住并行兄弟分支基线，不支持 squash。请改用 --no-ff 或省略策略后重试；隔离目录 ${record.path} 与分支 ${record.branch} 均未改动。`,
+			reason: `nested department targets (${targetDir}) always use a --no-ff three-way merge to preserve sibling branch baselines; ${options.strategy} is not supported. Retry with --no-ff or without a strategy; isolation directory ${record.path} and branch ${record.branch} are untouched.`,
+			reasonZh: `嵌套部门目标（${targetDir}）固定使用 --no-ff 三路合并以保住并行兄弟分支基线，不支持 ${options.strategy}。请改用 --no-ff 或省略策略后重试；隔离目录 ${record.path} 与分支 ${record.branch} 均未改动。`,
 		};
 	}
 	return { ok: true, plan: { targetDir, isNested, strategy: isNested ? "no-ff" : (options.strategy ?? "squash") } };

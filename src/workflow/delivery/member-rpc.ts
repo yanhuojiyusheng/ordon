@@ -1,4 +1,6 @@
 import { existsSync } from "node:fs";
+import { findWriteScopeViolationPath } from "../../rack/guard/path-policy.js";
+import { formatWriteScopeBlockReason } from "../../rack/guard/reasons.js";
 import type { MemberRpcPayload, MemberRpcReply } from "../../rack/rack-protocol.js";
 import { authorize, locate } from "../../team/authz.js";
 import { withBoardLock } from "../../team/team.js";
@@ -532,6 +534,158 @@ async function handleWorkerWorktreeRequest(
 			},
 		};
 	}
+	if (event.action === "commit") {
+		if (event.taskIds !== undefined) {
+			return { ok: false, text: "Refused: worktree commit only accepts a single id (not batch ids)." };
+		}
+		const commitMsg = event.message?.trim() ?? "";
+		if (!commitMsg) {
+			return { ok: false, text: 'worktree commit requires a non-empty message (e.g. worktree({ action: "commit", message: "fix(...): ..." })).' };
+		}
+		host.reloadAssignedTasks();
+		const ownOpen = [...host.assignedTasks.values()].filter((t) => t.target === actor.name);
+		const activeWritable = ownOpen.filter((t) => t.state === "active" && !t.reportedDone && !t.readOnly);
+		const boundDir = host.worktrees.boundDirOf(actor.name);
+		const requestedId = event.taskId?.trim();
+		let targetRecord: WorktreeRecord | undefined;
+		let matchedTask: AssignedTaskRecord | undefined;
+
+		if (requestedId) {
+			const directRec = host.worktreeOf(requestedId);
+			if (directRec) {
+				targetRecord = directRec;
+			} else {
+				const byTask = ownOpen.find((t) => t.taskId === requestedId);
+				if (byTask) {
+					matchedTask = byTask;
+					const wtId = byTask.worktreeId ?? byTask.workflowId ?? byTask.taskId;
+					targetRecord = host.worktreeOf(wtId);
+				}
+			}
+			if (!targetRecord) {
+				return { ok: false, text: `Worktree not found: ${requestedId}` };
+			}
+			if (isSnapshotWorktree(targetRecord) || isDepartmentWorktree(targetRecord)) {
+				return { ok: false, text: `Refused: worktree ${targetRecord.taskId} cannot be committed by a worker.` };
+			}
+			if (isScratchWorktree(targetRecord)) {
+				if (targetRecord.owner !== actor.name) {
+					return { ok: false, text: `Refused: scratch worktree ${targetRecord.taskId} does not belong to you.` };
+				}
+				const ownerTask = targetRecord.ownerTaskId ? ownOpen.find((t) => t.taskId === targetRecord!.ownerTaskId) : undefined;
+				if (ownerTask && (ownerTask.reportedDone || ownerTask.state === "pending_review")) {
+					return { ok: false, text: `Refused: task ${ownerTask.taskId} is already delivered and frozen awaiting review.` };
+				}
+				matchedTask = ownerTask ?? (activeWritable.length === 1 ? activeWritable[0] : undefined);
+			} else {
+				matchedTask =
+					matchedTask ??
+					ownOpen.find(
+						(t) =>
+							t.worktreeId === targetRecord!.taskId ||
+							t.workflowId === targetRecord!.taskId ||
+							t.taskId === targetRecord!.taskId,
+					);
+				const isBoundToTarget = Boolean(boundDir && boundDir === targetRecord.path);
+				if (!matchedTask && !(isBoundToTarget && activeWritable.length === 1)) {
+					return { ok: false, text: `Refused: worktree ${targetRecord.taskId} is not bound to an active writable task of yours.` };
+				}
+				matchedTask = matchedTask ?? activeWritable[0];
+			}
+		} else {
+			if (boundDir) {
+				const boundRec = host
+					.worktreeList()
+					.find((w) => !isSnapshotWorktree(w) && !isDepartmentWorktree(w) && w.path === boundDir && existsSync(w.path));
+				if (boundRec) {
+					targetRecord = boundRec;
+					matchedTask =
+						ownOpen.find(
+							(t) =>
+								t.worktreeId === boundRec.taskId ||
+								t.workflowId === boundRec.taskId ||
+								t.taskId === boundRec.taskId,
+						) ?? (activeWritable.length === 1 ? activeWritable[0] : undefined);
+				}
+			}
+			if (!targetRecord) {
+				if (activeWritable.length === 1) {
+					matchedTask = activeWritable[0]!;
+					const wtId = matchedTask.worktreeId ?? matchedTask.workflowId ?? matchedTask.taskId;
+					targetRecord = host.worktreeOf(wtId);
+					if (!targetRecord) {
+						return {
+							ok: false,
+							text: `Refused: task ${matchedTask.taskId} has no isolated worktree to commit (if working in the main directory, let deliver/finish_wf handle it).`,
+						};
+					}
+				} else if (activeWritable.length === 0) {
+					const frozen = ownOpen.find((t) => t.state === "pending_review" || t.reportedDone);
+					if (frozen) {
+						return {
+							ok: false,
+							text: `Refused: task ${frozen.taskId} has already been delivered and is frozen awaiting review.`,
+						};
+					}
+					const ro = ownOpen.find((t) => t.readOnly);
+					if (ro) {
+						return { ok: false, text: `Refused: task ${ro.taskId} is read-only and cannot commit.` };
+					}
+					return { ok: false, text: "Refused: worktree commit requires an active writable task." };
+				} else {
+					const ids = activeWritable.map((t) => t.worktreeId ?? t.workflowId ?? t.taskId).join(", ");
+					return { ok: false, text: `Multiple active write tasks are open (${ids}); pass id explicitly to worktree({ action: "commit", id: "...", message: "..." }).` };
+				}
+			}
+		}
+
+		if (!isScratchWorktree(targetRecord)) {
+			if (!matchedTask) {
+				return { ok: false, text: `Refused: worktree ${targetRecord.taskId} is not associated with an active writable task of yours.` };
+			}
+			if (matchedTask.readOnly) {
+				return { ok: false, text: `Refused: task ${matchedTask.taskId} is read-only and cannot commit.` };
+			}
+			if (matchedTask.state !== "active" || matchedTask.reportedDone) {
+				return {
+					ok: false,
+					text: `Refused: task ${matchedTask.taskId} is ${matchedTask.reportedDone ? "already delivered and frozen awaiting review" : matchedTask.state}; commits are only allowed while the task is active.`,
+				};
+			}
+		}
+
+		const writeScope = !isScratchWorktree(targetRecord) ? matchedTask?.brief?.writeScope : undefined;
+		const validateFiles =
+			writeScope && writeScope.length > 0
+				? (files: readonly string[], wtPath: string): string | undefined => {
+						for (const file of files) {
+							const violated = findWriteScopeViolationPath(file, wtPath, writeScope, host.cwd);
+							if (violated) return formatWriteScopeBlockReason(violated, writeScope);
+						}
+						return undefined;
+					}
+				: undefined;
+		const rebindTaskIds = [matchedTask?.taskId, matchedTask?.workflowId].filter((id): id is string => Boolean(id));
+		const committed = host.commitWorktree(targetRecord.taskId, commitMsg, {
+			...(event.files !== undefined ? { files: event.files } : {}),
+			...(validateFiles ? { validateFiles } : {}),
+			...(rebindTaskIds.length > 0 ? { rebindTaskIds } : {}),
+		});
+		return {
+			ok: committed.ok,
+			text: modelText(committed),
+			details: {
+				action: "commit",
+				taskId: targetRecord.taskId,
+				...(committed.branch ? { branch: committed.branch } : {}),
+				...(committed.commit ? { commit: committed.commit } : {}),
+				...(committed.fullCommit ? { fullCommit: committed.fullCommit } : {}),
+				...(committed.filesCommitted ? { filesCommitted: committed.filesCommitted } : {}),
+				...(committed.remainingDirty ? { remainingDirty: committed.remainingDirty } : {}),
+				...(committed.mergeCompleted ? { mergeCompleted: true } : {}),
+			},
+		};
+	}
 	if (event.action === "drop") {
 		if (event.taskId !== undefined && event.taskIds !== undefined) {
 			return { ok: false, text: "Refused: worktree drop cannot combine taskId and taskIds in the same call." };
@@ -563,7 +717,7 @@ async function handleWorkerWorktreeRequest(
 	}
 	return {
 		ok: false,
-		text: `Refused: workers may only use worktree actions list, show, create, or drop (got "${event.action}").`,
+		text: `Refused: workers may only use worktree actions list, show, create, commit, or drop (got "${event.action}").`,
 	};
 }
 
@@ -692,6 +846,122 @@ export async function executeMemberWorktree(
 			ok: true,
 			text: `${ensured.message}${note}`,
 			details: { taskId: ensured.record.taskId, branch: ensured.record.branch, path: ensured.record.path },
+		};
+	}
+	if (event.action === "commit") {
+		if (event.taskIds !== undefined) {
+			return { ok: false, text: "Refused: worktree commit only accepts a single id (not batch ids)." };
+		}
+		const commitMsg = event.message?.trim() ?? "";
+		if (!commitMsg) {
+			return { ok: false, text: 'worktree commit requires a non-empty message (e.g. worktree({ action: "commit", message: "fix(...): ..." })).' };
+		}
+		host.reloadAssignedTasks();
+		const ownOpen = [...host.assignedTasks.values()].filter((t) => t.target === actor.name);
+		const boundDir = host.worktrees.boundDirOf(actor.name);
+		const deptWt = host.departmentWorktreeOf(dept);
+		const requestedId = event.taskId?.trim();
+		let targetRecord: WorktreeRecord | undefined;
+		let matchedTask: AssignedTaskRecord | undefined;
+
+		if (requestedId) {
+			const rec = host.worktreeOf(requestedId);
+			if (!rec) return { ok: false, text: `Worktree not found: ${requestedId}` };
+			if (isSnapshotWorktree(rec) || isScratchWorktree(rec)) {
+				return { ok: false, text: `Refused: cannot commit inside ${isSnapshotWorktree(rec) ? "snapshot" : "scratch"} worktree ${rec.taskId}.` };
+			}
+			if (isDepartmentWorktree(rec)) {
+				if (rec.department !== dept) {
+					return { ok: false, text: `Refused: worktree commit on a department branch is restricted to your own department "${dept}".` };
+				}
+				targetRecord = rec;
+			} else {
+				matchedTask = ownOpen.find(
+					(t) => t.worktreeId === rec.taskId || t.workflowId === rec.taskId || t.taskId === rec.taskId,
+				);
+				const isBound = Boolean(boundDir && boundDir === rec.path);
+				if (!isBound && !matchedTask) {
+					return { ok: false, text: `Refused: worktree ${rec.taskId} is not bound to your active session or department.` };
+				}
+				targetRecord = rec;
+			}
+		} else {
+			if (boundDir) {
+				const boundRec = host
+					.worktreeList()
+					.find((w) => !isSnapshotWorktree(w) && !isScratchWorktree(w) && w.path === boundDir && existsSync(w.path));
+				if (boundRec) {
+					targetRecord = boundRec;
+					if (!isDepartmentWorktree(boundRec)) {
+						matchedTask = ownOpen.find(
+							(t) =>
+								t.worktreeId === boundRec.taskId ||
+								t.workflowId === boundRec.taskId ||
+								t.taskId === boundRec.taskId,
+						);
+					}
+				}
+			}
+			if (!targetRecord && deptWt && existsSync(deptWt.path)) {
+				targetRecord = deptWt;
+			}
+			if (!targetRecord) {
+				return {
+					ok: false,
+					text: `Department "${dept}" has no worktree yet; call worktree({ action: "init" }) first before committing.`,
+				};
+			}
+		}
+
+		if (!isDepartmentWorktree(targetRecord)) {
+			if (matchedTask?.readOnly) {
+				return { ok: false, text: `Refused: task ${matchedTask.taskId} is read-only and cannot commit.` };
+			}
+			if (matchedTask && (matchedTask.state !== "active" || matchedTask.reportedDone)) {
+				return {
+					ok: false,
+					text: `Refused: task ${matchedTask.taskId} is ${matchedTask.reportedDone ? "already delivered and frozen awaiting review" : matchedTask.state}; commits are only allowed while the task is active.`,
+				};
+			}
+			const otherHolders = host.worktrees.holdersOfDir(targetRecord.path).filter((m) => m !== actor.name);
+			if (otherHolders.length > 0) {
+				return {
+					ok: false,
+					text: `Refused: worktree ${targetRecord.taskId} currently has active resident holder(s) (${otherHolders.join(", ")}); wait for them to deliver before committing.`,
+				};
+			}
+		}
+
+		const writeScope = !isDepartmentWorktree(targetRecord) ? matchedTask?.brief?.writeScope : undefined;
+		const validateFiles =
+			writeScope && writeScope.length > 0
+				? (files: readonly string[], wtPath: string): string | undefined => {
+						for (const file of files) {
+							const violated = findWriteScopeViolationPath(file, wtPath, writeScope, host.cwd);
+							if (violated) return formatWriteScopeBlockReason(violated, writeScope);
+						}
+						return undefined;
+					}
+				: undefined;
+		const rebindTaskIds = [matchedTask?.taskId, matchedTask?.workflowId].filter((id): id is string => Boolean(id));
+		const committed = host.commitWorktree(targetRecord.taskId, commitMsg, {
+			...(event.files !== undefined ? { files: event.files } : {}),
+			...(validateFiles ? { validateFiles } : {}),
+			...(rebindTaskIds.length > 0 ? { rebindTaskIds } : {}),
+		});
+		return {
+			ok: committed.ok,
+			text: modelText(committed),
+			details: {
+				action: "commit",
+				taskId: targetRecord.taskId,
+				...(committed.branch ? { branch: committed.branch } : {}),
+				...(committed.commit ? { commit: committed.commit } : {}),
+				...(committed.fullCommit ? { fullCommit: committed.fullCommit } : {}),
+				...(committed.filesCommitted ? { filesCommitted: committed.filesCommitted } : {}),
+				...(committed.remainingDirty ? { remainingDirty: committed.remainingDirty } : {}),
+				...(committed.mergeCompleted ? { mergeCompleted: true } : {}),
+			},
 		};
 	}
 	if (event.action === "sync") {

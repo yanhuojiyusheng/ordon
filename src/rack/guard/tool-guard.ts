@@ -5,6 +5,7 @@ import { parseShellProgram, visitShellProgram } from "../../workflow/shell-progr
 import { containsCrossWorktreeWriteCommand } from "./cross-worktree-guard.ts";
 import {
 	containsGitStashCommand,
+	containsIsolatedGitCommitCommand,
 	containsRawGitWorktreeMutateCommand,
 	containsSharedGitCommonDirMutateCommand,
 	containsWorktreeDepInstallCommand,
@@ -40,6 +41,7 @@ import {
 	WORKTREE_OUTSIDE_WRITE_BLOCK_REASON,
 	WORKTREE_PURE_SLEEP_BLOCK_REASON,
 	WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON,
+	WORKTREE_SANDBOX_GIT_COMMIT_BLOCK_REASON,
 	WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON,
 	WORKTREE_STASH_BLOCK_REASON,
 	formatDeliveredFrozenBlockReason,
@@ -189,6 +191,13 @@ export function checkWorktreeToolCall(
 				})
 			) {
 				return { block: true, reason: WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON };
+			}
+			if (
+				visitShellProgram(program, {
+					onProgram: (p) => containsIsolatedGitCommitCommand(command, cwd, options.repoRoot, 0, p),
+				})
+			) {
+				return { block: true, reason: WORKTREE_SANDBOX_GIT_COMMIT_BLOCK_REASON };
 			}
 		} else if (
 			visitShellProgram(program, {

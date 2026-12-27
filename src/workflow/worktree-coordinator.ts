@@ -40,6 +40,7 @@ import {
 	settleAllWorktrees,
 } from "./worktree/coordinator-cleanup.js";
 import {
+	commitWorktree,
 	ensureDepartmentWorktree,
 	homeWorktreeOf,
 	listDepartmentDeliveryReports,
@@ -81,6 +82,7 @@ import {
 	MAX_SCRATCH_WORKTREES_PER_TASK,
 	MAX_SNAPSHOT_WORKTREES_PER_OWNER,
 	workflowStepAwaitingDelivery,
+	type CommitWorktreeResult,
 	type CoordinatorBinding,
 	type CoordinatorState,
 	type CreateIntegrationSnapshotResult,
@@ -418,6 +420,20 @@ export class WorktreeCoordinator {
 		} = {},
 	): LinearDepartmentMergeResult & { record?: WorktreeRecord; targetDir?: string } {
 		return linearMergeDepartmentWorktree(this.state, taskId, options);
+	}
+
+	/** Resident members currently bound to `dir`. */
+	holdersOfDir(dir: string): string[] {
+		return this.holdersOf(dir);
+	}
+
+	/** Create an explicit host-proxied commit inside a Steward-managed worktree (`wf-*`, `dept-*`, or `scratch-*`). */
+	commitWorktree(
+		taskId: string,
+		message: string,
+		options?: Parameters<typeof commitWorktree>[3],
+	): CommitWorktreeResult {
+		return commitWorktree(this.state, taskId, message, options);
 	}
 
 	/** Safely align a standing department main-branch worktree onto `targetDir`'s HEAD after a full linear merge. */

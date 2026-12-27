@@ -160,8 +160,8 @@ export type WorktreeBranchProbe =
 /** Tri-state result of probing whether an isolated checkout has commits or working-tree changes. */
 export type WorktreeChangeState = "dirty" | "clean" | "unknown";
 
-export type WorktreeMergeStrategy = "squash" | "no-ff";
-export type DepartmentMergeStrategy = WorktreeMergeStrategy | "linear";
+export type WorktreeMergeStrategy = "squash" | "no-ff" | "linear";
+export type DepartmentMergeStrategy = WorktreeMergeStrategy;
 
 export interface MergeTargetPlan {
 	/** Merge target directory after normalization (real path) */

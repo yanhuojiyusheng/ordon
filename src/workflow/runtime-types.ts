@@ -594,6 +594,11 @@ export interface RuntimeHost {
 		taskId: string,
 		options?: Parameters<WorktreeCoordinator["syncWorktree"]>[1],
 	): ReturnType<WorktreeCoordinator["syncWorktree"]>;
+	commitWorktree(
+		taskId: string,
+		message: string,
+		options?: Parameters<WorktreeCoordinator["commitWorktree"]>[2],
+	): ReturnType<WorktreeCoordinator["commitWorktree"]>;
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;
 	readWorkflowBoard(wfId: string, actor?: string): WorkflowBoardReadResult;

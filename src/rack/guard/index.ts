@@ -11,6 +11,7 @@ export {
 	MANAGER_ROOT_BASH_BLOCK_REASON,
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 	WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON,
+	WORKTREE_SANDBOX_GIT_COMMIT_BLOCK_REASON,
 	WORKTREE_DELIVERED_FROZEN_BLOCK_REASON,
 	formatDeliveredFrozenBlockReason,
 	WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON,
@@ -41,6 +42,7 @@ export {
 	isPureSleepCommand,
 	containsRawGitWorktreeMutateCommand,
 	containsSharedGitCommonDirMutateCommand,
+	containsIsolatedGitCommitCommand,
 } from "./git-mutate-guard.ts";
 
 export {

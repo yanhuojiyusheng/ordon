@@ -3,14 +3,17 @@ import { ProjectBusyError } from "../../project/lock.js";
 import { reportFile, reportFileIfInside } from "../../project/paths.js";
 import { departmentBy, parentOf } from "../../team/department.js";
 import type { Team } from "../../team/types.js";
+import { computeWorktreeContentDigest, computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import { inspectDepartmentDeliveryUnits, type DepartmentDeliveryReport } from "../dept-delivery-units.js";
 import { readWorkflowHistoryMap } from "../graph-store.js";
 import { readRegularFileSync } from "../safe-read-file.js";
 import type { TaskStore } from "../task-store.js";
+import { rebindVerificationEntriesAfterCheckpoint } from "../verification-store.js";
 import {
 	WorktreeError,
 	abortWorktreeSync,
 	acquireWorktreeLock,
+	commitWorktreeChanges,
 	createWorktree,
 	departmentWorktreeId,
 	inspectWorktreeValidity,
@@ -34,6 +37,7 @@ import {
 	executionClaimRefusal,
 	msg,
 	sleepMs,
+	type CommitWorktreeResult,
 	type CoordinatorState,
 	type SyncWorktreeOptions,
 	type SyncWorktreeResult,
@@ -638,5 +642,134 @@ export function realignDepartmentWorktree(
 		return realignDepartmentWorktreeToBase(current, targetDir, { teamName: state.paths.teamName });
 	} finally {
 		release();
+	}
+}
+
+/**
+ * Create an explicit host-proxied commit inside a Steward-managed worktree (`wf-*`, `dept-*`, or `scratch-*`).
+ * Takes a shared checkout lock (compatible with the calling member's resident lock while blocking concurrent
+ * merge/drop) and an exclusive per-worktree git lock, then rebinds matching verification entries when the
+ * working-tree content fingerprint did not change.
+ */
+export function commitWorktree(
+	state: CoordinatorState,
+	taskId: string,
+	message: string,
+	options: {
+		files?: readonly string[];
+		validateFiles?: (files: readonly string[], worktreePath: string) => string | undefined;
+		rebindTaskIds?: readonly string[];
+	} = {},
+): CommitWorktreeResult {
+	const record = state.worktreeOf(taskId);
+	if (!record) {
+		return {
+			ok: false,
+			...msg(`worktree not found: ${taskId}`, `找不到工作树：${taskId}`),
+		};
+	}
+	if (isSnapshotWorktree(record)) {
+		return {
+			ok: false,
+			...msg(
+				`Refused: cannot commit inside disposable integration snapshot ${taskId}.`,
+				`拒绝：不能在临时集成快照 ${taskId} 中创建提交。`,
+			),
+		};
+	}
+	const lockPath = worktreeLockFile(record.stateRoot ?? state.cwd, taskId, state.paths.teamName);
+	const gitLockPath = worktreeGitLockFile(record.stateRoot ?? state.cwd, taskId, state.paths.teamName);
+	let release: (() => void) | undefined;
+	let releaseGit: (() => void) | undefined;
+	try {
+		release = acquireWorktreeLock(lockPath, "shared");
+		releaseGit = acquireWorktreeLock(gitLockPath, "exclusive");
+		const current = state.worktreeOf(taskId);
+		if (!current || current.path !== record.path) {
+			return {
+				ok: false,
+				...msg(`worktree ${taskId} record has changed; refresh and retry.`, `工作树 ${taskId} 记录已变化，请刷新后重试。`),
+			};
+		}
+		const preFingerprint = computeWorktreeContentFingerprint(current.path);
+		const preDigest = computeWorktreeContentDigest(current.path);
+		const committed = commitWorktreeChanges(current.path, message, {
+			...(options.files !== undefined ? { files: options.files } : {}),
+			...(options.validateFiles ? { validateFiles: options.validateFiles } : {}),
+		});
+		if (!committed.ok) {
+			return {
+				ok: false,
+				taskId: current.taskId,
+				branch: current.branch,
+				...msg(committed.reason, committed.reasonZh),
+			};
+		}
+		if (preFingerprint || preDigest) {
+			const postFingerprint = computeWorktreeContentFingerprint(current.path);
+			const postDigest = computeWorktreeContentDigest(current.path);
+			const targetIds = [
+				...new Set([current.taskId, ...(options.rebindTaskIds ?? [])].filter((id) => Boolean(id?.trim()))),
+			];
+			if (targetIds.length > 0 && (postFingerprint || postDigest)) {
+				rebindVerificationEntriesAfterCheckpoint(
+					{ root: state.paths.root, locks: state.paths.locks },
+					targetIds,
+					{
+						...(preFingerprint ? { preFingerprint } : {}),
+						...(postFingerprint ? { postFingerprint } : {}),
+						...(preDigest ? { preDigest } : {}),
+						...(postDigest ? { postDigest } : {}),
+					},
+				);
+			}
+		}
+		const count = committed.filesCommitted.length;
+		const previewFiles = committed.filesCommitted.slice(0, 8).join(", ");
+		const moreFiles = count > 8 ? ` (+${count - 8} more)` : "";
+		const remainingTotal = committed.remainingDirty.length + committed.remainingMore;
+		const remainingNoteEn =
+			remainingTotal > 0
+				? ` Remaining uncommitted project files (${remainingTotal}): ${committed.remainingDirty.slice(0, 6).join(", ")}${remainingTotal > 6 ? ", ..." : ""}.`
+				: " Working tree is now clean.";
+		const remainingNoteZh =
+			remainingTotal > 0
+				? ` 尚有 ${remainingTotal} 个未提交文件：${committed.remainingDirty.slice(0, 6).join(", ")}${remainingTotal > 6 ? " 等" : ""}。`
+				: " 工作区现已干净。";
+		const mergeTagEn = committed.mergeCompleted ? " (completed pending sync merge)" : "";
+		const mergeTagZh = committed.mergeCompleted ? "（已完成待决同步合并）" : "";
+		return {
+			ok: true,
+			taskId: current.taskId,
+			branch: current.branch,
+			commit: committed.commit,
+			fullCommit: committed.fullCommit,
+			filesCommitted: committed.filesCommitted,
+			remainingDirty: committed.remainingDirty,
+			remainingMore: committed.remainingMore,
+			...(committed.mergeCompleted ? { mergeCompleted: true } : {}),
+			...msg(
+				`Committed ${committed.commit} on ${current.branch || current.taskId}${mergeTagEn} (${count} file(s): ${previewFiles}${moreFiles}).${remainingNoteEn}`,
+				`已在 ${current.branch || current.taskId} 提交 ${committed.commit}${mergeTagZh}（${count} 个文件：${previewFiles}${moreFiles}）。${remainingNoteZh}`,
+			),
+		};
+	} catch (error) {
+		if (error instanceof ProjectBusyError) {
+			return {
+				ok: false,
+				...msg(
+					`worktree ${taskId} is busy (${error.message}); retry once the active git operation finishes.`,
+					`工作树 ${taskId} 正在忙（${error.message}），待当前 git 操作完成后重试。`,
+				),
+			};
+		}
+		const detail = error instanceof Error ? error.message : String(error);
+		return {
+			ok: false,
+			...msg(`failed to commit in ${taskId}: ${detail}`, `在 ${taskId} 中提交失败：${detail}`),
+		};
+	} finally {
+		releaseGit?.();
+		release?.();
 	}
 }

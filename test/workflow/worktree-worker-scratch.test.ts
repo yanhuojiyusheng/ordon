@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -42,6 +43,8 @@ function callWorktreeRpc(
 			generation,
 			action: event.action,
 			...(event.taskId ? { taskId: event.taskId } : {}),
+			...(event.message !== undefined ? { message: event.message } : {}),
+			...(event.files !== undefined ? { files: event.files } : {}),
 			...(event.tag ? { tag: event.tag } : {}),
 			...(event.from ? { from: event.from } : {}),
 			...(event.keepWorktree ? { keepWorktree: true } : {}),
@@ -59,6 +62,9 @@ function seedActiveTask(
 		state?: "active" | "pending_review";
 		readOnly?: boolean;
 		reportedDone?: boolean;
+		worktreeId?: string;
+		workflowId?: string;
+		writeScope?: string[];
 	},
 ) {
 	internals(rt).tasks.mutateAssignedTasks((tasks, markDirty) => {
@@ -72,6 +78,9 @@ function seedActiveTask(
 			reportPath: reportFile(rt.paths, input.taskId),
 			...(input.readOnly ? { readOnly: true } : {}),
 			...(input.reportedDone ? { reportedDone: true } : {}),
+			...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
+			...(input.workflowId ? { workflowId: input.workflowId } : {}),
+			...(input.writeScope ? { brief: { writeScope: input.writeScope } } : {}),
 			createdAt: Date.now(),
 		});
 		markDirty();
@@ -90,7 +99,7 @@ describe("worker experimental scratch worktrees", () => {
 			return true;
 		});
 		const schema = JSON.stringify(workerTool.parameters);
-		for (const allowed of ["list", "show", "create", "drop"]) {
+		for (const allowed of ["list", "show", "create", "commit", "drop"]) {
 			expect(schema).toContain(`"${allowed}"`);
 		}
 		for (const forbidden of ["init", "merge", "sync", "prune"]) {
@@ -464,5 +473,194 @@ describe("worker experimental scratch worktrees", () => {
 				{ isolated: false, repoRoot: repo, role: "worker" },
 			),
 		).toBeUndefined();
+	});
+
+	it("host-proxied worktree({ action: 'commit' }) supports worker partial atomic commits with writeScope/freeze/redaction enforcement, manager dept commits, and linear finish_wf replay", async () => {
+		const repo = freshRepo("wt-commit-linear");
+		const paths = stewardPaths(repo);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "Lead", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
+			{ name: "w2", codename: "Bo", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const bossDeliveries: string[] = [];
+		const rt = new StewardRuntime({
+			cwd: repo,
+			deliverToBoss: (msg) => {
+				bossDeliveries.push(msg);
+			},
+		});
+		trackRuntime(rt);
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		const gitIn = (dir: string, ...args: string[]) =>
+			execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+		// 1) Worker tool schema validation for commit
+		const workerTool = createMemberWorktreeTool(1, "worker", () => true);
+		const missingMsg = await workerTool.execute("c-no-msg", { action: "commit" }, undefined, undefined, TOOL_CTX);
+		expect(missingMsg.isError).toBe(true);
+
+		// 2) Worker commits two atomic commits in a workflow worktree with writeScope + M13 redaction + zero boss wakeups
+		const w2 = loadTeam(paths).members.w2!;
+		const wfWt = wt.createWorktree({
+			root: repo,
+			taskId: "wf-atomic-1",
+			owner: "w2",
+			ownerGeneration: 1,
+			ownerSessionFile: w2.sessionFile,
+			department: "",
+			assigner: "boss",
+			kind: "task",
+		});
+		seedActiveTask(rt, {
+			taskId: "t-atomic-1",
+			target: "w2",
+			worktreeId: "wf-atomic-1",
+			workflowId: "wf-atomic-1",
+			writeScope: ["a.ts", "b.ts"],
+		});
+		writeFileSync(join(wfWt.path, "a.ts"), "export const a = 1;\n");
+		writeFileSync(join(wfWt.path, "b.ts"), "export const b = 2;\n");
+		writeFileSync(join(wfWt.path, "outside.ts"), "export const o = 3;\n");
+
+		// Out-of-scope explicit file is refused
+		const outScopeExplicit = await callWorktreeRpc(rt, "w2", {
+			action: "commit",
+			message: "feat: bad outside file",
+			files: ["outside.ts"],
+		});
+		expect(outScopeExplicit.ok).toBe(false);
+		expect(outScopeExplicit.text).toContain("writeScope");
+
+		// Omitted files also refuses while an out-of-scope dirty file exists
+		const outScopeAll = await callWorktreeRpc(rt, "w2", {
+			action: "commit",
+			message: "feat: all dirty",
+		});
+		expect(outScopeAll.ok).toBe(false);
+		expect(outScopeAll.text).toContain("writeScope");
+
+		// Commit ONLY a.ts first (secret token in message must be M13-redacted)
+		const commit1 = await callWorktreeRpc(rt, "w2", {
+			action: "commit",
+			message: "fix(a): first atomic fix token=ghp_1234567890abcdefghijklmnop",
+			files: ["a.ts"],
+		});
+		expect(commit1.ok, commit1.text).toBe(true);
+		expect(commit1.text).toContain("a.ts");
+		expect(commit1.text).toContain("Remaining uncommitted project files");
+		const log1 = gitIn(wfWt.path, "log", "-1", "--pretty=%s");
+		expect(log1).toContain("fix(a): first atomic fix");
+		expect(log1).not.toContain("ghp_1234567890");
+		expect(log1).toContain("[REDACTED]");
+
+		// Commit b.ts as second atomic commit
+		const commit2 = await callWorktreeRpc(rt, "w2", {
+			action: "commit",
+			message: "fix(b): second atomic fix",
+			files: ["b.ts"],
+		});
+		expect(commit2.ok, commit2.text).toBe(true);
+
+		// Path traversal & internal state paths are refused
+		const escapeRes = await callWorktreeRpc(rt, "w2", {
+			action: "commit",
+			message: "bad escape",
+			files: ["../escape.ts"],
+		});
+		expect(escapeRes.ok).toBe(false);
+		const stateRes = await callWorktreeRpc(rt, "w2", {
+			action: "commit",
+			message: "bad state",
+			files: [".pi/steward/config.json"],
+		});
+		expect(stateRes.ok).toBe(false);
+
+		// Remove outside.ts so working tree is clean, then verify zero boss deliveries occurred during worker commits
+		execFileSync("rm", ["-f", join(wfWt.path, "outside.ts")]);
+		expect(bossDeliveries).toHaveLength(0);
+
+		// Frozen task after deliver refuses commits
+		seedActiveTask(rt, {
+			taskId: "t-atomic-1",
+			target: "w2",
+			state: "pending_review",
+			reportedDone: true,
+			worktreeId: "wf-atomic-1",
+			workflowId: "wf-atomic-1",
+		});
+		writeFileSync(join(wfWt.path, "a.ts"), "export const a = 99;\n");
+		const frozenRes = await callWorktreeRpc(rt, "w2", {
+			action: "commit",
+			message: "after deliver",
+			files: ["a.ts"],
+		});
+		expect(frozenRes.ok).toBe(false);
+		expect(frozenRes.text).toContain("frozen");
+		gitIn(wfWt.path, "checkout", "--", "a.ts");
+
+		// 3) Linear merge of wf-atomic-1 onto root replays both atomic commits linearly with 0 merge commits and cleans up
+		const baseHead = gitIn(repo, "rev-parse", "HEAD");
+		const linearRes = rt.mergeWorktree("wf-atomic-1", { strategy: "linear" });
+		expect(linearRes.ok, linearRes.message).toBe(true);
+		const subjects = gitIn(repo, "log", "--reverse", "--pretty=%s", `${baseHead}..HEAD`).split("\n");
+		expect(subjects).toHaveLength(2);
+		expect(subjects[0]).toContain("fix(a): first atomic fix");
+		expect(subjects[1]).toBe("fix(b): second atomic fix");
+		const mergeParents = gitIn(repo, "rev-list", "--merges", `${baseHead}..HEAD`);
+		expect(mergeParents).toBe("");
+		expect(existsSync(wfWt.path)).toBe(false);
+
+		// 4) Linear merge conflict on 2nd commit rolls back atomically to pre-merge HEAD (no half-applied commits!)
+		const wfConflict = wt.createWorktree({
+			root: repo,
+			taskId: "wf-linear-conflict",
+			owner: "w2",
+			ownerGeneration: 1,
+			ownerSessionFile: w2.sessionFile,
+			department: "",
+			assigner: "boss",
+			kind: "task",
+		});
+		seedActiveTask(rt, {
+			taskId: "t-conflict",
+			target: "w2",
+			worktreeId: "wf-linear-conflict",
+			workflowId: "wf-linear-conflict",
+		});
+		writeFileSync(join(wfConflict.path, "clean.ts"), "export const clean = 1;\n");
+		expect((await callWorktreeRpc(rt, "w2", { action: "commit", message: "feat: clean commit 1", files: ["clean.ts"] })).ok).toBe(true);
+		writeFileSync(join(wfConflict.path, "a.ts"), "export const a = 'branch-conflict';\n");
+		expect((await callWorktreeRpc(rt, "w2", { action: "commit", message: "fix: conflicting commit 2", files: ["a.ts"] })).ok).toBe(true);
+		// Mutate a.ts on root so commit 2 conflicts after commit 1 succeeds
+		writeFileSync(join(repo, "a.ts"), "export const a = 'root-conflict';\n");
+		gitIn(repo, "add", "a.ts");
+		gitIn(repo, "commit", "-m", "root diverges a.ts");
+		const preConflictHead = gitIn(repo, "rev-parse", "HEAD");
+		const conflictMerge = rt.mergeWorktree("wf-linear-conflict", { strategy: "linear" });
+		expect(conflictMerge.ok).toBe(false);
+		expect(conflictMerge.conflictAborted).toBe(true);
+		expect(gitIn(repo, "rev-parse", "HEAD")).toBe(preConflictHead);
+		expect(wt.dirtyProjectFiles(repo).files).toEqual([]);
+		expect(existsSync(wfConflict.path)).toBe(true);
+
+		// 5) Manager commits cleanly on its own standing department worktree via worktree({ action: "commit" })
+		const ensured = rt.ensureDepartmentWorktree("eng", { owner: "m1" });
+		expect(ensured.ok).toBe(true);
+		if (!ensured.ok) return;
+		writeFileSync(join(ensured.record.path, "dept-note.ts"), "export const dept = 'eng';\n");
+		const mgrCommit = await callWorktreeRpc(rt, "m1", {
+			action: "commit",
+			message: "feat(eng): commit directly on department branch",
+		});
+		expect(mgrCommit.ok, mgrCommit.text).toBe(true);
+		expect(gitIn(ensured.record.path, "log", "-1", "--pretty=%s")).toBe("feat(eng): commit directly on department branch");
+		expect(wt.dirtyProjectFiles(ensured.record.path).files).toEqual([]);
 	});
 });

@@ -424,7 +424,7 @@ export function mergeWorktree(
 	// Whether squash really happened is decided entirely by locally visible state (staged difference / commit exit code); only no-ff needs a full OID comparison before and after.
 	// Reading HEAD is only for display and the no-ff comparison; an unreadable HEAD never blocks the merge and takes no part in the squash judgement.
 	const preOid =
-		effectiveStrategy === "no-ff" || Boolean(options.snapshotVerification)
+		effectiveStrategy === "no-ff" || effectiveStrategy === "linear" || Boolean(options.snapshotVerification)
 			? (() => {
 					const headBefore = git(targetDir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
 					return headBefore.ok ? headBefore.stdout.trim() : undefined;
@@ -573,6 +573,97 @@ export function mergeWorktree(
 			};
 		}
 		return { ok: false, reason: (squashed.stderr || squashed.stdout || "merge failed").trim(), conflicting: [] };
+	}
+
+	if (effectiveStrategy === "linear") {
+		const revList = git(targetDir, ["rev-list", "--reverse", "--no-merges", `HEAD..${mergeRef}`]);
+		if (!revList.ok) {
+			return {
+				ok: false,
+				reason: `cannot enumerate commits to replay linearly from ${mergeRef}: ${revList.stderr || revList.stdout}`,
+				reasonZh: `无法列出 ${mergeRef} 待线性重放的提交：${revList.stderr || revList.stdout}`,
+			};
+		}
+		const commits = revList.stdout
+			.split(/\r?\n/)
+			.map((s) => s.trim())
+			.filter(Boolean);
+		if (commits.length === 0) {
+			const treeMismatch = verifySnapshotTreeOrRollback(headTreeOf(targetDir));
+			if (treeMismatch) return treeMismatch;
+			const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
+			return {
+				ok: true,
+				commit: sha.stdout || undefined,
+				...(resolvedCommit ? { resolvedCommit } : {}),
+				newCommit: false,
+				unmergedCommits: unmergedCommits(),
+				ignored: ignored.files,
+				ignoredMore: ignored.more,
+				ignoredOk: ignored.ok,
+			};
+		}
+		let appliedCount = 0;
+		for (const sha of commits) {
+			const picked = git(targetDir, ["cherry-pick", sha]);
+			if (!picked.ok) {
+				const detail = (picked.stderr || picked.stdout || "cherry-pick failed").trim();
+				const after = pendingState(targetDir);
+				const conflicting = after?.conflicting ?? [];
+				// Always roll back cleanly on conflict/error when batch-aborting OR after partial replay so we never leave half-applied commits on the target branch.
+				if (options.abortOnConflict === true || appliedCount > 0) {
+					if (after?.kind === "cherry-pick") git(targetDir, ["cherry-pick", "--abort"]);
+					if (preOid) git(targetDir, ["reset", "--hard", preOid]);
+					if (!pendingState(targetDir)) {
+						const filesNote = conflicting.length > 0 ? ` (${conflicting.join(", ")})` : "";
+						return {
+							ok: false,
+							conflictAborted: true,
+							reason: `linear cherry-pick conflict on commit ${sha.slice(0, 7)} in ${targetLabel}${filesNote}; rolled back cleanly to ${preOid?.slice(0, 7) ?? "previous HEAD"} (task branch ${record.branch} and worktree ${record.path} kept intact).\nraw output: ${detail}`,
+							reasonZh: `在 ${targetLabelZh} 线性重放提交 ${sha.slice(0, 7)} 时发生冲突${filesNote}；已干净回滚至 ${preOid?.slice(0, 7) ?? "原 HEAD"}（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。\n原始信息：${detail}`,
+							conflicting,
+						};
+					}
+				}
+				if (after) {
+					return {
+						ok: false,
+						...pendingReasonPair(
+							targetDir,
+							after,
+							true,
+							detail,
+							{ taskId: record.taskId, committed: committedNow, message: snapshotMsg },
+							{ en: targetLabel, zh: targetLabelZh },
+						),
+						conflicting,
+					};
+				}
+				return { ok: false, reason: detail, conflicting: [] };
+			}
+			appliedCount += 1;
+		}
+		const targetTreeFull = headTreeOf(targetDir);
+		const treeMismatch = verifySnapshotTreeOrRollback(targetTreeFull);
+		if (treeMismatch) return treeMismatch;
+		const sha = git(targetDir, ["rev-parse", "--short", "HEAD"]);
+		const headAfter = git(targetDir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+		const targetCommitFull = headAfter.ok ? headAfter.stdout.trim() || undefined : undefined;
+		return {
+			ok: true,
+			commit: sha.stdout || undefined,
+			...(resolvedCommit ? { resolvedCommit } : {}),
+			...(sourceCommitFull ? { sourceCommit: sourceCommitFull } : {}),
+			...(targetCommitFull ? { targetCommit: targetCommitFull } : {}),
+			...(targetTreeFull ? { targetTree: targetTreeFull } : {}),
+			targetBranch: record.base,
+			strategy: effectiveStrategy,
+			newCommit: Boolean(preOid && targetCommitFull && targetCommitFull !== preOid),
+			unmergedCommits: unmergedCommits(),
+			ignored: ignored.files,
+			ignoredMore: ignored.more,
+			ignoredOk: ignored.ok,
+		};
 	}
 
 	const merged = git(targetDir, ["merge", "--no-ff", "-m", commitMessage, mergeRef]);

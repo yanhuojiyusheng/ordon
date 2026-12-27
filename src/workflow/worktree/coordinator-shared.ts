@@ -164,6 +164,21 @@ export interface SyncWorktreeResult {
 	messageZh?: string;
 }
 
+/** Result of `WorktreeCoordinator.commitWorktree` / `StewardRuntime.commitWorktree`. */
+export interface CommitWorktreeResult {
+	ok: boolean;
+	taskId?: string;
+	branch?: string;
+	commit?: string;
+	fullCommit?: string;
+	filesCommitted?: string[];
+	remainingDirty?: string[];
+	remainingMore?: number;
+	mergeCompleted?: boolean;
+	message: string;
+	messageZh?: string;
+}
+
 /** One receipt: `message` for the model (English), `messageZh` is the verbatim pre-migration Chinese original (command path only). */
 export type WorktreeReply = {
 	ok: boolean;

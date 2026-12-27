@@ -815,6 +815,7 @@ export class StewardRuntime {
 			bindSharedWorktree: (worktreeId, target, record) => rt.bindSharedWorktree(worktreeId, target, record),
 			mergeWorktree: (taskId, options) => rt.mergeWorktree(taskId, options),
 			syncWorktree: (taskId, options) => rt.syncWorktree(taskId, options),
+			commitWorktree: (taskId, message, options) => rt.commitWorktree(taskId, message, options),
 			readDepartmentBoard: (department) => rt.readDepartmentBoard(department),
 			writeDepartmentBoard: (department, content) => rt.writeDepartmentBoard(department, content),
 			readWorkflowBoard: (wfId, actor) => rt.readWorkflowBoard(wfId, actor),
@@ -3368,6 +3369,16 @@ export class StewardRuntime {
 		record: WorktreeRecord,
 	): ReturnType<WorktreeCoordinator["bindSharedWorktree"]> {
 		return this.worktrees.bindSharedWorktree(worktreeId, target, record);
+	}
+
+	commitWorktree(
+		taskId: string,
+		message: string,
+		options?: Parameters<WorktreeCoordinator["commitWorktree"]>[2],
+	): ReturnType<WorktreeCoordinator["commitWorktree"]> {
+		const result = this.worktrees.commitWorktree(taskId, message, options);
+		if (result.ok) this.options.onChange?.();
+		return result;
 	}
 
 	syncWorktree(
