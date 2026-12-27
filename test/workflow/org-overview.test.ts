@@ -652,4 +652,115 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 		expect(rackMgrText).toContain("├─ sub_a  · mgr SubLead(idle) · 1 staff · idle");
 		expect(rackMgrText).toContain("└─ Direct · 3 workers · 1 active · 2 idle (a2, a3)");
 	});
+
+	it("counts vacant direct sub-department staff exactly once in manager capacity (Host + Rack parity)", () => {
+		const dir = freshTeamDir();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		team.departments.push(
+			{ name: "eng", parent: "", manager: "m_eng", members: ["m_eng", "w1"] },
+			// Vacant direct child department: `s1` joins the manager's visible roster via the vacancy branch.
+			{ name: "sub", parent: "eng", manager: "", members: ["s1"] },
+		);
+		hireMembers(team, paths, [
+			{ name: "m_eng", codename: "Eng", role: "manager", department: "eng" },
+			{ name: "w1", codename: "W1", role: "worker", department: "eng" },
+			{ name: "s1", codename: "S1", role: "worker", department: "sub" },
+		]);
+		saveTeam(paths, team);
+
+		const now = Date.now();
+		writeTaskLedger(
+			paths,
+			new Map([
+				[
+					"t-s1",
+					{
+						taskId: "t-s1",
+						workflowId: "",
+						workflowNodeId: "",
+						target: "s1",
+						assigner: "m_eng",
+						assignerLabel: "Eng",
+						assignerDepartment: "eng",
+						text: "Work",
+						state: "active",
+						reportPath: "",
+						createdAt: now - 1_000,
+					},
+				],
+			]),
+		);
+
+		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		runtimes.push(rt);
+
+		const hostJson = JSON.parse(
+			rt.getWfText("m_eng", { format: "json", detail: "compact" }),
+		) as GetWfJsonSnapshot;
+		const rackJson = JSON.parse(
+			readMemberTasksFromDisk(
+				paths.root,
+				"m_eng",
+				"manager",
+				undefined,
+				1,
+				"all",
+				undefined,
+				undefined,
+				"json",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				"compact",
+			),
+		) as GetWfJsonSnapshot;
+		// w1 (own dept, idle) + s1 (vacant sub-dept, busy) counted once each.
+		expect(hostJson.capacity).toMatchObject({ workersBusy: 1, workersTotal: 2 });
+		expect(rackJson.capacity).toEqual(hostJson.capacity);
+		// Roster still expands the vacant sub-department member so the manager can act on it directly.
+		expect(hostJson.departments).toMatchObject([{ name: "sub", totalStaff: 1, activeStaff: 1, availableStaff: 0 }]);
+
+		const hostCompact = rt.getWfText("m_eng", { detail: "compact" });
+		const rackCompact = readMemberTasksFromDisk(
+			paths.root,
+			"m_eng",
+			"manager",
+			undefined,
+			1,
+			"all",
+			undefined,
+			undefined,
+			"text",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"compact",
+		);
+		expect(rackCompact).toBe(hostCompact);
+		expect(hostCompact).toContain("[W 1/2 · Q 0 · BG 0]");
+
+		const hostDecisions = rt.getWfText("m_eng", { section: "decisions", detail: "compact" });
+		const rackDecisions = readMemberTasksFromDisk(
+			paths.root,
+			"m_eng",
+			"manager",
+			undefined,
+			1,
+			"decisions",
+			undefined,
+			undefined,
+			"text",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"compact",
+		);
+		expect(rackDecisions).toBe(hostDecisions);
+		expect(hostDecisions).toContain("TEAM\n  2 members · 1 working · 1 idle");
+	});
 });

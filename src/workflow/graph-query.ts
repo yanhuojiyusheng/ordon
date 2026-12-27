@@ -760,7 +760,15 @@ function buildHostOverviewJsonSnapshot(
 				? [actorMember]
 				: [];
 
-	const directStaff = visibleMemberObjs.filter((m) => m.role !== "manager" && !isUnavailable(m.name));
+	// Manager capacity counts own-department workers directly; staff of direct child departments (shown in the roster
+	// when their manager seat is vacant) are already counted once through `departments[].totalStaff`.
+	const ownDeptOnly = !isBoss && actorMember?.role === "manager" && Boolean(ownerDept);
+	const directStaff = visibleMemberObjs.filter(
+		(m) =>
+			m.role !== "manager" &&
+			!isUnavailable(m.name) &&
+			(!ownDeptOnly || (m.department ?? "").trim() === ownerDept),
+	);
 	const directBusy = directStaff.filter((m) => allocatedTaskByMember.has(m.name)).length;
 	const deptTotal = departments.reduce((sum, d) => sum + d.totalStaff, 0);
 	const deptBusy = departments.reduce((sum, d) => sum + d.activeStaff, 0);

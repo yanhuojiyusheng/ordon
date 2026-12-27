@@ -518,7 +518,15 @@ function buildDiskOverviewJsonSnapshot(input: {
 			? [[memberName, selfMeta] as const]
 			: [];
 
-	const directStaff = visibleMemberEntries.filter(([mName, m]) => m.role !== "manager" && !isMemberPaused(mName));
+	// Manager capacity counts own-department workers directly; staff of direct child departments (shown in the roster
+	// when their manager seat is vacant) are already counted once through `departments[].totalStaff`.
+	const ownDeptOnly = isManager && Boolean(myDept);
+	const directStaff = visibleMemberEntries.filter(
+		([mName, m]) =>
+			m.role !== "manager" &&
+			!isMemberPaused(mName) &&
+			(!ownDeptOnly || (m.department ?? "").trim() === myDept),
+	);
 	const directBusy = directStaff.filter(([mName]) => allocatedTaskByMember.has(mName)).length;
 	const deptTotal = departments.reduce((sum, d) => sum + d.totalStaff, 0);
 	const deptBusy = departments.reduce((sum, d) => sum + d.activeStaff, 0);
