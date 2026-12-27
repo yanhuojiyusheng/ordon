@@ -62,22 +62,22 @@ import {
 	resolveVisibleWorkflow,
 	synthesizeMemberExecution,
 } from "./wf-read-model.js";
-import {
-	buildWfChangeSnapshot,
-	diffWfChangeSnapshots,
-	formatWfChangesText,
-} from "./wf-changes.js";
+import { buildWfChangeSnapshot } from "./wf-changes.js";
 import {
 	applyJsonMaxCharsBudget,
 	applyTextMaxCharsBudget,
 	buildNoIntegrableWorktreesAttachment,
+	buildSerializedIntegrationAttachment,
 	executeBatchWfJsonQuery,
 	executeBatchWfTextQuery,
 	executeSingleWfJsonQuery,
 	executeSingleWfNodeJsonQuery,
 	executeWfChangesJsonQuery,
+	executeWfChangesTextQuery,
 	executeWfDefinitionQuery,
-	formatIntegrationCoverageNote,
+	formatCapabilitiesJsonEnvelope,
+	formatProfilesJsonEnvelope,
+	formatSingleTaskJsonEnvelope,
 	normalizeGetWfDetail,
 	normalizeGetWfMaxChars,
 	normalizeRequestedWfIds,
@@ -97,7 +97,6 @@ import {
 	computeOwnedWorkflowLoad,
 	findTemporaryDepartmentAncestor,
 	formatCapabilitiesText,
-	serializeIntegrationPreviewForJson,
 	serializeLiveWorkflowForJson,
 	relOutputPath as projectRelativePath,
 	type DescribeWorkflowSettlementOptions,
@@ -477,30 +476,14 @@ function attachHostIntegrationPreview(
 	// Resolve each candidate's real merge target/strategy (parentPath → nested no-ff, else root squash) inside the
 	// coordinator, exactly as finish_wf({ merge: true }) settles it; mixed targets fail closed in the shared resolver.
 	const preview = host.previewWorktreeIntegration(includedWorktreeIds);
-	const omitIndividual = Boolean(options?.omitIndividual && serialized && serialized.length > 0);
-	const json = serializeIntegrationPreviewForJson(preview, {
-		included: includedWfIds,
+	return buildSerializedIntegrationAttachment({
+		preview,
+		includedWfIds,
+		wfIdByWorktreeId,
 		skipped,
-		omitIndividual,
+		...(serialized ? { serialized } : {}),
+		...(options?.omitIndividual !== undefined ? { omitIndividual: options.omitIndividual } : {}),
 	});
-	if (serialized && serialized.length > 0) {
-		const byWfId = new Map(serialized.map((w) => [w.id, w] as const));
-		for (const item of preview.individual) {
-			const wfId = wfIdByWorktreeId.get(item.id) ?? item.id;
-			const target = byWfId.get(wfId);
-			if (target) {
-				target.integration = {
-					status: item.status,
-					overlappingFiles: [...item.overlappingFiles],
-					conflictingFiles: [...item.conflictingFiles],
-					...(item.dirty !== undefined ? { dirty: item.dirty } : {}),
-					...(item.error ? { error: redactCommandSecrets(item.error) } : {}),
-				};
-			}
-		}
-	}
-	const coverageNote = formatIntegrationCoverageNote(includedWfIds, skipped);
-	return { json, text: coverageNote ? `${preview.text}\n${coverageNote}` : preview.text };
 }
 
 function buildHostOverviewJsonSnapshot(
@@ -884,16 +867,12 @@ function getWfJsonForHost(
 	) {
 		// Delegate profile errors/filtering verbatim for now (keep error prefixes intact).
 		const profileText = hooks.getTaskText({ section: "profiles", member: params.member, module: params.module });
-		if (profileText.startsWith("Member profile") || profileText.startsWith("Task ledger")) return profileText;
-		const redacted = redactCommandSecrets(profileText);
-		const clipped = maxChars ? applyTextMaxCharsBudget(redacted, Math.max(200, maxChars - 180)) : redacted;
-		return JSON.stringify({
-			schemaVersion: 1,
+		return formatProfilesJsonEnvelope({
 			scope,
-			section: "profiles",
-			generatedAt: now,
-			profilesText: clipped,
-			...(clipped.length < redacted.length ? { truncated: true, omitted: ["profilesText"] } : {}),
+			now,
+			profileText,
+			errorPrefixes: ["Member profile", "Task ledger"],
+			...(maxChars !== undefined ? { maxChars } : {}),
 		});
 	}
 	let ledger: ReturnType<typeof readWorkflowLedgerStrict>;
@@ -971,29 +950,24 @@ function getWfJsonForHost(
 		if (single.handled) return single.text;
 		const liveTask = host.assignedTasks.get(wfId);
 		if (liveTask && (isBoss || liveTask.target === actor || liveTask.assigner === actor)) {
-			const snapshot: GetWfJsonSnapshot = {
-				schemaVersion: 1,
+			return formatSingleTaskJsonEnvelope({
 				scope,
-				section: "single",
-				generatedAt: now,
+				now,
 				task: serializeTaskRecordForJson(liveTask, host.paths.projectRoot),
-			};
-			return applyJsonMaxCharsBudget(snapshot, maxChars);
+				...(maxChars !== undefined ? { maxChars } : {}),
+			});
 		}
 		return `${WF_NOT_FOUND_PREFIX} "${wfId}".`;
 	}
 
 	const section = params.section ?? (isBoss ? "assigned" : "all");
 	if (section === "capabilities") {
-		const capabilities = buildHostCapabilities(host, actor, team);
-		const snapshot: GetWfJsonSnapshot = {
-			schemaVersion: 1,
+		return formatCapabilitiesJsonEnvelope({
 			scope,
-			section: "capabilities",
-			generatedAt: now,
-			capabilities,
-		};
-		return applyJsonMaxCharsBudget(snapshot, maxChars);
+			now,
+			capabilities: buildHostCapabilities(host, actor, team),
+			...(maxChars !== undefined ? { maxChars } : {}),
+		});
 	}
 
 	if (section === "plan") {
@@ -1508,15 +1482,16 @@ export function getWfTextForHost(
 			now,
 			includeSettlementDetails: false,
 		});
-		const currChange = buildWfChangeSnapshot(lightSnap);
-		const prev = host.wfChangesTracker?.get(actor);
-		host.wfChangesTracker?.set(actor, currChange);
-		if (prev) {
-			const removedWfIds = Object.keys(prev.workflows).filter((id) => !Object.hasOwn(currChange.workflows, id));
-			const diff = diffWfChangeSnapshots(prev, currChange, buildArchivedWorkflowStatusMap(host, removedWfIds));
-			return applyTextMaxCharsBudget(formatWfChangesText(diff), maxChars);
-		}
-		baselineResetBanner = "[CHANGES] Baseline initialized — showing current snapshot.\n\n";
+		const delta = executeWfChangesTextQuery({
+			lightSnap,
+			getPrev: () => host.wfChangesTracker?.get(actor),
+			setCurr: (curr) => {
+				host.wfChangesTracker?.set(actor, curr);
+			},
+			lookupArchivedStatuses: (removedWfIds) => buildArchivedWorkflowStatusMap(host, removedWfIds),
+		});
+		if (delta.hit) return applyTextMaxCharsBudget(delta.text, maxChars);
+		baselineResetBanner = delta.baselineResetBanner;
 	}
 
 	if (detail === "compact" && host.taskStore.readFault === undefined) {

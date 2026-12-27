@@ -29,6 +29,7 @@ import {
 	buildWfChangeSnapshot,
 	buildWfChangesJsonPayload,
 	diffWfChangeSnapshots,
+	formatWfChangesText,
 	type GetWfChangesJsonSnapshot,
 	type WfChangeSnapshot,
 } from "./wf-changes.ts";
@@ -38,10 +39,12 @@ import {
 	relOutputPath,
 	serializeArchivedWorkflowDefinition,
 	serializeArchivedWorkflowForJson,
+	serializeIntegrationPreviewForJson,
 	serializeLiveWorkflowDefinition,
 	serializeLiveWorkflowForJson,
 	toCompactJsonWorkflow,
 	WF_DEFINITION_REFUSED_PREFIX,
+	type GetWfJsonCapabilities,
 	type GetWfJsonDepartment,
 	type GetWfJsonIntegrationPreview,
 	type GetWfJsonIntegrationSkippedItem,
@@ -49,8 +52,10 @@ import {
 	type GetWfJsonMissingWorkflow,
 	type GetWfJsonPool,
 	type GetWfJsonSnapshot,
+	type GetWfJsonTask,
 	type GetWfJsonWorkflow,
 } from "./wf-snapshot.ts";
+import type { IntegrationPreviewResult } from "./worktree-integration-preview.ts";
 import { shortContentDigest } from "./worktree-fingerprint.ts";
 
 export interface WfQueryScope {
@@ -1442,4 +1447,117 @@ export function executeWfChangesJsonQuery(input: {
 		buildWfChangesJsonPayload({ scope: input.scope, now: input.now, baselineReset: false, diff }),
 		input.maxChars,
 	);
+}
+
+/** Shared `section: "changes"` text delta evaluation for both Host and Rack. */
+export function executeWfChangesTextQuery(input: {
+	lightSnap: GetWfJsonSnapshot;
+	getPrev: () => WfChangeSnapshot | undefined;
+	setCurr: (curr: WfChangeSnapshot) => void;
+	lookupArchivedStatuses: (removedWfIds: readonly string[]) => Map<string, "completed" | "cancelled"> | undefined;
+}): { hit: true; text: string } | { hit: false; baselineResetBanner: string } {
+	const currChange = buildWfChangeSnapshot(input.lightSnap);
+	const prev = input.getPrev();
+	input.setCurr(currChange);
+	if (prev) {
+		const removedWfIds = Object.keys(prev.workflows).filter((id) => !Object.hasOwn(currChange.workflows, id));
+		const diff = diffWfChangeSnapshots(prev, currChange, input.lookupArchivedStatuses(removedWfIds));
+		return { hit: true, text: formatWfChangesText(diff) };
+	}
+	return { hit: false, baselineResetBanner: "[CHANGES] Baseline initialized — showing current snapshot.\n\n" };
+}
+
+/** Shared JSON envelope for `get_wf({ section: "profiles", format: "json" })` across Host and Rack. */
+export function formatProfilesJsonEnvelope(input: {
+	scope: WfQueryScope;
+	now: number;
+	profileText: string;
+	errorPrefixes: readonly string[];
+	maxChars?: number;
+}): string {
+	for (const prefix of input.errorPrefixes) {
+		if (input.profileText.startsWith(prefix)) return input.profileText;
+	}
+	const redacted = redactCommandSecrets(input.profileText);
+	const clipped = input.maxChars ? applyTextMaxCharsBudget(redacted, Math.max(200, input.maxChars - 180)) : redacted;
+	return JSON.stringify({
+		schemaVersion: 1,
+		scope: input.scope,
+		section: "profiles",
+		generatedAt: input.now,
+		profilesText: clipped,
+		...(clipped.length < redacted.length ? { truncated: true, omitted: ["profilesText"] } : {}),
+	});
+}
+
+/** Shared JSON envelope for `get_wf({ section: "capabilities", format: "json" })` across Host and Rack. */
+export function formatCapabilitiesJsonEnvelope(input: {
+	scope: WfQueryScope;
+	now: number;
+	capabilities: GetWfJsonCapabilities;
+	maxChars?: number;
+}): string {
+	const snapshot: GetWfJsonSnapshot = {
+		schemaVersion: 1,
+		scope: input.scope,
+		section: "capabilities",
+		generatedAt: input.now,
+		capabilities: input.capabilities,
+	};
+	return applyJsonMaxCharsBudget(snapshot, input.maxChars);
+}
+
+/** Shared JSON envelope for single-task fallback (`get_wf({ wfId: "<taskId>", format: "json" })`) across Host and Rack. */
+export function formatSingleTaskJsonEnvelope(input: {
+	scope: WfQueryScope;
+	now: number;
+	task: GetWfJsonTask;
+	maxChars?: number;
+}): string {
+	const snapshot: GetWfJsonSnapshot = {
+		schemaVersion: 1,
+		scope: input.scope,
+		section: "single",
+		generatedAt: input.now,
+		task: input.task,
+	};
+	return applyJsonMaxCharsBudget(snapshot, input.maxChars);
+}
+
+/**
+ * Shared post-processing of a `WorktreeIntegrationPreview` into `{ json, text }` plus per-workflow `integration`
+ * annotation, eliminating Host vs. Rack formatting drift.
+ */
+export function buildSerializedIntegrationAttachment(input: {
+	preview: IntegrationPreviewResult;
+	includedWfIds: readonly string[];
+	wfIdByWorktreeId: ReadonlyMap<string, string>;
+	skipped: readonly GetWfJsonIntegrationSkippedItem[];
+	serialized?: GetWfJsonWorkflow[];
+	omitIndividual?: boolean;
+}): WfIntegrationAttachment {
+	const omitIndividual = Boolean(input.omitIndividual && input.serialized && input.serialized.length > 0);
+	const json = serializeIntegrationPreviewForJson(input.preview, {
+		included: input.includedWfIds,
+		skipped: input.skipped,
+		omitIndividual,
+	});
+	if (input.serialized && input.serialized.length > 0) {
+		const byWfId = new Map(input.serialized.map((w) => [w.id, w] as const));
+		for (const item of input.preview.individual) {
+			const wfId = input.wfIdByWorktreeId.get(item.id) ?? item.id;
+			const target = byWfId.get(wfId);
+			if (target) {
+				target.integration = {
+					status: item.status,
+					overlappingFiles: [...item.overlappingFiles],
+					conflictingFiles: [...item.conflictingFiles],
+					...(item.dirty !== undefined ? { dirty: item.dirty } : {}),
+					...(item.error ? { error: redactCommandSecrets(item.error) } : {}),
+				};
+			}
+		}
+	}
+	const coverageNote = formatIntegrationCoverageNote(input.includedWfIds, input.skipped);
+	return { json, text: coverageNote ? `${input.preview.text}\n${coverageNote}` : input.preview.text };
 }
