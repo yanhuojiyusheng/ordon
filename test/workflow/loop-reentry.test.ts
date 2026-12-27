@@ -752,6 +752,77 @@ describe("loop-reentry-branch-reset", () => {
 			expect(wf().nodes.revA!.blockReason).toBeUndefined();
 			expect(wf().edgeStates[backEdge("revA").id]!.runs).toBe(1);
 		});
+
+		it("keeps the truly exhausted pending edge, merged feedback and budget on a failFast partial exhaustion", async () => {
+			const h = makeHarness("steward-failfast-partial-", [
+				{ name: "w1", codename: "Ada", role: "worker" },
+				{ name: "r1", codename: "Mira", role: "reviewer" },
+				{ name: "r2", codename: "Felix", role: "reviewer" },
+			]);
+			const created = await h.rt.createWf("boss", {
+				nodes: {
+					repair: { target: "w1", goal: "Repair a.ts", writeScope: ["a.ts"] },
+					reviewA: { target: "r1", goal: "Review A" },
+					reviewB: { target: "r2", goal: "Review B" },
+				},
+				edges: [
+					"repair -> {reviewA, reviewB}",
+					"reviewA -> repair (fail, max=1)",
+					"reviewB -> repair (fail, max=2, failFast)",
+				],
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+			const backEdge = (from: string) => wf().edges.find((e) => e.from === from && e.to === "repair")!;
+
+			// Round 1: reviewA fails while reviewB runs, then reviewB fails (failFast) -> merged re-entry charges 1/1 and 1/2.
+			await h.waitForMemberRunning("w1");
+			expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "repair 1").ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "revA fail 1", { verdict: "fail" }).ok).toBe(true);
+			await waitFor(
+				() => Boolean(wf().pendingLoopReentries?.repair?.entries.length),
+				10_000,
+				"revA failure queued while revB runs",
+			);
+			expect(h.deliverAs("r2", wf().nodes.reviewB!.taskId!, "revB fail 1", { verdict: "fail" }).ok).toBe(true);
+			await h.waitForMemberRunning("w1");
+			expect(wf().edgeStates[backEdge("reviewA").id]!.runs).toBe(1);
+			expect(wf().edgeStates[backEdge("reviewB").id]!.runs).toBe(1);
+
+			// Round 2: reviewA fails again (1/1 exhausted pending) while reviewB runs; reviewB then fails with budget 1/2.
+			expect(h.deliverAs("w1", wf().nodes.repair!.taskId!, "repair 2").ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.reviewA!.taskId!, "revA fail 2", { verdict: "fail" }).ok).toBe(true);
+			await waitFor(
+				() => wf().pendingLoopReentries?.repair?.entries.some((e) => e.exhausted === true) === true,
+				10_000,
+				"revA exhausted pending entry",
+			);
+			expect(h.deliverAs("r2", wf().nodes.reviewB!.taskId!, "revB fail 2", { verdict: "fail" }).ok).toBe(true);
+			await waitFor(() => wf().status === "blocked", 10_000, "failFast blocks on revA exhaustion");
+			expect(wf().pendingLoopReentries).toBeUndefined();
+			expect(wf().nodes.reviewA!.state).toBe("blocked");
+			expect(wf().nodes.reviewA!.blockReason).toContain("loop limit reached on reviewA -> repair (1/1)");
+			expect(wf().nodes.reviewA!.blockReason).toContain("revA fail 2");
+			expect(wf().nodes.reviewA!.blockReason).toContain("revB fail 2");
+			// reviewB's edge (1/2) is not exhausted: it must stay failed without claiming its own edge as exhausted.
+			expect(wf().nodes.reviewB!.state).toBe("failed");
+			expect(wf().nodes.reviewB!.blockReason).toBeUndefined();
+
+			// Extending by 1 must only charge the truly exhausted edge and still deliver merged feedback to repair #3.
+			const ext = await h.rt.updateWf("boss", { wfId, extendCycles: 1 });
+			expect(ext.ok, ext.message).toBe(true);
+			expect(wf().edgeStates[backEdge("reviewA").id]!.extraMax).toBe(1);
+			expect(wf().edgeStates[backEdge("reviewB").id]!.extraMax).toBeUndefined();
+			await h.waitForMemberRunning("w1");
+			expect(wf().nodes.repair!.activations).toBe(3);
+			expect(wf().edgeStates[backEdge("reviewA").id]!.runs).toBe(2);
+			expect(wf().edgeStates[backEdge("reviewB").id]!.runs).toBe(1);
+		});
 	});
 });
 
@@ -1055,12 +1126,52 @@ describe("loop-budget-projection", () => {
 		};
 		const fx = newEffects();
 		routeCompletion(ctx, wf, wf.nodes.s3!, fx, "s3 fail");
-		expect(wf.nodes.s3!.state).toBe("blocked");
+		expect(wf.pendingLoopReentries).toBeUndefined();
 		// Only s1's edge is individually exhausted; the 18 + 2 chargeable projection stays within the ceiling.
-		expect(wf.nodes.s3!.blockReason).toBe("loop limit reached on s3 -> r");
-		expect(wf.nodes.s3!.blockReason).not.toContain("ceiling");
 		expect(wf.nodes.s1!.state).toBe("blocked");
+		expect(wf.nodes.s1!.blockReason).toContain("loop limit reached on s1 -> r (5/5)");
+		expect(wf.nodes.s1!.blockReason).not.toContain("ceiling");
+		expect(wf.nodes.s1!.blockReason).toContain("[s1] s1 fail");
+		expect(wf.nodes.s1!.blockReason).toContain("[s2] s2 fail");
+		expect(wf.nodes.s1!.blockReason).toContain("[s3] s3 fail");
+		expect(wf.nodes.s1!.blockedLoopEdges).toEqual([e1.id]);
+		// s2 (4/5) and s3 (4/5) are not individually exhausted: neither is blocked or misreported.
 		expect(wf.nodes.s2!.state).toBe("failed");
+		expect(wf.nodes.s2!.blockReason).toBeUndefined();
+		expect(wf.nodes.s3!.state).toBe("failed");
+		expect(wf.nodes.s3!.blockReason).toBeUndefined();
+		expect(wf.edgeStates[e2.id]!.runs).toBe(4);
+		expect(wf.edgeStates[e3.id]!.runs).toBe(4);
+	});
+
+	it("merges queued sibling feedback when the failFast edge itself is exhausted", () => {
+		const wf = makeBudgetWf(true);
+		const e1 = backEdge(wf, "s1");
+		const e2 = backEdge(wf, "s2");
+		wf.edgeStates[e1.id]!.runs = 4;
+		wf.edgeStates[e2.id]!.runs = 5; // roundSpent = 9; only the failFast back-edge is exhausted.
+		for (const id of ["s1", "s2"]) wf.nodes[id]!.state = "failed";
+		wf.nodes.s2!.verdict = "fail";
+		wf.nodes.s2!.outputSummary = "s2 fail";
+		wf.pendingLoopReentries = {
+			r: {
+				targetNodeId: "r",
+				sinceAt: 1,
+				entries: [{ edgeId: e1.id, fromNodeId: "s1", feedback: "s1 queued fail", at: 1 }],
+			},
+		};
+		const fx = newEffects();
+		routeCompletion(ctx, wf, wf.nodes.s2!, fx, "s2 fail");
+		expect(wf.pendingLoopReentries).toBeUndefined();
+		expect(wf.nodes.s2!.state).toBe("blocked");
+		expect(wf.nodes.s2!.blockReason).toContain("loop limit reached on s2 -> r (5/5)");
+		expect(wf.nodes.s2!.blockReason).toContain("[s1] s1 queued fail");
+		expect(wf.nodes.s2!.blockReason).toContain("[s2] s2 fail");
+		expect(wf.nodes.s2!.blockedLoopEdges).toEqual([e2.id]);
+		// s1's edge (4/5) still has budget: it stays failed and its feedback survives in the block reason.
+		expect(wf.nodes.s1!.state).toBe("failed");
+		expect(wf.nodes.s1!.blockReason).toBeUndefined();
+		expect(wf.edgeStates[e1.id]!.runs).toBe(4);
 	});
 
 	it("recomputes stale exhausted pending entries but still enforces MAX_TOTAL_LOOP_RUNS", () => {
