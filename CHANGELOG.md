@@ -27,6 +27,10 @@
 - New teams created via `/steward team create <name>` now atomically snapshot the concrete merged `project + global` config (falling back to `DEFAULT_CONFIG` when neither exists) into `.pi/steward/teams/<name>/config.json` (`src/project/config.ts`, `src/extension/commands.ts`, `src/extension/command-help.ts`), keeping `team > project > global > default` precedence while isolating created teams from later project/global edits (failing closed on corrupt project config without leaving orphan directories, and degrading gracefully with a warning on corrupt user-global config).
 - Reordered `create_wf` tool descriptions (`src/tools/wf-schema.ts`) and shared Boss/Manager workflow prompts (`src/prompts/wf-controls.md`, `src/prompts/boss.md`, `src/prompts/manager.md`) around a **Plan → Graph → Adapt** cognitive ladder with zero API changes: leads immediately with the minimal 2-node `{ run }` graph (`{ nodes: { work, check: { run } }, edges: "work -> check" }`) as the basic operation, followed by `work -> evaluate`, fail-back loops, parallel & join / composite departments, demoting the 1-node `{ target, goal }` shortcut behind graph patterns, and emphasizing in-flight modification via `update_wf` without rebuilding.
 
+### Fixed
+
+- Fixed member/manager `wait()` being silently cancelled when paired with non-terminal tools (e.g. `plan` + `board` + `wait`) in the same assistant turn (`src/rack/rack.ts`, `src/rack/rack-protocol.ts`): `session.agent.finishTurn` now ends the turn cleanly when `entry.wait` is armed and no sibling tool errored (matching terminal `deliver`), preventing a spurious follow-up `turn_start` from wiping `entry.wait` and falsely failing the active workflow step with `"Step turn ended without calling deliver."`, while `flushPendingSteers(..., "turn_end")` also clears `entry.wait` if a steer arrives during the batch.
+
 ## [0.8.12] - 2026-12-27
 
 ### New Features

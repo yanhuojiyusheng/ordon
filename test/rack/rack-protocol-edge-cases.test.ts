@@ -11,6 +11,7 @@ import {
 	redactSessionMessageForPersistence,
 	sealDeliveredTurn,
 	shouldDeferAndSealDoneReport,
+	shouldFinishTurnEarly,
 } from "../../src/rack/rack-protocol.ts";
 import { redactCommandSecrets } from "../../src/workflow/report.ts";
 import { extractAssistantAction } from "../../src/rack/trace-extract.ts";
@@ -249,6 +250,50 @@ describe("rack-protocol-seal", () => {
 			}),
 		).toBe(false);
 		expect(seal.doneSealedTaskId).toBeUndefined();
+	});
+
+	it("shouldFinishTurnEarly: ends turn after paired bookkeeping + wait() unless a sibling tool errored, and always ends after terminal deliver", () => {
+		// Regression (context-loom 1227 fix-lead): pairing `plan` + `board` + `wait` in one assistant message must end
+		// the turn via `finishTurn` instead of starting a stop-tail `turn_start` that wipes `entry.wait` and falsely
+		// fails the manager's workflow step with "Step turn ended without calling deliver."
+		expect(
+			shouldFinishTurnEarly({
+				doneSealedTaskId: undefined,
+				hasPendingWait: true,
+				toolResults: [{ isError: false }, { isError: false }, { isError: false }],
+			}),
+		).toBe(true);
+		expect(
+			shouldFinishTurnEarly({
+				doneSealedTaskId: undefined,
+				hasPendingWait: true,
+				toolResults: undefined,
+			}),
+		).toBe(true);
+		// If a sibling tool in the same batch errored, do NOT park silently — let the model see the error and recover.
+		expect(
+			shouldFinishTurnEarly({
+				doneSealedTaskId: undefined,
+				hasPendingWait: true,
+				toolResults: [{ isError: true }, { isError: false }],
+			}),
+		).toBe(false);
+		// Without pending wait or sealed deliver, normal continuation stays intact.
+		expect(
+			shouldFinishTurnEarly({
+				doneSealedTaskId: undefined,
+				hasPendingWait: false,
+				toolResults: [{ isError: false }],
+			}),
+		).toBe(false);
+		// Sealed terminal deliver still ends the turn regardless of earlier non-terminal tool results.
+		expect(
+			shouldFinishTurnEarly({
+				doneSealedTaskId: "t-1",
+				hasPendingWait: false,
+				toolResults: [{ isError: true }, { isError: false }],
+			}),
+		).toBe(true);
 	});
 });
 

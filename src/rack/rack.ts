@@ -206,6 +206,7 @@ import {
 	memberRpcNotSentReply,
 	sealDeliveredTurn,
 	shouldDeferAndSealDoneReport,
+	shouldFinishTurnEarly,
 	toolsForRole as defaultToolsForRole,
 	type InflightPrompt,
 	type MemberContextBlock,
@@ -2192,11 +2193,11 @@ async function openMemberSession(
 		}
 		// The name goes into session_info so external observers can distinguish generations of same-named members.
 		session.setSessionName(`${codename}#${generation}`);
-		// Terminal-deliver safety net: Pi's `shouldTerminateToolBatch` only terminates when EVERY tool call in the
-		// assistant message returns `terminate: true`. If a model pairs `plan({ advance: true })` + `deliver(...)` in
-		// the same turn, `deliver` still seals `doneSealedTaskId`, and returning `{ action: "end" }` here after Pi's
-		// own `turn_end` boundary hook (`flushPendingSteers` already ran and cleared `doneSealedTaskId` if a steer
-		// arrived) avoids a wasted full-context stop-tail LLM round while never dropping queued steers or follow-ups.
+		// Terminal-deliver / wait safety net: Pi's `shouldTerminateToolBatch` only terminates when EVERY tool call in the
+		// assistant message returns `terminate: true`. If a model pairs `plan`/`board`/`create_wf` with `deliver(...)` or
+		// `wait(...)` in the same turn, returning `{ action: "end" }` here avoids a wasted full-context stop-tail LLM round
+		// (and for `wait()`, stops the spurious follow-up `turn_start` from cancelling `entry.wait` and falsely failing a
+		// manager's workflow step) while never parking over a sibling tool error or dropping queued steers/follow-ups.
 		const previousFinishTurn = session.agent.finishTurn;
 		session.agent.finishTurn = async (turn, signal) => {
 			const previousDecision = (await previousFinishTurn?.(turn, signal)) || undefined;
@@ -2205,10 +2206,14 @@ async function openMemberSession(
 			if (
 				liveEntry &&
 				liveEntry.generation === generation &&
-				liveEntry.doneSealedTaskId &&
 				!liveEntry.distilling &&
 				liveEntry.pendingSteers.size === 0 &&
-				!session.agent.hasQueuedMessages()
+				!session.agent.hasQueuedMessages() &&
+				shouldFinishTurnEarly({
+					doneSealedTaskId: liveEntry.doneSealedTaskId,
+					hasPendingWait: Boolean(liveEntry.wait),
+					toolResults: turn?.toolResults,
+				})
 			) {
 				return { action: "end" };
 			}
@@ -2339,6 +2344,7 @@ function flushPendingSteers(entry: SessionEntry, phase: "turn_end" | "settled" |
 	const message = { customType: "steward-receipt", content: merged, display: true };
 	const options = { triggerTurn: true, deliverAs: "steer" as const };
 	if (phase === "turn_end") {
+		cancelWait(entry);
 		void entry.session.sendCustomMessage(message, options).catch((error) => {
 			const reason = (error as Error).message;
 			send({

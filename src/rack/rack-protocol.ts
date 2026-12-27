@@ -1459,6 +1459,28 @@ export function checkPostDoneToolCall(
 	};
 }
 
+/**
+ * Safety net for Pi's `session.agent.finishTurn`: Pi's `shouldTerminateToolBatch` only ends a turn automatically
+ * when EVERY tool call in the assistant message returns `terminate: true`. When a member pairs bookkeeping or
+ * dispatch tools (`plan`, `board`, `create_wf`, `talk`, etc.) with a terminal `deliver` (`doneSealedTaskId`) or
+ * `wait()` (`hasPendingWait`), returning `true` here ends the turn immediately without a wasted stop-tail LLM round —
+ * and for `wait()`, prevents the spurious follow-up `turn_start` from cancelling `entry.wait` and falsely failing
+ * a manager's workflow step with `"Step turn ended without calling deliver."`.
+ *
+ * When `hasPendingWait` is set alongside a sibling tool error (`isError === true`), returns `false` so the model
+ * sees the error and can recover instead of parking silently.
+ */
+export function shouldFinishTurnEarly(input: {
+	doneSealedTaskId: string | undefined;
+	hasPendingWait: boolean;
+	toolResults?: ReadonlyArray<{ isError?: boolean }>;
+}): boolean {
+	if (input.doneSealedTaskId) return true;
+	if (!input.hasPendingWait) return false;
+	const results = input.toolResults ?? [];
+	return !results.some((r) => r.isError === true);
+}
+
 export interface InflightPrompt {
 	text: string;
 	from: number;
