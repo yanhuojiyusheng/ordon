@@ -20,6 +20,7 @@ import {
 	readContainedDeliverableBody,
 	sanitizeDeliverableDecisionBrief,
 	type DeliverableDecisionBrief,
+	type DeliverableItemBrief,
 	type DeliverableVerificationItem,
 } from "./deliverable.ts";
 import {
@@ -191,6 +192,7 @@ export interface GetWfJsonOutput {
 	risks?: string[];
 	noKnownRisks?: boolean;
 	remainingIssues?: string[];
+	items?: DeliverableItemBrief[];
 	path?: string;
 }
 
@@ -1342,6 +1344,7 @@ function buildWorkflowJsonOutput(
 		risks.length === 0 &&
 		remainingIssues.length === 0 &&
 		!noKnownRisks &&
+		!chosenBrief?.items?.length &&
 		!path
 	) {
 		return {};
@@ -1359,6 +1362,7 @@ function buildWorkflowJsonOutput(
 			...(risks.length > 0 ? { risks } : {}),
 			...(noKnownRisks ? { noKnownRisks: true } : {}),
 			...(remainingIssues.length > 0 ? { remainingIssues } : {}),
+			...(chosenBrief?.items?.length ? { items: chosenBrief.items } : {}),
 			...(path ? { path } : {}),
 		},
 	};
@@ -2051,6 +2055,7 @@ function buildArchivedWorkflowJsonOutput(
 		risks.length === 0 &&
 		remainingIssues.length === 0 &&
 		!noKnownRisks &&
+		!chosenBrief?.items?.length &&
 		!path
 	) {
 		return {};
@@ -2068,6 +2073,7 @@ function buildArchivedWorkflowJsonOutput(
 			...(risks.length > 0 ? { risks } : {}),
 			...(noKnownRisks ? { noKnownRisks: true } : {}),
 			...(remainingIssues.length > 0 ? { remainingIssues } : {}),
+			...(chosenBrief?.items?.length ? { items: chosenBrief.items } : {}),
 			...(path ? { path } : {}),
 		},
 	};

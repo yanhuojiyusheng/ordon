@@ -1682,10 +1682,23 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		});
 		expect(parseWorkflowRef("wf-abc#inspect")).toEqual({
 			ok: true,
-			parsed: { raw: "wf-abc#inspect", wfId: "wf-abc", nodeId: "inspect", view: "brief" },
+			parsed: { raw: "wf-abc#inspect", wfId: "wf-abc", itemId: "inspect", view: "brief" },
+		});
+		expect(parseWorkflowRef("wf-abc/audit#finding-a")).toEqual({
+			ok: true,
+			parsed: { raw: "wf-abc/audit#finding-a", wfId: "wf-abc", nodeId: "audit", itemId: "finding-a", view: "brief" },
+		});
+		expect(parseWorkflowRef("wf-abc/audit@2#finding-a")).toEqual({
+			ok: true,
+			parsed: { raw: "wf-abc/audit@2#finding-a", wfId: "wf-abc", nodeId: "audit", itemId: "finding-a", round: 2, view: "brief" },
+		});
+		expect(parseWorkflowRef("wf-abc#finding-a@2:full")).toEqual({
+			ok: true,
+			parsed: { raw: "wf-abc#finding-a@2:full", wfId: "wf-abc", itemId: "finding-a", round: 2, view: "full" },
 		});
 		expect(parseWorkflowRef("wf-abc:bogus").ok).toBe(false);
 		expect(parseWorkflowRef("wf-abc@0").ok).toBe(false);
+		expect(parseWorkflowRef("wf-abc#a#b").ok).toBe(false);
 
 		const h = makeHarness("steward-wf-refs-", [
 			{ name: "r1", codename: "Lin", role: "reviewer" },
@@ -1749,12 +1762,12 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect(outOfScope.ok).toBe(false);
 		expect(outOfScope.message).toMatch(/visible department scope/i);
 
-		// 3) Downstream single-node workflow pulls structured brief + risks + full via `refs` with zero hand-copied paths!
+		// 3) Downstream single-node workflow pulls structured brief + risks + full via `refs` (including legacy `<wfId>#<nodeId>` alias) with zero hand-copied paths!
 		const dst = await h.rt.createWf("boss", {
 			target: "w1",
 			goal: "Fix cache race",
 			writeScope: ["b.ts"],
-			refs: [`${srcId}/inspect`, `${srcId}/inspect:risks`, `${srcId}/inspect:full`],
+			refs: [`${srcId}#inspect`, `${srcId}/inspect:risks`, `${srcId}/inspect:full`],
 		});
 		expect(dst.ok, dst.message).toBe(true);
 		const dstId = dst.wfId!;
@@ -1783,6 +1796,182 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect((await h.rt.finishWf("boss", { wfId: edgeDstId, outcome: "cancelled" })).ok).toBe(true);
 		expect((await h.rt.finishWf("boss", { wfId: dstId, outcome: "cancelled" })).ok).toBe(true);
 		expect((await h.rt.finishWf("boss", { wfId: srcId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("routes addressable deliverable fragments (deliver({ items }) + refs wf-xxx#id) across parallel departments, re-verification, archived refs, and multi-node disambiguation", async () => {
+		const h = makeHarness("steward-wf-frag-refs-", [
+			{ name: "r1", codename: "Lin", role: "reviewer" },
+			{ name: "lmgr", codename: "LifeMgr", role: "manager", department: "lifecycle" },
+			{ name: "mmgr", codename: "MaintMgr", role: "manager", department: "maintenance" },
+			{ name: "dw1", codename: "Direct1", role: "worker" },
+			{ name: "dw2", codename: "Direct2", role: "worker" },
+		]);
+
+		// 1) Read-only review workflow delivers 3 independent addressable fragments and auto-completes (archives).
+		const rev = await h.rt.createWf("boss", {
+			target: "r1",
+			goal: "Inspect subsystems and report independent findings as addressable items",
+			readOnly: true,
+		});
+		expect(rev.ok, rev.message).toBe(true);
+		const revId = rev.wfId!;
+		await h.waitForMemberRunning("r1");
+		const revTaskId = readWorkflowLedger(h.paths).workflows[revId]!.nodes.step!.taskId!;
+		const delRev = await h.rt.handleMemberRpc("r1", {
+			kind: "deliver",
+			requestId: "req-frag-rev",
+			generation: 1,
+			taskId: revTaskId,
+			fields: {
+				summary: "Found three independent issues across subsystems.",
+				verdict: "fail",
+				items: [
+					{
+						id: "finding-a",
+						title: "Lifecycle cleanup gap",
+						body: "ALPHA_DETAIL: temporary pool retains stale ref on shutdown.",
+					},
+					{
+						id: "finding-b",
+						title: "Maintenance snapshot drift",
+						body: "BETA_DETAIL: linear replay misses moved hunk boundary.",
+					},
+					{
+						id: "finding-c",
+						title: "Retry window leak",
+						body: "GAMMA_DETAIL: shape cache swallows factory dispatch.",
+					},
+				],
+			},
+			body: "Found three independent issues across subsystems.",
+		});
+		expect(delRev.ok, delRev.text).toBe(true);
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[revId], 10_000, "read-only review auto-archived");
+
+		// Boss receipt & archived get_wf JSON expose the fragment index so Boss doesn't have to open the file to find IDs.
+		const archivedJson = JSON.parse(h.rt.getWfText("boss", { wfId: revId, format: "json" })) as {
+			workflow?: { output?: { items?: Array<{ id: string; title?: string }> } };
+		};
+		expect(archivedJson.workflow?.output?.items?.map((i) => i.id)).toEqual(["finding-a", "finding-b", "finding-c"]);
+		const archivedNodeText = h.rt.getWfText("boss", { wfId: `${revId}/step` });
+		expect(archivedNodeText).toContain("#finding-a (Lifecycle cleanup gap)");
+		expect(archivedNodeText).toContain("#finding-b (Maintenance snapshot drift)");
+
+		// 2) Boss routes #finding-a to department `lifecycle` and #finding-b to department `maintenance` in parallel!
+		const dispatch = await h.rt.createWf("boss", {
+			nodes: {
+				first: {
+					target: "lifecycle",
+					goal: "Verify and address the referenced fragment",
+					readOnly: true,
+					refs: [`${revId}#finding-a`],
+				},
+				second: {
+					target: "maintenance",
+					goal: "Verify and address the referenced fragment",
+					readOnly: true,
+					refs: [`${revId}#finding-b`],
+				},
+			},
+		});
+		expect(dispatch.ok, dispatch.message).toBe(true);
+		expect(dispatch.wfIds?.length).toBe(2);
+		await h.waitForMemberRunning("lmgr");
+		await h.waitForMemberRunning("mmgr");
+
+		const liveAfter = readWorkflowLedger(h.paths).workflows;
+		const lifeWf = Object.values(liveAfter).find((w) => w.nodes.first?.assignedMember === "lmgr")!;
+		const maintWf = Object.values(liveAfter).find((w) => w.nodes.second?.assignedMember === "mmgr")!;
+		const lifeTask = h.rt.assignedTasks.get(lifeWf.nodes.first!.taskId!)!;
+		const maintTask = h.rt.assignedTasks.get(maintWf.nodes.second!.taskId!)!;
+
+		// Strict slice isolation: lifecycle gets ONLY #finding-a; maintenance gets ONLY #finding-b!
+		expect(lifeTask.text).toContain("[REFERENCED DELIVERABLES]");
+		expect(lifeTask.text).toContain(`${revId}/step@1#finding-a`);
+		expect(lifeTask.text).toContain("ALPHA_DETAIL: temporary pool retains stale ref on shutdown.");
+		expect(lifeTask.text).not.toContain("BETA_DETAIL");
+		expect(lifeTask.text).not.toContain("GAMMA_DETAIL");
+
+		expect(maintTask.text).toContain("[REFERENCED DELIVERABLES]");
+		expect(maintTask.text).toContain(`${revId}/step@1#finding-b`);
+		expect(maintTask.text).toContain("BETA_DETAIL: linear replay misses moved hunk boundary.");
+		expect(maintTask.text).not.toContain("ALPHA_DETAIL");
+		expect(maintTask.text).not.toContain("GAMMA_DETAIL");
+
+		// 3) Unknown fragment fails closed and lists available fragment IDs.
+		const missingFrag = await h.rt.createWf("boss", {
+			target: "r1",
+			goal: "Re-check missing",
+			readOnly: true,
+			refs: [`${revId}#nonexistent`],
+		});
+		expect(missingFrag.ok).toBe(false);
+		expect(missingFrag.message).toContain("#finding-a");
+		expect(missingFrag.message).toContain("#finding-b");
+
+		// 4) Multi-node collision fails closed on bare `wf#shared`, succeeds with explicit `wf/<node>#shared`.
+		const multi = await h.rt.createWf("boss", {
+			nodes: {
+				left: { target: "dw1", goal: "Left report", readOnly: true },
+				right: { target: "dw2", goal: "Right report", readOnly: true },
+				merge: { join: "all" },
+			},
+			edges: ["left -> merge (always)", "right -> merge (always)"],
+		});
+		expect(multi.ok, multi.message).toBe(true);
+		const multiId = multi.wfId!;
+		await h.waitForMemberRunning("dw1");
+		await h.waitForMemberRunning("dw2");
+		const multiLive = readWorkflowLedger(h.paths).workflows[multiId]!;
+		const delLeft = await h.rt.handleMemberRpc("dw1", {
+			kind: "deliver",
+			requestId: "req-multi-left",
+			generation: 1,
+			taskId: multiLive.nodes.left!.taskId!,
+			fields: { summary: "Left done", items: [{ id: "shared", body: "LEFT_SHARED_BODY" }] },
+			body: "Left done",
+		});
+		expect(delLeft.ok, delLeft.text).toBe(true);
+		const delRight = await h.rt.handleMemberRpc("dw2", {
+			kind: "deliver",
+			requestId: "req-multi-right",
+			generation: 1,
+			taskId: multiLive.nodes.right!.taskId!,
+			fields: { summary: "Right done", items: [{ id: "shared", body: "RIGHT_SHARED_BODY" }] },
+			body: "Right done",
+		});
+		expect(delRight.ok, delRight.text).toBe(true);
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[multiId], 10_000, "multi read-only archived");
+
+		const ambiguous = await h.rt.createWf("boss", {
+			target: "r1",
+			goal: "Ambiguous ref",
+			readOnly: true,
+			refs: [`${multiId}#shared`],
+		});
+		expect(ambiguous.ok).toBe(false);
+		expect(ambiguous.message).toContain(`${multiId}/left#shared`);
+		expect(ambiguous.message).toContain(`${multiId}/right#shared`);
+
+		// Explicit node + fragment + re-verification combining original fragment + another workflow ref succeeds!
+		const disambiguated = await h.rt.createWf("boss", {
+			target: "r1",
+			goal: "Re-verify finding-a alongside right#shared",
+			readOnly: true,
+			refs: [`${revId}#finding-a`, `${multiId}/right#shared`],
+		});
+		expect(disambiguated.ok, disambiguated.message).toBe(true);
+		await h.waitForMemberRunning("r1");
+		const recheckTask = h.rt.assignedTasks.get(
+			readWorkflowLedger(h.paths).workflows[disambiguated.wfId!]!.nodes.step!.taskId!,
+		)!;
+		expect(recheckTask.text).toContain("ALPHA_DETAIL");
+		expect(recheckTask.text).toContain("RIGHT_SHARED_BODY");
+		expect(recheckTask.text).not.toContain("LEFT_SHARED_BODY");
+
+		expect((await h.rt.finishWf("boss", { wfId: disambiguated.wfId!, outcome: "cancelled" })).ok).toBe(true);
+		expect((await h.rt.finishWf("boss", { wfId: lifeWf.id, outcome: "cancelled" })).ok).toBe(true);
+		expect((await h.rt.finishWf("boss", { wfId: maintWf.id, outcome: "cancelled" })).ok).toBe(true);
 	});
 
 	it("supports batch update_wf via wfId: string[] (including <wfId>/<nodeId>, refs broadcast, partial-failure isolation, batch extendCycles, and manager RPC)", async () => {

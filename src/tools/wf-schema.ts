@@ -70,7 +70,7 @@ function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 		refs: Type.Optional(
 			Type.Array(
 				Type.String({ minLength: 1 }),
-				d('Cross-workflow deliverable refs: "<wfId>[/<nodeId>][@<round>][:<brief|risks|full>]" (default: brief; forbidden on independent nodes)'),
+				d('Cross-workflow deliverable refs: "<wfId>[/<nodeId>][@<round>][#<itemId>][:<brief|risks|full>]" (use #<itemId> to inject a single named deliverable fragment; default: brief; forbidden on independent nodes)'),
 			),
 		),
 		isolate: Type.Optional(Type.Boolean(d("Git worktree isolation (write default: true)"))),

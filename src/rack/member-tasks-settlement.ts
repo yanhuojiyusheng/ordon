@@ -9,7 +9,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { WORKTREE_INDEX_DIR_NAME, worktreeIndexFileRel } from "../project/state-paths.ts";
 import { deriveTaskTitle, normalizeLiteralPath, resolveTaskGoal } from "../workflow/brief.ts";
-import { readContainedDeliverableBody } from "../workflow/deliverable.ts";
+import { formatDeliverableItemsIndex, readContainedDeliverableBody } from "../workflow/deliverable.ts";
 import { inspectDepartmentDeliveryUnits, runGit, type DepartmentDeliveryReport } from "../workflow/dept-unit-inspect.ts";
 import {
 	computeWorkflowContentDigest,
@@ -133,6 +133,8 @@ export function formatDiskWorkflowDetail(
 			...(n.deliverableBrief?.remainingIssues ?? []),
 		];
 		for (const risk of nodeRisks) lines.push(`    - risk: ${risk}`);
+		const nodeItemsIdx = formatDeliverableItemsIndex(n.deliverableBrief?.items, 8);
+		if (nodeItemsIdx) lines.push(`    - items: ${clipText(nodeItemsIdx, 200, "…")}`);
 	}
 	if (includeDeliverables) {
 		const delivBlocks: string[] = [];

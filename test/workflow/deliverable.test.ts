@@ -6,6 +6,9 @@ import { memberDeliverableFile, memberDeliverablesDir, stewardPaths } from "../.
 import {
 	DELIVERABLE_INLINE_MAX_CHARS,
 	DELIVERABLE_MAX_CHARS,
+	extractDeliverableDecisionBrief,
+	extractDeliverableItemFromMarkdown,
+	extractDeliverableItemsFromMarkdown,
 	formatDeliverableReceiptBody,
 	listDeliverableVersions,
 	nextDeliverableVersion,
@@ -334,4 +337,95 @@ it("deliverable M13 redaction: masks secrets across validation, document renderi
 	expect(parsedHistory[0]?.title).toBe("KEY=[REDACTED]");
 	expect(parsedHistory[0]?.plan?.note).toContain("Bearer [REDACTED]");
 	expect(parsedHistory[0]?.plan?.steps[0]?.title).toContain("SECRET_KEY=[REDACTED]");
+});
+
+it("deliverable addressable items: validates, redacts, renders ## Items, extracts safely across fenced code & {#id} anchors, and indexes receipts/briefs", () => {
+	// Duplicate (case-insensitive), bad ID, and empty body are rejected fail-closed.
+	expect(
+		validateDeliverable({
+			summary: "Review findings",
+			items: [
+				{ id: "finding-a", body: "First issue" },
+				{ id: "Finding-A", body: "Duplicate id" },
+			],
+		}).ok,
+	).toBe(false);
+	expect(
+		validateDeliverable({
+			summary: "Review findings",
+			items: [{ id: "bad id!", body: "Invalid id chars" }],
+		}).ok,
+	).toBe(false);
+	expect(
+		validateDeliverable({
+			summary: "Review findings",
+			items: [{ id: "finding-a", body: "   " }],
+		}).ok,
+	).toBe(false);
+
+	// Valid items render canonically, redact secrets, populate DecisionBrief.items, and survive Markdown round-trip.
+	const checked = validateDeliverable({
+		summary: "Three independent findings",
+		verdict: "fail",
+		items: [
+			{
+				id: "finding-a",
+				title: "Lifecycle leak",
+				body: "Steps:\n```md\n### [not-a-fragment]\ninside code fence\n```\nRepro with TOKEN=sk-itemSecret999999",
+			},
+			{
+				id: "chapter-3",
+				title: "Third chapter notes",
+				body: "Concrete domain-agnostic details for chapter 3.",
+			},
+		],
+	});
+	expect(checked.ok).toBe(true);
+	if (!checked.ok) return;
+	expect(checked.body).toContain("## Items");
+	expect(checked.body).toContain("### [finding-a] Lifecycle leak");
+	expect(checked.body).toContain("### [chapter-3] Third chapter notes");
+	expect(checked.body).not.toContain("sk-itemSecret999999");
+	expect(checked.body).toContain("TOKEN=[REDACTED]");
+
+	const doc = renderDeliverableDocument(checked.fields, {
+		taskId: "t-items",
+		version: 1,
+		authorName: "r1",
+		authorCodename: "Lin",
+		authorRole: "reviewer",
+	});
+	const extracted = extractDeliverableItemsFromMarkdown(doc);
+	expect(extracted.map((i) => i.id)).toEqual(["finding-a", "chapter-3"]);
+	const fragA = extractDeliverableItemFromMarkdown(doc, "finding-a");
+	expect(fragA?.title).toBe("Lifecycle leak");
+	expect(fragA?.body).toContain("### [not-a-fragment]");
+	expect(fragA?.body).toContain("inside code fence");
+	expect(fragA?.body).not.toContain("chapter 3");
+
+	// Also extracts manual `{#id}` anchor headings.
+	const manualMd = "## Notes\n\n### Component Auth {#comp-auth}\n\nAuth boundary details.\n\n### Next {#comp-db}\n\nDB pool details.\n";
+	expect(extractDeliverableItemFromMarkdown(manualMd, "comp-auth")).toEqual({
+		id: "comp-auth",
+		title: "Component Auth",
+		body: "Auth boundary details.",
+	});
+
+	// DecisionBrief and long-body receipt surface compact fragment index.
+	const brief = extractDeliverableDecisionBrief(checked.fields);
+	expect(brief?.items?.map((i) => ({ id: i.id, title: i.title }))).toEqual([
+		{ id: "finding-a", title: "Lifecycle leak" },
+		{ id: "chapter-3", title: "Third chapter notes" },
+	]);
+	const longReceipt = formatDeliverableReceiptBody({
+		fields: {
+			...checked.fields,
+			changes: "x".repeat(1_100),
+		},
+		body: `${checked.body}\n\n${"x".repeat(1_100)}`,
+		version: 1,
+		displayPath: "members/r1/deliverables/t-items.v1.md",
+	});
+	expect(longReceipt.inline).toBe(false);
+	expect(longReceipt.text).toContain("Items: #finding-a (Lifecycle leak), #chapter-3 (Third chapter notes)");
 });

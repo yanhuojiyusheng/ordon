@@ -17,7 +17,7 @@ import { createSettlementDriftBatchCache, type SettlementDriftBatchCache } from 
 import { probeWorktreeCleanState } from "./worktree-fingerprint.js";
 import { deriveTaskTitle } from "./brief.js";
 import { formatOrgOverviewTree } from "./capacity.js";
-import { readContainedDeliverableBody } from "./deliverable.js";
+import { formatDeliverableItemsIndex, readContainedDeliverableBody } from "./deliverable.js";
 import { formatDepartmentOutputsForReady, serializeDepartmentUnitsForJson } from "./dept-delivery-units.js";
 import {
 	formatWorktreeSummaryLine,
@@ -1392,6 +1392,10 @@ export function getWfTextForHost(
 				];
 				if (nodeRisks.length > 0) {
 					for (const risk of nodeRisks) lines.push(`    - risk: ${risk}`);
+				}
+				const nodeItemsIdx = formatDeliverableItemsIndex(n.deliverableBrief?.items, 8);
+				if (nodeItemsIdx) {
+					lines.push(`    - items: ${clipText(nodeItemsIdx, 200, "…")}`);
 				}
 			}
 			if (params.include?.includes("deliverables")) {

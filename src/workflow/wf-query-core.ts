@@ -320,6 +320,12 @@ export function renderSingleWfNodeText(input: {
 			lines.push(`Risks (${risks.length}):`);
 			for (const risk of risks) lines.push(`  - ${risk}`);
 		}
+		if (brief?.items?.length) {
+			lines.push(`Items (${brief.items.length}):`);
+			for (const item of brief.items) {
+				lines.push(`  - #${item.id}${item.title ? ` (${item.title})` : ""}: ${item.summary}`);
+			}
+		}
 		if (node.gateResults?.length) {
 			for (const g of node.gateResults) {
 				lines.push(`Run: ${g.ok ? "✓" : "✗"} ${redactCommandSecrets(g.command)} (${(g.durationMs / 1000).toFixed(1)}s)`);
@@ -354,6 +360,12 @@ export function renderSingleWfNodeText(input: {
 	if (risks.length > 0) {
 		lines.push(`Risks (${risks.length}):`);
 		for (const risk of risks) lines.push(`  - ${risk}`);
+	}
+	if (brief?.items?.length) {
+		lines.push(`Items (${brief.items.length}):`);
+		for (const item of brief.items) {
+			lines.push(`  - #${item.id}${item.title ? ` (${item.title})` : ""}: ${item.summary}`);
+		}
 	}
 	const relPath = relOutputPath(node.outputPath, input.projectRoot);
 	if (relPath) lines.push(`Deliverable: ${relPath}`);

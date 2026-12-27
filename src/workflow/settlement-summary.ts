@@ -9,6 +9,7 @@
  */
 
 import type { AcceptanceCheckSummaryEntry } from "./acceptance.ts";
+import { formatDeliverableItemsIndex } from "./deliverable.ts";
 import {
 	evaluateNodeContentFreshness,
 	formatContentRev,
@@ -376,7 +377,9 @@ function formatPrimarySummaryLine(wf: GraphWorkflowRecord, projectRoot: string |
 
 	if (!summaryText && !relPath && !riskTag) return undefined;
 	const body = summaryText ?? (relPath ? "(deliverable)" : "");
-	return `    Summary: ${body}${riskTag}${relPath ? ` · ${relPath}` : ""}`;
+	const itemsIdx = formatDeliverableItemsIndex(primary?.deliverableBrief?.items, 6);
+	const itemsLine = itemsIdx ? `\n    Items: ${clipText(itemsIdx, 180, "…")}` : "";
+	return `    Summary: ${body}${riskTag}${relPath ? ` · ${relPath}` : ""}${itemsLine}`;
 }
 
 /**

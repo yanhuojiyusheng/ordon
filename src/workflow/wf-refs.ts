@@ -1,7 +1,11 @@
 import { isAbsolute, relative } from "node:path";
 import {
+	DELIVERABLE_ITEM_ID_RE,
+	listContainedDeliverableItemIds,
 	readContainedDeliverableBody,
+	readContainedDeliverableItem,
 	type DeliverableDecisionBrief,
+	type DeliverableItem,
 } from "./deliverable.ts";
 import {
 	GRAPH_NODE_ID_RE,
@@ -29,13 +33,28 @@ export interface ParsedWorkflowRef {
 	raw: string;
 	wfId: string;
 	nodeId?: string;
+	/** Optional addressable deliverable fragment ID (`wf-xxx#<itemId>` or `wf-xxx/<nodeId>#<itemId>`). */
+	itemId?: string;
 	round?: number;
 	view: WorkflowRefView;
 }
 
+function parsePositiveRound(rawRound: string, fullRef: string): { ok: true; round: number } | { ok: false; error: string } {
+	const trimmed = rawRound.trim();
+	const num = Number(trimmed);
+	if (!trimmed || !Number.isInteger(num) || num < 1) {
+		return {
+			ok: false,
+			error: `Invalid ref round "@${trimmed}" in "${fullRef}" (expected a positive integer like @1).`,
+		};
+	}
+	return { ok: true, round: num };
+}
+
 /**
  * Parse a compact cross-workflow deliverable reference:
- * `"<wfId>[/<nodeId> | #<nodeId>][@<round>][:<brief|risks|full>]"` (default view: `brief`).
+ * `"<wfId>[/<nodeId>][@<round>][#<itemId>][:<brief|risks|full>]"` (also accepts `"<wfId>[/<nodeId>]#<itemId>[@<round>][:<view>]"`).
+ * Default view: `brief` (fragment refs `#<itemId>` inject the fragment's self-contained body).
  */
 export function parseWorkflowRef(raw: string): { ok: true; parsed: ParsedWorkflowRef } | { ok: false; error: string } {
 	const trimmed = raw.trim();
@@ -57,29 +76,52 @@ export function parseWorkflowRef(raw: string): { ok: true; parsed: ParsedWorkflo
 	}
 
 	let round: number | undefined;
-	const atIdx = rest.lastIndexOf("@");
-	if (atIdx >= 0) {
-		const rawRound = rest.slice(atIdx + 1).trim();
-		const num = Number(rawRound);
-		if (!rawRound || !Number.isInteger(num) || num < 1) {
+	let itemId: string | undefined;
+
+	const hashIdx = rest.indexOf("#");
+	if (hashIdx >= 0) {
+		if (rest.indexOf("#", hashIdx + 1) >= 0) {
+			return { ok: false, error: `Invalid ref "${trimmed}": multiple "#" fragment separators are not allowed.` };
+		}
+		const leftPart = rest.slice(0, hashIdx).trim();
+		let fragPart = rest.slice(hashIdx + 1).trim();
+		const fragAtIdx = fragPart.lastIndexOf("@");
+		if (fragAtIdx >= 0) {
+			const parsedRound = parsePositiveRound(fragPart.slice(fragAtIdx + 1), trimmed);
+			if (!parsedRound.ok) return parsedRound;
+			round = parsedRound.round;
+			fragPart = fragPart.slice(0, fragAtIdx).trim();
+		}
+		if (!fragPart || !DELIVERABLE_ITEM_ID_RE.test(fragPart)) {
 			return {
 				ok: false,
-				error: `Invalid ref round "@${rawRound}" in "${trimmed}" (expected a positive integer like @1).`,
+				error: `Invalid fragment id "${fragPart}" in ref "${trimmed}".`,
 			};
 		}
-		round = num;
+		itemId = fragPart;
+		rest = leftPart;
+	}
+
+	const atIdx = rest.lastIndexOf("@");
+	if (atIdx >= 0) {
+		if (round !== undefined) {
+			return { ok: false, error: `Invalid ref "${trimmed}": round "@<N>" may only be specified once.` };
+		}
+		const parsedRound = parsePositiveRound(rest.slice(atIdx + 1), trimmed);
+		if (!parsedRound.ok) return parsedRound;
+		round = parsedRound.round;
 		rest = rest.slice(0, atIdx).trim();
 	}
 
 	let wfId = rest;
 	let nodeId: string | undefined;
 	const slashIdx = rest.indexOf("/");
-	const hashIdx = rest.indexOf("#");
-	const sepIdx =
-		slashIdx >= 0 && hashIdx >= 0 ? Math.min(slashIdx, hashIdx) : slashIdx >= 0 ? slashIdx : hashIdx;
-	if (sepIdx >= 0) {
-		wfId = rest.slice(0, sepIdx).trim();
-		nodeId = rest.slice(sepIdx + 1).trim();
+	if (slashIdx >= 0) {
+		if (rest.indexOf("/", slashIdx + 1) >= 0) {
+			return { ok: false, error: `Invalid ref "${trimmed}": multiple "/" node separators are not allowed.` };
+		}
+		wfId = rest.slice(0, slashIdx).trim();
+		nodeId = rest.slice(slashIdx + 1).trim();
 		if (!nodeId || !GRAPH_NODE_ID_RE.test(nodeId)) {
 			return {
 				ok: false,
@@ -101,6 +143,7 @@ export function parseWorkflowRef(raw: string): { ok: true; parsed: ParsedWorkflo
 			raw: trimmed,
 			wfId,
 			...(nodeId ? { nodeId } : {}),
+			...(itemId ? { itemId } : {}),
 			...(round !== undefined ? { round } : {}),
 			view,
 		},
@@ -161,10 +204,49 @@ export interface ResolveWorkflowRefsInput {
 	membersDir: string;
 }
 
+interface ResolvedRefTarget {
+	node: ResolvedRefNode;
+	item?: DeliverableItem;
+}
+
+function findItemOnNode(
+	node: ResolvedRefNode,
+	itemId: string,
+	membersDir: string,
+): DeliverableItem | undefined {
+	const fromDisk = readContainedDeliverableItem(membersDir, node.outputPath, itemId, REF_FULL_PER_ITEM_MAX_CHARS);
+	if (fromDisk) return fromDisk;
+	const fromBrief = node.deliverableBrief?.items?.find((it) => it.id === itemId);
+	if (fromBrief) {
+		return {
+			id: fromBrief.id,
+			...(fromBrief.title ? { title: fromBrief.title } : {}),
+			body: fromBrief.summary,
+		};
+	}
+	return undefined;
+}
+
+function collectAvailableItemIds(nodes: readonly ResolvedRefNode[], membersDir: string): string[] {
+	const ids: string[] = [];
+	const seen = new Set<string>();
+	const add = (id: string): void => {
+		if (!seen.has(id)) {
+			seen.add(id);
+			ids.push(`#${id}`);
+		}
+	};
+	for (const node of nodes) {
+		for (const item of node.deliverableBrief?.items ?? []) add(item.id);
+		for (const id of listContainedDeliverableItemIds(membersDir, node.outputPath)) add(id);
+	}
+	return ids;
+}
+
 function resolveRefTargets(
 	parsed: ParsedWorkflowRef,
 	input: ResolveWorkflowRefsInput,
-): { ok: true; round: number; nodes: ResolvedRefNode[] } | { ok: false; error: string } {
+): { ok: true; round: number; targets: ResolvedRefTarget[] } | { ok: false; error: string } {
 	const liveWf = Object.hasOwn(input.liveWorkflows, parsed.wfId) ? input.liveWorkflows[parsed.wfId] : undefined;
 	const histWf = liveWf ? undefined : input.wfHistoryMap.get(parsed.wfId);
 	if (!liveWf && !histWf) {
@@ -220,33 +302,107 @@ function resolveRefTargets(
 				error: `Ref "${parsed.raw}": node "${parsed.nodeId}" not found in "${parsed.wfId}" round #${targetRound} (available: ${roundNodes.map((n) => n.id).join(", ") || "none"}).`,
 			};
 		}
-		return { ok: true, round: targetRound, nodes: [matched] };
+		if (parsed.itemId) {
+			const item = findItemOnNode(matched, parsed.itemId, input.membersDir);
+			if (!item) {
+				const avail = collectAvailableItemIds([matched], input.membersDir);
+				return {
+					ok: false,
+					error: `Ref "${parsed.raw}": fragment "#${parsed.itemId}" not found in "${parsed.wfId}/${matched.id}" round #${targetRound} (available items: ${avail.join(", ") || "none"}).`,
+				};
+			}
+			return { ok: true, round: targetRound, targets: [{ node: matched, item }] };
+		}
+		return { ok: true, round: targetRound, targets: [{ node: matched }] };
 	}
 
-	// Default target when nodeId is omitted: output nodes with outputs/briefs, else blocked/failed node, else last node with output.
+	if (parsed.itemId) {
+		// 1) Prefer matching an addressable deliverable fragment on output nodes first, then across all nodes in the round.
+		const preferredSet = new Set(preferredOutputIds);
+		const outputNodes = roundNodes.filter((n) => preferredSet.has(n.id));
+		const matchIn = (candidates: readonly ResolvedRefNode[]): ResolvedRefTarget[] => {
+			const found: ResolvedRefTarget[] = [];
+			for (const node of candidates) {
+				const item = findItemOnNode(node, parsed.itemId!, input.membersDir);
+				if (item) found.push({ node, item });
+			}
+			return found;
+		};
+		const outputItemMatches = matchIn(outputNodes);
+		if (outputItemMatches.length === 1) {
+			return { ok: true, round: targetRound, targets: outputItemMatches };
+		}
+		if (outputItemMatches.length > 1) {
+			const disambig = outputItemMatches.map((m) => `${parsed.wfId}/${m.node.id}#${parsed.itemId}`).join(", ");
+			return {
+				ok: false,
+				error: `Ref "${parsed.raw}": fragment "#${parsed.itemId}" exists in multiple output nodes; specify one explicitly (${disambig}).`,
+			};
+		}
+		const allItemMatches = matchIn(roundNodes);
+		if (allItemMatches.length === 1) {
+			return { ok: true, round: targetRound, targets: allItemMatches };
+		}
+		if (allItemMatches.length > 1) {
+			const disambig = allItemMatches.map((m) => `${parsed.wfId}/${m.node.id}#${parsed.itemId}`).join(", ");
+			return {
+				ok: false,
+				error: `Ref "${parsed.raw}": fragment "#${parsed.itemId}" exists in multiple nodes; specify one explicitly (${disambig}).`,
+			};
+		}
+		// 2) Backward compatibility: when no deliverable fragment matches `<wfId>#<slug>`, allow legacy `<wfId>#<nodeId>` lookup.
+		const legacyNode = roundNodes.find((n) => n.id === parsed.itemId);
+		if (legacyNode) {
+			return { ok: true, round: targetRound, targets: [{ node: legacyNode }] };
+		}
+		const availItems = collectAvailableItemIds(roundNodes, input.membersDir);
+		const availNodes = roundNodes.map((n) => n.id);
+		return {
+			ok: false,
+			error: `Ref "${parsed.raw}": fragment "#${parsed.itemId}" not found in "${parsed.wfId}" round #${targetRound} (available items: ${availItems.join(", ") || "none"}; nodes: ${availNodes.join(", ") || "none"}).`,
+		};
+	}
+
+	// Default target when nodeId and itemId are omitted: output nodes with outputs/briefs, else blocked/failed node, else last node with output.
 	const preferredSet = new Set(preferredOutputIds);
 	const outputMatches = roundNodes.filter(
 		(n) => preferredSet.has(n.id) && (n.outputSummary || n.outputPath || n.deliverableBrief),
 	);
-	if (outputMatches.length > 0) return { ok: true, round: targetRound, nodes: outputMatches };
+	if (outputMatches.length > 0) return { ok: true, round: targetRound, targets: outputMatches.map((node) => ({ node })) };
 	const blockedMatches = roundNodes.filter(
 		(n) => n.state === "blocked" || n.state === "failed" || n.verdict === "fail",
 	);
-	if (blockedMatches.length > 0) return { ok: true, round: targetRound, nodes: blockedMatches };
+	if (blockedMatches.length > 0) return { ok: true, round: targetRound, targets: blockedMatches.map((node) => ({ node })) };
 	const withOutput = roundNodes.filter((n) => n.outputSummary || n.outputPath || n.deliverableBrief);
-	if (withOutput.length > 0) return { ok: true, round: targetRound, nodes: [withOutput[withOutput.length - 1]!] };
-	return { ok: true, round: targetRound, nodes: roundNodes.slice(-1) };
+	if (withOutput.length > 0) return { ok: true, round: targetRound, targets: [{ node: withOutput[withOutput.length - 1]! }] };
+	return { ok: true, round: targetRound, targets: roundNodes.slice(-1).map((node) => ({ node })) };
 }
 
-function renderOneRefNode(
+function renderOneRefTarget(
 	parsed: ParsedWorkflowRef,
 	round: number,
-	node: ResolvedRefNode,
+	target: ResolvedRefTarget,
 	input: ResolveWorkflowRefsInput,
 ): string {
+	const { node, item } = target;
 	const who = node.assignedMember ? input.codenameOf(node.assignedMember) : node.kind;
 	const statusTag = node.verdict ?? node.state;
 	const relPath = toRelativePath(input.projectRoot, node.outputPath);
+
+	if (item) {
+		const titlePart = item.title ? ` — ${redactCommandSecrets(item.title)}` : "";
+		const header = `- ${parsed.wfId}/${node.id}@${round}#${item.id}${titlePart} (${who} · ${statusTag})`;
+		const lines: string[] = [header];
+		const safeBody = redactCommandSecrets(item.body.trim());
+		if (safeBody) {
+			for (const line of safeBody.split(/\r?\n/)) {
+				lines.push(`  ${line}`);
+			}
+		}
+		if (relPath) lines.push(`  deliverable: ${redactCommandSecrets(relPath)}`);
+		return lines.join("\n");
+	}
+
 	const header = `- ${parsed.wfId}/${node.id}@${round} (${who} · ${statusTag} · ${parsed.view})`;
 	const lines: string[] = [header];
 
@@ -305,6 +461,14 @@ function renderOneRefNode(
 			lines.push(`    • … +${brief.risks.length - REF_BRIEF_MAX_RISKS} more risk(s)`);
 		}
 	}
+	if (brief?.items?.length) {
+		const sample = brief.items
+			.slice(0, 8)
+			.map((it) => (it.title ? `#${it.id} (${it.title})` : `#${it.id}`))
+			.join(", ");
+		const extra = brief.items.length > 8 ? `, +${brief.items.length - 8} more` : "";
+		lines.push(`  items: ${redactCommandSecrets(`${sample}${extra}`)}`);
+	}
 	if (!summary?.trim() && !brief) {
 		lines.push("  (no deliverable recorded yet)");
 	}
@@ -314,8 +478,8 @@ function renderOneRefNode(
 
 /**
  * Validate and render cross-workflow deliverable references (`refs`) into a bounded, M13-redacted
- * `[REFERENCED DELIVERABLES]` context block. Fail-closed on unknown syntax, missing workflow/node/round,
- * or out-of-scope department access.
+ * `[REFERENCED DELIVERABLES]` context block. Fail-closed on unknown syntax, missing workflow/node/fragment/round,
+ * ambiguous fragment across multiple nodes, or out-of-scope department access.
  */
 export function resolveWorkflowRefsBlock(
 	input: ResolveWorkflowRefsInput,
@@ -330,27 +494,29 @@ export function resolveWorkflowRefsBlock(
 
 	const sections: string[] = [];
 	const seen = new Set<string>();
-	let hasFull = false;
+	let hasExpandedBody = false;
 
 	for (const raw of input.refs) {
 		const parsedRes = parseWorkflowRef(raw);
 		if (!parsedRes.ok) return parsedRes;
 		const parsed = parsedRes.parsed;
-		if (parsed.view === "full") hasFull = true;
+		if (parsed.view === "full") hasExpandedBody = true;
 		const resolved = resolveRefTargets(parsed, input);
 		if (!resolved.ok) return resolved;
 
-		for (const node of resolved.nodes) {
-			const dedupKey = `${parsed.wfId}/${node.id}@${resolved.round}:${parsed.view}`;
+		for (const target of resolved.targets) {
+			if (target.item) hasExpandedBody = true;
+			const fragKey = target.item ? `#${target.item.id}` : "";
+			const dedupKey = `${parsed.wfId}/${target.node.id}@${resolved.round}${fragKey}:${parsed.view}`;
 			if (seen.has(dedupKey)) continue;
 			seen.add(dedupKey);
-			sections.push(renderOneRefNode(parsed, resolved.round, node, input));
+			sections.push(renderOneRefTarget(parsed, resolved.round, target, input));
 		}
 	}
 
 	if (sections.length === 0) return { ok: true };
 	const fullText = `[REFERENCED DELIVERABLES]\n${sections.join("\n")}`;
-	const cap = hasFull ? REF_BLOCK_FULL_MAX_CHARS : REF_BLOCK_COMPACT_MAX_CHARS;
+	const cap = hasExpandedBody ? REF_BLOCK_FULL_MAX_CHARS : REF_BLOCK_COMPACT_MAX_CHARS;
 	return {
 		ok: true,
 		block: fullText.length <= cap ? fullText : clipText(fullText, cap, "\n… [refs truncated]"),

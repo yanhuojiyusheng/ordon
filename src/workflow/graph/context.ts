@@ -32,6 +32,7 @@ import type { Role, Team } from "../../team/types.js";
 import { applyPresetToNode, type NormalizedWfPreset } from "../../tools/wf-schema.js";
 import type { AcceptanceCheckResult } from "../acceptance.js";
 import { computeIntegrationDrift } from "../acceptance-runner.js";
+import { formatDeliverableItemsIndex } from "../deliverable.js";
 import {
 	computeWorkflowContentDigest,
 	evaluateNodeContentFreshness,
@@ -1652,6 +1653,10 @@ export function formatCompletedOrSettlementCard(
 				: clipText(redactCommandSecrets(n.outputSummary ?? ""), 240, "…");
 		const prefix = isSimpleSingle ? (who ? `${who}: ` : "") : `- ${n.id}${who ? ` (${who})` : ""}: `;
 		lines.push(`${prefix}${summary || "(done)"}${relPath}`);
+		const itemsIdx = formatDeliverableItemsIndex(n.deliverableBrief?.items, 8);
+		if (itemsIdx) {
+			lines.push(`  items: ${clipText(itemsIdx, 200, "…")}`);
+		}
 	}
 
 	if (awaitingSettlement) {

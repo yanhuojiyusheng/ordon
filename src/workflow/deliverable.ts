@@ -203,6 +203,31 @@ export interface DeliverableVerificationItem {
 	detail?: string;
 }
 
+/** Valid identifier for a named addressable deliverable fragment (`wf-xxx#<id>` / `wf-xxx/<node>#<id>`). */
+export const DELIVERABLE_ITEM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
+/** Maximum addressable fragments allowed in a single deliverable submission. */
+export const DELIVERABLE_MAX_ITEMS = 24;
+
+/** Addressable named fragment inside a deliverable (finding, chapter, component, conclusion, result group, etc.). */
+export interface DeliverableItemInput {
+	id: string;
+	title?: string;
+	body: string;
+}
+
+export interface DeliverableItem {
+	id: string;
+	title?: string;
+	body: string;
+}
+
+/** Compact persisted index entry for an addressable deliverable fragment (stored in `DeliverableDecisionBrief`). */
+export interface DeliverableItemBrief {
+	id: string;
+	title?: string;
+	summary: string;
+}
+
 /** Structured fields accepted by the `deliver` tool across all roles (optional fields may be omitted when not applicable). */
 export interface DeliverableFields {
 	summary: string;
@@ -222,6 +247,8 @@ export interface DeliverableFields {
 	noKnownRisks?: boolean;
 	/** Non-blocking follow-ups or out-of-scope P2 items (`remainingIssues`). */
 	remainingIssues?: string;
+	/** Optional addressable named fragments referenceable individually via `refs` (`wf-xxx#<id>`). */
+	items?: DeliverableItem[];
 }
 
 /** Raw input accepted by `validateDeliverable` / `normalizeDeliverableFields` (supports both concise strings and structured arrays). */
@@ -238,6 +265,7 @@ export interface DeliverableInput {
 	risks?: string | readonly string[];
 	noKnownRisks?: boolean;
 	remainingIssues?: string | readonly string[];
+	items?: readonly DeliverableItemInput[];
 }
 
 /** Compact, conclusion-first decision snapshot persisted on `AssignedTaskRecord` for zero-IO `[ACCEPT]` cards. */
@@ -251,6 +279,8 @@ export interface DeliverableDecisionBrief {
 	risks?: string[];
 	noKnownRisks?: boolean;
 	remainingIssues?: string[];
+	/** Compact index of addressable fragments inside this deliverable (for `refs: ["wf-xxx#<id>"]`). */
+	items?: DeliverableItemBrief[];
 }
 
 /** Framework-populated metadata header written above the deliverable body (does not count toward DELIVERABLE_MAX_CHARS). */
@@ -321,6 +351,108 @@ function cleanStringOrBulletList(raw: unknown): { text?: string; explicitEmptyAr
 	return { text: cleanOptionalField(raw), explicitEmptyArray: false };
 }
 
+function cleanDeliverableItemsStrict(
+	raw: unknown,
+): { ok: true; items?: DeliverableItem[] } | { ok: false; error: string } {
+	if (raw === undefined) return { ok: true };
+	if (!Array.isArray(raw)) {
+		return { ok: false, error: "deliver `items` must be an array of { id, title?, body } entries." };
+	}
+	if (raw.length > DELIVERABLE_MAX_ITEMS) {
+		return {
+			ok: false,
+			error: `deliver \`items\` has ${raw.length} entries, exceeding the maximum of ${DELIVERABLE_MAX_ITEMS}.`,
+		};
+	}
+	const seen = new Set<string>();
+	const items: DeliverableItem[] = [];
+	for (let i = 0; i < raw.length; i += 1) {
+		const entry = raw[i];
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+			return { ok: false, error: `deliver \`items[${i}]\` must be an object with { id, title?, body }.` };
+		}
+		const rec = entry as Record<string, unknown>;
+		const id = typeof rec.id === "string" ? rec.id.trim() : "";
+		if (!id || !DELIVERABLE_ITEM_ID_RE.test(id)) {
+			return {
+				ok: false,
+				error: `deliver \`items[${i}].id\` ("${id}") must match ${DELIVERABLE_ITEM_ID_RE.source} (e.g. "finding-a", "chapter-3").`,
+			};
+		}
+		const lower = id.toLowerCase();
+		if (seen.has(lower)) {
+			return { ok: false, error: `deliver \`items\` contains duplicate fragment id "${id}".` };
+		}
+		seen.add(lower);
+		const body = cleanOptionalField(rec.body);
+		if (!body) {
+			return { ok: false, error: `deliver \`items[${i}]\` ("${id}") requires a non-empty \`body\`.` };
+		}
+		const rawTitle = cleanOptionalField(rec.title);
+		const title = rawTitle ? oneLine(rawTitle, 120) : undefined;
+		items.push({
+			id,
+			...(title ? { title } : {}),
+			body,
+		});
+	}
+	return { ok: true, ...(items.length > 0 ? { items } : {}) };
+}
+
+function cleanDeliverableItemsLenient(raw: unknown): DeliverableItem[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const seen = new Set<string>();
+	const items: DeliverableItem[] = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+		const rec = entry as Record<string, unknown>;
+		const id = typeof rec.id === "string" ? rec.id.trim() : "";
+		if (!id || !DELIVERABLE_ITEM_ID_RE.test(id)) continue;
+		const lower = id.toLowerCase();
+		if (seen.has(lower)) continue;
+		const body = cleanOptionalField(rec.body);
+		if (!body) continue;
+		seen.add(lower);
+		const rawTitle = cleanOptionalField(rec.title);
+		const title = rawTitle ? oneLine(rawTitle, 120) : undefined;
+		items.push({ id, ...(title ? { title } : {}), body });
+		if (items.length >= DELIVERABLE_MAX_ITEMS) break;
+	}
+	return items.length > 0 ? items : undefined;
+}
+
+function cleanDeliverableItemBriefs(raw: unknown): DeliverableItemBrief[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const seen = new Set<string>();
+	const items: DeliverableItemBrief[] = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+		const rec = entry as Record<string, unknown>;
+		const id = typeof rec.id === "string" ? rec.id.trim() : "";
+		if (!id || !DELIVERABLE_ITEM_ID_RE.test(id)) continue;
+		const lower = id.toLowerCase();
+		if (seen.has(lower)) continue;
+		const summary = cleanOptionalField(rec.summary);
+		if (!summary) continue;
+		seen.add(lower);
+		const rawTitle = cleanOptionalField(rec.title);
+		const title = rawTitle ? oneLine(rawTitle, 100) : undefined;
+		items.push({ id, ...(title ? { title } : {}), summary: oneLine(summary, 140) });
+		if (items.length >= DELIVERABLE_MAX_ITEMS) break;
+	}
+	return items.length > 0 ? items : undefined;
+}
+
+function renderDeliverableItemsSection(items: readonly DeliverableItem[] | undefined): string | undefined {
+	if (!items || items.length === 0) return undefined;
+	return items
+		.map((item) => {
+			const heading = item.title ? `### [${item.id}] ${item.title}` : `### [${item.id}]`;
+			return `${heading}\n\n${item.body.trim()}`;
+		})
+		.join("\n\n");
+}
+
 /** Trim, redact M13 secrets, and drop blank/invisible optional fields from raw deliverable input. */
 export function normalizeDeliverableFields(raw: DeliverableInput): DeliverableFields {
 	const summary = typeof raw.summary === "string" ? redactCommandSecrets(raw.summary.trim()) : "";
@@ -342,6 +474,7 @@ export function normalizeDeliverableFields(raw: DeliverableInput): DeliverableFi
 	const risks = risksNorm.text;
 	const noKnownRisks = !risks && (risksNorm.explicitEmptyArray || raw.noKnownRisks === true) ? true : undefined;
 	const remainingIssues = cleanStringOrBulletList(raw.remainingIssues).text;
+	const items = cleanDeliverableItemsLenient(raw.items);
 	return {
 		summary,
 		...(verdict !== undefined ? { verdict } : {}),
@@ -355,6 +488,7 @@ export function normalizeDeliverableFields(raw: DeliverableInput): DeliverableFi
 		...(risks !== undefined ? { risks } : {}),
 		...(noKnownRisks ? { noKnownRisks: true } : {}),
 		...(remainingIssues !== undefined ? { remainingIssues } : {}),
+		...(items !== undefined ? { items } : {}),
 	};
 }
 
@@ -374,6 +508,7 @@ export function renderDeliverableBody(rawFields: DeliverableInput): string {
 		["Verification", fields.verification],
 		["Risks", fields.risks],
 		["Remaining Issues", fields.remainingIssues],
+		["Items", renderDeliverableItemsSection(fields.items)],
 	];
 	const parts: string[] = [];
 	for (const [heading, content] of sections) {
@@ -413,6 +548,11 @@ export function extractDeliverableDecisionBrief(raw: DeliverableInput): Delivera
 	const risks = splitCompactBulletLines(fields.risks, 8, 200);
 	const noKnownRisks = !risks && fields.noKnownRisks ? true : undefined;
 	const remainingIssues = splitCompactBulletLines(fields.remainingIssues, 8, 200);
+	const items = fields.items?.map((item) => ({
+		id: item.id,
+		...(item.title ? { title: oneLine(item.title, 100) } : {}),
+		summary: oneLine(item.body, 140),
+	}));
 	return {
 		summary,
 		...(fields.verdict ? { verdict: fields.verdict } : {}),
@@ -423,6 +563,7 @@ export function extractDeliverableDecisionBrief(raw: DeliverableInput): Delivera
 		...(risks?.length ? { risks } : {}),
 		...(noKnownRisks ? { noKnownRisks: true } : {}),
 		...(remainingIssues?.length ? { remainingIssues } : {}),
+		...(items?.length ? { items } : {}),
 	};
 }
 
@@ -449,6 +590,7 @@ export function sanitizeDeliverableDecisionBrief(raw: unknown): DeliverableDecis
 	const risks = cleanList(rec.risks);
 	const remainingIssues = cleanList(rec.remainingIssues);
 	const noKnownRisks = !risks && rec.noKnownRisks === true ? true : undefined;
+	const items = cleanDeliverableItemBriefs(rec.items);
 	return {
 		summary: oneLine(summary, 240),
 		...(verdict ? { verdict } : {}),
@@ -459,6 +601,7 @@ export function sanitizeDeliverableDecisionBrief(raw: unknown): DeliverableDecis
 		...(risks?.length ? { risks } : {}),
 		...(noKnownRisks ? { noKnownRisks: true } : {}),
 		...(remainingIssues?.length ? { remainingIssues } : {}),
+		...(items?.length ? { items } : {}),
 	};
 }
 
@@ -480,6 +623,10 @@ export function validateDeliverable(
 	const needsVerdict = options.requireVerdict === true;
 	const maxChars = options.maxChars ?? DELIVERABLE_MAX_CHARS;
 	const inlineMaxChars = options.inlineMaxChars ?? DELIVERABLE_INLINE_MAX_CHARS;
+	const itemsCheck = cleanDeliverableItemsStrict(raw.items);
+	if (!itemsCheck.ok) {
+		return itemsCheck;
+	}
 	const fields = normalizeDeliverableFields(raw);
 
 	if (raw.verdict !== undefined && fields.verdict === undefined) {
@@ -597,6 +744,125 @@ export function readContainedDeliverableBody(
 	} catch {
 		return undefined;
 	}
+}
+
+const ITEM_HEADING_BRACKET_RE = /^(#{2,4})\s+\[([A-Za-z0-9][A-Za-z0-9._-]{0,47})\](?:\s+(.*))?$/;
+const ITEM_HEADING_ANCHOR_RE = /^(#{2,4})\s+(.*?)\s*\{#([A-Za-z0-9][A-Za-z0-9._-]{0,47})\}\s*$/;
+const ANY_ATX_HEADING_RE = /^(#{1,6})(?:\s+|$)/;
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
+
+/**
+ * Extract addressable fragments (`### [<id>] <title>` or `### <title> {#<id>}`) from a Markdown deliverable
+ * document while respecting fenced code blocks so headings inside code snippets never break fragment boundaries.
+ */
+export function extractDeliverableItemsFromMarkdown(markdown: string): DeliverableItem[] {
+	const lines = markdown.split(/\r?\n/);
+	const out: DeliverableItem[] = [];
+	const seen = new Set<string>();
+	let fenceChar: string | undefined;
+	let fenceLen = 0;
+
+	let active: { id: string; title?: string; level: number; bodyLines: string[] } | undefined;
+	const flushActive = (): void => {
+		if (!active) return;
+		const body = redactCommandSecrets(active.bodyLines.join("\n").trim());
+		if (hasVisibleContent(body)) {
+			const lower = active.id.toLowerCase();
+			if (!seen.has(lower)) {
+				seen.add(lower);
+				out.push({
+					id: active.id,
+					...(active.title ? { title: active.title } : {}),
+					body,
+				});
+			}
+		}
+		active = undefined;
+	};
+
+	for (const line of lines) {
+		const fenceMatch = FENCE_RE.exec(line);
+		if (fenceMatch) {
+			const marker = fenceMatch[1]!;
+			const ch = marker[0]!;
+			if (!fenceChar) {
+				fenceChar = ch;
+				fenceLen = marker.length;
+			} else if (ch === fenceChar && marker.length >= fenceLen && line.trim().length === marker.length) {
+				fenceChar = undefined;
+				fenceLen = 0;
+			}
+			if (active) active.bodyLines.push(line);
+			continue;
+		}
+
+		if (!fenceChar) {
+			const bracketMatch = ITEM_HEADING_BRACKET_RE.exec(line);
+			const anchorMatch = !bracketMatch ? ITEM_HEADING_ANCHOR_RE.exec(line) : null;
+			if (bracketMatch) {
+				flushActive();
+				const level = bracketMatch[1]!.length;
+				const id = bracketMatch[2]!.trim();
+				const rawTitle = cleanOptionalField(bracketMatch[3]);
+				active = { id, ...(rawTitle ? { title: oneLine(rawTitle, 120) } : {}), level, bodyLines: [] };
+				continue;
+			}
+			if (anchorMatch) {
+				flushActive();
+				const level = anchorMatch[1]!.length;
+				const rawTitle = cleanOptionalField(anchorMatch[2]);
+				const id = anchorMatch[3]!.trim();
+				active = { id, ...(rawTitle ? { title: oneLine(rawTitle, 120) } : {}), level, bodyLines: [] };
+				continue;
+			}
+			if (active) {
+				const anyHeading = ANY_ATX_HEADING_RE.exec(line);
+				if (anyHeading && anyHeading[1]!.length <= active.level) {
+					flushActive();
+					continue;
+				}
+			}
+		}
+
+		if (active) active.bodyLines.push(line);
+	}
+	flushActive();
+	return out;
+}
+
+/** Extract one addressable fragment by ID from a Markdown deliverable document. */
+export function extractDeliverableItemFromMarkdown(markdown: string, itemId: string): DeliverableItem | undefined {
+	const needle = itemId.trim();
+	if (!needle) return undefined;
+	const items = extractDeliverableItemsFromMarkdown(markdown);
+	return items.find((item) => item.id === needle);
+}
+
+/**
+ * Safely read one addressable fragment from a persisted deliverable file contained within `membersRoot`.
+ */
+export function readContainedDeliverableItem(
+	membersRoot: string,
+	filePath: string | undefined,
+	itemId: string,
+	maxChars = 3_000,
+): DeliverableItem | undefined {
+	const doc = readContainedDeliverableBody(membersRoot, filePath, DELIVERABLE_MAX_CHARS + 4_000);
+	if (!doc) return undefined;
+	const found = extractDeliverableItemFromMarkdown(doc, itemId);
+	if (!found) return undefined;
+	return {
+		id: found.id,
+		...(found.title ? { title: found.title } : {}),
+		body: found.body.length <= maxChars ? found.body : clipText(found.body, maxChars, "\n… [fragment truncated]"),
+	};
+}
+
+/** List all addressable fragment IDs contained in a persisted deliverable file inside `membersRoot`. */
+export function listContainedDeliverableItemIds(membersRoot: string, filePath: string | undefined): string[] {
+	const doc = readContainedDeliverableBody(membersRoot, filePath, DELIVERABLE_MAX_CHARS + 4_000);
+	if (!doc) return [];
+	return extractDeliverableItemsFromMarkdown(doc).map((item) => item.id);
 }
 
 /** Escape regex metacharacters in a taskId when matching `<taskId>.v<N>.md`. */
@@ -720,6 +986,21 @@ export function writeDeliverableAtomic(filePath: string, content: string, option
 	}
 }
 
+/** Format a compact, M13-redacted index list of addressable deliverable items (`#id (Title), #id2`). */
+export function formatDeliverableItemsIndex(
+	items: readonly Pick<DeliverableItemBrief, "id" | "title">[] | undefined,
+	maxShown = 8,
+): string | undefined {
+	if (!items || items.length === 0) return undefined;
+	const cap = Math.max(1, Math.floor(maxShown));
+	const sample = items
+		.slice(0, cap)
+		.map((item) => (item.title ? `#${item.id} (${redactCommandSecrets(item.title)})` : `#${item.id}`))
+		.join(", ");
+	const extra = items.length > cap ? `, +${items.length - cap} more` : "";
+	return `${sample}${extra}`;
+}
+
 function oneLine(text: string, maxChars: number): string {
 	const collapsed = text.replace(/\s+/g, " ").trim();
 	return clipText(collapsed, maxChars);
@@ -764,6 +1045,10 @@ export function formatDeliverableReceiptBody(input: {
 	}
 	if (safeFields.remainingIssues) {
 		lines.push(`Remaining issues: ${oneLine(safeFields.remainingIssues, RECEIPT_LINE_MAX_CHARS)}`);
+	}
+	if (safeFields.items?.length) {
+		const idx = formatDeliverableItemsIndex(safeFields.items, 8);
+		if (idx) lines.push(`Items: ${oneLine(idx, RECEIPT_LINE_MAX_CHARS)}`);
 	}
 	if ((input.version >= 2 || Boolean(safeFields.reworkResponse)) && safeFields.reworkResponse) {
 		lines.push(`Rework response: ${oneLine(safeFields.reworkResponse, RECEIPT_LINE_MAX_CHARS)}`);

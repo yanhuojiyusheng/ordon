@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import {
 	DELIVERABLE_INLINE_MAX_CHARS,
 	DELIVERABLE_MAX_CHARS,
+	DELIVERABLE_MAX_ITEMS,
 	validateDeliverable,
 	type DeliverableInput,
 } from "../../workflow/deliverable.ts";
@@ -51,6 +52,15 @@ const verificationItemSchema = Type.Object({
 	detail: Type.Optional(Type.String()),
 });
 
+const deliverableItemSchema = Type.Object({
+	id: Type.String({
+		minLength: 1,
+		description: "Unique fragment id (e.g. finding-a, chapter-3, sec-auth; referenced via wf-xxx#id)",
+	}),
+	title: Type.Optional(Type.String({ description: "Short label shown in summary/index cards" })),
+	body: Type.String({ minLength: 1, description: "Self-contained fragment details" }),
+});
+
 const parameters = Type.Object({
 	taskId: Type.Optional(Type.String({ description: "Task ID (auto-binds when holding 1 open task)" })),
 	summary: Type.String({ minLength: 1, description: "1-3 concise sentences: core outcome or verdict upfront" }),
@@ -69,6 +79,13 @@ const parameters = Type.Object({
 		}),
 	),
 	approach: Type.Optional(Type.String({ description: "Deeper trade-offs/notes (persisted to file, omitted from summary cards)" })),
+	items: Type.Optional(
+		Type.Array(deliverableItemSchema, {
+			maxItems: DELIVERABLE_MAX_ITEMS,
+			description:
+				"Optional addressable fragments (findings, chapters, components, conclusions) referenceable individually via create_wf refs (wf-xxx#id)",
+		}),
+	),
 });
 
 const DELIVER_DESCRIPTION =
@@ -175,6 +192,7 @@ export function createDeliverTool(
 				verification: rawVerification,
 				risks: rawRisks,
 				...(legacyRemaining !== undefined ? { remainingIssues: legacyRemaining } : {}),
+				...(rawRecord.items !== undefined ? { items: rawRecord.items as DeliverableInput["items"] } : {}),
 			};
 			const checked = validateDeliverable(rawFields, {
 				version: expectedVersion,

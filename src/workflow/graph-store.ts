@@ -570,7 +570,7 @@ function collectLiveReferencedWorkflowIds(
 		}
 		for (const node of Object.values(wf.nodes)) {
 			for (const ref of node.refs ?? []) {
-				const wfPart = ref.split(/[/@:]/)[0]?.trim();
+				const wfPart = ref.split(/[/@#:]/)[0]?.trim();
 				if (wfPart) pinned.add(wfPart);
 			}
 		}
