@@ -493,6 +493,19 @@ export function loadConfigForHost(
 	}
 }
 
+/**
+ * Marker stored in a newly seeded team `config.json` indicating that the file is a self-contained snapshot rather than
+ * an incremental override layer. When present, `loadConfig` resolves that team against `DEFAULT_CONFIG` directly,
+ * short-circuiting before reading the global/project layers, so optional map keys added to project/global config later
+ * cannot leak into the team and corrupt lower-layer files cannot break it. Hand-written/legacy team configs without the
+ * marker keep the incremental `global → project → team` merge semantics.
+ */
+export const TEAM_CONFIG_SNAPSHOT_MARKER = "configSnapshot";
+
+function isTeamConfigSnapshot(raw: Record<string, unknown>): boolean {
+	return raw[TEAM_CONFIG_SNAPSHOT_MARKER] === true;
+}
+
 export type TeamConfigSeedSource = "project+global" | "project" | "global" | "default";
 
 export interface SeedTeamConfigResult {
@@ -578,10 +591,11 @@ export function seedNewTeamConfig(
 		return prepared;
 	}
 	const lockPath = configLockPath(paths.config);
+	const snapshot = { ...prepared.config, [TEAM_CONFIG_SNAPSHOT_MARKER]: true };
 	withFileLock(lockPath, () => {
 		const tmp = `${paths.config}.tmp.${process.pid}.${Date.now()}`;
 		replaceFileAtomic(tmp, paths.config, (tmpPath) => {
-			writeFileSync(tmpPath, `${JSON.stringify(prepared.config, null, 2)}\n`, "utf8");
+			writeFileSync(tmpPath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
 		});
 	});
 	return prepared;
@@ -593,16 +607,21 @@ export function seedNewTeamConfig(
  * 2. project-level shared config `.pi/steward/config.json` (`paths.projectConfig`);
  * 3. named-team config `.pi/steward/teams/<name>/config.json` (applies when `paths.config` differs from `projectConfig`).
  * When none exists, return the default config.
+ *
+ * A named-team config carrying [`TEAM_CONFIG_SNAPSHOT_MARKER`] is self-contained: it is read first and resolved against
+ * `DEFAULT_CONFIG` immediately, before the global/project layers are read (so corrupt lower-layer files cannot fail a
+ * snapshot team load). Hand-written/legacy team configs without the marker keep the incremental three-layer merge.
  */
 export function loadConfig(paths: StewardPaths, globalPath: string | undefined = globalConfigPath()): StewardConfig {
 	const projectConfigPath = paths.projectConfig ?? paths.config;
 	const hasTeamConfig = resolve(paths.config) !== resolve(projectConfigPath);
+	const teamRaw = hasTeamConfig ? readRawConfigFile(paths.config) : undefined;
+	if (teamRaw && isTeamConfigSnapshot(teamRaw)) return pickConfig(teamRaw, paths.config, { ...DEFAULT_CONFIG });
+
 	const sameAsProject = globalPath !== undefined && resolve(globalPath) === resolve(projectConfigPath);
 	const sameAsTeam = globalPath !== undefined && resolve(globalPath) === resolve(paths.config);
 	const globalRaw = globalPath && !sameAsProject && !sameAsTeam ? readRawConfigFile(globalPath) : undefined;
 	const projectRaw = readRawConfigFile(projectConfigPath);
-	const teamRaw = hasTeamConfig ? readRawConfigFile(paths.config) : undefined;
-
 	if (!globalRaw && !projectRaw && !teamRaw) return { ...DEFAULT_CONFIG };
 
 	let currentBase = DEFAULT_CONFIG;

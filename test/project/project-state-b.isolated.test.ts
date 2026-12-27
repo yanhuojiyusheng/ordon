@@ -1218,7 +1218,7 @@ it("readBoard/readDepartmentBoard: a FIFO placeholder does not block the real re
 });
 
 it("seedNewTeamConfig & /steward team create: snapshots merged project+global -> project -> global -> DEFAULT_CONFIG into teams/<name>/config.json and isolates existing teams from later changes", async () => {
-	const { loadConfig, seedNewTeamConfig, ConfigError } = __load0;
+	const { loadConfig, loadConfigForHost, seedNewTeamConfig, ConfigError, patchConfigFile, TEAM_CONFIG_SNAPSHOT_MARKER } = __load0;
 	const { createTeamDir } = __load5;
 
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-team-seed-")));
@@ -1260,7 +1260,10 @@ it("seedNewTeamConfig & /steward team create: snapshots merged project+global ->
 		await runStewardCommand("team create t-default --stay", makeDeps());
 		const tDefaultPaths = stewardPaths(dir, "t-default");
 		expect(existsSync(tDefaultPaths.config)).toBe(true);
-		expect(JSON.parse(readFileSync(tDefaultPaths.config, "utf8"))).toEqual(DEFAULT_CONFIG);
+		expect(JSON.parse(readFileSync(tDefaultPaths.config, "utf8"))).toEqual({
+			...DEFAULT_CONFIG,
+			[TEAM_CONFIG_SNAPSHOT_MARKER]: true,
+		});
 		expect(notes.at(-1)?.text).toContain("default config");
 
 		// 2) Only global exists -> copies global merged onto DEFAULT_CONFIG.
@@ -1305,26 +1308,110 @@ it("seedNewTeamConfig & /steward team create: snapshots merged project+global ->
 		expect(notes.at(-1)?.text).toContain("project+global config");
 
 		// 4) Later mutations to project & global do NOT drift already-created teams (team > project > global)!
+		// Newly added optional map keys must not leak into the seeded snapshot either.
 		writeFileSync(
 			defPaths.projectConfig,
-			JSON.stringify({ maxTeamSize: 99, language: "en", roleModels: { worker: "p-worker-v2" } }),
+			JSON.stringify({
+				maxTeamSize: 99,
+				language: "en",
+				roleModels: { worker: "p-worker-v2", manager: "p-late-manager" },
+				roleThinking: { manager: "high" },
+				roleSkills: { explorer: ["p-late-skill"] },
+				managerModels: { "1": "p-late-l1" },
+				managerSkills: { "1": ["p-late-mgr-skill"] },
+				rack: { env: { LATE: "1", WORKER_ENV: "changed" } },
+				memberCompaction: { maxTokens: 250000, bili: false },
+				gateQueue: { maxConcurrency: 3 },
+				view: { ascii: true, motion: "off" },
+			}),
 			"utf8",
 		);
 		writeFileSync(
 			globalFile,
-			JSON.stringify({ rackSize: 9, roleModels: { reviewer: "g-rev-v2" } }),
+			JSON.stringify({
+				rackSize: 9,
+				roleModels: { reviewer: "g-rev-v2" },
+				roleSkills: { worker: ["g-late-skill"] },
+				view: { ascii: true, motion: "on" },
+			}),
 			"utf8",
 		);
 		const loadedDefault = loadConfig(tDefaultPaths, globalFile);
 		expect(loadedDefault.maxTeamSize).toBe(DEFAULT_CONFIG.maxTeamSize);
 		expect(loadedDefault.language).toBe(DEFAULT_CONFIG.language);
 		expect(loadedDefault.rackSize).toBe(DEFAULT_CONFIG.rackSize);
+		expect(loadedDefault.roleModels).toBeUndefined();
+		expect(loadedDefault.roleThinking).toBeUndefined();
+		expect(loadedDefault.roleSkills).toBeUndefined();
+		expect(loadedDefault.managerModels).toBeUndefined();
+		expect(loadedDefault.managerSkills).toBeUndefined();
+		expect(loadedDefault.rack).toBeUndefined();
+		expect(loadedDefault.memberCompaction?.maxTokens).toBeUndefined();
+		expect(loadedDefault.gateQueue).toBeUndefined();
+		expect(loadedDefault.view).toBeUndefined();
 
 		const loadedMerged = loadConfig(tMergedPaths, globalFile);
 		expect(loadedMerged.maxTeamSize).toBe(18);
 		expect(loadedMerged.language).toBe("zh");
 		expect(loadedMerged.rackSize).toBe(4);
 		expect(loadedMerged.roleModels).toEqual({ worker: "p-worker", reviewer: "g-rev" });
+		expect(loadedMerged.roleThinking).toBeUndefined();
+		expect(loadedMerged.roleSkills).toBeUndefined();
+		expect(loadedMerged.managerModels).toBeUndefined();
+		expect(loadedMerged.managerSkills).toBeUndefined();
+		expect(loadedMerged.rack).toBeUndefined();
+		expect(loadedMerged.memberCompaction?.maxTokens).toBeUndefined();
+		expect(loadedMerged.gateQueue).toBeUndefined();
+		expect(loadedMerged.view).toBeUndefined();
+
+		// 4b) Settings write-back into the team layer keeps the snapshot marker & isolation and applies the patch.
+		patchConfigFile(
+			tMergedPaths.config,
+			{
+				maxTeamSize: 22,
+				roleModels: { manager: "team-manager" },
+				gateQueue: { maxConcurrency: 2 },
+				view: { ascii: true },
+			},
+			{ clearWithNull: true },
+		);
+		const patchedRaw = JSON.parse(readFileSync(tMergedPaths.config, "utf8"));
+		expect(patchedRaw[TEAM_CONFIG_SNAPSHOT_MARKER], "settings write-back must preserve the snapshot marker").toBe(true);
+		const loadedPatched = loadConfig(tMergedPaths, globalFile);
+		expect(loadedPatched.maxTeamSize).toBe(22);
+		expect(loadedPatched.roleModels).toEqual({ worker: "p-worker", reviewer: "g-rev", manager: "team-manager" });
+		expect(loadedPatched.gateQueue).toEqual({ maxConcurrency: 2 });
+		expect(loadedPatched.view).toEqual({ ascii: true });
+		expect(loadedPatched.roleSkills).toBeUndefined();
+		expect(loadedPatched.rack).toBeUndefined();
+		expect(loadedPatched.memberCompaction?.maxTokens).toBeUndefined();
+		patchConfigFile(tMergedPaths.config, { roleModels: { manager: null } }, { clearWithNull: true });
+		const loadedCleared = loadConfig(tMergedPaths, globalFile);
+		expect(loadedCleared.roleModels, "clearing a team override writes a null sentinel that stays cleared in snapshot mode").toEqual({
+			worker: "p-worker",
+			reviewer: "g-rev",
+		});
+
+		// 4c) Legacy/hand-written team configs without the marker keep incremental global -> project -> team merging,
+		// including map keys added by lower layers.
+		const legacyPaths = stewardPaths(dir, "t-legacy");
+		mkdirSync(legacyPaths.root, { recursive: true });
+		writeFileSync(
+			legacyPaths.config,
+			JSON.stringify({ maxTeamSize: 55, roleModels: { worker: "legacy-worker" } }),
+			"utf8",
+		);
+		const loadedLegacy = loadConfig(legacyPaths, globalFile);
+		expect(loadedLegacy.maxTeamSize).toBe(55);
+		expect(loadedLegacy.roleModels).toEqual({
+			reviewer: "g-rev-v2",
+			manager: "p-late-manager",
+			worker: "legacy-worker",
+		});
+		expect(loadedLegacy.roleSkills).toEqual({ worker: ["g-late-skill"], explorer: ["p-late-skill"] });
+		expect(loadedLegacy.memberCompaction?.maxTokens).toBe(250000);
+		expect(loadedLegacy.gateQueue).toEqual({ maxConcurrency: 3 });
+		expect(loadedLegacy.view).toEqual({ ascii: true, motion: "off" });
 
 		// 5) Only project exists (global disabled) -> source === "project".
 		const onlyProjPaths = createTeamDir(dir, "t-proj-only");
@@ -1349,6 +1436,15 @@ it("seedNewTeamConfig & /steward team create: snapshots merged project+global ->
 		await runStewardCommand("team create t-bad-proj --stay", makeDeps());
 		expect(existsSync(badProjCandidate.root)).toBe(false);
 		expect(notes.at(-1)?.level).toBe("error");
+
+		// 8) Snapshot team short-circuits before reading global/project: corrupt lower-layer files neither throw nor break loading.
+		const snapshotWithBrokenLower = loadConfig(tMergedPaths, globalFile);
+		expect(snapshotWithBrokenLower.maxTeamSize).toBe(22);
+		expect(snapshotWithBrokenLower.view).toEqual({ ascii: true });
+		const hostSnapshot = loadConfigForHost(tMergedPaths, globalFile);
+		expect(hostSnapshot.config.maxTeamSize).toBe(22);
+		expect(hostSnapshot.globalError).toBeUndefined();
+		expect(() => loadConfig(defPaths, globalFile)).toThrow(ConfigError);
 	} finally {
 		if (prevGlobalEnv === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
 		else process.env.PI_STEWARD_GLOBAL_CONFIG = prevGlobalEnv;
