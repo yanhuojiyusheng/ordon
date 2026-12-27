@@ -1410,8 +1410,14 @@ async function resetExplorerContextInSession(
 		entry.distilling = false;
 		entry.distillDone = undefined;
 		if (result?.ok && !result.skipped) memberLive.clear(entry.name);
-		releaseDistillParked(entry, started);
-		releaseDistill();
+		try {
+			// Replay parked deliveries BEFORE waking `awaitDistill` waiters (same order as the non-explorer distilled path):
+			// `flushPendingSteers` enqueues the steer submission on the prompt gate, so it must be scheduled before a queued
+			// handover/prompt can resume. The `finally` keeps `distillDone` resolved even if replay throws.
+			releaseDistillParked(entry, started);
+		} finally {
+			releaseDistill();
+		}
 	}
 	if (result.skipped || !result.ok) return result;
 	send({
@@ -1580,8 +1586,14 @@ async function resetMemberContextInSession(
 		if (needsCompaction) {
 			entry.distilling = false;
 			entry.distillDone = undefined;
-			releaseDistill?.();
-			releaseDistillParked(entry, true);
+			try {
+				// Replay parked deliveries BEFORE waking `awaitDistill` waiters (same order as the explorer path): replaying first
+				// schedules the parked steer submission on the prompt gate so a resuming handover/prompt never runs ahead of it.
+				// The `finally` keeps `distillDone` resolved even if replay throws.
+				releaseDistillParked(entry, true);
+			} finally {
+				releaseDistill?.();
+			}
 		}
 	}
 }
