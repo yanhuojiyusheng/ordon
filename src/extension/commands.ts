@@ -3,8 +3,11 @@ import { join } from "node:path";
 import {
 	configLockPath,
 	resolveConfigScopePath,
+	resolveNewTeamSeedConfig,
+	seedNewTeamConfig,
 	type ConfigPatch,
 	type ConfigScope,
+	type TeamConfigSeedSource,
 } from "../project/config.js";
 import {
 	assertNamedTeam,
@@ -1758,19 +1761,58 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		}
 		let createdName: string;
 		let createdPaths: ReturnType<typeof stewardPaths>;
+		let seedSource: TeamConfigSeedSource;
+		let seedGlobalError: { path: string; message: string } | undefined;
 		try {
+			// Validate team name & project config BEFORE creating the team directory so corrupt project config
+			// fails cleanly without leaving an empty orphan directory behind.
+			const candidateName = assertNamedTeam(rawName);
+			const candidatePaths = stewardPaths(ctx.cwd, candidateName);
+			resolveNewTeamSeedConfig(candidatePaths);
 			createdPaths = createTeamDir(ctx.cwd, rawName);
 			createdName = createdPaths.teamName;
+			const seeded = seedNewTeamConfig(createdPaths);
+			seedSource = seeded.source;
+			if (seeded.globalError) {
+				seedGlobalError = { path: seeded.globalError.path, message: seeded.globalError.message };
+			}
 		} catch (error) {
 			notify(ctx, tr(lang, `Failed to create the team: ${(error as Error).message}`, `创建团队失败：${(error as Error).message}`), "error");
 			return;
 		}
+		if (seedGlobalError) {
+			notify(
+				ctx,
+				tr(
+					lang,
+					`Warning: skipped unreadable global config (${seedGlobalError.path}: ${seedGlobalError.message}) while seeding team "${createdName}".`,
+					`提示：初始化团队「${createdName}」配置时跳过异常全局配置（${seedGlobalError.path}：${seedGlobalError.message}）。`,
+				),
+				"warning",
+			);
+		}
+		const seedLabelEn =
+			seedSource === "project+global"
+				? "project+global config"
+				: seedSource === "project"
+					? "project config"
+					: seedSource === "global"
+						? "global config"
+						: "default config";
+		const seedLabelZh =
+			seedSource === "project+global"
+				? "项目+全局配置"
+				: seedSource === "project"
+					? "项目配置"
+					: seedSource === "global"
+						? "全局配置"
+						: "默认配置";
 		if (stay) {
 			notify(ctx,
 				tr(
 					lang,
-					`Created team "${createdName}" (logs: ${createdPaths.logs}); still on "${current}"`,
-					`已创建团队「${createdName}」（日志目录：${createdPaths.logs}），当前仍留在「${current}」`,
+					`Created team "${createdName}" (config seeded from ${seedLabelEn}: ${createdPaths.config}; logs: ${createdPaths.logs}); still on "${current}"`,
+					`已创建团队「${createdName}」（已从${seedLabelZh}写入配置：${createdPaths.config}；日志目录：${createdPaths.logs}），当前仍留在「${current}」`,
 				),
 				"info",
 			);
@@ -1780,7 +1822,11 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			const res = await deps.switchTeam(createdName);
 			notify(ctx,
 				res.ok
-					? tr(lang, `Created team "${createdName}"; ${res.message}`, `已创建团队「${createdName}」；${res.message}`)
+					? tr(
+							lang,
+							`Created team "${createdName}" (config seeded from ${seedLabelEn}); ${res.message}`,
+							`已创建团队「${createdName}」（已从${seedLabelZh}写入配置）；${res.message}`,
+						)
 					: tr(lang, `Created team "${createdName}" but the switch failed: ${res.message}`, `已创建团队「${createdName}」，但切换失败：${res.message}`),
 				res.ok ? "info" : "error",
 			);
@@ -1788,7 +1834,11 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		}
 		writeActiveTeam(ctx.cwd, createdName);
 		notify(ctx,
-			tr(lang, `Created and switched to team "${createdName}" (logs: ${createdPaths.logs})`, `已创建并切换到团队「${createdName}」（日志目录：${createdPaths.logs}）`),
+			tr(
+				lang,
+				`Created and switched to team "${createdName}" (config seeded from ${seedLabelEn}: ${createdPaths.config}; logs: ${createdPaths.logs})`,
+				`已创建并切换到团队「${createdName}」（已从${seedLabelZh}写入配置：${createdPaths.config}；日志目录：${createdPaths.logs}）`,
+			),
 			"info",
 		);
 		return;

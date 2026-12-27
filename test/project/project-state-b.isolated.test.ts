@@ -1,5 +1,6 @@
 /** Migrated from the old `scripts/unit/project-state.mjs` (native Vitest); case titles kept verbatim. */
 import { afterEach, expect, it, vi } from "vitest";
+import { runStewardCommand } from "../../src/index.js";
 import * as __load20 from "../../src/extension/plan-entry.js";
 import * as __load17 from "../../src/extension/steward.js";
 import * as __load21 from "../../src/project/atomic-file.js";
@@ -12,6 +13,7 @@ import * as __load18 from "../../src/prompts/boss.js";
 import * as __load16 from "../../src/rack/worktree-guard.js";
 import * as __load14 from "../../src/team/team.js";
 import { ensureDirs, readBoard } from "../../src/team/team.js";
+import { DEFAULT_CONFIG } from "../../src/team/types.js";
 import * as __load19 from "../../src/tui/ui.js";
 import * as __load15 from "../../src/workflow/worktree.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
@@ -1212,6 +1214,146 @@ it("readBoard/readDepartmentBoard: a FIFO placeholder does not block the real re
 		expect(lstatSync(paths.board).isFIFO(), "init must not delete or rewrite the FIFO placeholder").toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("seedNewTeamConfig & /steward team create: snapshots merged project+global -> project -> global -> DEFAULT_CONFIG into teams/<name>/config.json and isolates existing teams from later changes", async () => {
+	const { loadConfig, seedNewTeamConfig, ConfigError } = __load0;
+	const { createTeamDir } = __load5;
+
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-team-seed-")));
+	const globalDir = trackTemp(mkdtempSync(join(tmpdir(), "steward-team-seed-global-")));
+	const globalFile = join(globalDir, "config.json");
+	const prevGlobalEnv = process.env.PI_STEWARD_GLOBAL_CONFIG;
+
+	try {
+		const defPaths = stewardPaths(dir, "default");
+		ensureDirs(defPaths);
+		writeFileSync(defPaths.team, JSON.stringify({ members: {} }), "utf8");
+
+		const notes: Array<{ text: string; level?: string }> = [];
+		const makeDeps = () =>
+			({
+				runtime: {
+					config: { ...DEFAULT_CONFIG, language: "en" },
+					paths: defPaths,
+					stopAndWait: async () => {},
+					worktreeList: () => [],
+					discardAllWorktrees: () => ({ ok: true, dropped: 0, droppedIds: [], failed: [], message: "" }),
+				},
+				ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+				ctx: {
+					cwd: dir,
+					ui: {
+						notify: (text: string, level?: string) => notes.push({ text, level }),
+						confirm: async () => true,
+					},
+				},
+				resetAll: () => {},
+				reviewPendingHire: async () => {},
+				currentTeam: () => "default",
+				switchTeam: async (name: string) => ({ ok: true, message: `switched ${name}` }),
+			}) as unknown as Parameters<typeof runStewardCommand>[1];
+
+		// 1) Neither project nor global exists -> writes concrete DEFAULT_CONFIG to teams/t-default/config.json.
+		process.env.PI_STEWARD_GLOBAL_CONFIG = "none";
+		await runStewardCommand("team create t-default --stay", makeDeps());
+		const tDefaultPaths = stewardPaths(dir, "t-default");
+		expect(existsSync(tDefaultPaths.config)).toBe(true);
+		expect(JSON.parse(readFileSync(tDefaultPaths.config, "utf8"))).toEqual(DEFAULT_CONFIG);
+		expect(notes.at(-1)?.text).toContain("default config");
+
+		// 2) Only global exists -> copies global merged onto DEFAULT_CONFIG.
+		writeFileSync(
+			globalFile,
+			JSON.stringify({
+				language: "zh",
+				rackSize: 4,
+				roleModels: { worker: "g-worker", reviewer: "g-rev" },
+			}),
+			"utf8",
+		);
+		process.env.PI_STEWARD_GLOBAL_CONFIG = globalFile;
+		await runStewardCommand("team create t-global --stay", makeDeps());
+		const tGlobalPaths = stewardPaths(dir, "t-global");
+		expect(existsSync(tGlobalPaths.config)).toBe(true);
+		const tGlobalDisk = JSON.parse(readFileSync(tGlobalPaths.config, "utf8"));
+		expect(tGlobalDisk.language).toBe("zh");
+		expect(tGlobalDisk.rackSize).toBe(4);
+		expect(tGlobalDisk.maxTeamSize).toBe(DEFAULT_CONFIG.maxTeamSize);
+		expect(tGlobalDisk.roleModels).toEqual({ worker: "g-worker", reviewer: "g-rev" });
+		expect(notes.at(-1)?.text).toContain("global config");
+
+		// 3) Both global and project exist -> merges global -> project (project wins) into full concrete snapshot.
+		writeFileSync(
+			defPaths.projectConfig,
+			JSON.stringify({
+				maxTeamSize: 18,
+				bossDelivery: "steer",
+				roleModels: { worker: "p-worker" },
+			}),
+			"utf8",
+		);
+		await runStewardCommand("team create t-merged --stay", makeDeps());
+		const tMergedPaths = stewardPaths(dir, "t-merged");
+		const tMergedDisk = JSON.parse(readFileSync(tMergedPaths.config, "utf8"));
+		expect(tMergedDisk.language).toBe("zh"); // from global
+		expect(tMergedDisk.rackSize).toBe(4); // from global
+		expect(tMergedDisk.maxTeamSize).toBe(18); // from project
+		expect(tMergedDisk.bossDelivery).toBe("steer"); // from project
+		expect(tMergedDisk.roleModels).toEqual({ worker: "p-worker", reviewer: "g-rev" });
+		expect(notes.at(-1)?.text).toContain("project+global config");
+
+		// 4) Later mutations to project & global do NOT drift already-created teams (team > project > global)!
+		writeFileSync(
+			defPaths.projectConfig,
+			JSON.stringify({ maxTeamSize: 99, language: "en", roleModels: { worker: "p-worker-v2" } }),
+			"utf8",
+		);
+		writeFileSync(
+			globalFile,
+			JSON.stringify({ rackSize: 9, roleModels: { reviewer: "g-rev-v2" } }),
+			"utf8",
+		);
+		const loadedDefault = loadConfig(tDefaultPaths, globalFile);
+		expect(loadedDefault.maxTeamSize).toBe(DEFAULT_CONFIG.maxTeamSize);
+		expect(loadedDefault.language).toBe(DEFAULT_CONFIG.language);
+		expect(loadedDefault.rackSize).toBe(DEFAULT_CONFIG.rackSize);
+
+		const loadedMerged = loadConfig(tMergedPaths, globalFile);
+		expect(loadedMerged.maxTeamSize).toBe(18);
+		expect(loadedMerged.language).toBe("zh");
+		expect(loadedMerged.rackSize).toBe(4);
+		expect(loadedMerged.roleModels).toEqual({ worker: "p-worker", reviewer: "g-rev" });
+
+		// 5) Only project exists (global disabled) -> source === "project".
+		const onlyProjPaths = createTeamDir(dir, "t-proj-only");
+		const onlyProjSeed = seedNewTeamConfig(onlyProjPaths, "");
+		expect(onlyProjSeed.source).toBe("project");
+		expect(onlyProjSeed.config.maxTeamSize).toBe(99);
+		expect(existsSync(onlyProjPaths.config)).toBe(true);
+
+		// 6) Corrupt global config degrades gracefully with warning while seeding from project config.
+		writeFileSync(globalFile, "{ broken json", "utf8");
+		process.env.PI_STEWARD_GLOBAL_CONFIG = globalFile;
+		await runStewardCommand("team create t-bad-global --stay", makeDeps());
+		const tBadGlobalPaths = stewardPaths(dir, "t-bad-global");
+		expect(existsSync(tBadGlobalPaths.config)).toBe(true);
+		expect(JSON.parse(readFileSync(tBadGlobalPaths.config, "utf8")).maxTeamSize).toBe(99);
+		expect(notes.some((n) => n.level === "warning" && n.text.includes("unreadable global config"))).toBe(true);
+
+		// 7) Corrupt project config fails closed WITHOUT leaving an orphan team directory behind!
+		writeFileSync(defPaths.projectConfig, "{ broken project", "utf8");
+		const badProjCandidate = stewardPaths(dir, "t-bad-proj");
+		expect(() => seedNewTeamConfig(badProjCandidate, "")).toThrow(ConfigError);
+		await runStewardCommand("team create t-bad-proj --stay", makeDeps());
+		expect(existsSync(badProjCandidate.root)).toBe(false);
+		expect(notes.at(-1)?.level).toBe("error");
+	} finally {
+		if (prevGlobalEnv === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
+		else process.env.PI_STEWARD_GLOBAL_CONFIG = prevGlobalEnv;
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(globalDir, { recursive: true, force: true });
 	}
 });
 

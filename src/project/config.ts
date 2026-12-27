@@ -493,6 +493,100 @@ export function loadConfigForHost(
 	}
 }
 
+export type TeamConfigSeedSource = "project+global" | "project" | "global" | "default";
+
+export interface SeedTeamConfigResult {
+	path: string;
+	source: TeamConfigSeedSource;
+	config: StewardConfig;
+	/** Non-fatal notice when user-level global config could not be read and degraded during seeding. */
+	globalError?: GlobalConfigNotice;
+}
+
+/**
+ * Compute the concrete initial `StewardConfig` snapshot for a newly created team without mutating disk:
+ * merges `DEFAULT_CONFIG` → user global config → project config (`project` overrides `global`), so later
+ * edits to project or global config never retroactively drift an existing team's snapshot.
+ *
+ * Error semantics match [`loadConfigForHost`]: corrupt project config throws [`ConfigError`] fail-closed,
+ * whereas a corrupt user-level global config degrades gracefully and returns `globalError`.
+ */
+export function resolveNewTeamSeedConfig(
+	paths: Pick<StewardPaths, "config" | "projectConfig">,
+	globalPath: string | undefined = globalConfigPath(),
+): SeedTeamConfigResult {
+	const projectConfigPath = paths.projectConfig ?? paths.config;
+	const projectRaw = readRawConfigFile(projectConfigPath);
+
+	const sameAsProject = globalPath !== undefined && resolve(globalPath) === resolve(projectConfigPath);
+	const sameAsTeam = globalPath !== undefined && resolve(globalPath) === resolve(paths.config);
+	let globalRaw: Record<string, unknown> | undefined;
+	let globalError: GlobalConfigNotice | undefined;
+	if (globalPath && !sameAsProject && !sameAsTeam) {
+		try {
+			globalRaw = readRawConfigFile(globalPath);
+		} catch (error) {
+			if (!(error instanceof ConfigError) || error.path !== globalPath) throw error;
+			globalError = {
+				path: globalPath,
+				kind: noticeKindOf(error.message),
+				message: withoutPath(error.message, globalPath),
+			};
+		}
+	}
+
+	let currentBase: StewardConfig = { ...DEFAULT_CONFIG };
+	let mergedRaw: Record<string, unknown> | undefined;
+	if (globalRaw) {
+		currentBase = pickConfig(globalRaw, globalPath!, currentBase);
+		mergedRaw = globalRaw;
+	}
+	if (projectRaw) {
+		mergedRaw = mergeRawConfigs(mergedRaw, projectRaw);
+		currentBase = pickConfig(mergedRaw, projectConfigPath, currentBase);
+	}
+
+	const source: TeamConfigSeedSource =
+		projectRaw && globalRaw
+			? "project+global"
+			: projectRaw
+				? "project"
+				: globalRaw
+					? "global"
+					: "default";
+
+	return {
+		path: paths.config,
+		source,
+		config: currentBase,
+		...(globalError ? { globalError } : {}),
+	};
+}
+
+/**
+ * Atomically persist the concrete initial `config.json` snapshot for a newly created team
+ * (`project + global` merged onto `DEFAULT_CONFIG`, falling back to `DEFAULT_CONFIG` when neither exists).
+ * Never overwrites `paths.projectConfig`.
+ */
+export function seedNewTeamConfig(
+	paths: Pick<StewardPaths, "config" | "projectConfig">,
+	globalPath: string | undefined = globalConfigPath(),
+): SeedTeamConfigResult {
+	const prepared = resolveNewTeamSeedConfig(paths, globalPath);
+	const projectConfigPath = paths.projectConfig ?? paths.config;
+	if (resolve(paths.config) === resolve(projectConfigPath)) {
+		return prepared;
+	}
+	const lockPath = configLockPath(paths.config);
+	withFileLock(lockPath, () => {
+		const tmp = `${paths.config}.tmp.${process.pid}.${Date.now()}`;
+		replaceFileAtomic(tmp, paths.config, (tmpPath) => {
+			writeFileSync(tmpPath, `${JSON.stringify(prepared.config, null, 2)}\n`, "utf8");
+		});
+	});
+	return prepared;
+}
+
 /**
  * Read config (three-layer inheritance, later overrides earlier):
  * 1. user-level global config `~/.pi/steward/config.json`;
