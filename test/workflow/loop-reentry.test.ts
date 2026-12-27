@@ -591,6 +591,167 @@ describe("loop-reentry-branch-reset", () => {
 				expect(wf().nodes[id]!.blockReason).toContain("20");
 			}
 		});
+
+		it("recomputes a stale exhausted pending entry after a running extendCycles (non-grouped)", async () => {
+			const h = makeHarness("steward-pending-extend-", [
+				{ name: "r1", codename: "Mira", role: "reviewer" },
+				{ name: "r2", codename: "Felix", role: "reviewer" },
+			]);
+			const created = await h.rt.createWf("boss", {
+				nodes: {
+					r: { run: ["node -e 'process.exit(0)'"] },
+					revA: { target: "r1", goal: "Review A", readOnly: true },
+					revB: { target: "r2", goal: "Review B", readOnly: true },
+				},
+				edges: [
+					"r -> {revA, revB} (pass)",
+					"revA -> r (fail, max=1)",
+					"revB -> r (fail, max=1)",
+				],
+				output: ["revA", "revB"],
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+			const backEdge = (from: string) => wf().edges.find((e) => e.from === from && e.to === "r")!;
+
+			// Round 1: both fail -> both edges charge to 1/1 and the merged loop re-enters r.
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.revA!.taskId!, "revA fail 1", { verdict: "fail" }).ok).toBe(true);
+			expect(h.deliverAs("r2", wf().nodes.revB!.taskId!, "revB fail 1", { verdict: "fail" }).ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(wf().edgeStates[backEdge("revA").id]!.runs).toBe(1);
+			expect(wf().edgeStates[backEdge("revB").id]!.runs).toBe(1);
+
+			// Round 2: revA fails first (1/1) while revB is still running -> pending entry recorded as exhausted.
+			expect(h.deliverAs("r1", wf().nodes.revA!.taskId!, "revA fail 2", { verdict: "fail" }).ok).toBe(true);
+			await waitFor(
+				() => Boolean(wf().pendingLoopReentries?.r?.entries.some((e) => e.exhausted === true)),
+				10_000,
+				"revA pending entry marked exhausted",
+			);
+			// Extend both exhausted edges by +1 while revB is still running.
+			const ext = await h.rt.updateWf("boss", { wfId, extendCycles: 1 });
+			expect(ext.ok, ext.message).toBe(true);
+
+			// revB fails: the stale exhausted flag on revA must be recomputed against 1/2 so the merged loop re-enters r.
+			expect(h.deliverAs("r2", wf().nodes.revB!.taskId!, "revB fail 2", { verdict: "fail" }).ok).toBe(true);
+			await waitFor(
+				() => wf().status === "blocked" || wf().edgeStates[backEdge("revA").id]!.runs === 2,
+				10_000,
+				"pending flush after running extendCycles",
+			);
+			expect(wf().status).toBe("running");
+			expect(wf().nodes.revA!.blockReason).toBeUndefined();
+			expect(wf().edgeStates[backEdge("revA").id]!.runs).toBe(2);
+			expect(wf().edgeStates[backEdge("revB").id]!.runs).toBe(2);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+		});
+
+		it("recomputes a stale exhausted pending entry after a running extendCycles on a shared loopGroup budget", async () => {
+			const h = makeHarness("steward-pending-extend-group-", [
+				{ name: "r1", codename: "Mira", role: "reviewer" },
+				{ name: "r2", codename: "Felix", role: "reviewer" },
+			]);
+			const created = await h.rt.createWf("boss", {
+				nodes: {
+					r: { run: ["node -e 'process.exit(0)'"] },
+					revA: { target: "r1", goal: "Review A", readOnly: true },
+					revB: { target: "r2", goal: "Review B", readOnly: true },
+				},
+				edges: ["r -> {revA, revB} (pass)", "{revA, revB} -> r (fail, max=1)"],
+				output: ["revA", "revB"],
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+			// Round 1: both fail -> the shared group charges once (1/1) and the merged loop re-enters r.
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.revA!.taskId!, "revA fail 1", { verdict: "fail" }).ok).toBe(true);
+			expect(h.deliverAs("r2", wf().nodes.revB!.taskId!, "revB fail 1", { verdict: "fail" }).ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(wf().loopGroupStates?.g1?.runs).toBe(1);
+
+			// Round 2: revA fails first (shared group 1/1) while revB runs -> pending entry marked exhausted.
+			expect(h.deliverAs("r1", wf().nodes.revA!.taskId!, "revA fail 2", { verdict: "fail" }).ok).toBe(true);
+			await waitFor(
+				() => Boolean(wf().pendingLoopReentries?.r?.entries.some((e) => e.exhausted === true)),
+				10_000,
+				"revA pending entry marked exhausted",
+			);
+			// Extending the shared group by +1 lifts the group to 2/2 for both edges.
+			const ext = await h.rt.updateWf("boss", { wfId, extendCycles: 1 });
+			expect(ext.ok, ext.message).toBe(true);
+			expect(wf().loopGroupStates?.g1?.extraMax).toBe(1);
+
+			expect(h.deliverAs("r2", wf().nodes.revB!.taskId!, "revB fail 2", { verdict: "fail" }).ok).toBe(true);
+			await waitFor(
+				() => wf().status === "blocked" || wf().loopGroupStates?.g1?.runs === 2,
+				10_000,
+				"shared-group pending flush after running extendCycles",
+			);
+			expect(wf().status).toBe("running");
+			expect(wf().loopGroupStates?.g1?.runs).toBe(2);
+			expect(wf().nodes.revA!.blockReason).toBeUndefined();
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+		});
+
+		it("keeps unextended exhausted pending edges blocked on a partial running extendCycles", async () => {
+			const h = makeHarness("steward-pending-extend-partial-", [
+				{ name: "r1", codename: "Mira", role: "reviewer" },
+				{ name: "r2", codename: "Felix", role: "reviewer" },
+			]);
+			const created = await h.rt.createWf("boss", {
+				nodes: {
+					r: { run: ["node -e 'process.exit(0)'"] },
+					revA: { target: "r1", goal: "Review A", readOnly: true },
+					revB: { target: "r2", goal: "Review B", readOnly: true },
+				},
+				edges: [
+					"r -> {revA, revB} (pass)",
+					"revA -> r (fail, max=1)",
+					"revB -> r (fail, max=1)",
+				],
+				output: ["revA", "revB"],
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+			const backEdge = (from: string) => wf().edges.find((e) => e.from === from && e.to === "r")!;
+
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+			expect(h.deliverAs("r1", wf().nodes.revA!.taskId!, "revA fail 1", { verdict: "fail" }).ok).toBe(true);
+			expect(h.deliverAs("r2", wf().nodes.revB!.taskId!, "revB fail 1", { verdict: "fail" }).ok).toBe(true);
+			await h.waitForMemberRunning("r1");
+			await h.waitForMemberRunning("r2");
+
+			expect(h.deliverAs("r1", wf().nodes.revA!.taskId!, "revA fail 2", { verdict: "fail" }).ok).toBe(true);
+			await waitFor(
+				() => Boolean(wf().pendingLoopReentries?.r?.entries.some((e) => e.exhausted === true)),
+				10_000,
+				"revA pending entry marked exhausted",
+			);
+			// Extend ONLY revA; revB stays at 1/1.
+			const ext = await h.rt.updateWf("boss", { wfId, extendCycles: { "revA -> r": 1 } });
+			expect(ext.ok, ext.message).toBe(true);
+
+			expect(h.deliverAs("r2", wf().nodes.revB!.taskId!, "revB fail 2", { verdict: "fail" }).ok).toBe(true);
+			await waitFor(() => wf().status === "blocked", 10_000, "partial extension blocks only the unextended edge");
+			expect(wf().nodes.revB!.state).toBe("blocked");
+			expect(wf().nodes.revB!.blockReason).toContain("(1/1)");
+			// revA was extended to 1/2, so its stale exhausted flag must not block it.
+			expect(wf().nodes.revA!.state).not.toBe("blocked");
+			expect(wf().nodes.revA!.blockReason).toBeUndefined();
+			expect(wf().edgeStates[backEdge("revA").id]!.runs).toBe(1);
+		});
 	});
 });
 
@@ -900,5 +1061,36 @@ describe("loop-budget-projection", () => {
 		expect(wf.nodes.s3!.blockReason).not.toContain("ceiling");
 		expect(wf.nodes.s1!.state).toBe("blocked");
 		expect(wf.nodes.s2!.state).toBe("failed");
+	});
+
+	it("recomputes stale exhausted pending entries but still enforces MAX_TOTAL_LOOP_RUNS", () => {
+		const wf = makeBudgetWf();
+		const e1 = backEdge(wf, "s1");
+		const e2 = backEdge(wf, "s2");
+		// Simulate a running extendCycles that raised both edges to max=2 (runs 1/2) while their pending entries
+		// still carry stale exhausted flags from before the extension.
+		e1.max = 2;
+		e2.max = 2;
+		wf.retiredLoopRuns = 17;
+		wf.edgeStates[e1.id]!.runs = 1;
+		wf.edgeStates[e2.id]!.runs = 1; // roundSpent = 19; two chargeable units project to 21 > 20.
+		for (const id of ["s1", "s2"]) wf.nodes[id]!.state = "failed";
+		wf.pendingLoopReentries = {
+			r: {
+				targetNodeId: "r",
+				sinceAt: 1,
+				entries: [
+					{ edgeId: e1.id, fromNodeId: "s1", feedback: "s1 fail", exhausted: true, exhaustedReason: "loop limit reached on s1 -> r (1/1)", at: 1 },
+					{ edgeId: e2.id, fromNodeId: "s2", feedback: "s2 fail", exhausted: true, exhaustedReason: "loop limit reached on s2 -> r (1/1)", at: 1 },
+				],
+			},
+		};
+		const fx = newEffects();
+		flushPendingLoopReentries(ctx, wf, fx);
+		expect(wf.nodes.s1!.state).toBe("blocked");
+		expect(wf.nodes.s2!.state).toBe("blocked");
+		expect(wf.nodes.s1!.blockReason).toContain("21/20");
+		expect(wf.edgeStates[e1.id]!.runs).toBe(1);
+		expect(wf.edgeStates[e2.id]!.runs).toBe(1);
 	});
 });

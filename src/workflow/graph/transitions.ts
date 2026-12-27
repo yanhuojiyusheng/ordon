@@ -928,8 +928,9 @@ export function flushPendingLoopReentries(ctx: TransitionCtx, wf: GraphWorkflowR
 		if (Object.keys(pendingMap).length === 0) delete wf.pendingLoopReentries;
 
 		const roundSpent = totalRoundLoopRuns(wf);
+		// Always recompute pending exhaustion from the live edge progress: a running `extendCycles` may have
+		// raised the budget after the entry was queued with a now-stale `exhausted` flag.
 		const chargeableEntries = validEntries.filter((v) => {
-			if (v.entry.exhausted === true) return false;
 			const prog = effectiveEdgeProgress(wf, v.edge);
 			return prog.max === undefined || prog.runs < prog.max;
 		});
@@ -939,11 +940,16 @@ export function flushPendingLoopReentries(ctx: TransitionCtx, wf: GraphWorkflowR
 		const exhaustedItems: Array<{ entry: GraphPendingLoopEntry; edge: GraphEdge; runs: number; effMax: number }> = [];
 		for (const item of validEntries) {
 			const prog = effectiveEdgeProgress(wf, item.edge);
-			if (item.entry.exhausted === true || (prog.max !== undefined && prog.runs >= prog.max)) {
+			if (prog.max !== undefined && prog.runs >= prog.max) {
 				exhaustedItems.push({
 					...item,
+					entry: {
+						...item.entry,
+						exhausted: true,
+						exhaustedReason: `loop limit reached on ${item.edge.from} -> ${item.edge.to} (${prog.runs}/${prog.max})`,
+					},
 					runs: prog.runs,
-					effMax: prog.max ?? prog.runs,
+					effMax: prog.max,
 				});
 			} else if (roundCeiling) {
 				exhaustedItems.push({
@@ -1080,7 +1086,7 @@ export function routeCompletion(
 							edge: peEdge,
 							detail: pe.feedback,
 							...(pe.triggerSender ? { sender: pe.triggerSender } : {}),
-							exhausted: pe.exhausted === true || (peProg.max !== undefined && peProg.runs >= peProg.max),
+							exhausted: peProg.max !== undefined && peProg.runs >= peProg.max,
 							fromNodeId: pe.fromNodeId,
 						});
 					}
@@ -1162,7 +1168,7 @@ export function routeCompletion(
 							edge: peEdge,
 							detail: pe.feedback,
 							...(pe.triggerSender ? { sender: pe.triggerSender } : {}),
-							exhausted: pe.exhausted === true || (peProg.max !== undefined && peProg.runs >= peProg.max),
+							exhausted: peProg.max !== undefined && peProg.runs >= peProg.max,
 						});
 					}
 				}
