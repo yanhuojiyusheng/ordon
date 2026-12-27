@@ -214,7 +214,7 @@ check("H1: prompts and DESIGN state the /tmp semantics: single-command lifetime,
 	for (const [file, text] of texts.filter(([name]) => promptFiles.includes(name))) {
 		assert(
 			!/only\s+`?\/tmp`?\s+(?:is|remains)\s+writable/i.test(text),
-			`${file} must no longer say “only /tmp is writable” (the tmpfs lives per command and even it is read-only when cwd is under /tmp)`,
+			`${file} must no longer say “only /tmp is writable” (the tmpfs lives per command and is omitted when cwd is literally /tmp)`,
 		);
 		assert(
 			/does not persist across (?:bash )?calls|no persistence across calls/i.test(text),
@@ -224,7 +224,7 @@ check("H1: prompts and DESIGN state the /tmp semantics: single-command lifetime,
 	for (const [file, text] of texts.filter(([name]) => !promptFiles.includes(name))) {
 		assert(
 			!/仅\s*`?\/tmp`?\s*可写/.test(text) && !/only\s+`?\/tmp`?\s+(?:is|remains)\s+writable/i.test(text),
-			`${file} must no longer say “only /tmp is writable” (the tmpfs lives per command and even it is read-only when cwd is under /tmp)`,
+			`${file} must no longer say “only /tmp is writable” (the tmpfs lives per command and is omitted when cwd is literally /tmp)`,
 		);
 		assert(
 			/不跨(?:调用|下一次)/.test(text) ||
