@@ -1,6 +1,7 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
+import { appendCompactCapacityLine } from "../../workflow/capacity.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import type { StewardErrorCode } from "../../workflow/wf-snapshot.js";
 import { cardLang, setCardLang } from "../card-lang.js";
@@ -58,8 +59,12 @@ export function createCreateWfTool(
 			}
 			const res = await runtime.createWf("boss", params);
 			const errorCode: StewardErrorCode | undefined = !res.ok ? res.code : undefined;
+			const text =
+				res.ok && !res.preview
+					? appendCompactCapacityLine(res.message, runtime.formatCapacityLine?.("boss") ?? "")
+					: res.message;
 			return {
-				content: [{ type: "text", text: res.message }],
+				content: [{ type: "text", text }],
 				details: {
 					ok: res.ok,
 					...(res.preview ? { preview: true } : {}),

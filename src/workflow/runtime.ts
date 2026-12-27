@@ -772,6 +772,7 @@ export class StewardRuntime {
 			sendTalk: (from, targetRaw, text, taskId, signal) => rt.sendTalk(from, targetRaw, text, taskId, signal),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
 			finishTasks: (actor, taskIds, opts) => rt.finishTasks(actor, taskIds, opts),
+			formatCapacityLine: (owner) => rt.formatCapacityLine(owner),
 			blockedFromEditing: () => rt.blockedFromEditing(),
 			pendingApproval: () => rt.pendingApproval(),
 			cancelTasks: (targets) => rt.cancelTasks(targets),
@@ -2103,6 +2104,10 @@ export class StewardRuntime {
 		options: { idleTimeoutMs: number; tasks?: readonly string[]; now?: number },
 	) {
 		return this.delivery.findIdleStalledTargets(owner, options);
+	}
+
+	formatCapacityLine(owner = "boss"): string {
+		return this.delivery.formatCapacityLine(owner);
 	}
 
 	formatCapacityFooter(owner = "boss", options?: { forceFull?: boolean }): string {

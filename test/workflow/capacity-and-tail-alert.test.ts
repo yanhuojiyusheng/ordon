@@ -30,6 +30,9 @@ import {
 	tailAlertWakeDelayMs,
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.ts";
+import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
+import { createDeptTool } from "../../src/tools/boss/dept.ts";
+import { createHireTool } from "../../src/tools/boss/hire.ts";
 import { readHandover } from "../../src/workflow/handover.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 
@@ -1909,6 +1912,133 @@ it("runtime tail-alert wake: defers while boss is running, skips auto-wake on ab
 		expect(wake).toContain("[Tail-alert] Long-tail bottleneck on");
 	} finally {
 		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
+it("capacity: hire, dept, and create_wf tool receipts append a single-line [Capacity] snapshot for Boss and Managers (skipping preview)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-cap-receipts-"));
+	tmpDirs.push(dir);
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-cap-receipts",
+		deliverToBoss: () => true,
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	const dummyCtx = {
+		cwd: dir,
+		hasUI: false,
+		ui: { notify: () => {}, select: async () => undefined },
+		sessionManager: { getBranch: () => [] },
+	} as unknown as Parameters<ReturnType<typeof createHireTool>["execute"]>[4];
+	const textOf = (res: { content: Array<{ type: string; text?: string }> }) =>
+		res.content.map((c) => (c.type === "text" ? (c.text ?? "") : "")).join("\n");
+
+	try {
+		rt.start();
+		const hireTool = createHireTool(() => rt);
+		const deptTool = createDeptTool(() => rt);
+		const createWfTool = createCreateWfTool(() => rt);
+
+		// 1) Boss hire receipt includes objective [Capacity] with idle workers.
+		const hired = await hireTool.execute(
+			"h-1",
+			{
+				members: [
+					{ name: "w1", codename: "Ada", role: "worker" },
+					{ name: "w2", codename: "Bo", role: "worker" },
+				],
+				departments: [
+					{
+						name: "eng",
+						manager: { name: "m1", codename: "Mia" },
+						members: [
+							{ name: "e1", codename: "Eli", role: "worker" },
+							{ name: "e2", codename: "Fay", role: "worker" },
+						],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(hired.isError, textOf(hired)).toBeFalsy();
+		const hireText = textOf(hired);
+		expect(hireText).toContain("[Capacity] direct: W 0/2 (idle: w1, w2)");
+		expect(hireText).toContain("depts: eng[mgr:m1 · w 0/2 · idle]");
+
+		// 2) Boss create_wf({ preview: true }) MUST NOT append [Capacity].
+		const preview = await createWfTool.execute(
+			"wf-prev",
+			{ preview: true, target: "w1", goal: "Preview check" },
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(preview.isError, textOf(preview)).toBeFalsy();
+		expect(textOf(preview)).not.toContain("[Capacity]");
+
+		// 3) Boss real create_wf receipt appends live [Capacity] showing w1 busy and w2 idle.
+		const launched = await createWfTool.execute(
+			"wf-1",
+			{ target: "w1", goal: "Build feature A" },
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(launched.isError, textOf(launched)).toBeFalsy();
+		const wfText = textOf(launched);
+		expect(wfText).toContain("[Capacity] direct: W 1/2 (idle: w2)");
+		expect(wfText).toContain("WF 1 running");
+
+		// 4) Boss dept move receipt appends updated [Capacity] reflecting the new topology.
+		const moved = await deptTool.execute(
+			"dept-mv",
+			{ action: "move", department: "eng", members: ["w2"] },
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(moved.isError, textOf(moved)).toBeFalsy();
+		const moveText = textOf(moved);
+		expect(moveText).toContain("[Capacity] direct: W 1/1");
+		expect(moveText).toContain("eng[mgr:m1 · w 0/3 · idle]");
+
+		// 5) Manager RPC create_wf appends Manager-scoped [Capacity] (and skips preview: true).
+		const mgrPreview = await rt.handleMemberRpc(
+			"m1",
+			{ kind: "create_wf", requestId: "rpc-prev", generation: 1, preview: true, target: "e1", goal: "Preview sub" },
+		);
+		expect(mgrPreview.ok, mgrPreview.text).toBe(true);
+		expect(mgrPreview.text).not.toContain("[Capacity]");
+
+		const mgrLaunch = await rt.handleMemberRpc(
+			"m1",
+			{ kind: "create_wf", requestId: "rpc-wf", generation: 1, target: "e1", goal: "Implement sub-task" },
+		);
+		expect(mgrLaunch.ok, mgrLaunch.text).toBe(true);
+		expect(mgrLaunch.text).toContain("[Capacity] W 1/3 (idle: e2, w2)");
+		expect(mgrLaunch.text).toContain("WF 1 running");
+
+		// 6) Manager RPC hire appends Manager-scoped [Capacity].
+		const mgrHire = await rt.handleMemberRpc(
+			"m1",
+			{
+				kind: "delegate",
+				requestId: "rpc-hire",
+				generation: 1,
+				target: "",
+				task: "",
+				hire: [{ name: "e3", codename: "Gus", role: "reviewer" }],
+			},
+		);
+		expect(mgrHire.ok, mgrHire.text).toBe(true);
+		expect(mgrHire.text).toContain("[Capacity] W 1/3 (idle: e2, w2) · R 0/1 (idle: e3)");
+	} finally {
 		await rt.stopAndWait();
 	}
 });

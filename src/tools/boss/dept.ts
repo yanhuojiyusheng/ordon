@@ -1,5 +1,6 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { parentOf } from "../../team/department.js";
+import { appendCompactCapacityLine } from "../../workflow/capacity.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { bossDeptParametersSchema, deptToolDocs } from "../org-tool-schemas.js";
 
@@ -78,7 +79,15 @@ export function createDeptTool(
 					followUps.push("If you still have direct members in the same function without a department, move them in with dept move, so you do not manage a manager and the same kind of executors at once.");
 				}
 				return {
-					content: [{ type: "text", text: `${result.message}\n[org discipline] ${followUps.join("")}` }],
+					content: [
+						{
+							type: "text",
+							text: appendCompactCapacityLine(
+								`${result.message}\n[org discipline] ${followUps.join("")}`,
+								runtime.formatCapacityLine?.("boss") ?? "",
+							),
+						},
+					],
 					details: { ok: true, action: "create", department: result.department },
 				};
 			}
@@ -122,8 +131,11 @@ export function createDeptTool(
 					};
 				}
 				const result = await runtime.moveMembers(target, members);
+				const text = result.ok
+					? appendCompactCapacityLine(result.message, runtime.formatCapacityLine?.("boss") ?? "")
+					: result.message;
 				return {
-					content: [{ type: "text", text: result.message }],
+					content: [{ type: "text", text }],
 					details: { ok: result.ok, action: "move", moved: result.moved },
 					isError: !result.ok,
 				};
@@ -139,8 +151,11 @@ export function createDeptTool(
 					};
 				}
 				const result = await runtime.dissolveEmptyDepartment(targetDept);
+				const text = result.ok
+					? appendCompactCapacityLine(result.message, runtime.formatCapacityLine?.("boss") ?? "")
+					: result.message;
 				return {
-					content: [{ type: "text", text: result.message }],
+					content: [{ type: "text", text }],
 					details: { ok: result.ok, action: "dissolve", department: result.department ?? targetDept },
 					isError: !result.ok,
 				};
@@ -160,7 +175,9 @@ export function createDeptTool(
 			const discipline = parentDept
 				? `"${targetDept}" sits under "${parentDept}"; keep routing later requests to the superior manager and do not dispatch directly to a sub-department manager.`
 				: `From now on route requests about "${targetDept}" to the new manager ${manager}.`;
-			const text = result.ok ? `${result.message}\n[org discipline] ${discipline}` : result.message;
+			const text = result.ok
+				? appendCompactCapacityLine(`${result.message}\n[org discipline] ${discipline}`, runtime.formatCapacityLine?.("boss") ?? "")
+				: result.message;
 			return {
 				content: [{ type: "text", text }],
 				details: { ok: result.ok, action: "lead", department: targetDept },

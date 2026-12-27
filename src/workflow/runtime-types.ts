@@ -514,6 +514,7 @@ export interface RuntimeHost {
 			itemOverrides?: ReadonlyMap<string, FinishTaskItemOverride>;
 		},
 	): Promise<BatchFinishTaskResult>;
+	formatCapacityLine?(owner: string): string;
 	blockedFromEditing(): string | undefined;
 	pendingApproval(): HireRequest | undefined;
 	cancelTasks(targets?: ReadonlySet<string>): number;

@@ -1873,6 +1873,24 @@ function renderOrgOverviewFromComputation(
 }
 
 /**
+ * Render a single-line objective `[Capacity] ...` snapshot for `boss` or a sitting `manager`
+ * without mutating any delta tracker or alert cooldowns (used on `hire`, `dept`, and `create_wf` tool receipts).
+ */
+export function formatCapacityLine(input: CapacityInput, showIdleNames = true): string {
+	const comp = computeCapacitySummary(input);
+	return comp ? comp.renderCapacityLine(showIdleNames) : "";
+}
+
+/**
+ * Append a compact single-line `[Capacity]` snapshot to a tool receipt if non-empty and not already present.
+ */
+export function appendCompactCapacityLine(text: string, line: string): string {
+	const trimmed = line.trim();
+	if (!trimmed || !text.trim() || text.includes("[Capacity]")) return text;
+	return `${text}\n${trimmed}`;
+}
+
+/**
  * Render a compact, hierarchically folded `[ORG]` overview tree for Boss or a sitting Manager
  * (organization structure, available capacity, pool backlogs, and items needing intervention).
  */

@@ -11,6 +11,7 @@ import {
 	createTailAlertWake,
 	extractReceiptPayloadContext,
 	FooterDeltaTracker,
+	formatCapacityLine,
 	formatDecisionsQueue,
 	formatReadyQueue,
 	joinCapacityFooter,
@@ -740,6 +741,17 @@ export class DeliveryController {
 			...(options.mergedCount !== undefined ? { mergedCount: options.mergedCount } : {}),
 			...(options.payloadContext ? { payloadContext: options.payloadContext } : {}),
 		};
+	}
+
+	formatCapacityLine(owner: string): string {
+		if (this.host.closing || this.host.stopped || this.host.isPaused) return "";
+		try {
+			const input = this.buildCapacityInput(owner, { includeDeltaTracker: false });
+			if (!input) return "";
+			return formatCapacityLine(input, true);
+		} catch {
+			return "";
+		}
 	}
 
 	formatCapacityFooter(owner: string, options: { forceFull?: boolean } = {}): string {

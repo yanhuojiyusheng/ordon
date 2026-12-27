@@ -7,6 +7,7 @@ import { withBoardLock } from "../../team/team.js";
 import { actingSuperiorOfDepartment, departmentOf, isSameOrDirectChildDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../board-edit.js";
+import { appendCompactCapacityLine } from "../capacity.js";
 import { ownWorkflow, readWorkflowLedgerStrict, workflowWorktreeOwnershipBlockReason } from "../graph-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import { stripMessageZh, type MessageZh } from "../message-zh.js";
@@ -133,9 +134,13 @@ async function executeMemberCreateWf(
 	}
 	const { kind: _k, requestId: _r, generation: _g, ...params } = event;
 	const res = await host.createWf(actor.name, params, { actorGeneration: actor.generation });
+	const text =
+		res.ok && !res.preview
+			? appendCompactCapacityLine(res.message, host.formatCapacityLine?.(actor.name) ?? "")
+			: res.message;
 	return {
 		ok: res.ok,
-		text: res.message,
+		text,
 		details: {
 			...(res.preview ? { preview: true } : {}),
 			...(res.wfId ? { wfId: res.wfId } : {}),
@@ -1648,7 +1653,10 @@ async function executeMemberDept(
 			actor: actor.name,
 			...(event.temporary !== undefined ? { temporary: event.temporary } : {}),
 		});
-		return { ok: result.ok, text: result.message, ...(result.department ? { details: { department: result.department } } : {}) };
+		const text = result.ok
+			? appendCompactCapacityLine(result.message, host.formatCapacityLine?.(actor.name) ?? "")
+			: result.message;
+		return { ok: result.ok, text, ...(result.department ? { details: { department: result.department } } : {}) };
 	}
 	if (event.action === "move") {
 		const targetDept = (event.department ?? event.name ?? "").trim();
@@ -1657,7 +1665,9 @@ async function executeMemberDept(
 			return { ok: false, text: "dept move requires a target department (department) and a member list (members)" };
 		}
 		const result = await host.moveMembers(targetDept, members, { actor: actor.name });
-		return { ok: result.ok, text: modelText(result), ...(result.moved ? { details: { moved: result.moved } } : {}) };
+		const raw = modelText(result);
+		const text = result.ok ? appendCompactCapacityLine(raw, host.formatCapacityLine?.(actor.name) ?? "") : raw;
+		return { ok: result.ok, text, ...(result.moved ? { details: { moved: result.moved } } : {}) };
 	}
 	if (event.action === "dissolve") {
 		const targetDept = (event.department ?? event.name ?? "").trim();
@@ -1665,7 +1675,10 @@ async function executeMemberDept(
 			return { ok: false, text: "dept dissolve requires the name (department) of a direct empty child department" };
 		}
 		const result = await host.dissolveEmptyDepartment(targetDept, { actor: actor.name });
-		return { ok: result.ok, text: result.message, ...(result.department ? { details: { department: result.department } } : {}) };
+		const text = result.ok
+			? appendCompactCapacityLine(result.message, host.formatCapacityLine?.(actor.name) ?? "")
+			: result.message;
+		return { ok: result.ok, text, ...(result.department ? { details: { department: result.department } } : {}) };
 	}
 	const targetDept = (event.department ?? event.name ?? "").trim();
 	const manager = (event.manager ?? "").trim();
@@ -1673,7 +1686,10 @@ async function executeMemberDept(
 		return { ok: false, text: "dept lead requires a direct child department (department) and a new manager" };
 	}
 	const result = await host.appointManager(targetDept, manager, { actor: actor.name });
-	return { ok: result.ok, text: result.message, details: { department: targetDept } };
+	const text = result.ok
+		? appendCompactCapacityLine(result.message, host.formatCapacityLine?.(actor.name) ?? "")
+		: result.message;
+	return { ok: result.ok, text, details: { department: targetDept } };
 }
 
 export async function handleMemberDeptForHost(
@@ -1743,9 +1759,13 @@ export async function executeDelegateForHost(
 				details: { status: "pending", ...(result.requestId ? { approvalId: result.requestId } : {}) },
 			};
 		}
+		const text =
+			result.ok && result.status === "admitted"
+				? appendCompactCapacityLine(result.message, host.formatCapacityLine?.(actor.name) ?? "")
+				: result.message;
 		return {
 			ok: result.ok,
-			text: result.message,
+			text,
 			...(result.ok ? { details: { members: result.members.map((m) => m.name), count: result.members.length } } : {}),
 		};
 	}

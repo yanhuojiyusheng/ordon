@@ -2,6 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
 import { DEFAULT_CONFIG } from "../../team/types.js";
+import { appendCompactCapacityLine } from "../../workflow/capacity.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
 import { bossHireParametersSchema, flattenHireParams, hireToolDocs } from "../hire-schema.js";
@@ -104,6 +105,10 @@ export function createHireTool(
 						? text.replace(/\n\[org suggestion\] [^\n]*/, () => `\n${reminder}`)
 						: `${text}\n${reminder}`;
 				}
+			}
+
+			if (result.ok && result.status === "admitted") {
+				text = appendCompactCapacityLine(text, runtime.formatCapacityLine?.("boss") ?? "");
 			}
 
 			return {

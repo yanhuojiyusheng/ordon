@@ -25,6 +25,10 @@
   - Asserts bit-for-bit equality between the landed `HEAD^{tree}` and the verified `snapshotMeta.treeSha` before recording `landings` provenance, cleanly rolling back with `git reset --hard` on any mismatch, preserving atomic commits and `Steward-Unit:` trailers, and automatically cleaning up the consumed `snap-*` worktree on success;
   - Enriches `worktree({ action: "snapshot" })` receipts and structured `details` with `commits`, `resultTree`, `status`, `conflicts`, and the exact `worktree({ action: "merge", snapshotId })` closeout hint for department snapshots.
 
+### Added
+
+- Appended a side-effect-free single-line objective `[Capacity]` snapshot (`formatCapacityLine`) to successful Boss and Manager `hire`, `dept`, and non-preview `create_wf` tool receipts (`src/workflow/capacity.ts`, `src/workflow/runtime-delivery.ts`, `src/workflow/runtime.ts`, `src/tools/boss/hire.ts`, `src/tools/boss/dept.ts`, `src/tools/boss/create-wf.ts`, `src/workflow/delivery/member-rpc.ts`), surfacing live idle/busy capacity and owned workflow load directly at dispatch time without touching `[STEWARD ACTIVE]` or mutating footer delta baselines.
+
 ### Changed
 
 - Lowered default `directSpanRemindThreshold` from `9` to `8` and updated `permanentDirectSpan` (`src/team/department.ts`, `src/workflow/roster/hiring.ts`, `src/workflow/runtime-roster.ts`, `src/workflow/inject.ts`, `src/tools/boss/hire.ts`) so each standing direct `pool` counts at 50% of its live permanent members (`Math.max(1, Math.ceil(count * 0.5))`, temporary members/pools still exempt) instead of flat `1`, and direct-span reminders also fire when oversized standing direct pools (`spanUnits >= 2`) push effective span over threshold even with zero ungrouped direct members.
