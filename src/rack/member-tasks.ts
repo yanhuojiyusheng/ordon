@@ -2762,9 +2762,28 @@ function serializeDiskTaskForJson(rec: DiskTaskRecord, projectRoot?: string): Ge
 }
 
 const diskWfChangesTracker = new WfChangesTracker();
+let diskWfChangesEpochSeq = 0;
+let diskWfChangesGlobalEpoch = 0;
+const diskWfChangesMemberEpoch = new Map<string, number>();
+const diskWfChangesKeyEpoch = new Map<string, number>();
 
 function diskWfChangesKey(stewardRoot: string, memberName: string): string {
 	return `${stewardRoot}\0${memberName}`;
+}
+
+function writeDiskWfChangesBaseline(key: string, snapshot: WfChangeSnapshot): void {
+	diskWfChangesTracker.set(key, snapshot);
+	diskWfChangesKeyEpoch.set(key, ++diskWfChangesEpochSeq);
+}
+
+/** Monotonic epoch for `(stewardRoot, memberName)` bumped on every baseline set or reset (prevents stale async worker write-back). */
+export function getDiskMemberWfChangesEpoch(stewardRoot: string, memberName: string): number {
+	const key = diskWfChangesKey(stewardRoot, memberName);
+	return Math.max(
+		diskWfChangesGlobalEpoch,
+		diskWfChangesMemberEpoch.get(memberName) ?? 0,
+		diskWfChangesKeyEpoch.get(key) ?? 0,
+	);
 }
 
 /** Read the cached `get_wf({ section: "changes" })` baseline for a member in the current thread. */
@@ -2779,14 +2798,19 @@ export function setDiskMemberWfChangesBaseline(
 	snapshot: WfChangeSnapshot | undefined,
 ): void {
 	const key = diskWfChangesKey(stewardRoot, memberName);
-	if (snapshot) diskWfChangesTracker.set(key, snapshot);
-	else diskWfChangesTracker.reset(key);
+	if (snapshot) writeDiskWfChangesBaseline(key, snapshot);
+	else {
+		diskWfChangesTracker.reset(key);
+		diskWfChangesKeyEpoch.set(key, ++diskWfChangesEpochSeq);
+	}
 }
 
 /** Reset cached `get_wf({ section: "changes" })` baseline(s) in the Rack process (compaction, session switch, or tests). */
 export function resetDiskMemberWfChangesBaseline(stewardRoot?: string, memberName?: string): void {
 	if (stewardRoot !== undefined && memberName !== undefined) {
-		diskWfChangesTracker.reset(diskWfChangesKey(stewardRoot, memberName));
+		const key = diskWfChangesKey(stewardRoot, memberName);
+		diskWfChangesTracker.reset(key);
+		diskWfChangesKeyEpoch.set(key, ++diskWfChangesEpochSeq);
 		return;
 	}
 	if (memberName !== undefined) {
@@ -2794,9 +2818,11 @@ export function resetDiskMemberWfChangesBaseline(stewardRoot?: string, memberNam
 		for (const key of diskWfChangesTracker.keys()) {
 			if (key.endsWith(suffix)) diskWfChangesTracker.reset(key);
 		}
+		diskWfChangesMemberEpoch.set(memberName, ++diskWfChangesEpochSeq);
 		return;
 	}
 	diskWfChangesTracker.reset();
+	diskWfChangesGlobalEpoch = ++diskWfChangesEpochSeq;
 }
 
 function buildDiskArchivedWorkflowStatusMap(
@@ -3415,7 +3441,7 @@ function formatDiskWfJsonSnapshot(input: {
 			...(maxChars !== undefined ? { maxChars } : {}),
 			getPrev: () => diskWfChangesTracker.get(key),
 			setCurr: (curr) => {
-				diskWfChangesTracker.set(key, curr);
+				writeDiskWfChangesBaseline(key, curr);
 			},
 			buildLightOverview: () =>
 				buildDiskOverviewJsonSnapshot({
@@ -3497,7 +3523,7 @@ function formatDiskWfJsonSnapshot(input: {
 						includeSettlementDetails: false,
 					})
 				: snapshot;
-		diskWfChangesTracker.set(key, buildWfChangeSnapshot(baselineSnap));
+		writeDiskWfChangesBaseline(key, buildWfChangeSnapshot(baselineSnap));
 	}
 	return applyJsonMaxCharsBudget(snapshot, maxChars);
 }
@@ -4191,7 +4217,7 @@ export function readMemberTasksFromDisk(
 	if (section === "changes") {
 		const currChange = buildWfChangeSnapshot(lightSnap);
 		const prev = diskWfChangesTracker.get(changesKey);
-		diskWfChangesTracker.set(changesKey, currChange);
+		writeDiskWfChangesBaseline(changesKey, currChange);
 		if (prev) {
 			const removedWfIds = Object.keys(prev.workflows).filter((id) => !Object.hasOwn(currChange.workflows, id));
 			const diff = diffWfChangeSnapshots(prev, currChange, buildDiskArchivedWorkflowStatusMap(stewardRoot, removedWfIds));
@@ -4199,7 +4225,7 @@ export function readMemberTasksFromDisk(
 		}
 		baselineResetBanner = "[CHANGES] Baseline initialized — showing current snapshot.\n\n";
 	} else {
-		diskWfChangesTracker.set(changesKey, buildWfChangeSnapshot(lightSnap));
+		writeDiskWfChangesBaseline(changesKey, buildWfChangeSnapshot(lightSnap));
 	}
 
 	if (detail === "compact") {

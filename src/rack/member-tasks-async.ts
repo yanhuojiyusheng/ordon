@@ -9,7 +9,11 @@
  */
 
 import { Worker } from "node:worker_threads";
-import { getDiskMemberWfChangesBaseline, setDiskMemberWfChangesBaseline } from "./member-tasks.ts";
+import {
+	getDiskMemberWfChangesBaseline,
+	getDiskMemberWfChangesEpoch,
+	setDiskMemberWfChangesBaseline,
+} from "./member-tasks.ts";
 import {
 	runMemberTasksRequest,
 	type MemberTasksWorkerRequest,
@@ -63,10 +67,18 @@ function scheduleIdleTerminate(): void {
 	idleTimer.unref();
 }
 
-function failAllPending(reason: string): void {
+/** Thrown when an in-flight worker query is cancelled by Rack shutdown (`disposeMemberTasksWorker`). */
+export class MemberTasksWorkerDisposedError extends Error {
+	constructor(message = "member-tasks worker disposed") {
+		super(message);
+		this.name = "MemberTasksWorkerDisposedError";
+	}
+}
+
+function failAllPending(reason: string, disposed = false): void {
 	for (const [id, job] of pendingJobs) {
 		pendingJobs.delete(id);
-		job.reject(new Error(reason));
+		job.reject(disposed ? new MemberTasksWorkerDisposedError(reason) : new Error(reason));
 	}
 }
 
@@ -162,6 +174,7 @@ export async function readMemberTasksAsync(request: MemberTasksWorkerRequest): P
 	if (!shouldOffloadMemberTaskQuery(request)) {
 		return runMemberTasksRequest(request).text;
 	}
+	const startEpoch = getDiskMemberWfChangesEpoch(request.stewardRoot, request.memberName);
 	const prevChangesBaseline = getDiskMemberWfChangesBaseline(request.stewardRoot, request.memberName);
 	const wireRequest: MemberTasksWorkerRequest = {
 		...request,
@@ -175,11 +188,19 @@ export async function readMemberTasksAsync(request: MemberTasksWorkerRequest): P
 			pendingJobs.set(id, { resolve, reject });
 			worker.postMessage({ id, request: wireRequest });
 		});
-		if (result.nextChangesBaseline) {
+		if (
+			result.baselineUpdated === true &&
+			result.nextChangesBaseline &&
+			getDiskMemberWfChangesEpoch(request.stewardRoot, request.memberName) === startEpoch
+		) {
 			setDiskMemberWfChangesBaseline(request.stewardRoot, request.memberName, result.nextChangesBaseline);
 		}
 		return result.text;
-	} catch {
+	} catch (error) {
+		// On deliberate shutdown/dispose, fail fast instead of synchronously re-running blocking Git probes on the main thread.
+		if (error instanceof MemberTasksWorkerDisposedError) {
+			throw error;
+		}
 		return runMemberTasksRequest(request).text;
 	}
 }
@@ -194,7 +215,7 @@ export async function disposeMemberTasksWorker(): Promise<void> {
 	clearIdleTimer();
 	const w = activeWorker;
 	activeWorker = undefined;
-	failAllPending("member-tasks worker disposed");
+	failAllPending("member-tasks worker disposed", true);
 	if (w) {
 		await w.terminate().catch(() => {});
 	}

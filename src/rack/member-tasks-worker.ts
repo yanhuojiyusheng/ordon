@@ -13,6 +13,7 @@ import type { WfChangeSnapshot } from "../workflow/wf-changes.ts";
 import type { LiveToolRegistrySnapshot } from "../workflow/wf-snapshot.ts";
 import {
 	getDiskMemberWfChangesBaseline,
+	getDiskMemberWfChangesEpoch,
 	readMemberTasksFromDisk,
 	setDiskMemberWfChangesBaseline,
 } from "./member-tasks.ts";
@@ -38,6 +39,8 @@ export interface MemberTasksWorkerRequest {
 
 export interface MemberTasksWorkerResult {
 	text: string;
+	/** True only when this request actually refreshed `diskWfChangesTracker` (e.g. `section: "all" | undefined | "changes"`). */
+	baselineUpdated?: boolean;
 	nextChangesBaseline?: WfChangeSnapshot;
 }
 
@@ -60,6 +63,7 @@ export function runMemberTasksRequest(request: MemberTasksWorkerRequest): Member
 	if ("prevChangesBaseline" in request) {
 		setDiskMemberWfChangesBaseline(request.stewardRoot, request.memberName, request.prevChangesBaseline);
 	}
+	const epochBefore = getDiskMemberWfChangesEpoch(request.stewardRoot, request.memberName);
 	const text = readMemberTasksFromDisk(
 		request.stewardRoot,
 		request.memberName,
@@ -77,10 +81,14 @@ export function runMemberTasksRequest(request: MemberTasksWorkerRequest): Member
 		request.detail,
 		request.maxChars,
 	);
-	const nextChangesBaseline = getDiskMemberWfChangesBaseline(request.stewardRoot, request.memberName);
+	const baselineUpdated = getDiskMemberWfChangesEpoch(request.stewardRoot, request.memberName) !== epochBefore;
+	const nextChangesBaseline = baselineUpdated
+		? getDiskMemberWfChangesBaseline(request.stewardRoot, request.memberName)
+		: undefined;
 	return {
 		text,
-		...(nextChangesBaseline ? { nextChangesBaseline } : {}),
+		...(baselineUpdated ? { baselineUpdated: true } : {}),
+		...(baselineUpdated && nextChangesBaseline ? { nextChangesBaseline } : {}),
 	};
 }
 

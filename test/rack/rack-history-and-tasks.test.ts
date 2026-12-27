@@ -13,9 +13,11 @@ import {
 	buildMemberTasksWorkerExecArgv,
 	disposeMemberTasksWorker,
 	isMemberTasksWorkerActive,
+	MemberTasksWorkerDisposedError,
 	readMemberTasksAsync,
 	shouldOffloadMemberTaskQuery,
 } from "../../src/rack/member-tasks-async.ts";
+import { runMemberTasksRequest } from "../../src/rack/member-tasks-worker.ts";
 import { MEMBER_RPC_TIMEOUT_MS } from "../../src/rack/rack-protocol.ts";
 import { ensureDirs } from "../../src/team/team.ts";
 import { type CapacityTaskView, formatDecisionsQueue } from "../../src/workflow/capacity.ts";
@@ -462,5 +464,132 @@ describe("member-tasks-async-worker-and-rpc-timeout", () => {
 				"--inspect",
 			]),
 		).toEqual(["--max-old-space-size=2048", "--no-warnings"]);
+	});
+
+	it("guards changes baseline against non-baseline off-thread reads, concurrent changes/compaction resets, and fails fast on worker dispose", async () => {
+		const { paths } = freshProject("member-tasks-baseline-epoch");
+		resetDiskMemberWfChangesBaseline(paths.root, "m1");
+		try {
+			const team = {
+				version: 1,
+				createdAt: "2026-01-01T00:00:00Z",
+				root: paths.root,
+				departments: [{ name: "eng", manager: "m1", createdAt: "2026-01-01T00:00:00Z" }],
+				members: {
+					m1: { name: "m1", codename: "Lead", role: "manager", department: "eng", hiredAt: "2026-01-01T00:00:00Z", sessionFile: "members/m1/session.jsonl", generation: 1 },
+				},
+			};
+			writeFileSync(paths.team, JSON.stringify(team, null, 2), "utf8");
+			const makeWfLedger = (ids: string[]) => {
+				const workflows: Record<string, unknown> = {};
+				for (const id of ids) {
+					workflows[id] = {
+						version: 3,
+						id,
+						owner: "m1",
+						ownerDepartment: "eng",
+						round: 1,
+						reworkCount: 0,
+						contributors: [],
+						entryNodes: ["s"],
+						outputNodes: ["s"],
+						status: "running",
+						nodeOrder: ["s"],
+						nodes: { s: { id: "s", kind: "run", state: "running", pipe: "summary", run: ["true"], activations: 1, updatedAt: 1000 } },
+						edges: [],
+						edgeStates: {},
+						edgeSeq: 0,
+						activitySeq: 1,
+						createdAt: 1000,
+						updatedAt: 1000,
+					};
+				}
+				return JSON.stringify({ version: 3, workflows }, null, 2);
+			};
+
+			// 1) Initialize baseline B1 with wf-1 via `section: "all"`.
+			writeFileSync(paths.workflows, makeWfLedger(["wf-1"]), "utf8");
+			await readMemberTasksAsync({
+				stewardRoot: paths.root,
+				memberName: "m1",
+				role: "manager",
+				section: "all",
+				format: "json",
+			});
+			const b1 = getDiskMemberWfChangesBaseline(paths.root, "m1");
+			expect(Object.keys(b1?.workflows ?? {})).toEqual(["wf-1"]);
+
+			// 2) Non-baseline queries (`wfId`, `section: "ready"`) must report `baselineUpdated !== true` and omit `nextChangesBaseline`.
+			const wfIdRun = runMemberTasksRequest({
+				stewardRoot: paths.root,
+				memberName: "m1",
+				role: "manager",
+				taskId: "wf-1",
+				format: "json",
+				prevChangesBaseline: b1,
+			});
+			expect(wfIdRun.baselineUpdated).toBeUndefined();
+			expect(wfIdRun.nextChangesBaseline).toBeUndefined();
+
+			const readyRun = runMemberTasksRequest({
+				stewardRoot: paths.root,
+				memberName: "m1",
+				role: "manager",
+				section: "ready",
+				format: "json",
+				prevChangesBaseline: b1,
+			});
+			expect(readyRun.baselineUpdated).toBeUndefined();
+			expect(readyRun.nextChangesBaseline).toBeUndefined();
+
+			// 3) Concurrent off-thread `wfId` query alongside inline `section: "changes"` that advances baseline to B2 (`wf-1`, `wf-2`):
+			//    slow off-thread `wfId` MUST NOT overwrite B2 back to B1!
+			writeFileSync(paths.workflows, makeWfLedger(["wf-1", "wf-2"]), "utf8");
+			const inflightWfId = readMemberTasksAsync({
+				stewardRoot: paths.root,
+				memberName: "m1",
+				role: "manager",
+				taskId: "wf-1",
+				format: "json",
+			});
+			const inlineChanges = await readMemberTasksAsync({
+				stewardRoot: paths.root,
+				memberName: "m1",
+				role: "manager",
+				section: "changes",
+				format: "text",
+			});
+			expect(inlineChanges).toContain("wf-2");
+			await inflightWfId;
+			expect(Object.keys(getDiskMemberWfChangesBaseline(paths.root, "m1")?.workflows ?? {}).sort()).toEqual(["wf-1", "wf-2"]);
+
+			// 4) Compaction / branch-switch reset (`resetDiskMemberWfChangesBaseline(undefined, "m1")`) while off-thread `section: "all"` is in flight
+			//    must drop the stale-epoch baseline write-back so baseline stays cleared!
+			const inflightAll = readMemberTasksAsync({
+				stewardRoot: paths.root,
+				memberName: "m1",
+				role: "manager",
+				section: "all",
+				format: "json",
+			});
+			resetDiskMemberWfChangesBaseline(undefined, "m1");
+			await inflightAll;
+			expect(getDiskMemberWfChangesBaseline(paths.root, "m1")).toBeUndefined();
+
+			// 5) Shutdown `disposeMemberTasksWorker()` fails fast with `MemberTasksWorkerDisposedError` instead of falling back synchronously.
+			const inflightDispose = readMemberTasksAsync({
+				stewardRoot: paths.root,
+				memberName: "m1",
+				role: "manager",
+				section: "all",
+				format: "json",
+			});
+			const expectDisposed = expect(inflightDispose).rejects.toBeInstanceOf(MemberTasksWorkerDisposedError);
+			await disposeMemberTasksWorker();
+			await expectDisposed;
+		} finally {
+			resetDiskMemberWfChangesBaseline(paths.root, "m1");
+			await disposeMemberTasksWorker();
+		}
 	});
 });
