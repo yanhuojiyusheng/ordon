@@ -859,6 +859,32 @@ function queuedPoolTasksRefusalMessage(
 }
 
 /**
+ * Undelivered-handover guard shared by the paths that dissolve an empty department (`dept dissolve` and the empty-department
+ * branch of `/steward dept suspend`): an empty department creates no recall snapshot, so its handover inbox would be orphaned
+ * and later dropped by `clearOrphanedDepartmentHandovers`. Refuse until a manager handles the backlog.
+ */
+function handoverBacklogRefusal(
+	host: RuntimeHost,
+	department: string,
+	action: "Dissolve" | "Suspend",
+): { ok: false; message: string } | undefined {
+	let count = 0;
+	try {
+		count = readHandover(host.paths, department).length;
+	} catch (error) {
+		return {
+			ok: false,
+			message: `${action} rejected: cannot read the handover book of "${department}" (${(error as Error).message})`,
+		};
+	}
+	if (count === 0) return undefined;
+	return {
+		ok: false,
+		message: `${action} rejected: department "${department}" still has ${count} undelivered handover message(s) in handover.json; appoint a manager via dept({ action: "lead", department: "${department}", manager }) to handle them first.`,
+	};
+}
+
+/**
  * Dissolves only "empty shell departments" (for the model's `dept({ action: "dissolve" })` to safely retire historical empty departments):
  * must satisfy all of ① 0 members on duty, ② 0 sub-departments, ③ no backlog messages in handover.json,
  * ④ if a main-branch worktree exists, no downstream dependencies and no unmerged changes (an empty department's worktree is cleaned automatically).
@@ -906,18 +932,8 @@ export async function dissolveEmptyDepartmentForHost(
 			message: `Dissolve rejected: department "${department}" still has ${snapChildren.length} sub-department(s) (${snapChildren.map((c) => c.name).join(", ")}); dissolve or handle them first.`,
 		};
 	}
-	let snapBacklogCount = 0;
-	try {
-		snapBacklogCount = readHandover(host.paths, department).length;
-	} catch (error) {
-		return { ok: false, message: `Dissolve rejected: cannot read the handover book of "${department}" (${(error as Error).message})` };
-	}
-	if (snapBacklogCount > 0) {
-		return {
-			ok: false,
-			message: `Dissolve rejected: department "${department}" still has ${snapBacklogCount} undelivered handover message(s) in handover.json; appoint a manager via dept({ action: "lead", department: "${department}", manager }) to handle them first.`,
-		};
-	}
+	const backlogRefusal = handoverBacklogRefusal(host, department, "Dissolve");
+	if (backlogRefusal) return backlogRefusal;
 	let snapQueuedPools: QueuedPoolTasksInDepartment[];
 	try {
 		snapQueuedPools = queuedPoolTasksBlockingDepartment(host, host.team, department);
@@ -980,9 +996,8 @@ export async function dissolveEmptyDepartmentForHost(
 			if (liveChildren.length > 0) {
 				throw new Error(`Dissolve rejected: department "${target.name}" still has sub-departments (${liveChildren.map((c) => c.name).join(", ")})`);
 			}
-			if (readHandover(host.paths, target.name).length > 0) {
-				throw new Error(`Dissolve rejected: department "${target.name}" has undelivered handover messages; appoint a manager to handle them first`);
-			}
+			const liveBacklog = handoverBacklogRefusal(host, target.name, "Dissolve");
+			if (liveBacklog) throw new Error(liveBacklog.message);
 			const liveQueuedPools = queuedPoolTasksBlockingDepartment(host, disk, target.name);
 			if (liveQueuedPools.length > 0) {
 				throw new Error(queuedPoolTasksRefusalMessage("Dissolve", target.name, liveQueuedPools));
@@ -1036,6 +1051,10 @@ export async function suspendDepartmentForHost(
 	}
 	const names = membersOf(host.team, department).map((member) => member.name);
 	if (names.length === 0) {
+		// An empty department leaves no recall snapshot behind, so its handover inbox would be orphaned: apply the same
+		// undelivered-handover guard as `dept dissolve` instead of silently dropping the messages.
+		const snapBacklogRefusal = handoverBacklogRefusal(host, dept.name, "Suspend");
+		if (snapBacklogRefusal) return snapBacklogRefusal;
 		// This outer "is it empty" judgement comes from the snapshot at `reload()`. Concurrently someone may have just put people into this department,
 		// created or dissolved it — a direct `save()` is judged stale by `mergeTeam` and overwritten with the disk version (the department comes back
 		// together with its `dissolvedDep` mark) while the receipt still reports success. So re-read and re-confirm emptiness inside the lock.
@@ -1050,6 +1069,8 @@ export async function suspendDepartmentForHost(
 				if (membersOf(disk, department).length !== 0) {
 					throw new Error(`Roster of "${department}" was just changed concurrently (it already has members); this dissolve did not run, please re-confirm the roster`);
 				}
+				const liveBacklog = handoverBacklogRefusal(host, department, "Suspend");
+				if (liveBacklog) throw new Error(liveBacklog.message);
 				promotedChildDepartments = childDepartments(disk, department).map((child) => child.name);
 				const liveQueuedPools = queuedPoolTasksBlockingDepartment(host, disk, department);
 				if (liveQueuedPools.length > 0) {

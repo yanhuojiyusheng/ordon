@@ -5,7 +5,7 @@ import { expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { alignDepartments } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { push as pushHandover, readHandover } from "../../src/workflow/handover.ts";
+import { acknowledgeHandover, push as pushHandover, readHandover } from "../../src/workflow/handover.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -95,6 +95,42 @@ it("hire rebuilding a same-name department during the recall window clears the o
 		"docs",
 	);
 	expect(inserted, `no old department message may reach the new manager: ${JSON.stringify(inserted)}`).toEqual([]);
+});
+
+it("suspending an empty department refuses while its handover inbox still has undelivered messages (same guard as dept dissolve)", async () => {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-empty-dept-suspend-handover-")));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "Lead", role: "manager", department: "docs" },
+		{ name: "w1", codename: "Abe", role: "worker", department: "docs" },
+	]);
+	alignDepartments(team);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	trackRuntime(runtime);
+	stubPool(runtime);
+	// Empty the department first, then leave an undelivered handover message in its inbox.
+	expect((await runtime.moveMembers("", ["m1", "w1"])).ok).toBe(true);
+	const saved = pushHandover(paths, "docs", { kind: "report", from: "Abe", to: "m1", text: "still pending" });
+	expect(saved, "the undelivered handover entry must be persisted").toBeDefined();
+	if (!saved) throw new Error("pushHandover returned no entry");
+
+	const refused = await runtime.suspendDepartment("docs");
+	expect(refused.ok, "empty-department suspend must refuse while the handover inbox has backlog").toBe(false);
+	expect(refused.message).toContain("undelivered handover message");
+	expect(
+		loadTeam(paths).departments.some((dept) => dept.name === "docs"),
+		"a refused suspend must keep the empty department on the roster",
+	).toBe(true);
+	expect(readHandover(paths, "docs").length, "the undelivered handover message must stay intact").toBe(1);
+
+	acknowledgeHandover(paths, "docs", saved.id);
+	const suspended = await runtime.suspendDepartment("docs");
+	expect(suspended.ok, `empty-department suspend should succeed once the backlog is cleared: ${suspended.message}`).toBe(true);
+	expect(loadTeam(paths).departments.some((dept) => dept.name === "docs"), "the empty department is dissolved").toBe(false);
+	expect(readHandover(paths, "docs"), "no orphaned handover inbox lingers after the dissolve").toEqual([]);
 });
 
 it("recall-triggered recall expiry also clears the orphaned department handover inbox", async () => {
