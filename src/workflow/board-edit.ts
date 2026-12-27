@@ -9,6 +9,8 @@ import { redactCommandSecrets } from "./report.ts";
 
 export const BOARD_WRITE_MAX_CHARS = 2000;
 export const BOARD_PREVIEW_CHARS = 800;
+/* A sitting manager's own department board is injected at 400 chars (lazyScope) while other board previews use BOARD_PREVIEW_CHARS. */
+export const MANAGER_OWN_BOARD_PREVIEW_CHARS = 400;
 
 export interface BoardMutationInput {
 	content?: string;
@@ -153,10 +155,10 @@ export function applyBoardMutation(
 	return { ok: true, mode: shape.mode, next };
 }
 
-export function formatBoardWriteNote(length: number): string {
+export function formatBoardWriteNote(length: number, previewChars: number = BOARD_PREVIEW_CHARS): string {
 	if (length === 0) return `(cleared, 0/${BOARD_WRITE_MAX_CHARS} chars)`;
-	if (length > BOARD_PREVIEW_CHARS) {
-		return `(${length}/${BOARD_WRITE_MAX_CHARS} chars; [BOARD] shows the first ${BOARD_PREVIEW_CHARS} chars, so keep key rules near the top)`;
+	if (length > previewChars) {
+		return `(${length}/${BOARD_WRITE_MAX_CHARS} chars; [BOARD] shows the first ${previewChars} chars, so keep key rules near the top)`;
 	}
 	return `(${length}/${BOARD_WRITE_MAX_CHARS} chars)`;
 }

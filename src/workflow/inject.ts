@@ -31,6 +31,7 @@ import {
 } from "../team/department.js";
 import { poolsInScope } from "../team/pool.js";
 import { DEFAULT_CONFIG, type Member, type MemberStatus, type StewardConfig, type Team } from "../team/types.js";
+import { BOARD_PREVIEW_CHARS, MANAGER_OWN_BOARD_PREVIEW_CHARS } from "./board-edit.js";
 import { resolveTaskGoal, REWORK_SECTION_MARKER } from "./brief.js";
 import { INVISIBLE_CHARS } from "./runtime-types.js";
 import { clipText, formatNumberedNotes } from "./report.js";
@@ -142,9 +143,9 @@ export function sanitizeSectionPayload(text: string): string {
 /* Inline limit for the goal text. */
 export const GOAL_MAX_CHARS = 300;
 /* Board injection limit for Boss's root board, leaf members' received board, and a sitting manager's superior board. */
-export const BOARD_MAX_CHARS = 800;
+export const BOARD_MAX_CHARS = BOARD_PREVIEW_CHARS;
 /* Own department board injection limit for a sitting manager (paired with the superior board up to BOARD_MAX_CHARS). */
-export const MANAGER_OWN_BOARD_MAX_CHARS = 400;
+export const MANAGER_OWN_BOARD_MAX_CHARS = MANAGER_OWN_BOARD_PREVIEW_CHARS;
 /* Limit for the current task body in the member status block: when too long it is persisted to the current team's `tasks/<taskId>.md` with a `get_wf` pointer. */
 export const MEMBER_TASK_MAX_CHARS = 1200;
 /* Limit for personal notes in the member status block. */

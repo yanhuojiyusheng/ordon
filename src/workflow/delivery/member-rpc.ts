@@ -6,7 +6,7 @@ import { authorize, locate } from "../../team/authz.js";
 import { withBoardLock } from "../../team/team.js";
 import { actingSuperiorOfDepartment, departmentOf, isSameOrDirectChildDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
-import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../board-edit.js";
+import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs, MANAGER_OWN_BOARD_PREVIEW_CHARS } from "../board-edit.js";
 import { appendCompactCapacityLine } from "../capacity.js";
 import { ownWorkflow, readWorkflowLedgerStrict, workflowWorktreeOwnershipBlockReason } from "../graph-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
@@ -350,7 +350,7 @@ function executeMemberBoard(
 		const { applied, path } = outcome;
 		return {
 			ok: true,
-			text: `Updated the "${targetDept}" department board (${path}) ${formatBoardWriteNote(applied.next.length)}; members of this department and direct sub-department managers were notified.`,
+			text: `Updated the "${targetDept}" department board (${path}) ${formatBoardWriteNote(applied.next.length, MANAGER_OWN_BOARD_PREVIEW_CHARS)}; members of this department and direct sub-department managers were notified.`,
 			details: { department: targetDept, path, mode: applied.mode, length: applied.next.length },
 		};
 	}

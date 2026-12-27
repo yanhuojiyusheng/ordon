@@ -4,11 +4,13 @@ import type { MemberRpcPayload, MemberRpcReply } from "../../src/rack/rack-proto
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createBoardTool } from "../../src/tools/boss/board.ts";
 import { createMemberBoardTool } from "../../src/tools/member/board.ts";
+import { boardToolDocs } from "../../src/tools/org-tool-schemas.ts";
 import {
 	applyBoardMutation,
 	BOARD_PREVIEW_CHARS,
 	BOARD_WRITE_MAX_CHARS,
 	formatBoardWriteNote,
+	MANAGER_OWN_BOARD_PREVIEW_CHARS,
 } from "../../src/workflow/board-edit.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -20,6 +22,7 @@ function textOf(result: { content: Array<{ type: string; text?: string }> }): st
 it("board-edit: supports overwrite, prepend-at-top, targeted edit/delete, and enforces the 2000-char cap", () => {
 	expect(BOARD_WRITE_MAX_CHARS).toBe(2000);
 	expect(BOARD_PREVIEW_CHARS).toBe(800);
+	expect(MANAGER_OWN_BOARD_PREVIEW_CHARS).toBe(400);
 
 	// 1) Full overwrite + clear
 	const replaced = applyBoardMutation("old", { content: "# Goal\nKeep it small" });
@@ -84,6 +87,14 @@ it("board-edit: supports overwrite, prepend-at-top, targeted edit/delete, and en
 	expect(formatBoardWriteNote(0)).toContain("cleared");
 	expect(formatBoardWriteNote(500)).toBe("(500/2000 chars)");
 	expect(formatBoardWriteNote(1200)).toContain("first 800 chars");
+	expect(formatBoardWriteNote(500, MANAGER_OWN_BOARD_PREVIEW_CHARS)).toContain("first 400 chars");
+	expect(formatBoardWriteNote(1200, MANAGER_OWN_BOARD_PREVIEW_CHARS)).toContain("first 400 chars");
+
+	// Tool descriptions state the real per-scope [BOARD] preview limit (manager's own department board: 400).
+	expect(boardToolDocs("boss").description).toContain("first 800 chars shown inline in [BOARD]");
+	expect(boardToolDocs("boss").description).not.toContain("400");
+	expect(boardToolDocs("member", "eng").description).toContain("first 800 chars shown inline in [BOARD]");
+	expect(boardToolDocs("member", "eng").description).toContain("400 for your own department board");
 });
 
 it("board-edit: deletion normalizes only the seam and preserves fenced code blocks and edge blank lines", () => {
@@ -127,6 +138,11 @@ it("boss board tool: supports prepend, partial edit, 2000-char refusal, and depa
 		const w3 = await call({ oldText: "Ship board v2", newText: "Ship board v3" });
 		expect(w3.isError).not.toBe(true);
 		expect(rt.readBoard()).toContain("Ship board v3");
+
+		// Root board preview stays 800 chars.
+		const wLong = await call({ content: "r".repeat(900) });
+		expect(wLong.isError).not.toBe(true);
+		expect(textOf(wLong)).toContain("first 800 chars");
 
 		// Over 2000 chars is refused without mutating disk
 		const beforeOver = rt.readBoard();
@@ -207,6 +223,14 @@ it("member board tool + RPC: manager prepends, edits, deletes, and hits 2000-cha
 		const emptyDeptRead = await call({ department: "" });
 		expect(emptyDeptRead.isError).not.toBe(true);
 		expect(textOf(emptyDeptRead)).toContain("# Eng baseline");
+
+		// A manager's own department board is injected at 400 chars, so an 850-char write must report the 400-char preview.
+		const longBoard = await call({ content: "b".repeat(850) });
+		expect(longBoard.isError).not.toBe(true);
+		expect(textOf(longBoard)).toContain("first 400 chars");
+		expect(textOf(longBoard)).not.toContain("first 800 chars");
+		expect(rt.readDepartmentBoard("eng")).toBe("b".repeat(850));
+		await call({ content: "# Eng baseline\nKeep RPC stable" });
 
 		const over = await call({ content: "z".repeat(2005) });
 		expect(over.isError).toBe(true);

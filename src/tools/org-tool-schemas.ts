@@ -9,7 +9,7 @@
 
 import { Type } from "typebox";
 import { TALK_MAX_CHARS, WORKTREE_FILE_CATEGORIES } from "../rack/rack-protocol.ts";
-import { BOARD_PREVIEW_CHARS, BOARD_WRITE_MAX_CHARS } from "../workflow/board-edit.ts";
+import { BOARD_PREVIEW_CHARS, BOARD_WRITE_MAX_CHARS, MANAGER_OWN_BOARD_PREVIEW_CHARS } from "../workflow/board-edit.ts";
 import { PLAN_MAX_STEPS, PLAN_MIN_STEPS, PLAN_NOTE_MAX_CHARS, PLAN_STEP_TITLE_MAX_CHARS } from "../workflow/task-plan.ts";
 
 export type ToolScope = "boss" | "member";
@@ -218,8 +218,12 @@ export function boardToolDocs(scope: ToolScope, department?: string): { descript
 			? "the root board"
 			: "your department board";
 	const readChildTarget = scope === "boss" ? "a direct department board" : "a direct sub-department board";
+	const previewNote =
+		scope === "member"
+			? `first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD] (${MANAGER_OWN_BOARD_PREVIEW_CHARS} for your own department board)`
+			: `first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]`;
 	return {
-		description: `[model-only] Read/write ${boardLabel} (persistent) or a workflow-scoped board via wfId (ideal for multi-round shared checklists & sub-workflow status; hidden from clean-room explorers and auto-cleared on finish_wf; cap ${BOARD_WRITE_MAX_CHARS} chars; first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]). Omit write args to read.`,
+		description: `[model-only] Read/write ${boardLabel} (persistent) or a workflow-scoped board via wfId (ideal for multi-round shared checklists & sub-workflow status; hidden from clean-room explorers and auto-cleared on finish_wf; cap ${BOARD_WRITE_MAX_CHARS} chars; ${previewNote}). Omit write args to read.`,
 		promptSnippet: `Read/write ${snippetTarget} or a workflow-scoped board via wfId (<= ${BOARD_WRITE_MAX_CHARS} chars), or read ${readChildTarget}.`,
 	};
 }
