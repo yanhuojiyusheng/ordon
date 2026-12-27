@@ -16,7 +16,7 @@ import type { TaskDependency } from "../workflow/task-deps.js";
 import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
 import type { StewardLanguage } from "../i18n/index.js";
-import type { WaitEventType, WaitMode } from "../workflow/wait-barrier.js";
+import type { WaitEventType, WaitMode, WaitRequest } from "../workflow/wait-barrier.js";
 import { readRegularFileSync } from "../workflow/report.ts";
 import { type ModelLike, type ResolvedModelResult, resolveConfiguredModel } from "./model-spec.ts";
 
@@ -650,6 +650,46 @@ export function waitBarrierBgTasks(
 		: undefined;
 }
 
+/** Whether a member wait request needs a foreground `wait_barrier` notice (barrier semantics or an idle-stall wake threshold). */
+export function memberWaitNeedsHostNotice(
+	request: Pick<WaitRequest, "mode" | "events" | "tasks" | "bgTasks" | "idleTimeoutMs">,
+): boolean {
+	return (
+		request.mode === "all" ||
+		Boolean(request.events && request.events.length > 0) ||
+		Boolean(request.tasks && request.tasks.length > 0) ||
+		Boolean(request.bgTasks && request.bgTasks.length > 0) ||
+		(typeof request.idleTimeoutMs === "number" && Number.isFinite(request.idleTimeoutMs))
+	);
+}
+
+/** Build the role-trimmed `wait_barrier` event the rack sends to the foreground for a member wait request. */
+export function buildWaitBarrierEvent(input: {
+	role: string | undefined;
+	generation: number;
+	mode?: WaitMode;
+	tasks?: readonly string[];
+	bgTasks?: readonly string[];
+	events?: readonly WaitEventType[];
+	idleTimeoutMs?: number;
+}): Extract<RackEvent, { kind: "wait_barrier" }> {
+	const barrierTasks = waitBarrierTasks(input.role, input.tasks);
+	const barrierBgTasks = waitBarrierBgTasks(input.role, input.bgTasks);
+	const idleTimeoutMs =
+		typeof input.idleTimeoutMs === "number" && Number.isFinite(input.idleTimeoutMs) && input.idleTimeoutMs > 0
+			? input.idleTimeoutMs
+			: undefined;
+	return {
+		kind: "wait_barrier",
+		generation: input.generation,
+		mode: input.mode ?? "any",
+		...(barrierTasks ? { tasks: barrierTasks } : {}),
+		...(barrierBgTasks ? { bgTasks: barrierBgTasks } : {}),
+		...(input.events?.length ? { events: [...input.events] } : {}),
+		...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+	};
+}
+
 /**
  * Whether a followUp hint is injected back to the initiator when `armed.skipped` fires (empty convergence / no in-flight tasks).
  *
@@ -857,7 +897,7 @@ export type RackEvent =
 	| { kind: "agent_start"; generation?: number }
 	| { kind: "agent_end"; generation?: number }
 	| { kind: "waiting"; generation?: number; deadlineAt?: number }
-	/** The member opened a mode="all" gather-wait or event-filtered wait barrier; the foreground buffers non-matching/routine receipts accordingly. */
+	/** The member opened a mode="all" gather-wait or event-filtered wait barrier (and/or requested an idle-stall wake); the foreground buffers non-matching/routine receipts accordingly. */
 	| {
 			kind: "wait_barrier";
 			generation: number;
@@ -865,6 +905,8 @@ export type RackEvent =
 			tasks?: string[];
 			bgTasks?: string[];
 			events?: WaitEventType[];
+			/** Effective activity-stall wakeup threshold in ms for this wait (`resolveWaitIdleTimeoutMs` resolved by the wait tool). */
+			idleTimeoutMs?: number;
 	  }
 	/** The gather wait expired; the foreground flushes buffered receipts or wakes the member accordingly. */
 	| { kind: "wait_timeout"; generation: number }

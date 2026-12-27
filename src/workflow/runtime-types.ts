@@ -253,6 +253,10 @@ export interface ReloadWaitingMember {
 	taskId?: string;
 	remainingSeconds: number;
 	notifyHost: boolean;
+	/** Effective activity-stall wakeup threshold of this wait, restored so the idle-stall timer survives `/reload`. */
+	idleTimeoutMs?: number;
+	/** Watched task/workflow scope of the idle-stall wake (omitted = all work owned by the waiter). */
+	idleStallTasks?: string[];
 }
 
 export interface ReloadWaitState {

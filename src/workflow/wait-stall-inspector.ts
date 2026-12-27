@@ -8,6 +8,7 @@ import type { RackPool } from "../rack/host.js";
 import type { HireRequest } from "../team/approval.js";
 import type { StewardConfig, Team } from "../team/types.js";
 import type { BgTaskManager } from "./bg-tasks.js";
+import type { StalledTargetDiagnostic } from "./delivery/wait-barriers.js";
 import type { FollowUpBatcher, SteerBatcher } from "./followup-batch.js";
 import type { GraphWorkflowRecord } from "./graph-model.js";
 import { readWorkflowLedgerDegraded } from "./graph-store.js";
@@ -53,6 +54,10 @@ export interface WaitStallInspectorHost {
 	): void;
 	formatActiveProgress(owner: string): string;
 	formatCapacityFooter(owner: string, options?: { forceFull?: boolean }): string;
+	findIdleStalledTargets(
+		owner: string,
+		options: { idleTimeoutMs: number; tasks?: readonly string[] },
+	): { targets: StalledTargetDiagnostic[]; text: string };
 	hasActiveWorkflowForOwner(owner: string, workflowId?: string): boolean;
 	releaseWaitBarrier(
 		owner: string,
@@ -61,12 +66,20 @@ export interface WaitStallInspectorHost {
 	): { hadBarrier: boolean; delivered: boolean; parked: boolean; remaining: string[] };
 }
 
+interface IdleStallWatcher {
+	timer: ReturnType<typeof setInterval>;
+	idleTimeoutMs: number;
+	tasks?: string[];
+	generation?: number;
+}
+
 export class WaitStallInspector {
 	private readonly host: WaitStallInspectorHost;
 	private readonly awaitingReplyTargets = new Map<string, Set<string>>();
 	private readonly talkDeliveriesInFlight = new Map<string, number>();
 	private readonly workflowEffectsInFlight = new Map<string, { owner: string; count: number }>();
 	private readonly wakingWaiters = new Set<string>();
+	private readonly idleStallWatchers = new Map<string, IdleStallWatcher>();
 	/** Barrier owners whose in-memory barriers were snapshotted for a `/reload` handoff (skip handover-book dump on shutdown). */
 	private reloadPreservedBarrierOwners: Set<string> | undefined;
 
@@ -76,11 +89,71 @@ export class WaitStallInspector {
 
 	/** Reset all transient wait-inspection maps during runtime shutdown. */
 	clear(): void {
+		for (const watcher of this.idleStallWatchers.values()) clearInterval(watcher.timer);
+		this.idleStallWatchers.clear();
 		this.awaitingReplyTargets.clear();
 		this.talkDeliveriesInFlight.clear();
 		this.workflowEffectsInFlight.clear();
 		this.wakingWaiters.clear();
 		this.reloadPreservedBarrierOwners = undefined;
+	}
+
+	/** Arm the per-owner activity-stall wakeup poller for a member `wait({ idleTimeoutMs })` (replaces any previous watcher). */
+	armIdleStallWake(
+		owner: string,
+		options: { idleTimeoutMs: number; tasks?: readonly string[]; generation?: number },
+	): void {
+		this.clearIdleStallWake(owner);
+		const idleMs = Math.floor(options.idleTimeoutMs);
+		if (!Number.isFinite(idleMs) || idleMs <= 0) return;
+		const pollMs = Math.min(5_000, Math.max(500, Math.floor(idleMs / 4)));
+		const tasks = options.tasks?.map((id) => id.trim()).filter(Boolean);
+		let watcher!: IdleStallWatcher;
+		const timer = setInterval(() => this.tickIdleStallWake(owner, watcher), pollMs);
+		timer.unref?.();
+		watcher = {
+			timer,
+			idleTimeoutMs: idleMs,
+			...(tasks && tasks.length > 0 ? { tasks: [...new Set(tasks)] } : {}),
+			...(options.generation !== undefined ? { generation: options.generation } : {}),
+		};
+		this.idleStallWatchers.set(owner, watcher);
+	}
+
+	clearIdleStallWake(owner: string): void {
+		const watcher = this.idleStallWatchers.get(owner);
+		if (!watcher) return;
+		clearInterval(watcher.timer);
+		this.idleStallWatchers.delete(owner);
+	}
+
+	private tickIdleStallWake(owner: string, watcher: IdleStallWatcher): void {
+		if (this.idleStallWatchers.get(owner) !== watcher) return;
+		if (this.host.stopped || this.host.closing) {
+			this.clearIdleStallWake(owner);
+			return;
+		}
+		if (this.host.isPaused) return;
+		const member = this.host.team.members[owner];
+		if (
+			!member ||
+			(watcher.generation !== undefined && (member.generation ?? 1) !== watcher.generation) ||
+			this.host.stoppingMembers.has(owner) ||
+			this.host.pausedTarget(owner)
+		) {
+			this.clearIdleStallWake(owner);
+			return;
+		}
+		const stalled = this.host.findIdleStalledTargets(owner, {
+			idleTimeoutMs: watcher.idleTimeoutMs,
+			...(watcher.tasks?.length ? { tasks: watcher.tasks } : {}),
+		});
+		if (stalled.targets.length === 0) return;
+		this.clearIdleStallWake(owner);
+		const released = this.host.releaseWaitBarrier(owner, "interrupted", true);
+		// A released barrier batch (delivered or parked) already owns the wake: a separate stall card would wake the waiter twice.
+		if (released.delivered || released.parked) return;
+		this.host.deliverMemberStallNotice(owner, stalled.text, member.department);
 	}
 
 	clearAwaitingReply(owner: string): void {
@@ -166,12 +239,15 @@ export class WaitStallInspector {
 			const deadlineAt = this.host.tracker.waitDeadlineOf(member.name);
 			const remainingSeconds =
 				deadlineAt !== undefined ? Math.max(1, (deadlineAt - now) / 1000) : fallbackSec;
+			const watcher = this.idleStallWatchers.get(member.name);
 			members.push({
 				member: member.name,
 				generation: member.generation ?? 1,
 				...(status.taskId ? { taskId: status.taskId } : {}),
 				remainingSeconds,
 				notifyHost: member.role === "manager" || this.host.waitBarriers.has(member.name),
+				...(watcher ? { idleTimeoutMs: watcher.idleTimeoutMs } : {}),
+				...(watcher?.tasks?.length ? { idleStallTasks: [...watcher.tasks] } : {}),
 			});
 		}
 		const barriers = this.host.waitBarriers.snapshotAll();
@@ -200,6 +276,14 @@ export class WaitStallInspector {
 				// All awaited targets already settled before/during reload: release any buffered receipts cleanly.
 				this.host.releaseWaitBarrier(snap.owner, "interrupted", true);
 			}
+		}
+		for (const wm of waitingByMember.values()) {
+			if (wm.idleTimeoutMs === undefined) continue;
+			this.armIdleStallWake(wm.member, {
+				idleTimeoutMs: wm.idleTimeoutMs,
+				...(wm.idleStallTasks?.length ? { tasks: wm.idleStallTasks } : {}),
+				generation: wm.generation,
+			});
 		}
 		// Restore wait timers for waiting members who have no pending task (e.g. a wait entered during a direct `talk` turn).
 		const pendingTargets = new Set<string>();

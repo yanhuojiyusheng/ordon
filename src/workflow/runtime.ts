@@ -176,7 +176,7 @@ import { StatusTracker } from "./status.js";
 import { lookupTaskHistoryById, MAX_TASK_HISTORY, readTaskHistory, readTaskHistoryMap, type InFlightTaskRecord, type TaskHistoryRecord } from "./task-history.js";
 import { readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
-import { resolveWaitSeconds, WaitBarrierManager, type NotificationGuard, type WaitEventType, type WaitRequest } from "./wait-barrier.js";
+import { resolveWaitIdleTimeoutMs, resolveWaitSeconds, WaitBarrierManager, type NotificationGuard, type WaitEventType, type WaitRequest } from "./wait-barrier.js";
 import {
 	headTreeOf,
 	inspectSnapshotDrift,
@@ -618,6 +618,7 @@ export class StewardRuntime {
 			},
 			formatActiveProgress: (owner) => rt.formatActiveProgress(owner),
 			formatCapacityFooter: (owner, options) => rt.formatCapacityFooter(owner, options),
+			findIdleStalledTargets: (owner, options) => rt.findIdleStalledTargets(owner, options),
 			hasActiveWorkflowForOwner: (owner, workflowId) => rt.hasActiveWorkflowForOwner(owner, workflowId),
 			releaseWaitBarrier: (owner, reason, deliver) => rt.releaseWaitBarrier(owner, reason, deliver),
 		});
@@ -672,7 +673,10 @@ export class StewardRuntime {
 			drainBossBarrierBuffer: () => rt.bossBuffer.drainBossBarrierBuffer(),
 			restoreBossBuffer: (items) => rt.restoreBossBuffer(items),
 			persistBossBarrierItems: (items) => { rt.bossBuffer.persistItemsToStore(items); },
-			handoverWaitBarrier: (owner, department, options) => rt.delivery.handoverWaitBarrier(owner, department, options),
+			handoverWaitBarrier: (owner, department, options) => {
+				rt.waitInspector.clearIdleStallWake(owner);
+				rt.delivery.handoverWaitBarrier(owner, department, options);
+			},
 			releaseWorktree: (member) => rt.releaseWorktree(member),
 			syncMemberContext: (name, reanchor) => rt.syncMemberContext(name, reanchor),
 			reconcileHomeBinding: (name) => rt.reconcileHomeBinding(name),
@@ -847,7 +851,10 @@ export class StewardRuntime {
 			deliverSuperiorFollowUp: (owner, item) => rt.delivery.deliverSuperiorFollowUp(owner, item),
 			flushFollowUps: (owner) => rt.flushFollowUps(owner),
 			flushSteers: (owner) => rt.flushSteers(owner),
-			handoverWaitBarrier: (owner, dept, options) => rt.delivery.handoverWaitBarrier(owner, dept, options),
+			handoverWaitBarrier: (owner, dept, options) => {
+				rt.waitInspector.clearIdleStallWake(owner);
+				rt.delivery.handoverWaitBarrier(owner, dept, options);
+			},
 			deliverHandover: (dept) => rt.roster.deliverHandover(dept),
 			queueHandover: (dept, item, options) => rt.roster.queueHandover(dept, item, options),
 			handoverTaskIds: () => rt.roster.handoverTaskIds(),
@@ -1037,6 +1044,23 @@ export class StewardRuntime {
 						events: event.events,
 						mode: event.mode,
 					});
+					const idleTimeoutMs = resolveWaitIdleTimeoutMs({
+						events: event.events,
+						...(event.idleTimeoutMs !== undefined ? { idleTimeoutMs: event.idleTimeoutMs } : {}),
+					});
+					// A bg-only wait watches commands, not member activity; the stall poller must never scan unrelated member tasks for it.
+					const bgOnlyWait = Boolean(event.bgTasks?.length && !event.tasks?.length);
+					if (armed.skipped) {
+						this.waitInspector.clearIdleStallWake(sender.name);
+					} else if (idleTimeoutMs !== undefined && !bgOnlyWait) {
+						this.waitInspector.armIdleStallWake(sender.name, {
+							idleTimeoutMs,
+							...(event.tasks?.length ? { tasks: event.tasks } : {}),
+							generation: sender.generation ?? 1,
+						});
+					} else {
+						this.waitInspector.clearIdleStallWake(sender.name);
+					}
 					if (armed.skipped && waitSkippedNotice(sender.role)) {
 						this.trackMemberCallbackPromise(
 							"runtime-member-event",
@@ -1045,6 +1069,7 @@ export class StewardRuntime {
 						);
 					}
 				} else if (event.kind === "wait_timeout") {
+					this.waitInspector.clearIdleStallWake(sender.name);
 					const released = this.releaseWaitBarrier(sender.name, "timeout", true);
 					// A parked copy is already owned by the caller's own sink and will flush; a fallback wake on top of it double-wakes the reader.
 					if (!released.delivered && !released.parked) {
@@ -1072,9 +1097,11 @@ export class StewardRuntime {
 			if (event.kind === "agent_start") {
 				this.waitInspector.clearAwaitingReply(member);
 				this.waitInspector.clearWakingWaiter(member);
+				this.waitInspector.clearIdleStallWake(member);
 			}
 			if (event.kind === "request_start") {
 				this.waitInspector.clearWakingWaiter(member);
+				this.waitInspector.clearIdleStallWake(member);
 				if (this.waitBarriers.has(member)) {
 					this.releaseWaitBarrier(member, "interrupted", true);
 				}
@@ -1130,6 +1157,7 @@ export class StewardRuntime {
 			if (event.kind === "settled" && typeof event.id !== "string") {
 				this.waitInspector.clearAwaitingReply(member);
 				this.waitInspector.clearWakingWaiter(member);
+				this.waitInspector.clearIdleStallWake(member);
 			} else if (event.kind === "waiting") {
 				this.waitInspector.clearWakingWaiter(member);
 			}

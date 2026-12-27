@@ -2,14 +2,19 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { checkMemberWait, type RackEvent } from "../../src/rack/rack-protocol.ts";
+import {
+	buildWaitBarrierEvent,
+	checkMemberWait,
+	memberWaitNeedsHostNotice,
+	type RackEvent,
+} from "../../src/rack/rack-protocol.ts";
 import { saveApproval, type HireRequest } from "../../src/team/approval.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createWaitTool } from "../../src/tools/wait.ts";
 import { normalizeDeliverableFields } from "../../src/workflow/deliverable.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import type { WaitRequest } from "../../src/workflow/wait-barrier.ts";
+import { DEFAULT_WAIT_IDLE_TIMEOUT_MS, type WaitRequest } from "../../src/workflow/wait-barrier.ts";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const cleanupDirs: string[] = [];
@@ -900,4 +905,132 @@ it("wait({ targets: [wfA], events: ['delivery', 'blocker'] }) buffers unrelated 
 	expect(bossPayloads[0]).toContain(wfA);
 	expect(bossPayloads[0]).toContain(wfB);
 	expect(bossPayloads[0]).not.toContain("wfA halfway");
+});
+
+
+it("rack wait_barrier protocol carries idleTimeoutMs and treats a bare idleTimeoutMs wait as host-visible", () => {
+	expect(memberWaitNeedsHostNotice({ idleTimeoutMs: 1_000 })).toBe(true);
+	expect(memberWaitNeedsHostNotice({})).toBe(false);
+	expect(memberWaitNeedsHostNotice({ mode: "all" })).toBe(true);
+	expect(buildWaitBarrierEvent({ role: "manager", generation: 2, tasks: ["t-1"], idleTimeoutMs: 1_000 })).toEqual({
+		kind: "wait_barrier",
+		generation: 2,
+		mode: "any",
+		tasks: ["t-1"],
+		idleTimeoutMs: 1_000,
+	});
+	const workerEvent = buildWaitBarrierEvent({
+		role: "worker",
+		generation: 1,
+		tasks: ["t-other"],
+		events: ["stalled"],
+		idleTimeoutMs: 1_000,
+	});
+	expect(workerEvent.tasks).toBeUndefined();
+	expect(workerEvent.events).toEqual(["stalled"]);
+	expect(workerEvent.idleTimeoutMs).toBe(1_000);
+});
+
+it("manager wait idleTimeoutMs polls host stall detection within the watched scope and clears on lifecycle events", async () => {
+	const dir = freshGitRepo("wait-mgr-idle-stall");
+	const memberInserts: Array<{ member: string; text: string }> = [];
+	const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+	const rt = trackRuntime(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "[REDACTED]",
+			idleCoalesceMs: 0,
+			deliverToBoss: () => true,
+		}),
+	);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async (member, text) => {
+		memberInserts.push({ member, text });
+		return "";
+	};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.abort = async () => {};
+	rt.pool.runTask = async (member) => {
+		await gates.get(member)?.promise;
+		return { status: "done", text: `${member} done` };
+	};
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "m1", codename: "Lin", role: "manager", department: "eng" },
+		{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
+		{ name: "w2", codename: "Bea", role: "worker", department: "eng" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.start();
+	const ensured = rt.ensureDepartmentWorktree("eng", { owner: "m1", assigner: "boss" });
+	expect(ensured.ok).toBe(true);
+
+	gates.set("w1", deferred());
+	gates.set("w2", deferred());
+	const t1 = await rt.talk("w1", "stalled subordinate one", false, "m1");
+	const t2 = await rt.talk("w2", "stalled subordinate two", false, "m1");
+	await waitFor(() => rt.tracker.get("w1")?.state === "running" && rt.tracker.get("w2")?.state === "running");
+	rt.tracker.get("w1")!.lastEventAt = Date.now() - 10_000;
+	rt.tracker.get("w2")!.lastEventAt = Date.now() - 10_000;
+
+	// Default idle threshold resolution: events includes "stalled" without idleTimeoutMs arms the 5m default.
+	emitRackEvent(rt, "m1", { kind: "wait_barrier", generation: 1, mode: "any", events: ["stalled"] });
+	const watcher = (rt as unknown as { waitInspector: { idleStallWatchers: Map<string, { idleTimeoutMs: number }> } })
+		.waitInspector.idleStallWatchers.get("m1");
+	expect(watcher?.idleTimeoutMs).toBe(DEFAULT_WAIT_IDLE_TIMEOUT_MS);
+	emitRackEvent(rt, "m1", { kind: "wait_timeout", generation: 1 });
+	await new Promise((r) => setTimeout(r, 50));
+
+	// Scope: only t1 is watched even though both subordinates are stalled; the stall card names Ada (w1) only.
+	memberInserts.length = 0;
+	emitRackEvent(rt, "m1", {
+		kind: "wait_barrier",
+		generation: 1,
+		mode: "any",
+		tasks: [t1.taskId],
+		events: ["stalled"],
+		idleTimeoutMs: 1_000,
+	});
+	emitRackEvent(rt, "m1", { kind: "waiting", generation: 1 });
+	await waitFor(() => memberInserts.some((m) => m.member === "m1" && m.text.includes("[STALLED]")), 2_500);
+	const stallMessage = memberInserts.find((m) => m.member === "m1" && m.text.includes("[STALLED]"))!.text;
+	expect(stallMessage).toContain("Ada (w1)");
+	expect(stallMessage).not.toContain("Bea (w2)");
+
+	// Lifecycle: wait_timeout, request_start, and settled all clear the watcher so a later stall cannot wake again.
+	const stallCount = () => memberInserts.filter((m) => m.member === "m1" && m.text.includes("[STALLED]")).length;
+	for (const clearEvent of [
+		{ kind: "wait_timeout", generation: 1 } as const,
+		{ kind: "request_start", generation: 1 } as const,
+		{ kind: "settled", generation: 1 } as const,
+	]) {
+		const before = stallCount();
+		emitRackEvent(rt, "m1", {
+			kind: "wait_barrier",
+			generation: 1,
+			mode: "any",
+			tasks: [t2.taskId],
+			events: ["stalled"],
+			idleTimeoutMs: 1_000,
+		});
+		emitRackEvent(rt, "m1", clearEvent);
+		await new Promise((r) => setTimeout(r, 700));
+		expect(stallCount()).toBe(before);
+	}
+	const watchers = (rt as unknown as { waitInspector: { idleStallWatchers: Map<string, unknown> } }).waitInspector
+		.idleStallWatchers;
+	emitRackEvent(rt, "m1", {
+		kind: "wait_barrier",
+		generation: 1,
+		mode: "any",
+		tasks: [t2.taskId],
+		events: ["stalled"],
+		idleTimeoutMs: 1_000,
+	});
+	expect(watchers.has("m1")).toBe(true);
+	await rt.stopAndWait();
+	expect(watchers.has("m1")).toBe(false);
+	gates.get("w1")?.resolve();
+	gates.get("w2")?.resolve();
 });

@@ -189,6 +189,7 @@ import { disposeMemberTasksWorker, readMemberTasksAsync } from "./member-tasks-a
 import {
 	BILI_TOOL_NAMES,
 	boundToolStartArgs,
+	buildWaitBarrierEvent,
 	checkMemberWait,
 	checkPostDoneToolCall,
 	checkReadOnlyRoleToolCall,
@@ -200,6 +201,7 @@ import {
 	MAX_PROTOCOL_FRAME_CHARS,
 	MEMBER_RPC_TIMEOUT_MS,
 	memberLanguageOf,
+	memberWaitNeedsHostNotice,
 	memberWaitTimeoutMsOf,
 	memberRpcTimeoutReply,
 	memberRpcCancelReply,
@@ -225,8 +227,6 @@ import {
 	serializeBoundedProtocolFrame,
 	sliceInflightAnswers,
 	type SlicedPromptAnswer,
-	waitBarrierBgTasks,
-	waitBarrierTasks,
 } from "./rack-protocol.ts";
 import { SessionTraceTracker } from "./trace-extract.ts";
 import {
@@ -2022,27 +2022,22 @@ async function openMemberSession(
 				return { skipped: true, reason: verdict.reason };
 			}
 			cancelWait(entry);
-			const needsBarrier =
-				request.mode === "all" ||
-				Boolean(request.events && request.events.length > 0) ||
-				Boolean(request.tasks && request.tasks.length > 0) ||
-				Boolean(request.bgTasks && request.bgTasks.length > 0);
+			const needsBarrier = memberWaitNeedsHostNotice(request);
 			const notifyHost = needsBarrier || role === "manager";
 			entry.wait = { deadline: performance.now() + request.seconds * 1000, ...(notifyHost ? { notifyHost: true } : {}) };
 			if (needsBarrier) {
-				const barrierTasks = waitBarrierTasks(role, request.tasks);
-				const barrierBgTasks = waitBarrierBgTasks(role, request.bgTasks);
 				send({
 					type: "event",
 					name,
-					event: {
-						kind: "wait_barrier",
+					event: buildWaitBarrierEvent({
+						role,
 						generation,
-						mode: request.mode ?? "any",
-						...(barrierTasks ? { tasks: barrierTasks } : {}),
-						...(barrierBgTasks ? { bgTasks: barrierBgTasks } : {}),
-						...(request.events?.length ? { events: request.events } : {}),
-					},
+						...(request.mode !== undefined ? { mode: request.mode } : {}),
+						...(request.tasks !== undefined ? { tasks: request.tasks } : {}),
+						...(request.bgTasks !== undefined ? { bgTasks: request.bgTasks } : {}),
+						...(request.events !== undefined ? { events: request.events } : {}),
+						...(request.idleTimeoutMs !== undefined ? { idleTimeoutMs: request.idleTimeoutMs } : {}),
+					}),
 				});
 			}
 			return undefined;
