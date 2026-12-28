@@ -706,4 +706,45 @@ it("transfer preview rework rebind hints match live create_wf rework dispatchabi
 	});
 	expect(crossWithMove.ok, crossWithMove.message).toBe(true);
 	expect(crossWithMove.message).not.toContain("Rework targets requiring rebind");
+
+	// 4) Passing target manager `m1` itself in `members` (already in `runtime`) must NOT demote `m1` in `projectedTeam`
+	//    or falsely flag `an` as needing rebind!
+	const wfAlreadyIn = await rt.createWf("boss", { target: "an", goal: "Peer check 2", writeScope: ["p2.ts"] });
+	expect(wfAlreadyIn.ok && wfAlreadyIn.wfId, wfAlreadyIn.message).toBeTruthy();
+	await waitUntil(() => Boolean(rt.worktreeOf(wfAlreadyIn.wfId!)), 5_000, "wfAlreadyIn worktree ready");
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		const live = ledger.workflows[wfAlreadyIn.wfId!]!;
+		live.status = "awaiting_settlement";
+		live.nodes.step!.state = "done";
+		markDirty();
+	});
+	const redundantMgrPreview = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["m1"],
+		workflows: [wfAlreadyIn.wfId!],
+		preview: true,
+	});
+	expect(redundantMgrPreview.ok, redundantMgrPreview.message).toBe(true);
+	expect(redundantMgrPreview.message).not.toContain("Rework targets requiring rebind");
+	expect(redundantMgrPreview.message).not.toContain("Role changes");
+
+	// 5) `blocked` workflow whose executor is the receiving manager `m1` must also surface rework rebind warning!
+	const wfBlockedSelf = await rt.createWf("boss", { target: "m1", goal: "Blocked manager step" });
+	expect(wfBlockedSelf.ok && wfBlockedSelf.wfId, wfBlockedSelf.message).toBeTruthy();
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		const live = ledger.workflows[wfBlockedSelf.wfId!]!;
+		live.status = "blocked";
+		live.nodes.step!.state = "blocked";
+		live.nodes.step!.blockReason = "simulated failure";
+		markDirty();
+	});
+	const blockedSelfPreview = await rt.transferToDepartment({
+		department: "runtime",
+		workflows: [wfBlockedSelf.wfId!],
+		preview: true,
+	});
+	expect(blockedSelfPreview.ok, blockedSelfPreview.message).toBe(true);
+	expect(blockedSelfPreview.message).toContain("Conflicts\n  None");
+	expect(blockedSelfPreview.message).toContain("Rework targets requiring rebind");
+	expect(blockedSelfPreview.message).toContain(`${wfBlockedSelf.wfId!}/step -> m1`);
 });

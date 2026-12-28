@@ -354,7 +354,7 @@ export function planDepartmentTransferForHost(
 					projectedMembers[mName] = {
 						name: m.name,
 						codename: m.codename,
-						role: moved && m.role === "manager" ? "worker" : m.role,
+						role: deptChanged && m.role === "manager" ? "worker" : m.role,
 						department: nextDept,
 						...(!deptChanged && m.pool ? { pool: m.pool } : {}),
 					};
@@ -442,10 +442,14 @@ export function planDepartmentTransferForHost(
 				}
 			}
 
-			// For already-returned `awaiting_settlement` workflows, transferring for settlement/merge is valid without
-			// moving historical workers; evaluate round N+1 rework dispatchability strictly via the shared target policy
+			// For already-returned `awaiting_settlement` or `blocked` workflows, transferring is valid without moving
+			// historical workers; evaluate round N+1 rework dispatchability strictly via the shared target policy
 			// against the post-transfer projected team so preview and live `create_wf({ wfId })` agree 100%.
-			if (wf.status === "awaiting_settlement" && targetManagerName && projectedTeam) {
+			if (
+				(wf.status === "awaiting_settlement" || wf.status === "blocked") &&
+				targetManagerName &&
+				projectedTeam
+			) {
 				for (const nodeId of wf.nodeOrder) {
 					const node = wf.nodes[nodeId];
 					if (!node || node.kind !== "agent") continue;
