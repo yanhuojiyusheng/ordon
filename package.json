@@ -13,11 +13,13 @@
 	},
 	"keywords": [
 		"pi-package",
-		"pi",
 		"pi-extension",
 		"multi-agent",
-		"microkernel"
+		"subagents",
+		"orchestration",
+		"workflow"
 	],
+	"author": "yanhuojiyusheng",
 	"license": "MIT",
 	"files": [
 		"src",
@@ -30,8 +32,9 @@
 	],
 	"pi": {
 		"extensions": [
-			"src/index.ts"
-		]
+			"./src/index.ts"
+		],
+		"image": "./docs/images/ordon-view.svg"
 	},
 	"scripts": {
 		"build": "node scripts/build.mjs",

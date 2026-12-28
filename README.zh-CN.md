@@ -16,7 +16,8 @@ Status: **v0.8.12** — 层级化团队（boss → 部长 → worker/reviewer/ex
 ## Install
 
 ```bash
-pi install ./ordon        # 或：pi -e ./ordon
+pi install npm:ordon      # 从 npm 安装
+pi install ./ordon        # 或本地源码：pi -e ./ordon
 ```
 
 需要 Node.js >= 22.19.0。扩展内的 rack 源码按 Node 自带的 TypeScript 擦除直接运行，所以 Node 必须是编译期启用该能力的构建（官方发行版均满足）。Debian/Ubuntu 等发行版仓库的 `node` 常在编译期关掉 Amaro（`process.config.variables.node_use_amaro === false`），此时可运行 `pnpm build`（按 `tsconfig.build.json` 编译并同步 `src/prompts/*.md` 到 `dist/`）基于 `dist/rack/rack.js` 运行，或换用官方 Node.js ≥ 22.19.0 / 24.x 构建。父进程带 `--no-experimental-strip-types` 不影响（子进程显式启用）。

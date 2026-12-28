@@ -16,7 +16,8 @@ Status: **v0.8.12** — hierarchical teams (boss → manager → worker/reviewer
 ## Install
 
 ```bash
-pi install ./ordon        # or: pi -e ./ordon
+pi install npm:ordon      # from npm
+pi install ./ordon        # or local checkout: pi -e ./ordon
 ```
 
 Node.js >= 22.19.0 is required. The rack sources inside the extension run through Node's built-in TypeScript erasure, so Node must be a build that enables it at compile time (official releases do). Distribution-packaged `node` binaries (Debian/Ubuntu and friends) often disable Amaro at compile time (`process.config.variables.node_use_amaro === false`); run `pnpm build` (compiling `tsconfig.build.json` and copying `src/prompts/*.md` into `dist/`) to run against `dist/rack/rack.js`, or switch to an official Node.js >= 22.19.0 / 24.x build. A parent process carrying `--no-experimental-strip-types` makes no difference (the child process enables it explicitly).
