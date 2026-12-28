@@ -90,6 +90,13 @@ export interface DepartmentTransferPreview {
 		needsDeptInit: boolean;
 		alreadyRetargeted: boolean;
 	}>;
+	/** Non-blocking advisory list of `awaiting_settlement` workflow nodes whose current target lies outside the target department (would need rebinding if the receiving manager later triggers round N+1 rework). */
+	reworkRebindNotes: Array<{
+		wfId: string;
+		nodeId: string;
+		target: string;
+		reason: string;
+	}>;
 	targetDeptWorktreeId?: string;
 	targetDeptWorktreeBranch?: string;
 	unselectedMemberWorkflows: string[];
@@ -332,6 +339,7 @@ export function planDepartmentTransferForHost(
 
 	const workflows: DepartmentTransferPreview["workflows"] = [];
 	const attachedWorktrees: DepartmentTransferPreview["attachedWorktrees"] = [];
+	const reworkRebindNotes: DepartmentTransferPreview["reworkRebindNotes"] = [];
 	const selectedWfIds = new Set<string>();
 	let runningWorkflows = 0;
 	let awaitingSettlement = 0;
@@ -378,6 +386,42 @@ export function planDepartmentTransferForHost(
 					conflicts.push(
 						`Workflow "${wfId}" references pool "${poolName}" (${pDept || "boss-direct"}) outside "${targetDept.name}".`,
 					);
+				}
+			}
+
+			// For already-returned `awaiting_settlement` workflows, transferring for settlement/merge is valid without
+			// moving historical workers, but inform the receiving manager if round N+1 rework would require rebinding targets.
+			if (wf.status === "awaiting_settlement") {
+				for (const nodeId of wf.nodeOrder) {
+					const node = wf.nodes[nodeId];
+					if (!node || node.kind !== "agent") continue;
+					const rawTarget = node.target?.trim();
+					if (!rawTarget || rawTarget === targetManagerName) continue;
+					const targetPool = poolBy(team, rawTarget);
+					if (targetPool) {
+						const pDept = (targetPool.department ?? "").trim();
+						if (pDept !== targetDept.name) {
+							reworkRebindNotes.push({
+								wfId: wf.id,
+								nodeId,
+								target: rawTarget,
+								reason: `pool outside target department "${targetDept.name}" (${pDept || "boss-direct"})`,
+							});
+						}
+						continue;
+					}
+					if (!willBeInsideTargetDept(rawTarget)) {
+						const m = team.members[rawTarget];
+						const where = m ? departmentOf(m) || "boss-direct" : "not on roster";
+						reworkRebindNotes.push({
+							wfId: wf.id,
+							nodeId,
+							target: rawTarget,
+							reason: m
+								? `outside target department "${targetDept.name}" (${where})`
+								: "member no longer on roster",
+						});
+					}
 				}
 			}
 		}
@@ -507,6 +551,7 @@ export function planDepartmentTransferForHost(
 		blockedWorkflows,
 		pendingDeliveries,
 		attachedWorktrees,
+		reworkRebindNotes,
 		...(targetDeptWt ? { targetDeptWorktreeId: targetDeptWt.taskId, targetDeptWorktreeBranch: targetDeptWt.branch } : {}),
 		unselectedMemberWorkflows,
 		conflicts,
@@ -576,6 +621,13 @@ export function formatDepartmentTransferPreview(
 				? `  Unchanged (${plan.attachedWorktrees.length} worktree(s) retargeted to merge -> ${targetLabel}; initializes ${targetLabel} on commit)`
 				: `  Unchanged (${plan.attachedWorktrees.length} worktree(s) retargeted to merge -> ${targetLabel})`,
 		);
+	}
+
+	if (plan.reworkRebindNotes.length > 0) {
+		lines.push("", "Rework targets requiring rebind");
+		for (const note of plan.reworkRebindNotes) {
+			lines.push(`  ${note.wfId}/${note.nodeId} -> ${note.target} (${note.reason})`);
+		}
 	}
 
 	if (plan.unselectedMemberWorkflows.length > 0) {

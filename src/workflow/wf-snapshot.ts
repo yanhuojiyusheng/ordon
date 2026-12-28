@@ -566,7 +566,7 @@ export interface GetWfJsonOrchestration {
 export interface GetWfJsonTemplateRebindIssue {
 	nodeId: string;
 	target: string;
-	reason: "member_missing" | "pool_missing" | "dept_vacant" | "out_of_scope";
+	reason: "member_missing" | "pool_missing" | "dept_vacant" | "direct_chain_gated" | "out_of_scope";
 }
 
 export interface GetWfJsonTemplateEntry {

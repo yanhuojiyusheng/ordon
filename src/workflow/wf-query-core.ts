@@ -1925,6 +1925,8 @@ export interface BuildWorkflowTemplatesInput {
 	actorRole: string;
 	actorDepartment: string;
 	detail?: GetWfDetailLevel;
+	/** Optional host-side target validator reusing the live `resolveTargetInScope` dispatch gate directly. */
+	validateTarget?: (rawTarget: string) => { ok: true } | { ok: false; reason: GetWfJsonTemplateRebindIssue["reason"] };
 }
 
 interface RawTemplateNode {
@@ -1934,7 +1936,10 @@ interface RawTemplateNode {
 	readOnly?: boolean;
 	independent?: boolean;
 	snapshotId?: string;
+	integration?: string;
 	join?: string | number;
+	cancelRest?: boolean;
+	onFail?: string;
 	hasGoal: boolean;
 }
 
@@ -1944,6 +1949,9 @@ interface RawTemplateEdge {
 	when: string;
 	back: boolean;
 	max?: number;
+	failFast?: boolean;
+	drain?: boolean;
+	loopGroup?: string;
 }
 
 interface RawTemplateCandidate {
@@ -1999,16 +2007,106 @@ function isDepartmentInActorScope(
 	return false;
 }
 
+function activeManagerOfRosterDept(
+	members: Record<string, { name?: string; role?: string; department?: string }>,
+	departments: Record<string, { name?: string; manager?: string; parent?: string }>,
+	deptName: string,
+): string | undefined {
+	const d = Object.hasOwn(departments, deptName) ? departments[deptName] : undefined;
+	const mgr = d?.manager?.trim();
+	if (!mgr || !Object.hasOwn(members, mgr)) return undefined;
+	return mgr;
+}
+
+function actingSuperiorOfRosterDept(
+	members: Record<string, { name?: string; role?: string; department?: string }>,
+	departments: Record<string, { name?: string; manager?: string; parent?: string }>,
+	deptName: string,
+): string {
+	let cur = Object.hasOwn(departments, deptName) ? departments[deptName]?.parent?.trim() : undefined;
+	const seen = new Set<string>([deptName]);
+	while (cur && !seen.has(cur)) {
+		seen.add(cur);
+		const mgr = activeManagerOfRosterDept(members, departments, cur);
+		if (mgr) return mgr;
+		cur = Object.hasOwn(departments, cur) ? departments[cur]?.parent?.trim() : undefined;
+	}
+	return "boss";
+}
+
+function bossDirectGateBlocked(
+	members: Record<string, { name?: string; role?: string; department?: string }>,
+	departments: Record<string, { name?: string; manager?: string; parent?: string }>,
+	memberName: string,
+): boolean {
+	const mem = members[memberName];
+	const deptName = (mem?.department ?? "").trim();
+	if (!deptName || !Object.hasOwn(departments, deptName)) return false;
+	const sitting = activeManagerOfRosterDept(members, departments, deptName);
+	if (sitting && sitting !== memberName) return true;
+	// If the target IS the sitting manager of a nested sub-department whose ancestor has an active manager,
+	// Boss is also direct-chain gated from skipping the parent manager.
+	if (sitting === memberName) {
+		const parent = departments[deptName]?.parent?.trim();
+		if (parent && actingSuperiorOfRosterDept(members, departments, deptName) !== "boss") return true;
+	} else {
+		// Target is a regular member of a vacant department: gated if a parent department has a sitting manager.
+		if (actingSuperiorOfRosterDept(members, departments, deptName) !== "boss") return true;
+	}
+	return false;
+}
+
+function canManagerDispatchToMember(
+	members: Record<string, { name?: string; role?: string; department?: string }>,
+	departments: Record<string, { name?: string; manager?: string; parent?: string }>,
+	callerName: string,
+	callerDept: string,
+	targetName: string,
+): { ok: true } | { ok: false; reason: "direct_chain_gated" | "out_of_scope" } {
+	if (targetName === callerName) return { ok: false, reason: "out_of_scope" };
+	const callerIsSitting = Boolean(callerDept && activeManagerOfRosterDept(members, departments, callerDept) === callerName);
+	if (!callerIsSitting) return { ok: false, reason: "out_of_scope" };
+
+	const target = members[targetName];
+	if (!target || target.role === "boss") return { ok: false, reason: "out_of_scope" };
+	const targetDept = (target.department ?? "").trim();
+	const targetSitting = targetDept ? activeManagerOfRosterDept(members, departments, targetDept) : undefined;
+	const targetIsMgr = Boolean(targetDept && targetSitting === targetName);
+
+	// Direct report in own department, or sitting manager of a direct child sub-department.
+	if (targetDept === callerDept && !targetIsMgr) return { ok: true };
+	if (targetIsMgr && Object.hasOwn(departments, targetDept) && departments[targetDept]?.parent?.trim() === callerDept) {
+		return { ok: true };
+	}
+	// Fractal peer: sibling manager or direct staff sharing the same parent group.
+	const callerParent = Object.hasOwn(departments, callerDept) ? departments[callerDept]?.parent?.trim() || undefined : undefined;
+	const targetParent = targetIsMgr
+		? (Object.hasOwn(departments, targetDept) ? departments[targetDept]?.parent?.trim() || undefined : undefined)
+		: (targetDept || undefined);
+	if (callerParent === targetParent) return { ok: true };
+	// Acting superior for a vacant descendant department.
+	if (targetDept && !targetSitting && actingSuperiorOfRosterDept(members, departments, targetDept) === callerName) {
+		return { ok: true };
+	}
+	// Distinguish skip-level into own descendant department with sitting manager vs cross-branch out_of_scope.
+	if (targetDept && isDepartmentInActorScope(departments, targetDept, callerDept)) {
+		return { ok: false, reason: "direct_chain_gated" };
+	}
+	return { ok: false, reason: "out_of_scope" };
+}
+
 function evaluateTemplateTargets(
 	nodes: readonly RawTemplateNode[],
 	team: TemplateRosterView,
 	actor: string,
 	actorDepartment: string,
+	validateTarget?: BuildWorkflowTemplatesInput["validateTarget"],
 ): GetWfJsonTemplateRebindIssue[] {
 	const isBoss = actor === "boss";
 	const members = team.members ?? {};
 	const departments = toNamedMap(team.departments);
 	const pools = toNamedMap(team.pools);
+	const cleanActorDept = actorDepartment.trim();
 	const issues: GetWfJsonTemplateRebindIssue[] = [];
 
 	for (const node of nodes) {
@@ -2016,42 +2114,65 @@ function evaluateTemplateTargets(
 		const rawTarget = node.target?.trim();
 		if (!rawTarget) continue;
 
-		if (rawTarget.startsWith("pool:")) {
-			const poolName = rawTarget.slice(5).trim();
-			const pool = poolName && Object.hasOwn(pools, poolName) ? pools[poolName] : undefined;
+		if (validateTarget) {
+			const res = validateTarget(rawTarget);
+			if (!res.ok) issues.push({ nodeId: node.id, target: rawTarget, reason: res.reason });
+			continue;
+		}
+
+		// Strip-types-safe mirror of `resolveTargetInScope` + `authorize(create_task)` + `checkBossDirectCommandGate`.
+		const explicitPool = /^pool:/i.test(rawTarget);
+		const poolKey = explicitPool ? rawTarget.slice(5).trim() : rawTarget;
+		const explicitDept = /^dept:/i.test(rawTarget);
+		const deptKey = explicitDept ? rawTarget.slice(5).trim() : rawTarget;
+
+		if (explicitPool || Object.hasOwn(pools, poolKey)) {
+			const pool = poolKey && Object.hasOwn(pools, poolKey) ? pools[poolKey] : undefined;
 			if (!pool || !Array.isArray(pool.members) || pool.members.length === 0) {
 				issues.push({ nodeId: node.id, target: rawTarget, reason: "pool_missing" });
-			} else if (!isBoss && !isDepartmentInActorScope(departments, pool.department ?? "", actorDepartment)) {
-				issues.push({ nodeId: node.id, target: rawTarget, reason: "out_of_scope" });
+				continue;
+			}
+			const poolDept = (pool.department ?? "").trim();
+			if (poolDept !== cleanActorDept) {
+				const reason: GetWfJsonTemplateRebindIssue["reason"] =
+					isBoss && poolDept && activeManagerOfRosterDept(members, departments, poolDept)
+						? "direct_chain_gated"
+						: "out_of_scope";
+				issues.push({ nodeId: node.id, target: rawTarget, reason });
+			}
+			continue;
+		}
+
+		if (explicitDept || Object.hasOwn(departments, deptKey)) {
+			const dept = deptKey && Object.hasOwn(departments, deptKey) ? departments[deptKey] : undefined;
+			if (!dept) {
+				issues.push({ nodeId: node.id, target: rawTarget, reason: "dept_vacant" });
+				continue;
+			}
+			const mgr = activeManagerOfRosterDept(members, departments, deptKey);
+			if (!mgr) {
+				issues.push({ nodeId: node.id, target: rawTarget, reason: "dept_vacant" });
+				continue;
+			}
+			if (isBoss) {
+				if (bossDirectGateBlocked(members, departments, mgr)) {
+					issues.push({ nodeId: node.id, target: rawTarget, reason: "direct_chain_gated" });
+				}
+			} else {
+				const check = canManagerDispatchToMember(members, departments, actor, cleanActorDept, mgr);
+				if (!check.ok) issues.push({ nodeId: node.id, target: rawTarget, reason: check.reason });
 			}
 			continue;
 		}
 
 		if (Object.hasOwn(members, rawTarget)) {
-			const mem = members[rawTarget];
-			if (!isBoss && rawTarget !== actor && !isDepartmentInActorScope(departments, mem?.department ?? "", actorDepartment)) {
-				issues.push({ nodeId: node.id, target: rawTarget, reason: "out_of_scope" });
-			}
-			continue;
-		}
-
-		if (Object.hasOwn(pools, rawTarget)) {
-			const pool = pools[rawTarget];
-			if (!pool || !Array.isArray(pool.members) || pool.members.length === 0) {
-				issues.push({ nodeId: node.id, target: rawTarget, reason: "pool_missing" });
-			} else if (!isBoss && !isDepartmentInActorScope(departments, pool.department ?? "", actorDepartment)) {
-				issues.push({ nodeId: node.id, target: rawTarget, reason: "out_of_scope" });
-			}
-			continue;
-		}
-
-		if (Object.hasOwn(departments, rawTarget)) {
-			const dept = departments[rawTarget];
-			const mgr = dept?.manager?.trim();
-			if (!mgr || !Object.hasOwn(members, mgr)) {
-				issues.push({ nodeId: node.id, target: rawTarget, reason: "dept_vacant" });
-			} else if (!isBoss && !isDepartmentInActorScope(departments, rawTarget, actorDepartment)) {
-				issues.push({ nodeId: node.id, target: rawTarget, reason: "out_of_scope" });
+			if (isBoss) {
+				if (bossDirectGateBlocked(members, departments, rawTarget)) {
+					issues.push({ nodeId: node.id, target: rawTarget, reason: "direct_chain_gated" });
+				}
+			} else {
+				const check = canManagerDispatchToMember(members, departments, actor, cleanActorDept, rawTarget);
+				if (!check.ok) issues.push({ nodeId: node.id, target: rawTarget, reason: check.reason });
 			}
 			continue;
 		}
@@ -2094,8 +2215,22 @@ function buildTemplateFlowSummary(
 	const sortedLevels = [...groups.keys()].sort((a, b) => a - b);
 
 	const formatNode = (n: RawTemplateNode): string => {
-		if (n.kind === "run") return `${n.id}(run)`;
-		if (n.kind === "join") return `${n.id}(join:${n.join ?? "all"})`;
+		if (n.kind === "run") {
+			const mods = [
+				"run",
+				...(n.integration && n.integration !== "on-overlap" ? [n.integration] : []),
+				...(n.snapshotId ? ["snap"] : []),
+			];
+			return `${n.id}(${mods.join(",")})`;
+		}
+		if (n.kind === "join") {
+			const mods = [
+				`join:${n.join ?? "all"}`,
+				...(n.cancelRest ? ["cancelRest"] : []),
+				...(n.onFail ? [`onFail=${n.onFail}`] : []),
+			];
+			return `${n.id}(${mods.join(",")})`;
+		}
 		const suffix = n.target ? `(${n.target})` : n.readOnly ? "(ro)" : "";
 		return `${n.id}${suffix}`;
 	};
@@ -2110,7 +2245,13 @@ function buildTemplateFlowSummary(
 	let flow = stageParts.join(" → ");
 
 	if (backEdges.length > 0) {
-		const loopParts = backEdges.slice(0, 3).map((e) => `${e.from}→${e.to}${e.max !== undefined ? ` max=${e.max}` : ""}`);
+		const loopParts = backEdges.slice(0, 3).map((e) => {
+			const mods: string[] = [];
+			if (e.max !== undefined) mods.push(`max=${e.max}`);
+			if (e.failFast) mods.push("failFast");
+			if (e.drain) mods.push("drain");
+			return `${e.from}→${e.to}${mods.length > 0 ? ` ${mods.join(",")}` : ""}`;
+		});
 		if (backEdges.length > 3) loopParts.push(`+${backEdges.length - 3}`);
 		flow += ` [loop: ${loopParts.join("; ")}]`;
 	}
@@ -2120,15 +2261,41 @@ function buildTemplateFlowSummary(
 function buildTemplateSignature(nodes: readonly RawTemplateNode[], edges: readonly RawTemplateEdge[]): string {
 	const nodeSig = nodes
 		.map((n) => {
-			if (n.kind === "run") return `${n.id}:run${n.snapshotId ? ":snap" : ""}`;
-			if (n.kind === "join") return `${n.id}:join:${n.join ?? "all"}`;
+			const joinSuffix =
+				n.join !== undefined
+					? `:j=${n.join}${n.cancelRest ? ":cr" : ""}${n.onFail ? `:of=${n.onFail}` : ""}`
+					: "";
+			if (n.kind === "run") {
+				return `${n.id}:run${n.integration ? `:int=${n.integration}` : ""}${n.snapshotId ? ":snap" : ""}${joinSuffix}`;
+			}
+			if (n.kind === "join") {
+				return `${n.id}:join:${n.join ?? "all"}${n.cancelRest ? ":cr" : ""}${n.onFail ? `:of=${n.onFail}` : ""}`;
+			}
 			const mode = n.independent ? "ind" : n.readOnly ? "ro" : "w";
-			return `${n.id}:agent:${mode}${n.snapshotId ? ":snap" : ""}${n.join !== undefined ? `:j=${n.join}` : ""}`;
+			return `${n.id}:agent:${mode}${n.snapshotId ? ":snap" : ""}${joinSuffix}`;
 		})
 		.join("|");
-	const edgeSig = [...edges]
-		.map((e) => `${e.from}->${e.to}:${e.when}:${e.back ? "b" : "f"}`)
-		.sort()
+	// Normalize loopGroup labels deterministically so identically-grouped loops dedupe cleanly while
+	// preserving grouped-vs-ungrouped semantics alongside `max`, `failFast`, and `drain`.
+	const groupMap = new Map<string, number>();
+	const sortedEdges = [...edges].sort((a, b) =>
+		`${a.from}\0${a.to}\0${a.when}\0${a.back ? "1" : "0"}`.localeCompare(
+			`${b.from}\0${b.to}\0${b.when}\0${b.back ? "1" : "0"}`,
+		),
+	);
+	const edgeSig = sortedEdges
+		.map((e) => {
+			let gTag = "";
+			if (e.loopGroup) {
+				let gid = groupMap.get(e.loopGroup);
+				if (gid === undefined) {
+					gid = groupMap.size + 1;
+					groupMap.set(e.loopGroup, gid);
+				}
+				gTag = `:g=${gid}`;
+			}
+			return `${e.from}->${e.to}:${e.when}:${e.back ? "b" : "f"}${e.max !== undefined ? `:m=${e.max}` : ""}${e.failFast ? ":ff" : ""}${e.drain ? ":dr" : ""}${gTag}`;
+		})
 		.join("|");
 	return `${nodeSig}::${edgeSig}`;
 }
@@ -2149,7 +2316,10 @@ function candidateFromLiveWorkflow(wf: GraphWorkflowRecord): RawTemplateCandidat
 			...(n.readOnly ? { readOnly: true } : {}),
 			...(n.independent ? { independent: true } : {}),
 			...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
+			...(n.integration ? { integration: n.integration } : {}),
 			...(n.join !== undefined ? { join: n.join } : {}),
+			...(n.cancelRest === true ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 			hasGoal,
 		});
 	}
@@ -2160,6 +2330,9 @@ function candidateFromLiveWorkflow(wf: GraphWorkflowRecord): RawTemplateCandidat
 		when: e.when,
 		back: e.back === true,
 		...(e.max !== undefined ? { max: e.max } : {}),
+		...(e.failFast === true ? { failFast: true } : {}),
+		...(e.drain === true ? { drain: true } : {}),
+		...(e.loopGroup ? { loopGroup: e.loopGroup } : {}),
 	}));
 	return {
 		wfId: wf.id,
@@ -2186,6 +2359,9 @@ function candidateFromArchivedWorkflow(hist: GraphWorkflowHistoryRecord): RawTem
 		when: e.when,
 		back: e.back === true,
 		...(e.max !== undefined ? { max: e.max } : {}),
+		...(e.failFast === true ? { failFast: true } : {}),
+		...(e.drain === true ? { drain: true } : {}),
+		...(e.loopGroup ? { loopGroup: e.loopGroup } : {}),
 	}));
 	const order = topologicalNodeOrder({
 		nodeOrder: rawIds,
@@ -2213,7 +2389,10 @@ function candidateFromArchivedWorkflow(hist: GraphWorkflowHistoryRecord): RawTem
 			...(n.readOnly ? { readOnly: true } : {}),
 			...(n.independent ? { independent: true } : {}),
 			...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
+			...(n.integration ? { integration: n.integration } : {}),
 			...(n.join !== undefined ? { join: n.join } : {}),
+			...(n.cancelRest === true ? { cancelRest: true } : {}),
+			...(n.onFail ? { onFail: n.onFail } : {}),
 			hasGoal,
 		});
 	}
@@ -2303,7 +2482,13 @@ export function buildWorkflowTemplatesList(input: BuildWorkflowTemplatesInput): 
 		const soleEntryAgent = entryAgents.length === 1 ? entryAgents[0] : undefined;
 		const loopCount = rep.edges.filter((e) => e.back || e.max !== undefined).length;
 		const joinCount = rep.nodes.filter((n) => n.kind === "join" || n.join !== undefined).length;
-		const rebindNeeded = evaluateTemplateTargets(rep.nodes, input.team, input.actor, input.actorDepartment);
+		const rebindNeeded = evaluateTemplateTargets(
+			rep.nodes,
+			input.team,
+			input.actor,
+			input.actorDepartment,
+			input.validateTarget,
+		);
 
 		return {
 			wfId: rep.wfId,

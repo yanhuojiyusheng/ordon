@@ -598,3 +598,53 @@ it("transfer preview explicitly surfaces manager-to-worker demotion and vacated 
 	expect(preview.message).toContain("Vacated departments");
 	expect(preview.message).toContain("graph: m2 (Gabe) -> vacant");
 });
+
+it("transfer preview surfaces non-blocking rework target rebind hints for awaiting_settlement workflows whose worker stays outside target department", async () => {
+	const dir = freshTemplateRepo("dept-transfer-rework-rebind-hint");
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	const hired = await rt.hire([
+		{ name: "an", codename: "An", role: "worker", department: "" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "runtime" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+
+	const wf = await rt.createWf("boss", { target: "an", goal: "Initial fix", writeScope: ["f.ts"] });
+	expect(wf.ok && wf.wfId, wf.message).toBeTruthy();
+	await waitUntil(() => Boolean(rt.worktreeOf(wf.wfId!)), 5_000, "wf worktree ready");
+
+	// Mark workflow as awaiting_settlement (already returned, ready for manager settlement).
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		const live = ledger.workflows[wf.wfId!]!;
+		live.status = "awaiting_settlement";
+		live.nodes.step!.state = "done";
+		markDirty();
+	});
+
+	// Transferring without moving `an` succeeds cleanly (Conflicts: None), while clearly warning that future rework needs rebinding.
+	const withoutMember = await rt.transferToDepartment({
+		department: "runtime",
+		workflows: [wf.wfId!],
+		preview: true,
+	});
+	expect(withoutMember.ok, withoutMember.message).toBe(true);
+	expect(withoutMember.message).toContain("Conflicts\n  None");
+	expect(withoutMember.message).toContain("Rework targets requiring rebind");
+	expect(withoutMember.message).toContain(`${wf.wfId!}/step -> an (outside target department "runtime" (boss-direct))`);
+
+	// When `an` IS moved alongside the workflow, no rework rebind hint is needed.
+	const withMember = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["an"],
+		workflows: [wf.wfId!],
+		preview: true,
+	});
+	expect(withMember.ok, withMember.message).toBe(true);
+	expect(withMember.message).not.toContain("Rework targets requiring rebind");
+});

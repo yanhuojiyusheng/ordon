@@ -1182,4 +1182,79 @@ it('get_wf({ section: "templates" }) deduplicates topologies, prioritizes multi-
 	expect(clonedPreview.ok, clonedPreview.message).toBe(true);
 	expect(clonedPreview.message).toContain("produce");
 	expect(clonedPreview.message).toContain("evaluate");
+
+	// Boss viewing `wf-eng-pipe` (whose targets `eng_w`/`eng_e` sit behind `mgr_eng`) must flag `direct_chain_gated`
+	// rather than claiming `targets: ok`, matching `create_wf`'s real direct-command gate!
+	const bossEngTpl = tpls.find((t) => t.wfId === "wf-eng-pipe")!;
+	expect(bossEngTpl.rebindNeeded).toEqual([
+		{ nodeId: "build", target: "eng_w", reason: "direct_chain_gated" },
+		{ nodeId: "verify", target: "eng_e", reason: "direct_chain_gated" },
+	]);
+});
+
+it('get_wf({ section: "templates" }) distinguishes loop budgets (max=1 vs max=5) and edge failure modes (failFast vs drain)', () => {
+	const dir = freshGitRepo("get-wf-templates-semantics");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "alice", codename: "Ada", role: "worker", department: "" },
+		{ name: "exp1", codename: "Lens", role: "explorer", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+	trackRuntime(rt);
+	const baseAt = Date.now() - 50_000;
+
+	const addVariant = (
+		id: string,
+		finishedAt: number,
+		edgeOpts: { max: number; failFast?: boolean; drain?: boolean },
+	) => {
+		appendWorkflowHistory(paths, {
+			version: 3,
+			id,
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: ["alice"],
+			status: "completed",
+			nodeCount: 2,
+			edgeCount: 2,
+			createdAt: finishedAt - 2_000,
+			finishedAt,
+			nodeSummary: [
+				{ id: "a", kind: "agent", state: "done", activations: 1 },
+				{ id: "b", kind: "agent", state: "passed", activations: 1, verdict: "pass" },
+			],
+			topology: {
+				entryNodes: ["a"],
+				outputNodes: ["b"],
+				nodes: {
+					a: { target: "alice", goal: "Do work" },
+					b: { target: "exp1", goal: "Check work", readOnly: true },
+				},
+				edges: [
+					{ from: "a", to: "b", when: "always", back: false },
+					{ from: "b", to: "a", when: "fail", back: true, ...edgeOpts },
+				],
+			},
+		});
+	};
+
+	addVariant("wf-max1", baseAt + 1_000, { max: 1 });
+	addVariant("wf-max5", baseAt + 2_000, { max: 5 });
+	addVariant("wf-max5-ff", baseAt + 3_000, { max: 5, failFast: true });
+	addVariant("wf-max5-drain", baseAt + 4_000, { max: 5, drain: true });
+
+	const json = JSON.parse(
+		rt.getWfText("boss", { section: "templates", format: "json" }),
+	) as GetWfJsonSnapshot;
+	const ids = (json.templates ?? []).map((t) => t.wfId);
+	expect(ids).toEqual(["wf-max5-drain", "wf-max5-ff", "wf-max5", "wf-max1"]);
+	expect(json.templates?.find((t) => t.wfId === "wf-max1")?.flow).toContain("max=1");
+	expect(json.templates?.find((t) => t.wfId === "wf-max5-ff")?.flow).toContain("max=5,failFast");
+	expect(json.templates?.find((t) => t.wfId === "wf-max5-drain")?.flow).toContain("max=5,drain");
 });
