@@ -88,6 +88,7 @@ import {
 	advanceInLock,
 	applyRunOutcomeInLock,
 	applyTaskDeliveredInLock,
+	totalRoundLoopRuns,
 	applyTaskFailedInLock,
 	applyTaskSettledInLock,
 	edgeState,
@@ -118,6 +119,7 @@ export function archiveWorkflow(
 	status: "completed" | "cancelled",
 	options: { reason?: string; mergedAt?: number; finishedAt?: number } = {},
 ): { ok: true } | { ok: false; message: string } {
+	const finalLoopRuns = totalRoundLoopRuns(wf);
 	const record: GraphWorkflowHistoryRecord = {
 		version: 3,
 		id: wf.id,
@@ -142,6 +144,7 @@ export function archiveWorkflow(
 		...(options.reason ? { reason: options.reason } : {}),
 		nodeSummary: summarizeRoundNodes(wf),
 		...(wf.roundsHistory?.length ? { roundsHistory: wf.roundsHistory } : {}),
+		...(finalLoopRuns > 0 ? { loopRuns: finalLoopRuns } : {}),
 		topology: archivedTopologyOf(wf),
 	};
 	try {

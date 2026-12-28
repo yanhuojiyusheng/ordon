@@ -2465,12 +2465,14 @@ export function applyReworkRoundInLock(
 	if (wf.status !== "awaiting_settlement" && wf.status !== "blocked") {
 		return { ok: false, message: `Workflow "${wf.id}" changed state concurrently; refresh with get_wf.` };
 	}
+	const roundLoopRuns = totalRoundLoopRuns(wf);
 	const roundArchive: GraphRoundArchive = {
 		round: wf.round,
 		startedAt: wf.roundStartedAt,
 		endedAt: ctx.now,
 		status: wf.status,
 		nodeSummary: summarizeRoundNodes(wf),
+		...(roundLoopRuns > 0 ? { loopRuns: roundLoopRuns } : {}),
 	};
 	wf.roundsHistory = [...(wf.roundsHistory ?? []), roundArchive];
 	wf.round += 1;

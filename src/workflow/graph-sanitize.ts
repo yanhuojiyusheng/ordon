@@ -108,6 +108,9 @@ export function isValidRoundArchive(raw: unknown): boolean {
 		return false;
 	}
 	if (typeof raw.status !== "string" || !STORED_VALID_ROUND_STATUSES.has(raw.status)) return false;
+	if (raw.loopRuns !== undefined && (typeof raw.loopRuns !== "number" || !Number.isFinite(raw.loopRuns) || raw.loopRuns < 0)) {
+		return false;
+	}
 	return Array.isArray(raw.nodeSummary) && raw.nodeSummary.every(isValidHistoryNodeSummary);
 }
 

@@ -71,6 +71,7 @@ import {
 	applyTextMaxCharsBudget,
 	buildNoIntegrableWorktreesAttachment,
 	buildSerializedIntegrationAttachment,
+	computeOrchestrationStats,
 	executeBatchWfJsonQuery,
 	executeBatchWfTextQuery,
 	executeSingleWfJsonQuery,
@@ -850,6 +851,30 @@ function buildHostOverviewJsonSnapshot(
 		section === "decisions"
 			? collectHostDecisionActiveMembers(host, visibleMemberObjs, allocatedTaskByMember, now)
 			: [];
+	let orchestration: GetWfJsonSnapshot["orchestration"];
+	if (section === "decisions" && (isBoss || actorMember?.role === "manager")) {
+		let windowSince: number | undefined;
+		for (const rec of host.assignedTasks.values()) {
+			const isActiveOwn = isBoss
+				? rec.target === "boss" && rec.state === "active"
+				: rec.target === actor && (rec.state === "active" || rec.state === "queued");
+			if (!isActiveOwn || !Number.isFinite(rec.createdAt) || rec.createdAt <= 0) continue;
+			if (windowSince === undefined || rec.createdAt < windowSince) windowSince = rec.createdAt;
+		}
+		const ownedArchivedWfs = [...readWorkflowHistoryMap(host.paths).values()].filter((h) =>
+			actorScope.isDirectlyOwnedWorkflow(h),
+		);
+		const actionableTaskCount = tasks.filter(
+			(t) => t.target !== "boss" && (t.state === "pending_review" || Boolean(t.lastBlockerText)),
+		).length;
+		orchestration = computeOrchestrationStats({
+			directMembers: visibleMemberObjs.length,
+			ownedLiveWorkflows: directlyOwnedLiveWfs,
+			ownedArchivedWorkflows: ownedArchivedWfs,
+			actionableTaskCount,
+			...(windowSince !== undefined ? { windowSince } : {}),
+		});
+	}
 
 	const gateSnap = hooks.acceptanceRunner?.gateQueueSnapshot();
 	const runtimeVersion = inspectRuntimeVersion();
@@ -865,6 +890,7 @@ function buildHostOverviewJsonSnapshot(
 		tasks,
 		...(verifications.length > 0 ? { verifications } : {}),
 		...(activeMembers.length > 0 ? { activeMembers } : {}),
+		...(orchestration ? { orchestration } : {}),
 		...(integrationPreview ? { integration: integrationPreview.json } : {}),
 		...(gateSnap
 			? {
@@ -1581,6 +1607,7 @@ export function getWfTextForHost(
 						capacity: compactSnap.capacity,
 						verifications: compactSnap.verifications,
 						activeMembers: compactSnap.activeMembers,
+						orchestration: compactSnap.orchestration,
 						changesSummary,
 					}),
 					maxChars,
@@ -1629,6 +1656,7 @@ export function getWfTextForHost(
 				departments: decisionSnap.departments,
 				verifications: decisionSnap.verifications,
 				activeMembers: decisionSnap.activeMembers,
+				orchestration: decisionSnap.orchestration,
 				changesSummary,
 				includeDelivery: (decisionSnap.departments?.length ?? 0) > 0,
 			});

@@ -535,6 +535,33 @@ export interface OwnedWorkflowLoad {
 	ownedWorktrees: number;
 }
 
+/** Objective orchestration & workflow-topology rollup surfaced on demand in `get_wf({ section: "decisions" })`. */
+export interface GetWfJsonOrchestration {
+	/** Window over which cumulative counts are aggregated (`"current_task"` when bounded by an active root/assigned task, else `"team_history"`). */
+	window: "current_task" | "team_history";
+	/** Epoch ms of the active task window start when `window === "current_task"`. */
+	windowSince?: number;
+	/** Live direct-tier reports under the caller (excluding staff inside delegated child departments). */
+	directMembers: number;
+	/** Live directly-owned workflows currently running. */
+	activeWorkflows: number;
+	/** Live directly-owned workflows currently awaiting settlement. */
+	awaitingSettlement: number;
+	/** Total actionable items awaiting caller decision right now (awaiting_settlement + blocked workflows + actionable standalone tasks). */
+	pendingDecisions: number;
+	/** Cumulative workflow topology breakdown over directly-owned workflows in the window (live + archived). */
+	topology: {
+		singleNode: number;
+		multiNode: number;
+		automaticGates: number;
+		automaticRetries: number;
+	};
+	/** Cumulative manual rework rounds (`reworkCount` = `round - 1`) across directly-owned workflows in the window. */
+	manualReworkRounds: number;
+	/** Peak number of concurrently open directly-owned workflows observed within the window. */
+	peakOpenWorkflows: number;
+}
+
 export interface GetWfJsonSnapshot {
 	schemaVersion: 1;
 	scope: { actor: string; role: string; department: string };
@@ -573,6 +600,8 @@ export interface GetWfJsonSnapshot {
 	activeMembers?: GetWfJsonActiveMember[];
 	/** Compact objective delta summary since the caller's previous `get_wf` view (populated in `section === "decisions"` when changed). */
 	changesSummary?: GetWfJsonDecisionChangesSummary;
+	/** Objective orchestration & topology load rollup for Boss / sitting Manager (populated in `section === "decisions"`). */
+	orchestration?: GetWfJsonOrchestration;
 	/** Boss/member plan view (populated when `section === "plan"`). */
 	plan?: {
 		root?: { taskId: string; title?: string; steps: GetWfJsonPlanStep[] };

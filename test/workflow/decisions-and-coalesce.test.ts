@@ -18,10 +18,11 @@ import {
 	stripCapacityFooter,
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.js";
-import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.js";
-import { mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
+import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.js";
+import { archiveWorkflowRecord, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { TaskStore } from "../../src/workflow/task-store.js";
+import { computeOrchestrationStats, renderOrchestrationSection } from "../../src/workflow/wf-query-core.js";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.js";
 import { freshTemplateRepo } from "../helpers/fixture.js";
@@ -1011,8 +1012,391 @@ it('get_wf({ section: "decisions" }) delivers one-shot objective dashboard (comp
 		expect(workerRes.text).toContain(mgrBgId);
 		expect(workerRes.text).toContain("CHANGES SINCE LAST VIEW");
 		expect(workerRes.text).toContain("+ 1 delivery");
+		expect(workerRes.text).toContain("ORCHESTRATION");
+		expect(hostMgrJson.orchestration).toEqual(rackMgrJson.orchestration);
 	} finally {
 		rt.runBgTask("boss", { action: "cancel", id: runningBgId });
 		resetDiskMemberWfChangesBaseline(paths.root, "mmgr");
+	}
+});
+
+it("orchestration stats: computes single/multi-node topology, automatic gates/retries, manual rework rounds, peak concurrency, and active-task windowing", () => {
+	// Empty stats omit the text block cleanly while still producing a complete JSON object.
+	const empty = computeOrchestrationStats({
+		directMembers: 3,
+		ownedLiveWorkflows: [],
+		ownedArchivedWorkflows: [],
+		actionableTaskCount: 0,
+	});
+	expect(empty).toEqual({
+		window: "team_history",
+		directMembers: 3,
+		activeWorkflows: 0,
+		awaitingSettlement: 0,
+		pendingDecisions: 0,
+		topology: { singleNode: 0, multiNode: 0, automaticGates: 0, automaticRetries: 0 },
+		manualReworkRounds: 0,
+		peakOpenWorkflows: 0,
+	});
+	expect(renderOrchestrationSection(empty)).toBeUndefined();
+
+	const makeLive = (
+		id: string,
+		status: GraphWorkflowRecord["status"],
+		createdAt: number,
+		opts: {
+			multi?: boolean;
+			reworkCount?: number;
+			loopRuns?: number;
+			priorRoundLoopRuns?: number;
+			sharedGroup?: boolean;
+		} = {},
+	): GraphWorkflowRecord => ({
+		version: 3,
+		id,
+		owner: "boss",
+		ownerDepartment: "",
+		round: (opts.reworkCount ?? 0) + 1,
+		reworkCount: opts.reworkCount ?? 0,
+		contributors: ["w1"],
+		entryNodes: ["work"],
+		outputNodes: [opts.multi ? "check" : "work"],
+		status,
+		nodes: opts.multi
+			? {
+					work: { id: "work", kind: "agent", target: "w1", state: "done", pipe: "summary", activations: 2, updatedAt: createdAt + 10 },
+					check: { id: "check", kind: "run", run: ["true"], state: status === "running" ? "running" : "done", pipe: "summary", activations: 2, updatedAt: createdAt + 20 },
+				}
+			: {
+					work: { id: "work", kind: "agent", target: "w1", state: status === "running" ? "running" : "done", pipe: "summary", activations: 1, updatedAt: createdAt + 10 },
+				},
+		nodeOrder: opts.multi ? ["work", "check"] : ["work"],
+		edges: opts.multi
+			? opts.sharedGroup
+				? [
+						{ id: "e1", from: "check", to: "work", when: "fail", back: true, max: 3, loopGroup: "g1" },
+						{ id: "e2", from: "check", to: "work", when: "always", back: true, max: 3, loopGroup: "g1" },
+					]
+				: [{ id: "e1", from: "check", to: "work", when: "fail", back: true, max: 3 }]
+			: [],
+		edgeStates: opts.multi
+			? opts.sharedGroup
+				? { e1: { token: "none", runs: opts.loopRuns ?? 0 }, e2: { token: "none", runs: opts.loopRuns ?? 0 } }
+				: { e1: { token: "none", runs: opts.loopRuns ?? 0 } }
+			: {},
+		...(opts.sharedGroup && opts.loopRuns ? { loopGroupStates: { g1: { runs: opts.loopRuns } } } : {}),
+		...(opts.priorRoundLoopRuns
+			? {
+					roundsHistory: [
+						{
+							round: 1,
+							startedAt: createdAt,
+							endedAt: createdAt + 100,
+							status: "awaiting_settlement",
+							nodeSummary: [],
+							loopRuns: opts.priorRoundLoopRuns,
+						},
+					],
+				}
+			: {}),
+		edgeSeq: opts.multi ? 1 : 0,
+		activitySeq: 1,
+		createdAt,
+		roundStartedAt: createdAt,
+		updatedAt: createdAt + 50,
+	});
+
+	const makeArchived = (
+		id: string,
+		createdAt: number,
+		finishedAt: number,
+		opts: {
+			multi?: boolean;
+			reworkCount?: number;
+			loopRuns?: number;
+			priorRoundLoopRuns?: number;
+			legacyEdgeRuns?: number;
+		} = {},
+	): GraphWorkflowHistoryRecord => ({
+		version: 3,
+		id,
+		owner: "boss",
+		ownerDepartment: "",
+		round: (opts.reworkCount ?? 0) + 1,
+		reworkCount: opts.reworkCount ?? 0,
+		contributors: ["w1"],
+		status: "completed",
+		nodeCount: opts.multi ? 3 : 1,
+		edgeCount: opts.multi ? 2 : 0,
+		createdAt,
+		finishedAt,
+		nodeSummary: opts.multi
+			? [
+					{ id: "work", kind: "agent", state: "done", activations: 1 },
+					{ id: "g1", kind: "run", state: "done", activations: 1 },
+					{ id: "g2", kind: "run", state: "done", activations: 1 },
+				]
+			: [{ id: "work", kind: "agent", state: "done", activations: 1 }],
+		...(opts.priorRoundLoopRuns
+			? {
+					roundsHistory: [
+						{
+							round: 1,
+							startedAt: createdAt,
+							endedAt: createdAt + 10,
+							status: "awaiting_settlement",
+							nodeSummary: [],
+							loopRuns: opts.priorRoundLoopRuns,
+						},
+					],
+				}
+			: {}),
+		...(opts.loopRuns !== undefined ? { loopRuns: opts.loopRuns } : {}),
+		...(opts.legacyEdgeRuns !== undefined
+			? {
+					topology: {
+						entryNodes: ["work"],
+						outputNodes: ["g2"],
+						nodes: { work: { target: "w1" }, g1: { run: ["true"] }, g2: { run: ["true"] } },
+						edges: [{ from: "g1", to: "work", when: "fail", back: true, max: 3, runs: opts.legacyEdgeRuns }],
+					},
+				}
+			: {}),
+	});
+
+	// Windowed at t=1000: old-1 [100, 500] excluded; arch-1 [1000, 1200], arch-2 [1200, 1400] (touching, not overlapping),
+	// arch-zero [1300, 1300] (zero-duration), live-1 [1100, inf], live-2 [1250, inf].
+	// Concurrent count timeline:
+	//   1000: +1 (arch-1) -> 1
+	//   1100: +1 (live-1) -> 2
+	//   1200: -1 (arch-1), +1 (arch-2) -> 2
+	//   1250: +1 (live-2) -> 3
+	//   1300: +1 (arch-zero), -1 (arch-zero) -> 4 (peak!) -> 3
+	//   1400: -1 (arch-2) -> 2
+	const stats = computeOrchestrationStats({
+		directMembers: 5,
+		ownedLiveWorkflows: [
+			makeLive("live-1", "running", 1100, { multi: true, reworkCount: 2, loopRuns: 2, priorRoundLoopRuns: 1, sharedGroup: true }),
+			makeLive("live-2", "awaiting_settlement", 1250, { multi: false, reworkCount: 1 }),
+		],
+		ownedArchivedWorkflows: [
+			makeArchived("old-1", 100, 500, { multi: false, reworkCount: 4 }),
+			makeArchived("arch-1", 1000, 1200, { multi: true, reworkCount: 1, loopRuns: 3, priorRoundLoopRuns: 2 }),
+			makeArchived("arch-2", 1200, 1400, { multi: true, legacyEdgeRuns: 1 }),
+			makeArchived("arch-zero", 1300, 1300, { multi: false }),
+		],
+		actionableTaskCount: 1,
+		windowSince: 1000,
+	});
+
+	expect(stats).toEqual({
+		window: "current_task",
+		windowSince: 1000,
+		directMembers: 5,
+		activeWorkflows: 1,
+		awaitingSettlement: 1,
+		pendingDecisions: 2, // 1 awaiting_settlement + 1 actionable standalone task
+		topology: {
+			singleNode: 2, // live-2 + arch-zero (old-1 excluded by window)
+			multiNode: 3, // live-1 + arch-1 + arch-2
+			automaticGates: 5, // live-1 (1) + arch-1 (2) + arch-2 (2)
+			automaticRetries: 9, // live-1 (2 shared once + 1 prior) + arch-1 (3 + 2 prior) + arch-2 (1 legacy)
+		},
+		manualReworkRounds: 4, // live-1 (2) + live-2 (1) + arch-1 (1)
+		peakOpenWorkflows: 4,
+	});
+
+	const rendered = renderOrchestrationSection(stats)!;
+	expect(rendered).toContain("ORCHESTRATION (current task)");
+	expect(rendered).toContain("Direct members");
+	expect(rendered).toContain("Single-node");
+	expect(rendered).toContain("Multi-node");
+	expect(rendered).toContain("Automatic gates");
+	expect(rendered).toContain("Automatic retries");
+	expect(rendered).toContain("Manual rework rounds");
+	expect(rendered).toContain("Peak open workflows");
+});
+
+it('get_wf({ section: "decisions" }) exposes symmetric ORCHESTRATION stats across Host (Boss & Manager) and Rack scoped to active task window', async () => {
+	const dir = freshTemplateRepo("orch-decisions");
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.runTask = async () => ({ status: "done", text: "done" });
+
+	const hired = await rt.hire([
+		{ name: "w1", codename: "Ada", role: "worker", department: "" },
+		{ name: "w2", codename: "Bo", role: "worker", department: "" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "eng" },
+		{ name: "e1", codename: "Eli", role: "worker", department: "eng" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+
+	const now = Date.now();
+	// Seed an older archived boss workflow BEFORE the active root task (must be excluded once root task starts).
+	archiveWorkflowRecord(paths, {
+		version: 3,
+		id: "wf-old-boss",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 3,
+		contributors: ["w1"],
+		status: "completed",
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: now - 60_000,
+		finishedAt: now - 50_000,
+		nodeSummary: [{ id: "work", kind: "agent", state: "done", activations: 1 }],
+	});
+
+	// Create active Boss root task -> bounds Boss's ORCHESTRATION window to `current_task`.
+	const root = await rt.createTask("boss", "Ship feature cleanly");
+	expect(root.taskId).toBeTruthy();
+
+	// Archive one recent boss single-node workflow and one manager multi-node workflow (with gate & loopRuns).
+	archiveWorkflowRecord(paths, {
+		version: 3,
+		id: "wf-boss-arch",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 2,
+		reworkCount: 1,
+		contributors: ["w1"],
+		status: "completed",
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: now + 10,
+		finishedAt: now + 20,
+		nodeSummary: [{ id: "work", kind: "agent", state: "done", activations: 1 }],
+	});
+	archiveWorkflowRecord(paths, {
+		version: 3,
+		id: "wf-mgr-arch",
+		owner: "m1",
+		ownerDepartment: "eng",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["e1"],
+		status: "completed",
+		nodeCount: 2,
+		edgeCount: 2,
+		createdAt: now + 10,
+		finishedAt: now + 30,
+		loopRuns: 2,
+		nodeSummary: [
+			{ id: "work", kind: "agent", state: "done", activations: 1 },
+			{ id: "gate", kind: "run", state: "done", activations: 3 },
+		],
+	});
+
+	// Seed one live awaiting_settlement boss workflow and one live running manager workflow.
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows["wf-boss-live"] = {
+			version: 3,
+			id: "wf-boss-live",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: ["w2"],
+			entryNodes: ["work"],
+			outputNodes: ["work"],
+			status: "awaiting_settlement",
+			nodes: { work: { id: "work", kind: "agent", target: "w2", state: "done", pipe: "summary", activations: 1, updatedAt: now + 25 } },
+			nodeOrder: ["work"],
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+			activitySeq: 1,
+			createdAt: now + 15,
+			roundStartedAt: now + 15,
+			updatedAt: now + 25,
+		};
+		ledger.workflows["wf-mgr-live"] = {
+			version: 3,
+			id: "wf-mgr-live",
+			owner: "m1",
+			ownerDepartment: "eng",
+			round: 1,
+			reworkCount: 0,
+			contributors: ["e1"],
+			entryNodes: ["work"],
+			outputNodes: ["work"],
+			status: "running",
+			nodes: { work: { id: "work", kind: "agent", target: "e1", state: "running", pipe: "summary", activations: 1, updatedAt: now + 20 } },
+			nodeOrder: ["work"],
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+			activitySeq: 1,
+			createdAt: now + 20,
+			roundStartedAt: now + 20,
+			updatedAt: now + 20,
+		};
+		markDirty();
+	});
+
+	try {
+		const bossJson = JSON.parse(rt.getWfText("boss", { section: "decisions", format: "json" })) as GetWfJsonSnapshot;
+		expect(bossJson.orchestration?.window).toBe("current_task");
+		expect(bossJson.orchestration?.directMembers).toBe(3); // w1, w2, m1 (e1 is inside eng)
+		expect(bossJson.orchestration?.activeWorkflows).toBe(0);
+		expect(bossJson.orchestration?.awaitingSettlement).toBe(1);
+		expect(bossJson.orchestration?.pendingDecisions).toBe(1);
+		expect(bossJson.orchestration?.topology).toEqual({
+			singleNode: 2, // wf-boss-arch + wf-boss-live (wf-old-boss excluded; wf-mgr-* excluded)
+			multiNode: 0,
+			automaticGates: 0,
+			automaticRetries: 0,
+		});
+		expect(bossJson.orchestration?.manualReworkRounds).toBe(1);
+		expect(bossJson.orchestration?.peakOpenWorkflows).toBe(2); // arch [now+10, now+20] overlaps live [now+15, inf]
+
+		const bossCompact = rt.getWfText("boss", { section: "decisions", detail: "compact" });
+		expect(bossCompact).toContain("ORCHESTRATION (current task)");
+		expect(bossCompact).toContain("Manual rework rounds");
+
+		const bossStandard = rt.getWfText("boss", { section: "decisions" });
+		expect(bossStandard).toContain("ORCHESTRATION (current task)");
+
+		// Manager Host vs Rack exact parity (m1 has no active manager task -> team_history window, sees only eng workflows).
+		resetDiskMemberWfChangesBaseline(paths.root, "m1");
+		const hostMgrJson = JSON.parse(rt.getWfText("m1", { section: "decisions", format: "json" })) as GetWfJsonSnapshot;
+		const rackMgrJson = JSON.parse(
+			readMemberTasksFromDisk(paths.root, "m1", "manager", undefined, 1, "decisions", undefined, undefined, "json"),
+		) as GetWfJsonSnapshot;
+		expect(hostMgrJson.orchestration).toEqual({
+			window: "team_history",
+			directMembers: 1, // e1
+			activeWorkflows: 1,
+			awaitingSettlement: 0,
+			pendingDecisions: 0,
+			topology: {
+				singleNode: 1, // wf-mgr-live
+				multiNode: 1, // wf-mgr-arch
+				automaticGates: 1, // gate node in wf-mgr-arch
+				automaticRetries: 2, // loopRuns in wf-mgr-arch
+			},
+			manualReworkRounds: 0,
+			peakOpenWorkflows: 2, // arch [now+10, now+30] overlaps live [now+20, inf]
+		});
+		expect(rackMgrJson.orchestration).toEqual(hostMgrJson.orchestration);
+
+		const rackMgrCompact = runMemberTasksRequest({
+			stewardRoot: paths.root,
+			memberName: "m1",
+			role: "manager",
+			generation: 1,
+			section: "decisions",
+			detail: "compact",
+		}).text;
+		expect(rackMgrCompact).toContain("ORCHESTRATION\n");
+		expect(rackMgrCompact).toContain("Automatic gates");
+		expect(rackMgrCompact).toContain("Automatic retries");
+	} finally {
+		resetDiskMemberWfChangesBaseline(paths.root, "m1");
 	}
 });

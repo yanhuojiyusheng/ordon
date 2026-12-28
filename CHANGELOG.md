@@ -27,6 +27,7 @@
 
 ### Added
 
+- Added an on-demand objective `ORCHESTRATION` rollup (`orchestration` JSON field + `ORCHESTRATION` / `ORCHESTRATION (current task)` block) to `get_wf({ section: "decisions" })` symmetrically across Host and Rack (`src/workflow/wf-query-core.ts`, `src/workflow/wf-snapshot.ts`, `src/workflow/graph-query.ts`, `src/rack/member-tasks.ts`, `src/workflow/graph/transitions.ts`, `src/workflow/graph/effects.ts`): reports direct-tier member span, live active/awaiting/pending-decision counts, cumulative single-node vs multi-node workflow counts, `{ run }` automatic gates, automatic loop retries (persisting optional `loopRuns` on round archives and archived history records across rework rounds), manual rework rounds, and sweep-line `peakOpenWorkflows`—automatically scoped to the active root/assigned task window when present (or team history otherwise), with zero new state files, zero prefix-cache impact, and zero prescriptive coaching.
 - Appended a side-effect-free single-line objective `[Capacity]` snapshot (`formatCapacityLine`) to successful Boss and Manager `hire`, `dept`, and non-preview `create_wf` tool receipts (`src/workflow/capacity.ts`, `src/workflow/runtime-delivery.ts`, `src/workflow/runtime.ts`, `src/tools/boss/hire.ts`, `src/tools/boss/dept.ts`, `src/tools/boss/create-wf.ts`, `src/workflow/delivery/member-rpc.ts`), surfacing live idle/busy capacity and owned workflow load directly at dispatch time without touching `[STEWARD ACTIVE]` or mutating footer delta baselines.
 
 ### Changed

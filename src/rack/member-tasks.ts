@@ -56,6 +56,7 @@ import {
 import {
 	applyJsonMaxCharsBudget,
 	applyTextMaxCharsBudget,
+	computeOrchestrationStats,
 	executeBatchWfJsonQuery,
 	executeBatchWfTextQuery,
 	executeSingleWfJsonQuery,
@@ -636,6 +637,30 @@ function buildDiskOverviewJsonSnapshot(input: {
 		activeMembers.sort((a, b) => (b.elapsedMs ?? -1) - (a.elapsedMs ?? -1) || a.name.localeCompare(b.name));
 	}
 
+	let orchestration: GetWfJsonSnapshot["orchestration"];
+	if (section === "decisions" && isManager) {
+		let windowSince: number | undefined;
+		for (const rec of own) {
+			if (rec.state !== "active" && rec.state !== "queued") continue;
+			if (typeof rec.createdAt !== "number" || !Number.isFinite(rec.createdAt) || rec.createdAt <= 0) continue;
+			if (windowSince === undefined || rec.createdAt < windowSince) windowSince = rec.createdAt;
+		}
+		const directlyOwnedLiveWfs = allWorkflows.filter((wf) => actorScope.isDirectlyOwnedWorkflow(wf));
+		const ownedArchivedWfs = [...readDiskWorkflowHistoryMap(stewardRoot).values()].filter((h) =>
+			actorScope.isDirectlyOwnedWorkflow(h),
+		);
+		const actionableTaskCount = tasks.filter(
+			(t) => t.target !== "boss" && (t.state === "pending_review" || Boolean(t.lastBlockerText)),
+		).length;
+		orchestration = computeOrchestrationStats({
+			directMembers: visibleMemberEntries.length,
+			ownedLiveWorkflows: directlyOwnedLiveWfs,
+			ownedArchivedWorkflows: ownedArchivedWfs,
+			actionableTaskCount,
+			...(windowSince !== undefined ? { windowSince } : {}),
+		});
+	}
+
 	const runtimeVersion = inspectRuntimeVersion();
 	return {
 		schemaVersion: 1,
@@ -649,6 +674,7 @@ function buildDiskOverviewJsonSnapshot(input: {
 		tasks,
 		...(verifications.length > 0 ? { verifications } : {}),
 		...(activeMembers.length > 0 ? { activeMembers } : {}),
+		...(orchestration ? { orchestration } : {}),
 		...(integrationPreview ? { integration: integrationPreview.json } : {}),
 	};
 }
@@ -1474,6 +1500,7 @@ export function readMemberTasksFromDisk(
 					capacity: compactSnap.capacity,
 					verifications: compactSnap.verifications,
 					activeMembers: compactSnap.activeMembers,
+					orchestration: compactSnap.orchestration,
 					changesSummary,
 				}),
 			);
@@ -1515,6 +1542,7 @@ export function readMemberTasksFromDisk(
 			departments: decisionSnap.departments,
 			verifications: decisionSnap.verifications,
 			activeMembers: decisionSnap.activeMembers,
+			orchestration: decisionSnap.orchestration,
 			changesSummary,
 			includeDelivery: (decisionSnap.departments?.length ?? 0) > 0,
 		});

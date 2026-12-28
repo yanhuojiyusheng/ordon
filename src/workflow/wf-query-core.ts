@@ -52,6 +52,7 @@ import {
 	type GetWfJsonIntegrationSkippedItem,
 	type GetWfJsonMember,
 	type GetWfJsonMissingWorkflow,
+	type GetWfJsonOrchestration,
 	type GetWfJsonPool,
 	type GetWfJsonSnapshot,
 	type GetWfJsonTask,
@@ -640,10 +641,181 @@ function formatDecisionActiveLines(activeMembers: readonly GetWfJsonActiveMember
 	});
 }
 
+function countLiveWorkflowLoopRuns(wf: GraphWorkflowRecord): number {
+	let sum = wf.retiredLoopRuns ?? 0;
+	const seenGroups = new Set<string>();
+	for (const e of wf.edges) {
+		if (e.loopGroup) {
+			if (!seenGroups.has(e.loopGroup)) {
+				seenGroups.add(e.loopGroup);
+				const gst = wf.loopGroupStates && Object.hasOwn(wf.loopGroupStates, e.loopGroup)
+					? wf.loopGroupStates[e.loopGroup]
+					: undefined;
+				sum += gst?.runs ?? 0;
+			}
+			continue;
+		}
+		if (!e.back && e.max === undefined) continue;
+		const st = Object.hasOwn(wf.edgeStates, e.id) ? wf.edgeStates[e.id] : undefined;
+		sum += st?.runs ?? 0;
+	}
+	for (const round of wf.roundsHistory ?? []) {
+		if (typeof round.loopRuns === "number" && Number.isFinite(round.loopRuns) && round.loopRuns > 0) {
+			sum += Math.floor(round.loopRuns);
+		}
+	}
+	return sum;
+}
+
+function countArchivedWorkflowLoopRuns(hist: GraphWorkflowHistoryRecord): number {
+	let sum = 0;
+	if (typeof hist.loopRuns === "number" && Number.isFinite(hist.loopRuns) && hist.loopRuns > 0) {
+		sum += Math.floor(hist.loopRuns);
+	} else if (hist.topology?.edges) {
+		const seenGroups = new Set<string>();
+		for (const e of hist.topology.edges) {
+			if (e.loopGroup) {
+				if (seenGroups.has(e.loopGroup)) continue;
+				seenGroups.add(e.loopGroup);
+			} else if (!e.back && e.max === undefined) {
+				continue;
+			}
+			if (typeof e.runs === "number" && Number.isFinite(e.runs) && e.runs > 0) {
+				sum += Math.floor(e.runs);
+			}
+		}
+	}
+	for (const round of hist.roundsHistory ?? []) {
+		if (typeof round.loopRuns === "number" && Number.isFinite(round.loopRuns) && round.loopRuns > 0) {
+			sum += Math.floor(round.loopRuns);
+		}
+	}
+	return sum;
+}
+
 /**
- * Pure objective 6-section decision dashboard for `get_wf({ section: "decisions", detail: "compact" })`,
+ * Compute objective orchestration & workflow-topology load statistics for Boss or a sitting Manager
+ * from directly-owned live and archived workflows (zero persistence files, zero locks, strip-types safe).
+ */
+export function computeOrchestrationStats(input: {
+	directMembers: number;
+	ownedLiveWorkflows: readonly GraphWorkflowRecord[];
+	ownedArchivedWorkflows: readonly GraphWorkflowHistoryRecord[];
+	actionableTaskCount: number;
+	windowSince?: number;
+}): GetWfJsonOrchestration {
+	const windowSince =
+		typeof input.windowSince === "number" && Number.isFinite(input.windowSince) && input.windowSince > 0
+			? Math.floor(input.windowSince)
+			: undefined;
+	const liveIds = new Set<string>();
+	let activeWorkflows = 0;
+	let awaitingSettlement = 0;
+	let blockedWorkflows = 0;
+	let singleNode = 0;
+	let multiNode = 0;
+	let automaticGates = 0;
+	let automaticRetries = 0;
+	let manualReworkRounds = 0;
+	// Sweep-line events: priority 0 = end of non-zero interval (-1), 1 = start (+1), 2 = end of zero-duration interval (-1).
+	const events: Array<{ at: number; prio: 0 | 1 | 2; delta: 1 | -1 }> = [];
+
+	for (const wf of input.ownedLiveWorkflows) {
+		liveIds.add(wf.id);
+		if (wf.status === "running") activeWorkflows += 1;
+		else if (wf.status === "awaiting_settlement") awaitingSettlement += 1;
+		else if (wf.status === "blocked") blockedWorkflows += 1;
+		if (wf.nodeOrder.length <= 1) singleNode += 1;
+		else multiNode += 1;
+		for (const node of Object.values(wf.nodes)) {
+			if (node.kind === "run") automaticGates += 1;
+		}
+		automaticRetries += countLiveWorkflowLoopRuns(wf);
+		manualReworkRounds += Math.max(0, wf.reworkCount ?? Math.max(0, wf.round - 1));
+		const start = Math.max(wf.createdAt, windowSince ?? 0);
+		events.push({ at: start, prio: 1, delta: 1 });
+	}
+
+	const seenArchivedIds = new Set<string>();
+	for (const hist of input.ownedArchivedWorkflows) {
+		if (liveIds.has(hist.id) || seenArchivedIds.has(hist.id)) continue;
+		if (windowSince !== undefined && hist.createdAt < windowSince && hist.finishedAt < windowSince) {
+			continue;
+		}
+		seenArchivedIds.add(hist.id);
+		if (hist.nodeCount <= 1) singleNode += 1;
+		else multiNode += 1;
+		for (const ns of hist.nodeSummary) {
+			if (ns.kind === "run") automaticGates += 1;
+		}
+		automaticRetries += countArchivedWorkflowLoopRuns(hist);
+		manualReworkRounds += Math.max(0, hist.reworkCount ?? Math.max(0, hist.round - 1));
+		const start = Math.max(hist.createdAt, windowSince ?? 0);
+		const end = Math.max(hist.finishedAt, start);
+		events.push({ at: start, prio: 1, delta: 1 });
+		events.push({ at: end, prio: end === start ? 2 : 0, delta: -1 });
+	}
+
+	events.sort((a, b) => a.at - b.at || a.prio - b.prio);
+	let openNow = 0;
+	let peakOpenWorkflows = input.ownedLiveWorkflows.length;
+	for (const ev of events) {
+		openNow += ev.delta;
+		if (openNow > peakOpenWorkflows) peakOpenWorkflows = openNow;
+	}
+
+	return {
+		window: windowSince !== undefined ? "current_task" : "team_history",
+		...(windowSince !== undefined ? { windowSince } : {}),
+		directMembers: Math.max(0, Math.floor(input.directMembers)),
+		activeWorkflows,
+		awaitingSettlement,
+		pendingDecisions: awaitingSettlement + blockedWorkflows + Math.max(0, Math.floor(input.actionableTaskCount)),
+		topology: {
+			singleNode,
+			multiNode,
+			automaticGates,
+			automaticRetries,
+		},
+		manualReworkRounds,
+		peakOpenWorkflows,
+	};
+}
+
+/**
+ * Render the objective `ORCHESTRATION` block for `get_wf({ section: "decisions" })`.
+ * Omitted when the caller has zero workflows in the window so empty/task-only queues stay clean.
+ */
+export function renderOrchestrationSection(stats: GetWfJsonOrchestration | undefined): string | undefined {
+	if (!stats) return undefined;
+	const totalWfs = stats.topology.singleNode + stats.topology.multiNode;
+	if (totalWfs === 0) return undefined;
+	const header = stats.window === "current_task" ? "ORCHESTRATION (current task)" : "ORCHESTRATION";
+	const row = (label: string, value: number, indent = "  "): string => {
+		const targetCol = 24;
+		const pad = Math.max(2, targetCol - indent.length - label.length);
+		return `${indent}${label}${" ".repeat(pad)}${String(value).padStart(4)}`;
+	};
+	return [
+		header,
+		row("Direct members", stats.directMembers),
+		row("Active workflows", stats.activeWorkflows),
+		row("Awaiting settlement", stats.awaitingSettlement),
+		row("Pending decisions", stats.pendingDecisions),
+		"  Workflow topology",
+		row("Single-node", stats.topology.singleNode, "    "),
+		row("Multi-node", stats.topology.multiNode, "    "),
+		row("Automatic gates", stats.topology.automaticGates, "    "),
+		row("Automatic retries", stats.topology.automaticRetries, "    "),
+		row("Manual rework rounds", stats.manualReworkRounds),
+		row("Peak open workflows", stats.peakOpenWorkflows),
+	].join("\n");
+}
+
+/**
+ * Pure objective decision dashboard for `get_wf({ section: "decisions", detail: "compact" })`,
  * shared symmetrically by Host and Rack: TEAM / REQUIRES ATTENTION / DELIVERY / VERIFICATION / ACTIVE /
- * CHANGES SINCE LAST VIEW. Zero prescriptive coaching.
+ * ORCHESTRATION / CHANGES SINCE LAST VIEW. Zero prescriptive coaching.
  */
 export function renderCompactDecisionsView(input: {
 	workflows: readonly GetWfJsonWorkflow[];
@@ -652,6 +824,7 @@ export function renderCompactDecisionsView(input: {
 	capacity?: GetWfJsonSnapshot["capacity"];
 	verifications?: readonly GetWfJsonVerificationRun[];
 	activeMembers?: readonly GetWfJsonActiveMember[];
+	orchestration?: GetWfJsonOrchestration;
 	changesSummary?: GetWfJsonDecisionChangesSummary;
 }): string {
 	const sections: string[] = [];
@@ -717,7 +890,13 @@ export function renderCompactDecisionsView(input: {
 		sections.push(["ACTIVE", ...activeLines].join("\n"));
 	}
 
-	// 6) CHANGES SINCE LAST VIEW
+	// 6) ORCHESTRATION (objective coordination & topology load rollup)
+	const orchBlock = renderOrchestrationSection(input.orchestration);
+	if (orchBlock) {
+		sections.push(orchBlock);
+	}
+
+	// 7) CHANGES SINCE LAST VIEW
 	if (input.changesSummary && input.changesSummary.lines.length > 0) {
 		sections.push(["CHANGES SINCE LAST VIEW", ...input.changesSummary.lines.map((l) => `  ${l}`)].join("\n"));
 	}
@@ -731,12 +910,13 @@ export function renderCompactDecisionsView(input: {
 /**
  * Supplemental objective decision blocks appended to standard `get_wf({ section: "decisions" })`
  * (Host and Rack) when non-empty: all-department DELIVERY status, VERIFICATION runs, ACTIVE members,
- * and CHANGES SINCE LAST VIEW.
+ * ORCHESTRATION rollup, and CHANGES SINCE LAST VIEW.
  */
 export function renderDecisionSupplementalSections(input: {
 	departments?: readonly GetWfJsonDepartment[];
 	verifications?: readonly GetWfJsonVerificationRun[];
 	activeMembers?: readonly GetWfJsonActiveMember[];
+	orchestration?: GetWfJsonOrchestration;
 	changesSummary?: GetWfJsonDecisionChangesSummary;
 	/** Omit DELIVERY when `departments` is empty. */
 	includeDelivery?: boolean;
@@ -754,6 +934,10 @@ export function renderDecisionSupplementalSections(input: {
 	const activeLines = formatDecisionActiveLines(input.activeMembers ?? []);
 	if (activeLines.length > 0) {
 		blocks.push(["ACTIVE", ...activeLines].join("\n"));
+	}
+	const orchBlock = renderOrchestrationSection(input.orchestration);
+	if (orchBlock) {
+		blocks.push(orchBlock);
 	}
 	if (input.changesSummary && input.changesSummary.lines.length > 0) {
 		blocks.push(["CHANGES SINCE LAST VIEW", ...input.changesSummary.lines.map((l) => `  ${l}`)].join("\n"));
@@ -1070,6 +1254,10 @@ export function applyJsonMaxCharsBudget(snapshot: GetWfJsonSnapshot, maxChars: n
 	if (work.integration) {
 		delete work.integration;
 		markOmitted("integration");
+	}
+	if (work.orchestration) {
+		delete work.orchestration;
+		markOmitted("orchestration");
 	}
 	let s5 = emit();
 	if (s5.length <= maxChars) return s5;

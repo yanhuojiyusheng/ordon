@@ -621,6 +621,8 @@ export interface GraphRoundArchive {
 	endedAt: number;
 	status: "awaiting_settlement" | "blocked" | "completed" | "cancelled";
 	nodeSummary: GraphRoundNodeSummary[];
+	/** Total automatic loop retries executed during this round (omitted when 0). */
+	loopRuns?: number;
 }
 
 export interface GraphWorkflowBaseSync {
@@ -791,6 +793,8 @@ export interface GraphWorkflowHistoryRecord {
 	reason?: string;
 	nodeSummary: GraphRoundNodeSummary[];
 	roundsHistory?: GraphRoundArchive[];
+	/** Total automatic loop retries executed during the final round before archiving (omitted when 0). */
+	loopRuns?: number;
 	/** Display-only static topology of the final round (absent on records archived before it was introduced). */
 	topology?: GraphArchivedTopology;
 }
