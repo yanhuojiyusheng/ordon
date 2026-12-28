@@ -1,4 +1,4 @@
-# ordon
+# ordon — Bring Order to Multi-Agent Collaboration
 
 > English | [简体中文](README.zh-CN.md)
 
