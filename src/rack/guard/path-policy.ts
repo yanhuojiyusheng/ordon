@@ -10,16 +10,28 @@ import { fileURLToPath } from "node:url";
 import { matchesScopePattern, type WriteScopeEntry } from "../../workflow/brief.ts";
 import {
 	BASH_PNPM_ENV_PREFIX,
-	GIT_WORKTREE_GITDIR_RE,
+	extractGitWorktreeMainRoot,
+	extractOrdonWorktreeMainRoot,
 	OWN_MEMBER_WORKTREE_RE,
 	PWSH_PNPM_ENV_PREFIX,
 	ORDON_ROOT_ARTIFACT_RE,
 	ORDON_ROOT_TMP_RE,
 	ORDON_TASK_WORKTREE_ID_RE,
-	ORDON_WORKTREE_MAIN_ROOT_RE,
 	ORDON_WORKTREE_PATH,
 	TOUCHES_SCRATCH_DIR,
 } from "./reasons.ts";
+
+/** Linear-time forward-slash path normalization stripping trailing `/` characters without regex backtracking. */
+export function stripTrailingSlashes(path: string): string {
+	let end = path.length;
+	while (end > 0 && path.charCodeAt(end - 1) === 47) end -= 1;
+	return end === path.length ? path : path.slice(0, end);
+}
+
+/** Normalize separators to `/` and strip trailing `/` characters in linear time. */
+export function normalizePathSlashes(path: string): string {
+	return stripTrailingSlashes(path.replace(/\\/g, "/"));
+}
 
 /**
  * Whether `abs` (canonicalized) falls inside a personal experimental scratch worktree (`members/<ownDir>/worktrees/scratch-*`)
@@ -31,7 +43,7 @@ function isOwnScratchWorktreePath(abs: string, normCwd: string, explicitOwnWorkt
 	const ownWorktreesDir = match
 		? match[1]!
 		: explicitOwnWorktreesDir?.trim()
-			? canonicalExistingPath(explicitOwnWorktreesDir.trim()).replace(/\\/g, "/").replace(/\/+$/, "")
+			? normalizePathSlashes(canonicalExistingPath(explicitOwnWorktreesDir.trim()))
 			: undefined;
 	if (!ownWorktreesDir) return false;
 	if (!abs.startsWith(`${ownWorktreesDir}/`)) return false;
@@ -81,7 +93,7 @@ const MAX_SYMLINK_HOPS = 40;
  */
 /** Concatenate a base directory and relative path without lexically collapsing `symlink/..` segments. */
 function joinRawPath(base: string, rel: string): string {
-	const cleanBase = base.replace(/\\/g, "/").replace(/\/+$/, "");
+	const cleanBase = normalizePathSlashes(base);
 	const cleanRel = rel.replace(/\\/g, "/").replace(/^\/+/, "");
 	return cleanRel ? `${cleanBase || "/"}/${cleanRel}` : cleanBase || "/";
 }
@@ -150,20 +162,18 @@ export function resolveWorktreeMainRoot(cwd: string): string | undefined {
 			if (line) {
 				const rawGitDir = line.slice(line.indexOf(":") + 1).trim();
 				if (rawGitDir) {
-					const absGitDir = canonicalExistingPath(isAbsolute(rawGitDir) ? rawGitDir : resolve(trimmed, rawGitDir))
-						.replace(/\\/g, "/")
-						.replace(/\/+$/, "");
-					const byGitDir = GIT_WORKTREE_GITDIR_RE.exec(absGitDir);
-					if (byGitDir?.[1]) return byGitDir[1];
+					const absGitDir = normalizePathSlashes(canonicalExistingPath(isAbsolute(rawGitDir) ? rawGitDir : resolve(trimmed, rawGitDir)));
+					const byGitDir = extractGitWorktreeMainRoot(absGitDir);
+					if (byGitDir) return byGitDir;
 				}
 			}
 		}
 	} catch {
 		// Ignore a failed `.git` read and fall back to the path regex.
 	}
-	const normCwd = canonicalExistingPath(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
-	const byPath = ORDON_WORKTREE_MAIN_ROOT_RE.exec(normCwd);
-	if (byPath?.[1]) return byPath[1];
+	const normCwd = normalizePathSlashes(canonicalExistingPath(trimmed));
+	const byPath = extractOrdonWorktreeMainRoot(normCwd);
+	if (byPath) return byPath;
 	return undefined;
 }
 
@@ -171,7 +181,7 @@ export function resolveWorktreeMainRoot(cwd: string): string | undefined {
 export function worktreeTaskIdFromCwd(cwd: string): string | undefined {
 	const trimmed = cwd.trim();
 	if (!trimmed) return undefined;
-	const norm = canonicalExistingPath(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
+	const norm = normalizePathSlashes(canonicalExistingPath(trimmed));
 	const match = ORDON_TASK_WORKTREE_ID_RE.exec(norm);
 	return match?.[1]?.trim() || undefined;
 }
@@ -183,8 +193,8 @@ export function isIsolatedWorktreeDir(cwd: string, hasWorktreeLock = false, proj
 	if (!trimmed) return false;
 	if (ORDON_WORKTREE_PATH.test(trimmed)) return true;
 	if (projectRoot && projectRoot.trim()) {
-		const normCwd = canonicalExistingPath(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
-		const normProj = canonicalExistingPath(projectRoot.trim()).replace(/\\/g, "/").replace(/\/+$/, "");
+		const normCwd = normalizePathSlashes(canonicalExistingPath(trimmed));
+		const normProj = normalizePathSlashes(canonicalExistingPath(projectRoot.trim()));
 		if (normCwd === normProj) return false;
 	}
 	try {
@@ -195,7 +205,7 @@ export function isIsolatedWorktreeDir(cwd: string, hasWorktreeLock = false, proj
 }
 
 export function isNodeModulesPath(rawPath: string): boolean {
-	const cleaned = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
+	const cleaned = normalizePathSlashes(rawPath);
 	return (
 		cleaned === "node_modules" ||
 		cleaned.endsWith("/node_modules") ||
@@ -205,7 +215,7 @@ export function isNodeModulesPath(rawPath: string): boolean {
 }
 
 export function isSafeScratchDest(rawPath: string): boolean {
-	const cleaned = normalizeToolInputPath(rawPath).trim().replace(/\\/g, "/").replace(/\/+$/, "");
+	const cleaned = normalizePathSlashes(normalizeToolInputPath(rawPath).trim());
 	if (!cleaned) return false;
 	if (cleaned.split("/").includes("..")) return false;
 	// Only real temporary directories are external scratch. `$TMPDIR/...` / `${TMPDIR}/...` are NOT expanded by Pi's
@@ -226,10 +236,10 @@ export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, iso
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
 	const resolvedTarget = isAbsolute(normalizedRaw) ? resolve(normalizedRaw) : resolve(cwd, normalizedRaw);
 	const abs = resolvedTarget.replace(/\\/g, "/");
-	const normCwd = resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+	const normCwd = normalizePathSlashes(resolve(cwd));
 	const canonicalAbs = canonicalExistingPath(resolvedTarget).replace(/\\/g, "/");
-	const canonicalCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
-	const canonicalModules = canonicalExistingPath(join(canonicalCwd, "node_modules")).replace(/\\/g, "/").replace(/\/+$/, "");
+	const canonicalCwd = normalizePathSlashes(canonicalExistingPath(cwd));
+	const canonicalModules = normalizePathSlashes(canonicalExistingPath(join(canonicalCwd, "node_modules")));
 	const isInside = (path: string, root: string): boolean => path === root || path.startsWith(`${root}/`);
 	if (isolated) {
 		const cwdModules = `${normCwd}/node_modules`;
@@ -238,7 +248,7 @@ export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, iso
 		// (alias -> node_modules) is still recognized even when a deeper package symlink points into the main repo.
 		let probe = dirname(resolvedTarget);
 		while (probe !== dirname(probe)) {
-			if (isInside(canonicalExistingPath(probe).replace(/\\/g, "/").replace(/\/+$/, ""), canonicalModules)) return true;
+			if (isInside(normalizePathSlashes(canonicalExistingPath(probe)), canonicalModules)) return true;
 			if (probe === normCwd) break;
 			probe = dirname(probe);
 		}
@@ -267,10 +277,8 @@ export function isWorktreeOutOfBoundsWritePath(
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
 	// `$TMPDIR/...` is a literal worktree-relative path for Pi's `write`/`edit` (no env expansion), so it gets the same
 	// canonical containment check as any other relative path (a "."-pointing `$TMPDIR` symlink would otherwise be a bypass).
-	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw))
-		.replace(/\\/g, "/")
-		.replace(/\/+$/, "");
-	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+	const abs = normalizePathSlashes(canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw)));
+	const normCwd = normalizePathSlashes(canonicalExistingPath(cwd));
 	if (abs === normCwd || abs.startsWith(`${normCwd}/`)) return false;
 	if (isOwnScratchWorktreePath(abs, normCwd, ownWorktreesDir)) return false;
 	// `repoRoot` can be narrower than the git repository (a monorepo sub-package root), so the containment root is the union of
@@ -278,7 +286,7 @@ export function isWorktreeOutOfBoundsWritePath(
 	const rawRoots = [resolveWorktreeMainRoot(cwd), repoRoot ? canonicalExistingPath(repoRoot.trim()) : undefined];
 	const roots = rawRoots
 		.filter((root): root is string => Boolean(root && root.trim()))
-		.map((root) => root.replace(/\\/g, "/").replace(/\/+$/, ""))
+		.map((root) => normalizePathSlashes(root))
 		.filter((root, index, all) => all.indexOf(root) === index);
 	const mainRoot = roots.find((root) => abs === root || abs.startsWith(`${root}/`));
 	if (!mainRoot) return false;
@@ -321,10 +329,8 @@ export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoo
 	if (!normalizedRaw) return false;
 	const gitRoot = repoRoot ? canonicalExistingPath(repoRoot) : findNearestGitRoot(cwd);
 	if (!gitRoot) return false;
-	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw))
-		.replace(/\\/g, "/")
-		.replace(/\/+$/, "");
-	const normRoot = gitRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+	const abs = normalizePathSlashes(canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw)));
+	const normRoot = normalizePathSlashes(gitRoot);
 	if (abs !== normRoot && !abs.startsWith(`${normRoot}/`)) return false;
 	const rel = abs.slice(normRoot.length + 1);
 	// Preserve the existing monorepo sub-package contract here: a manager starting from a sub-package may still use
@@ -339,16 +345,12 @@ export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, rep
 	const trimmed = normalizeToolInputPath(rawPath).trim();
 	if (!trimmed) return false;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
-	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw))
-		.replace(/\\/g, "/")
-		.replace(/\/+$/, "");
-	const baseRoot = (
+	const abs = normalizePathSlashes(canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw)));
+	const baseRoot = normalizePathSlashes(
 		repoRoot
 			? canonicalExistingPath(repoRoot)
-			: resolveWorktreeMainRoot(cwd) ?? findNearestGitRoot(cwd) ?? canonicalExistingPath(cwd)
-	)
-		.replace(/\\/g, "/")
-		.replace(/\/+$/, "");
+			: resolveWorktreeMainRoot(cwd) ?? findNearestGitRoot(cwd) ?? canonicalExistingPath(cwd),
+	);
 	if (!abs.startsWith(`${baseRoot}/`)) return false;
 	const rel = abs.slice(baseRoot.length + 1);
 	return ORDON_ROOT_TMP_RE.test(rel);
@@ -364,17 +366,15 @@ export function remapRelativeOrdonTmpPath(rawPath: string, cwd: string, repoRoot
 	if (!trimmed) return undefined;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
 	if (isAbsolute(normalizedRaw)) return undefined;
-	const stripped = normalizedRaw.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+	const stripped = stripTrailingSlashes(normalizedRaw.replace(/^(?:\.\/)+/, ""));
 	if (!stripped || stripped.split("/").includes("..")) return undefined;
 	if (!ORDON_ROOT_TMP_RE.test(stripped)) return undefined;
-	const baseRoot = (
+	const baseRoot = normalizePathSlashes(
 		repoRoot
 			? canonicalExistingPath(repoRoot)
-			: resolveWorktreeMainRoot(cwd) ?? findNearestGitRoot(cwd) ?? canonicalExistingPath(cwd)
-	)
-		.replace(/\\/g, "/")
-		.replace(/\/+$/, "");
-	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+			: resolveWorktreeMainRoot(cwd) ?? findNearestGitRoot(cwd) ?? canonicalExistingPath(cwd),
+	);
+	const normCwd = normalizePathSlashes(canonicalExistingPath(cwd));
 	if (!baseRoot || normCwd === baseRoot) return undefined;
 	const mapped = join(baseRoot, stripped);
 	return isReadOnlyTaskAllowedWritePath(mapped, cwd, repoRoot) ? mapped : undefined;
@@ -399,10 +399,8 @@ export function findWriteScopeViolationPath(
 	if (!trimmed) return undefined;
 	if (isReadOnlyTaskAllowedWritePath(trimmed, cwd, repoRoot)) return undefined;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
-	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw))
-		.replace(/\\/g, "/")
-		.replace(/\/+$/, "");
-	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+	const abs = normalizePathSlashes(canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : joinRawPath(cwd, normalizedRaw)));
+	const normCwd = normalizePathSlashes(canonicalExistingPath(cwd));
 	if (isOwnScratchWorktreePath(abs, normCwd, ownWorktreesDir)) return undefined;
 	if (abs === normCwd) return ".";
 	if (abs.startsWith(`${normCwd}/`)) {
@@ -412,7 +410,7 @@ export function findWriteScopeViolationPath(
 	}
 	const roots = [resolveWorktreeMainRoot(cwd), repoRoot ? canonicalExistingPath(repoRoot.trim()) : undefined]
 		.filter((root): root is string => Boolean(root && root.trim()))
-		.map((root) => root.replace(/\\/g, "/").replace(/\/+$/, ""));
+		.map((root) => normalizePathSlashes(root));
 	for (const root of roots) {
 		if (abs === root) return ".";
 		if (abs.startsWith(`${root}/`)) {

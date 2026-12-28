@@ -379,7 +379,12 @@ export interface WriteScopeOverlap {
 
 const GLOB_CHAR_RE = /[*?[]/;
 const ORDON_TMP_PATH_RE = /^\.(?:pi\/)?ordon\/(?:tmp|teams\/[^/]+\/tmp)(?:\/|$)/;
-const FORMATTED_SYMBOLS_RE = /^(.*?)\s+\[symbols:\s*([^\]]+)\]\s*$/;
+
+function stripTrailingSlashes(text: string): string {
+	let end = text.length;
+	while (end > 0 && text.charCodeAt(end - 1) === 47) end -= 1;
+	return end === text.length ? text : text.slice(0, end);
+}
 
 interface ParsedWriteScope {
 	kind: "file" | "dir" | "glob" | "auto";
@@ -415,13 +420,18 @@ function parseWriteScopeEntry(entry: WriteScopeEntry, strict = false): ParsedWri
 		let trimmed = entry.trim();
 		if (!trimmed) return undefined;
 		let symbols: string[] = [];
-		const symMatch = FORMATTED_SYMBOLS_RE.exec(trimmed);
-		if (symMatch) {
-			trimmed = symMatch[1]!.trim();
-			symbols = symMatch[2]!
-				.split(",")
-				.map((s) => s.trim())
-				.filter(Boolean);
+		if (trimmed.endsWith("]")) {
+			const symIdx = trimmed.lastIndexOf("[symbols:");
+			if (symIdx > 0 && /\s/.test(trimmed[symIdx - 1]!)) {
+				const rawSymbols = trimmed.slice(symIdx + "[symbols:".length, -1).trim();
+				if (rawSymbols.length > 0 && !rawSymbols.includes("]")) {
+					trimmed = trimmed.slice(0, symIdx).trim();
+					symbols = rawSymbols
+						.split(",")
+						.map((s) => s.trim())
+						.filter(Boolean);
+				}
+			}
 		}
 		if (trimmed.startsWith("dir:")) {
 			const rawPath = trimmed.slice(4).trim();
@@ -648,13 +658,14 @@ export function normalizeWriteScopeList(raw: readonly unknown[] | undefined): Wr
  * - remove leading `./` and a trailing `/`.
  */
 export function normalizeScopePath(raw: string): string {
-	return raw
-		.trim()
-		.replace(/\\/g, "/")
-		.replace(/#L\d+(?:-L?\d+)?$/i, "")
-		.replace(/(?<=[^:]):(?!\/)\d+(?:[-:]\d+)*$/, "")
-		.replace(/^\.\/+/, "")
-		.replace(/\/+$/, "");
+	return stripTrailingSlashes(
+		raw
+			.trim()
+			.replace(/\\/g, "/")
+			.replace(/#L\d+(?:-L?\d+)?$/i, "")
+			.replace(/(?<=[^:]):(?!\/)\d+(?:[-:]\d+)*$/, "")
+			.replace(/^\.\/+/, ""),
+	);
 }
 
 /**
@@ -681,7 +692,8 @@ function hasLikelyFileExtension(lastSeg: string): boolean {
 /** True when a concrete (non-glob) pattern likely names a directory (explicit trailing `/`, or a final segment without a file-like extension). */
 function isDirectoryLikePattern(raw: string, normalized: string): boolean {
 	if (!normalized || hasGlobChars(normalized)) return false;
-	if (/[\\/]+$/.test(raw.trim())) return true;
+	const trimmedRaw = raw.trim();
+	if (trimmedRaw.endsWith("/") || trimmedRaw.endsWith("\\")) return true;
 	const lastSeg = normalized.slice(normalized.lastIndexOf("/") + 1);
 	if (!lastSeg) return false;
 	// Hidden names like `.github` and dotted version dirs like `docs/v1.2` are directory-like; extension-bearing files (`approval.ts`, `.env.local`) are not.

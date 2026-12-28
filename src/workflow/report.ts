@@ -116,7 +116,7 @@ const CODE_ASSIGN_NON_SECRET_RE =
 const CODE_DECL_BEFORE_ASSIGN_RE = /\b(?:const|let|var|readonly|private|public|protected|static|return)\s+$/;
 /** Unquoted JS/TS no-arg call / indexing / dot-property chains on the RHS of code assignments. */
 const CODE_ASSIGN_EXPR_RE =
-	/^[A-Za-z_$][A-Za-z0-9_$]*(?:\??\.[A-Za-z_$][A-Za-z0-9_$]*|\(\)|\[\S*)+[,;)\]}]*$/;
+	/^[A-Za-z_$][A-Za-z0-9_$]*(?:\??\.[A-Za-z_$][A-Za-z0-9_$]*|\(\)|\[[^\s[\]]*\])+[,;)\]}]*$/;
 /** Unquoted single bare function call with arguments (`stripMarks(rawToken)`, `getNext(i)`) on the RHS of code assignments. */
 const CODE_ASSIGN_SINGLE_CALL_RE = /^[A-Za-z_$][A-Za-z0-9_$]*\([^)]*[,;)\]}]*$/;
 /** Unquoted plain identifier on the RHS of a code declaration (`const nextToken = rawToken;`). */
@@ -166,8 +166,38 @@ const SLACK_WEBHOOK_URL_RE = /(\bhttps?:\/\/hooks\.slack\.com\/(?:services|workf
  * multi-line, CRLF, and literal `\n` escape spellings found in JSON/log strings. Replacing the whole block keeps the
  * base64 body from surviving regardless of surrounding quoting or assignment syntax.
  */
-const PEM_PRIVATE_KEY_RE =
-	/-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/g;
+const PEM_PRIVATE_KEY_HEADER_RE = /^-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/;
+const PEM_PRIVATE_KEY_FOOTER_RE = /-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/g;
+
+function redactPemPrivateKeys(text: string): string {
+	if (!text.includes("-----BEGIN ")) return text;
+	let out = "";
+	let cursor = 0;
+	while (cursor < text.length) {
+		const beginIdx = text.indexOf("-----BEGIN ", cursor);
+		if (beginIdx < 0) {
+			out += text.slice(cursor);
+			break;
+		}
+		const headerMatch = PEM_PRIVATE_KEY_HEADER_RE.exec(text.slice(beginIdx));
+		if (!headerMatch) {
+			out += text.slice(cursor, beginIdx + 11);
+			cursor = beginIdx + 11;
+			continue;
+		}
+		PEM_PRIVATE_KEY_FOOTER_RE.lastIndex = beginIdx + headerMatch[0].length;
+		const footerMatch = PEM_PRIVATE_KEY_FOOTER_RE.exec(text);
+		if (!footerMatch) {
+			// No matching END marker exists anywhere after this point: stop scanning in O(n).
+			out += text.slice(cursor);
+			break;
+		}
+		out += text.slice(cursor, beginIdx);
+		out += "[REDACTED_PEM_KEY]";
+		cursor = footerMatch.index + footerMatch[0].length;
+	}
+	return out;
+}
 /** HashiCorp Vault service/batch/recovery tokens (`hvs.`, `hvb.`, `hvr.`). */
 const VAULT_TOKEN_RE = /\b(?:hvs|hvb|hvr)\.[A-Za-z0-9_-]{4,}\b/g;
 /**
@@ -847,8 +877,7 @@ function isCookieFlag(flag: string): boolean {
 
 /** Mask common secrets, tokens and URL credentials in command lines or argument summaries (ordinary paths and test env vars are kept). */
 export function redactCommandSecrets(text: string): string {
-	const withHeaders = text
-		.replace(PEM_PRIVATE_KEY_RE, "[REDACTED_PEM_KEY]")
+	const withHeaders = redactPemPrivateKeys(text)
 		.replace(FLAG_HEADER_CRED_RE, (_match, prefix: string, arg: string) => {
 			const quote = arg.startsWith('"') || arg.startsWith("'") ? arg[0] : "";
 			const inner = quote ? arg.slice(1, -1) : arg;

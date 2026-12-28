@@ -5,7 +5,7 @@
  */
 
 import { isAbsolute } from "node:path";
-import { isWorktreeOutOfBoundsWritePath } from "./path-policy.ts";
+import { isWorktreeOutOfBoundsWritePath, normalizePathSlashes } from "./path-policy.ts";
 import {
 	CWD_UNKNOWN,
 	UNRESOLVED_PATH,
@@ -41,7 +41,7 @@ export function isForeignRepoPath(
 	if (!trimmed || trimmed === "/dev/null" || /^\/dev\/fd\/\d+$/.test(trimmed)) return false;
 	const joined = isAbsolute(trimmed)
 		? trimmed
-		: `${currentCwd.replace(/\\/g, "/").replace(/\/+$/, "") || "/"}/${trimmed.replace(/^[\\/]+/, "")}`;
+		: `${normalizePathSlashes(currentCwd) || "/"}/${trimmed.replace(/^[\\/]+/, "")}`;
 	return isWorktreeOutOfBoundsWritePath(joined, baseCwd, true, repoRoot, ownWorktreesDir);
 }
 

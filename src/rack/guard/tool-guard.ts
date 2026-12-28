@@ -22,6 +22,7 @@ import {
 	isSafeScratchDest,
 	isWorktreeNodeModulesWritePath,
 	isWorktreeOutOfBoundsWritePath,
+	normalizePathSlashes,
 	normalizeToolInputPath,
 	remapRelativeOrdonTmpPath,
 	resolveWorktreeMainRoot,
@@ -122,13 +123,11 @@ export function checkWorktreeToolCall(
 				const normalizedRaw = normalizeToolInputPath(rawPath).trim().replace(/\\/g, "/");
 				// No literal `$TMPDIR`/`${TMPDIR}` shortcut: Pi's `write`/`edit` never expand environment variables, so such a
 				// path is an ordinary worktree-relative one (and a planted `$TMPDIR` symlink can point it into the main repo).
-				const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
-					.replace(/\\/g, "/")
-					.replace(/\/+$/, "");
-				const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+				const abs = normalizePathSlashes(canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw)));
+				const normCwd = normalizePathSlashes(canonicalExistingPath(cwd));
 				const roots = [resolveWorktreeMainRoot(cwd), options.repoRoot ? canonicalExistingPath(options.repoRoot.trim()) : undefined]
 					.filter((root): root is string => Boolean(root && root.trim()))
-					.map((root) => root.replace(/\\/g, "/").replace(/\/+$/, ""));
+					.map((root) => normalizePathSlashes(root));
 				const insideRepoOrWorktree =
 					abs === normCwd ||
 					abs.startsWith(`${normCwd}/`) ||

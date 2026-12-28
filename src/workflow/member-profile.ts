@@ -217,11 +217,13 @@ function stripLineLocator(raw: string): string {
  * `test/workflow/write-scope.test.ts` -> `workflow`, `packages/core/index.ts` -> `core`, `docs/DESIGN.md` -> `docs`).
  */
 export function extractModuleFromPath(rawPath: string): string | undefined {
-	const cleaned = stripLineLocator(rawPath)
+	let cleaned = stripLineLocator(rawPath)
 		.replace(/\\/g, "/")
 		.replace(/^\.\//, "")
-		.replace(/^\/+/, "")
-		.replace(/\/+$/, "");
+		.replace(/^\/+/, "");
+	let end = cleaned.length;
+	while (end > 0 && cleaned.charCodeAt(end - 1) === 47) end -= 1;
+	cleaned = end === cleaned.length ? cleaned : cleaned.slice(0, end);
 	if (!cleaned) return undefined;
 	for (const ignored of IGNORED_PATH_PREFIXES) {
 		if (cleaned === ignored || cleaned.startsWith(`${ignored}/`)) return undefined;

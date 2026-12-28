@@ -123,7 +123,10 @@ function resolveProjectedTarget(srcEntry: string, repoReal: string, checkoutReal
 export function rewriteCopiedBinShim(content: string, srcBinDir: string): string {
 	const resolvePnpmTarget = (relPart: string): string => {
 		const isWinStyle = relPart.includes("\\") || /^[a-zA-Z]:[\\/]/.test(srcBinDir);
-		const normalizedBase = srcBinDir.replace(/\\/g, "/").replace(/\/+$/, "");
+		const rawBase = srcBinDir.replace(/\\/g, "/");
+		let baseEnd = rawBase.length;
+		while (baseEnd > 0 && rawBase.charCodeAt(baseEnd - 1) === 47) baseEnd -= 1;
+		const normalizedBase = baseEnd === rawBase.length ? rawBase : rawBase.slice(0, baseEnd);
 		const parts = normalizedBase.split("/");
 		const relSegments = relPart.replace(/\\/g, "/").split("/").filter(Boolean);
 		for (const seg of relSegments) {

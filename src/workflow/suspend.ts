@@ -61,7 +61,12 @@ export function archiveFile(paths: OrdonPaths, name: string, firedAt: number): s
 
 /** Archive of a department dissolution (one file per department; the path is returned to boss). */
 export function departmentArchiveFile(paths: OrdonPaths, department: string, firedAt: number): string {
-	const label = department.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
+	const dashed = department.replace(/[^A-Za-z0-9]+/g, "-");
+	let start = 0;
+	while (start < dashed.length && dashed.charCodeAt(start) === 45) start += 1;
+	let end = dashed.length;
+	while (end > start && dashed.charCodeAt(end - 1) === 45) end -= 1;
+	const label = dashed.slice(start, end).slice(0, 32);
 	const key = createHash("sha256").update(department).digest("hex").slice(0, 16);
 	return join(paths.archive, `dept-${label ? `${label}-` : ""}${key}-${new Date(firedAt).toISOString().replace(/[:.]/g, "-")}.md`);
 }

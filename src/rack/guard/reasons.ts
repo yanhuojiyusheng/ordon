@@ -95,13 +95,50 @@ export const DEFAULT_MEMBER_BASH_TIMEOUT_SECONDS = 300;
 
 export const ORDON_WORKTREE_PATH = /(?:^|[\\/])\.(?:pi[\\/])?ordon(?:[\\/]teams[\\/][^\\/]+)?[\\/](?:worktrees(?:[\\/]|$)|members[\\/][^\\/]+[\\/]worktrees(?:[\\/]|$)|departments[\\/][^\\/]+[\\/]worktree(?:[\\/]|$))/;
 
-export const ORDON_WORKTREE_MAIN_ROOT_RE = /^(.*?)\/\.(?:pi\/)?ordon(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)(?:\/.*)?$/;
+export function extractOrdonWorktreeMainRoot(normCwd: string): string | undefined {
+	const segs = normCwd.split("/");
+	for (let i = 1; i < segs.length; i += 1) {
+		let cursor = i;
+		if (segs[cursor] === ".pi" && segs[cursor + 1] === "ordon") {
+			cursor += 2;
+		} else if (segs[cursor] === ".ordon") {
+			cursor += 1;
+		} else {
+			continue;
+		}
+		if (segs[cursor] === "teams") {
+			if (!segs[cursor + 1]) continue;
+			cursor += 2;
+		}
+		const matched =
+			(segs[cursor] === "worktrees" && Boolean(segs[cursor + 1])) ||
+			(segs[cursor] === "members" && Boolean(segs[cursor + 1]) && segs[cursor + 2] === "worktrees" && Boolean(segs[cursor + 3])) ||
+			(segs[cursor] === "departments" && Boolean(segs[cursor + 1]) && segs[cursor + 2] === "worktree");
+		if (matched) {
+			return segs.slice(0, i).join("/");
+		}
+	}
+	return undefined;
+}
 
 export const ORDON_TASK_WORKTREE_ID_RE = /(?:^|\/)\.(?:pi\/)?ordon(?:\/teams\/[^/]+)?\/(?:members\/[^/]+\/)?worktrees\/([^/]+)$/;
 
 export const OWN_MEMBER_WORKTREE_RE = /^(.*\/\.(?:pi\/)?ordon(?:\/teams\/[^/]+)?\/members\/[^/]+\/worktrees)\/[^/]+$/;
 
-export const GIT_WORKTREE_GITDIR_RE = /^(.*?)\/\.git\/worktrees\/[^/]+(?:\/.*)?$/;
+export function extractGitWorktreeMainRoot(absGitDir: string): string | undefined {
+	const marker = "/.git/worktrees/";
+	let searchFrom = 0;
+	while (searchFrom < absGitDir.length) {
+		const idx = absGitDir.indexOf(marker, searchFrom);
+		if (idx < 0) return undefined;
+		const after = idx + marker.length;
+		if (after < absGitDir.length && absGitDir.charCodeAt(after) !== 47) {
+			return absGitDir.slice(0, idx);
+		}
+		searchFrom = idx + 1;
+	}
+	return undefined;
+}
 
 export const TOUCHES_SCRATCH_DIR = /(?:^|[\s"'=:])(?:\/tmp(?:\/|$|\s|["'])|\/var\/tmp(?:\/|$|\s|["'])|\$TMPDIR(?:\/|$|\s|["'])|\$\{TMPDIR\}(?:\/|$|\s|["']))/;
 

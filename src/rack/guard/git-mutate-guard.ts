@@ -15,7 +15,7 @@ import {
 	YARN_BOOL_OPTS,
 	YARN_OPTS_WITH_VALUE,
 } from "../../workflow/shell-lex.ts";
-import { canonicalExistingPath, findNearestGitRoot, isNodeModulesPath } from "./path-policy.ts";
+import { canonicalExistingPath, findNearestGitRoot, isNodeModulesPath, normalizePathSlashes } from "./path-policy.ts";
 import {
 	ALIAS_MAX_HOPS,
 	ALL_PKG_MANAGER_OPTS_WITH_VALUE,
@@ -689,14 +689,12 @@ function scanProjectGitMutations(
 	if (!command || depth > 4) return false;
 	const projectRoots = [repoRoot ? canonicalExistingPath(repoRoot) : undefined, findNearestGitRoot(baseCwd)]
 		.filter((root): root is string => Boolean(root && root.trim()))
-		.map((root) => root.replace(/\\/g, "/").replace(/\/+$/, ""))
+		.map((root) => normalizePathSlashes(root))
 		.filter((root, idx, all) => all.indexOf(root) === idx);
 	if (projectRoots.length === 0) return false;
 	const isInProjectRepo = (dir: string): boolean => {
 		if (dir === CWD_UNKNOWN) return true;
-		const abs = canonicalExistingPath(isAbsolute(dir) ? dir : resolve(baseCwd, dir))
-			.replace(/\\/g, "/")
-			.replace(/\/+$/, "");
+		const abs = normalizePathSlashes(canonicalExistingPath(isAbsolute(dir) ? dir : resolve(baseCwd, dir)));
 		return projectRoots.some((root) => abs === root || abs.startsWith(`${root}/`));
 	};
 	function scanRawShell(

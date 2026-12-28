@@ -1478,10 +1478,16 @@ const HOST_CREDENTIAL_MASK_FILES = [
 	".pypirc",
 ] as const;
 
+function stripTrailingSlashesOrRoot(path: string): string {
+	let end = path.length;
+	while (end > 0 && path.charCodeAt(end - 1) === 47) end -= 1;
+	return end === 0 ? "/" : end === path.length ? path : path.slice(0, end);
+}
+
 function isExactTmpRoot(target: string): boolean {
-	const targets = new Set([resolve(target).replace(/\/+$/, "") || "/", canonicalPath(target).replace(/\/+$/, "") || "/"]);
+	const targets = new Set([stripTrailingSlashesOrRoot(resolve(target)), stripTrailingSlashesOrRoot(canonicalPath(target))]);
 	const tmpRoots = new Set(
-		["/tmp", canonicalPath("/tmp"), resolve(tmpdir()), canonicalPath(tmpdir())].map((r) => r.replace(/\/+$/, "") || "/"),
+		["/tmp", canonicalPath("/tmp"), resolve(tmpdir()), canonicalPath(tmpdir())].map((r) => stripTrailingSlashesOrRoot(r)),
 	);
 	for (const candidate of targets) {
 		if (tmpRoots.has(candidate)) return true;
@@ -1490,9 +1496,9 @@ function isExactTmpRoot(target: string): boolean {
 }
 
 function isProtectedFromMask(maskPath: string, protectedPaths: readonly string[]): boolean {
-	const cleanMask = maskPath.replace(/\/+$/, "") || "/";
+	const cleanMask = stripTrailingSlashesOrRoot(maskPath);
 	for (const prot of protectedPaths) {
-		const cleanProt = prot.replace(/\/+$/, "") || "/";
+		const cleanProt = stripTrailingSlashesOrRoot(prot);
 		if (cleanProt === cleanMask || cleanProt.startsWith(`${cleanMask}/`)) return true;
 	}
 	return false;
@@ -1589,7 +1595,7 @@ function buildTmpAndRebindMounts(
 	}
 	const rebindRoots: string[] = [];
 	const addRebind = (candidate: string): boolean => {
-		const clean = candidate.replace(/\/+$/, "") || "/";
+		const clean = stripTrailingSlashesOrRoot(candidate);
 		if (!covered(clean) || isExactTmpRoot(clean)) return false;
 		if (rebindRoots.some((existing) => clean === existing || clean.startsWith(`${existing}/`))) return true;
 		rebindRoots.push(clean);

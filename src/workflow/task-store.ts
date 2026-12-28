@@ -1590,8 +1590,32 @@ const TASK_BODY_CONTRACT_FIELD_ORDER: Record<string, number> = {
 	boundaries: 3,
 	verify: 4,
 };
-const TASK_BODY_STRUCTURAL_PATH_RE =
-	/^(?:dir:|file:)?[^\s,]+(?: \[symbols: [^\]]+\])?(?:, (?:dir:|file:)?[^\s,]+(?: \[symbols: [^\]]+\])?)*$/;
+/** Linear-time validator for comma-separated structural path lists (`[dir:|file:]<path>[ [symbols: ...]]`). */
+function isStructuralTaskPathList(value: string): boolean {
+	let i = 0;
+	const n = value.length;
+	if (n === 0) return false;
+	for (;;) {
+		if (value.startsWith("dir:", i)) i += 4;
+		else if (value.startsWith("file:", i)) i += 5;
+		const pathStart = i;
+		while (i < n) {
+			const ch = value[i]!;
+			if (ch === "," || /\s/.test(ch)) break;
+			i += 1;
+		}
+		if (i === pathStart) return false;
+		if (value.startsWith(" [symbols: ", i)) {
+			const symStart = i + 11;
+			const closeIdx = value.indexOf("]", symStart);
+			if (closeIdx <= symStart) return false;
+			i = closeIdx + 1;
+		}
+		if (i === n) return true;
+		if (!value.startsWith(", ", i)) return false;
+		i += 2;
+	}
+}
 const TASK_BODY_PATH_CREDENTIAL_ASSIGNMENT_RE =
 	/(^|[\s,])((?:dir:|file:)?[^\s,]*\/[A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PGPASS|PASS|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID|MYSQL[-_]?PWD)[A-Za-z0-9_.-]*=[^\s,]*[/.*][^\s,]*)/gi;
 
@@ -1614,7 +1638,7 @@ function isSafeStructuralTaskLine(line: string): boolean {
 	const match = TASK_BODY_STRUCTURAL_LINE_RE.exec(line);
 	if (!match) return false;
 	const value = match[1]!.trim();
-	if (!value || !TASK_BODY_STRUCTURAL_PATH_RE.test(value)) return false;
+	if (!value || !isStructuralTaskPathList(value)) return false;
 	const masked = value.replace(TASK_BODY_PATH_CREDENTIAL_ASSIGNMENT_RE, (matched, lead: string, token: string) =>
 		isSafePathCredentialAssignment(token) ? `${lead}__SAFE_PATH__` : matched,
 	);

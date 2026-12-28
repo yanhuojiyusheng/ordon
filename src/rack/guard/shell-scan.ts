@@ -36,8 +36,8 @@ import {
 	splitShellSegments,
 	tokenizeShellSegment as tokenizeSegment,
 } from "../../workflow/shell-program.ts";
-import { GIT_WORKTREE_GITDIR_RE } from "./reasons.ts";
-import { findNearestGitRoot } from "./path-policy.ts";
+import { extractGitWorktreeMainRoot } from "./reasons.ts";
+import { findNearestGitRoot, normalizePathSlashes } from "./path-policy.ts";
 
 export { EXECUTABLE_GIT_ENV_VARS, type ShellWord, splitShellSegments, tokenizeSegment };
 
@@ -1913,8 +1913,8 @@ function gitConfigPaths(cwd: string | undefined, env?: Map<string, string>): str
 		const line = pointer.split(/\r?\n/).find((item) => item.trim().toLowerCase().startsWith("gitdir:"));
 		if (line) {
 			const raw = line.slice(line.indexOf(":") + 1).trim();
-			const absGitDir = (isAbsolute(raw) ? raw : resolve(root, raw)).replace(/\\/g, "/").replace(/\/+$/, "");
-			const mainGitDir = GIT_WORKTREE_GITDIR_RE.exec(absGitDir)?.[1];
+			const absGitDir = normalizePathSlashes(isAbsolute(raw) ? raw : resolve(root, raw));
+			const mainGitDir = extractGitWorktreeMainRoot(absGitDir);
 			if (mainGitDir) paths.push(join(mainGitDir, ".git", "config"));
 			paths.push(join(absGitDir, "config"));
 		}

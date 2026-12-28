@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { commandBasename } from "../../workflow/shell-lex.ts";
 import type { ShellProgram } from "../../workflow/shell-program.ts";
-import { canonicalExistingPath, resolveWorktreeMainRoot } from "./path-policy.ts";
+import { canonicalExistingPath, normalizePathSlashes, resolveWorktreeMainRoot } from "./path-policy.ts";
 import {
 	BUN_BINARIES,
 	CWD_UNKNOWN,
@@ -1848,9 +1848,9 @@ function resolveToolDirectoryEffectiveCwd(
 		if (isForeignRepoPath(targetDir, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return CWD_UNKNOWN;
 		const roots = [resolveWorktreeMainRoot(baseCwd), repoRoot ? canonicalExistingPath(repoRoot.trim()) : undefined]
 			.filter((root): root is string => Boolean(root && root.trim()))
-			.map((root) => canonicalExistingPath(root).replace(/\\/g, "/").replace(/\/+$/, ""));
+			.map((root) => normalizePathSlashes(canonicalExistingPath(root)));
 		if (roots.length > 0) {
-			const normalized = canonicalExistingPath(targetDir).replace(/\\/g, "/").replace(/\/+$/, "");
+			const normalized = normalizePathSlashes(canonicalExistingPath(targetDir));
 			if (!roots.some((root) => normalized === root || normalized.startsWith(`${root}/`))) return CWD_UNKNOWN;
 		}
 		return targetDir;

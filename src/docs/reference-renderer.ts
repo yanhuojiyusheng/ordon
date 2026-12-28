@@ -232,7 +232,7 @@ function formatKeyEnums(params: LiveToolParamSpec[]): string {
 }
 
 function escapePipe(text: string): string {
-	return text.replace(/\|/g, "\\|");
+	return text.replace(/\\/g, "\\\\").replace(/\|/g, "\\|");
 }
 
 function formatConfigValue(value: unknown): string {
