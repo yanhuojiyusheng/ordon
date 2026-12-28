@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-tui-e2e-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   tui:
     if: github.ref_type == 'tag' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -34,8 +38,7 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           PI_CODING_AGENT_DIR: ${{ runner.temp }}/ordon-agent
           ORDON_E2E_CLEANUP: '1'
-          # 每次运行（含重跑）用全新的证据目录：同一个 runner.temp 上的旧副本不会被
-          # 本轮当成证据上传，清理失败时也不会把上一轮的残留留在上传路径里。
+          # Open a fresh evidence directory per run (including reruns) so stale copies on runner.temp are never uploaded.
           ORDON_E2E_ARTIFACTS: ${{ runner.temp }}/e2e-artifacts/${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           if [[ -z "$OPENAI_API_KEY" ]]; then
@@ -46,12 +49,12 @@ jobs:
           printf '%s\n' '{"defaultProvider":"openai","defaultModel":"gpt-5.4"}' > "$PI_CODING_AGENT_DIR/settings.json"
           pnpm e2e
       - name: Upload failure artifacts
-        # 只看 E2E 这一步：安装/准备步骤失败时没有证据目录，不该去传。
+        # Only upload when the E2E step itself fails; setup failures produce no evidence directory.
         if: failure() && steps.e2e.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: tui-e2e-artifacts
-          # 明确列两份证据文件，别把整个目录（含会话账本）带走。
+          # Explicitly list the two redacted evidence files so session ledgers are never uploaded.
           path: |
             ${{ runner.temp }}/e2e-artifacts/${{ github.run_id }}-${{ github.run_attempt }}/screen.log
             ${{ runner.temp }}/e2e-artifacts/${{ github.run_id }}-${{ github.run_attempt }}/pi.stderr.log

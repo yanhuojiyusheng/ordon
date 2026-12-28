@@ -10,7 +10,7 @@ on:
         description: 'Run all verification checks and npm pack without publishing'
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -67,9 +67,38 @@ jobs:
       - name: Smoke-test compiled dist/rack without TypeScript stripping
         run: >-
           node --no-experimental-strip-types --check dist/rack/rack.js &&
-          node --no-experimental-strip-types -e "import { existsSync } from 'node:fs'; import { runMemberTasksRequest } from './dist/rack/member-tasks-worker.js'; if (typeof runMemberTasksRequest !== 'function') throw new Error('worker missing'); for (const f of ['dist/prompts/boss.md', 'dist/prompts/member.md', 'dist/prompts/manager.md']) { if (!existsSync(f)) throw new Error('missing ' + f); } console.log('dist/rack smoke ok');"
-      - name: Preview npm package tarball
-        run: npm pack --dry-run
+          node --no-experimental-strip-types -e "import { existsSync } from 'node:fs'; import { runMemberTasksRequest } from './dist/rack/member-tasks-worker.js'; if (typeof runMemberTasksRequest !== 'function') throw new Error('worker missing'); for (const f of ['dist/prompts/boss.md', 'dist/prompts/manager.md', 'dist/prompts/worker.md', 'dist/prompts/reviewer.md', 'dist/prompts/explorer.md']) { if (!existsSync(f)) throw new Error('missing ' + f); } console.log('dist/rack smoke ok');"
+      - name: Run offline contract and subprocess probes
+        run: |
+          node scripts/role-probe.mjs --selfcheck
+          pnpm probe:bili
+      - name: Preview and verify npm package tarball
+        run: |
+          npm pack --dry-run --ignore-scripts --json | node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const raw = JSON.parse(readFileSync(0, "utf8"));
+            const pkg = Array.isArray(raw) ? raw[0] : Object.values(raw)[0];
+            if (!pkg || !Array.isArray(pkg.files)) throw new Error("unexpected npm pack --json output");
+            const paths = new Set(pkg.files.map((f) => f.path));
+            const required = [
+              "package.json",
+              "LICENSE",
+              "README.md",
+              "README.zh-CN.md",
+              "CHANGELOG.md",
+              "src/index.ts",
+              "dist/rack/rack.js",
+              "dist/rack/member-tasks-worker.js",
+              "dist/prompts/boss.md",
+              "dist/prompts/manager.md",
+              "dist/prompts/worker.md",
+              "dist/prompts/reviewer.md",
+              "dist/prompts/explorer.md",
+            ];
+            const missing = required.filter((p) => !paths.has(p));
+            if (missing.length > 0) throw new Error("missing required tarball files: " + missing.join(", "));
+            console.log(`npm pack verified: ${pkg.files.length} files, ${pkg.size} bytes`);
+          '
 
       - name: Publish package to npm
         if: ${{ inputs.dry_run != true }}
